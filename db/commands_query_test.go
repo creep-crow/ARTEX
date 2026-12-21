@@ -194,8 +194,19 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tasks) != 2 || tasks[0].TaskID != taskB || tasks[0].Count != 1 || tasks[1].TaskID != taskA || tasks[1].Count != 2 {
-		t.Fatalf("LLMTasks=%+v, want [taskB(1), taskA(2)]", tasks)
+	if len(tasks) != 3 ||
+		tasks[0].TaskID != UnassignedLLMTaskID || tasks[0].Count != 2 ||
+		tasks[1].TaskID != taskB || tasks[1].Count != 1 ||
+		tasks[2].TaskID != taskA || tasks[2].Count != 2 {
+		t.Fatalf("LLMTasks=%+v, want [unassigned(2), taskB(1), taskA(2)]", tasks)
+	}
+
+	recsUnassigned, totalUnassigned, err := d.ListLLMRecords("", "", UnassignedLLMTaskID, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totalUnassigned != 2 || len(recsUnassigned) != 2 {
+		t.Fatalf("ListLLMRecords(unassigned) total=%d len=%d, want 2", totalUnassigned, len(recsUnassigned))
 	}
 
 	deletedA, err := d.DeleteLLMRecords(taskA)

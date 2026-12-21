@@ -149,23 +149,40 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			runErr = errors.Join(runErr, fileStage.rollback())
 		}
 	}()
-	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
-	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
-		return err
-	}
-	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
-	if err != nil {
-		return err
-	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
-	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
-	var syncErr error
-	if snapshotErr == nil {
-		syncErr = streamFile.Sync()
-	}
-	closeErr := streamFile.Close()
-	if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
-		return err
+	var (
+		snapshot    *pgdb.TaskArchiveSnapshot
+		snapshotErr error
+	)
+	if s.m.ArchiveIncludeLLMRecords() {
+		streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
+		if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
+			return err
+		}
+		streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
+		if err != nil {
+			return err
+		}
+		snapshot, snapshotErr = s.m.pg.SnapshotTaskArchiveWithOptions(job.TaskID, pgdb.TaskArchiveSnapshotOptions{
+			IncludeLLMRecords: true,
+			LLMRecordsWriter:  streamFile,
+			Redactor:          s.m.LLMRedactor(),
+		})
+		var syncErr error
+		if snapshotErr == nil {
+			syncErr = streamFile.Sync()
+		}
+		closeErr := streamFile.Close()
+		if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
+			return err
+		}
+	} else {
+		snapshot, snapshotErr = s.m.pg.SnapshotTaskArchiveWithOptions(job.TaskID, pgdb.TaskArchiveSnapshotOptions{
+			IncludeLLMRecords: false,
+		})
+		if snapshotErr != nil {
+			return snapshotErr
+		}
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
 		return errors.New("任务探索记录在归档快照期间发生变化")

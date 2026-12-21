@@ -45,11 +45,13 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts    ON llm_usage(ts);
 `
 
 // llmUsageMigrate normalizes any legacy empty-string task_id values to NULL so
 // direct task_id predicates match them without COALESCE.
 const llmUsageMigrate = `
+CREATE INDEX IF NOT EXISTS idx_llm_usage_ts ON llm_usage(ts);
 UPDATE llm_usage SET task_id = NULL WHERE task_id = '';
 `
 

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 type archiveJSONTestRows struct {
@@ -464,5 +466,84 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 	}
 	if !foundClass {
 		t.Fatalf("archive finding class %q missing", vulnclass)
+	}
+}
+
+func TestTaskArchiveExcludesLLMRecordsByDefaultAndRedactsOptIn(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTask("archive redact task", "verify default exclude and opt-in redact", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID))
+		_ = d.DeleteTask(task.ID)
+	})
+
+	// Insert a pre-existing unredacted row directly to prove archive export scrubs legacy rows too.
+	if err := d.InsertLLMRecord(&LLMRecord{
+		TaskID:       fmt.Sprint(task.ID),
+		Model:        "archive-redact-model",
+		SessionID:    "archive-redact-session",
+		Status:       "ok",
+		RequestBody:  `{"prompt":"Authorization: Bearer legacy-secret-99999 SSN 123-45-6789"}`,
+		ResponseBody: `{"text":"sk-ant-api03-legacysecret123456"}`,
+		RawRequest:   `{"api_key":"raw-legacy-api-key","user":"alice@corp.internal"}`,
+		RawResponse:  `data: {"token":"ghp_1234567890abcdefghij123456"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default SnapshotTaskArchive excludes llm_records completely.
+	defaultSnap, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultSnap.DataCounts["llm_records"] != 0 || rawRowCount(defaultSnap.Tables["llm_records"]) != 0 {
+		t.Fatalf("default archive should exclude llm_records: count=%d raw=%s", defaultSnap.DataCounts["llm_records"], string(defaultSnap.Tables["llm_records"]))
+	}
+	if _, ok := defaultSnap.StreamedTables["llm_records"]; ok {
+		t.Fatal("default archive must not register streamed llm_records")
+	}
+
+	// Explicit opt-in exports redacted NDJSON rows.
+	customRedactor, err := redact.New([]string{`\b\d{3}-\d{2}-\d{4}\b`, `[A-Za-z0-9._%+-]+@corp\.internal`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ndjson bytes.Buffer
+	optInSnap, err := d.SnapshotTaskArchiveWithOptions(task.ID, TaskArchiveSnapshotOptions{
+		IncludeLLMRecords: true,
+		LLMRecordsWriter:  &ndjson,
+		Redactor:          customRedactor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optInSnap.DataCounts["llm_records"] != 1 || optInSnap.StreamedTables["llm_records"] != TaskArchiveLLMRecordsPath {
+		t.Fatalf("unexpected opt-in metadata: counts=%v streamed=%v", optInSnap.DataCounts, optInSnap.StreamedTables)
+	}
+	exported := ndjson.String()
+	for _, secret := range []string{
+		"legacy-secret-99999",
+		"123-45-6789",
+		"sk-ant-api03-legacysecret123456",
+		"raw-legacy-api-key",
+		"alice@corp.internal",
+		"ghp_1234567890abcdefghij123456",
+	} {
+		if strings.Contains(exported, secret) {
+			t.Errorf("exported llm_records.ndjson leaked secret %q: %s", secret, exported)
+		}
+	}
+	if !strings.Contains(exported, redact.Placeholder) {
+		t.Fatalf("exported llm_records.ndjson missing redaction placeholder: %s", exported)
 	}
 }

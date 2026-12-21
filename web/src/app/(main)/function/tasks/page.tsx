@@ -1983,7 +1983,7 @@ const emptyDeleteOptions = (): DeleteTaskOptions => ({
   delete_traffic: false,
   delete_files: false,
   delete_findings: false,
-  delete_llm_records: false,
+  delete_llm_records: true,
 });
 
 const deleteOptionKeys: (keyof DeleteTaskOptions)[] = [

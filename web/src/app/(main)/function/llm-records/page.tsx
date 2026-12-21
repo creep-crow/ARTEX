@@ -100,6 +100,11 @@ function CopyButton({ text }: { text: string }) {
 }
 
 const PAGE_SIZES = [25, 50, 100];
+const UNASSIGNED_TASK = "unassigned";
+
+function formatLLMTaskLabel(taskID: string) {
+  return taskID === UNASSIGNED_TASK ? "Unassigned" : `#${taskID}`;
+}
 
 export default function LLMRecordsPage() {
   const [page, setPage] = React.useState(0);
@@ -291,7 +296,9 @@ export default function LLMRecordsPage() {
             ) : (
               tasks.map((t) => (
                 <SelectItem key={t.task_id} value={t.task_id}>
-                  <span className="font-mono">#{t.task_id}</span>
+                  <span className={t.task_id === UNASSIGNED_TASK ? "font-medium" : "font-mono"}>
+                    {formatLLMTaskLabel(t.task_id)}
+                  </span>
                   <span className="ml-2 text-muted-foreground">（{t.count}）</span>
                 </SelectItem>
               ))
@@ -411,7 +418,7 @@ export default function LLMRecordsPage() {
                         {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
                       </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
-                        {rec.task_id ? `#${rec.task_id}` : "-"}
+                        {rec.task_id ? `#${rec.task_id}` : "Unassigned"}
                       </TableCell>
                       <TableCell>
                         <Badge variant="outline" className="text-xs font-mono">
@@ -553,9 +560,15 @@ export default function LLMRecordsPage() {
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除任务「{pickedTask}」的全部 LLM 对话？</AlertDialogTitle>
+            <AlertDialogTitle>
+              {pickedTask === UNASSIGNED_TASK
+                ? "删除「Unassigned」的全部 LLM 对话？"
+                : `删除任务「${pickedTask}」的全部 LLM 对话？`}
+            </AlertDialogTitle>
             <AlertDialogDescription>
-              将永久删除该任务的所有 LLM 调用记录（含请求/响应原文），此操作不可撤销。
+              {pickedTask === UNASSIGNED_TASK
+                ? "将永久删除所有未关联任务（task_id 为空）的 LLM 调用记录（含请求/响应原文），此操作不可撤销。"
+                : "将永久删除该任务的所有 LLM 调用记录（含请求/响应原文），此操作不可撤销。"}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

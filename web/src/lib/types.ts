@@ -927,6 +927,13 @@ export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
+  llm_record_redact_patterns?: string; // 自定义审计脱敏正则（换行分隔）
+  llm_record_max_capture_bytes?: number; // HTTP 原文单次抓包字节上限
+  archive_include_llm_records?: boolean; // 任务归档是否显式导出脱敏后的 llm_records（默认 false）
+  llm_records_retention_days?: number; // llm_records 留存天数（0=不自动清理）
+  llm_usage_retention_days?: number; // llm_usage 留存天数（0=不自动清理）
+  server_logs_retention_days?: number; // server_logs 留存天数（0=不自动清理）
+  retention_prune_interval_minutes?: number; // 后台留存清理周期（分钟）
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
