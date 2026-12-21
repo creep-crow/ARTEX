@@ -77,6 +77,7 @@ type TaskArchive struct {
 	RequestedAt             time.Time       `json:"requested_at"`
 	CreatedAt               time.Time       `json:"created_at"`
 	UpdatedAt               time.Time       `json:"updated_at"`
+	Redacted                bool            `json:"redacted"`
 }
 
 // TaskArchiveBlockers returns one live direct dependent for every source task
@@ -116,6 +117,7 @@ type TaskArchivePage struct {
 // package files listed in StreamedTables so their size is not bounded by memory.
 type TaskArchiveSnapshot struct {
 	FormatVersion     int                        `json:"format_version"`
+	Redacted          bool                       `json:"redacted"`
 	CreatedAt         time.Time                  `json:"created_at"`
 	TaskID            int64                      `json:"task_id"`
 	ExplorationID     int64                      `json:"exploration_id"`
@@ -139,7 +141,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
 		&item.DataCounts, &item.AggregateStats, &item.ArchivedAt, &item.RequestedAt,
-		&item.CreatedAt, &item.UpdatedAt,
+		&item.CreatedAt, &item.UpdatedAt, &item.Redacted,
 	)
 	if err != nil {
 		return nil, err
@@ -165,7 +167,7 @@ compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
 COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
 remaining_timeout_seconds, data_counts, aggregate_stats, archived_at,
-requested_at, created_at, updated_at`
+requested_at, created_at, updated_at, redacted`
 
 func (d *DB) GetTaskArchive(id int64) (*TaskArchive, error) {
 	item, err := scanTaskArchive(d.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE id=$1`, id))
@@ -217,7 +219,13 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
+// Archives are redacted by default; use QueueTaskArchiveWithOptions for audited opt-out.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
+	return d.QueueTaskArchiveWithOptions(taskID, true)
+}
+
+// QueueTaskArchiveWithOptions queues a task archive with the specified redaction policy.
+func (d *DB) QueueTaskArchiveWithOptions(taskID int64, redacted bool) (*TaskArchive, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -284,17 +292,18 @@ LIMIT 1`, taskID).Scan(&dependent)
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
- category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
+ category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at,redacted)
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now(),$12)
 	ON CONFLICT (task_id) DO UPDATE SET
 	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
-	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
+	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END,
+	 redacted=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.redacted ELSE task_archives.redacted END`,
 		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
-		categoryID, categoryName, sources, remaining)
+		categoryID, categoryName, sources, remaining, redacted)
 	if err != nil {
 		return nil, err
 	}

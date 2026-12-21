@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -252,5 +254,134 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
+	}
+}
+
+func TestTaskArchivePackageRedactsSyntheticSecretsAndRecordsPolicy(t *testing.T) {
+	dataDir := t.TempDir()
+	taskID := "42"
+	explorationID := int64(73)
+	secrets := []string{
+		"synthetic_bearer_token_1234567890",
+		"synthetic_session_value_abcdef",
+		"synthetic_new_session_987654",
+		"synthetic_query_token_111111",
+		"synthetic_api_key_222222",
+	}
+
+	taskFile := filepath.Join(dataDir, "tasks", taskID, "notes.txt")
+	transcriptFile := filepath.Join(dataDir, "transcripts", "exp73-worker-1.jsonl")
+	for path, body := range map[string]string{
+		taskFile:       "Authorization: Bearer synthetic_bearer_token_1234567890\nCookie: session=synthetic_session_value_abcdef\n",
+		transcriptFile: `{"role":"assistant","content":"Set-Cookie: session=synthetic_new_session_987654; HttpOnly","url":"https://target.example.test/api?access_token=synthetic_query_token_111111","api_key":"synthetic_api_key_222222"}` + "\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stage, err := stageTaskArchiveFiles(dataDir, 99, taskID, explorationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snapshot := &pgdb.TaskArchiveSnapshot{
+		FormatVersion: pgdb.TaskArchiveFormatVersion,
+		TaskID:        42,
+		ExplorationID: explorationID,
+		Tables: map[string]json.RawMessage{
+			"findings":                  json.RawMessage(`[{"id":1,"summary":"Bearer synthetic_bearer_token_1234567890","evidence":"{\"api_key\":\"synthetic_api_key_222222\"}"}]`),
+			"finding_traffic_snapshots": json.RawMessage(`[{"id":"snap-1","url":"https://target.example.test/?access_token=synthetic_query_token_111111","req_head":"Authorization: Bearer synthetic_bearer_token_1234567890\r\nCookie: session=synthetic_session_value_abcdef","resp_head":"Set-Cookie: session=synthetic_new_session_987654; HttpOnly"}]`),
+		},
+	}
+
+	// 1. Default redacted archive masks manifest.json, exp73-*.jsonl, and staged task text files.
+	archivePath := taskArchivePath(dataDir, 99, taskID)
+	_, _, checksum, err := writeTaskArchivePackage(archivePath, stage.payload, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	extracted := filepath.Join(dataDir, "restore-redacted")
+	err = extractTaskArchivePackage(archivePath, checksum, extracted)
+	log.SetOutput(origOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logBuf.String(), redactedArchiveRestoreNotice) {
+		t.Fatalf("expected extractTaskArchivePackage to surface redacted restore notice, got log: %s", logBuf.String())
+	}
+
+	manifestRaw, err := os.ReadFile(filepath.Join(extracted, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extractedSnap pgdb.TaskArchiveSnapshot
+	if err := json.Unmarshal(manifestRaw, &extractedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if !extractedSnap.Redacted {
+		t.Fatal("expected manifest.json redacted=true for default archive")
+	}
+	transcriptRaw, err := os.ReadFile(filepath.Join(extracted, "files", "transcripts", "exp73-worker-1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notesRaw, err := os.ReadFile(filepath.Join(extracted, "files", "tasks", taskID, "notes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"manifest.json":            string(manifestRaw),
+		"exp73-worker-1.jsonl":     string(transcriptRaw),
+		"files/tasks/42/notes.txt": string(notesRaw),
+	} {
+		for _, secret := range secrets {
+			if strings.Contains(content, secret) {
+				t.Errorf("redacted archive %s leaked synthetic secret %q", name, secret)
+			}
+		}
+		if !strings.Contains(content, "[REDACTED]") {
+			t.Errorf("redacted archive %s missing [REDACTED] placeholder", name)
+		}
+	}
+
+	// 2. Unredacted opt-out archive preserves raw payload and marks redacted=false.
+	// Note that staging files were NOT mutated in-place, so lossless opt-out still has raw bytes.
+	unredactedPath := taskArchivePath(dataDir, 100, taskID)
+	_, _, unredactedSHA, err := writeTaskArchivePackageWithOptions(unredactedPath, stage.payload, snapshot, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extractedRawDir := filepath.Join(dataDir, "restore-raw")
+	if err := extractTaskArchivePackage(unredactedPath, unredactedSHA, extractedRawDir); err != nil {
+		t.Fatal(err)
+	}
+	rawManifest, err := os.ReadFile(filepath.Join(extractedRawDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawSnap pgdb.TaskArchiveSnapshot
+	if err := json.Unmarshal(rawManifest, &rawSnap); err != nil {
+		t.Fatal(err)
+	}
+	if rawSnap.Redacted {
+		t.Fatal("expected manifest.json redacted=false for unredacted archive")
+	}
+	if !strings.Contains(string(rawManifest), "synthetic_bearer_token_1234567890") {
+		t.Fatal("expected unredacted archive manifest.json to preserve raw secret")
+	}
+	rawTranscript, err := os.ReadFile(filepath.Join(extractedRawDir, "files", "transcripts", "exp73-worker-1.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawTranscript), "synthetic_api_key_222222") {
+		t.Fatal("expected unredacted archive transcript to preserve raw secret")
 	}
 }

@@ -598,9 +598,11 @@ CREATE TABLE IF NOT EXISTS task_archives (
     archived_at                TIMESTAMPTZ,
     requested_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+    redacted                   BOOLEAN NOT NULL DEFAULT TRUE
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS redacted BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);

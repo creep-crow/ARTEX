@@ -42,7 +42,7 @@ func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	filename := fmt.Sprintf("artex-traffic-%s.har", time.Now().UTC().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-	w.Header().Set("Cache-Control", "no-store")
+	stampExportHeaders(w, true)
 	if err := tr.ExportHAR(r.Context(), ids, w); err != nil {
 		log.Printf("[traffic] 导出 HAR 失败（%d 条）：%v", len(ids), err)
 	}

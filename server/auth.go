@@ -117,13 +117,31 @@ func signJWT(key []byte) (string, error) {
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+	_, ok := verifyJWTSubject(tokenStr, key)
+	return ok
+}
+
+// verifyJWTSubject validates tokenStr as an HS256 JWT and returns its subject
+// claim (admin actor identity) when valid.
+func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
+	if strings.TrimSpace(tokenStr) == "" || len(key) == 0 {
+		return "", false
+	}
+	var claims jwt.RegisteredClaims
+	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return "", false
+	}
+	sub := strings.TrimSpace(claims.Subject)
+	if sub == "" {
+		return "", false
+	}
+	return sub, true
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,

@@ -23,6 +23,13 @@ const taskArchivePollInterval = 2 * time.Second
 type archiveBatchRequest struct {
 	TaskIDs    []string `json:"task_ids"`
 	ArchiveIDs []int64  `json:"archive_ids"`
+	Redaction  string   `json:"redaction,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+}
+
+type archiveQueueRequest struct {
+	Redaction string `json:"redaction,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 type archiveBatchItem struct {
@@ -187,7 +194,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	originalSize, compressedSize, checksum, err := writeTaskArchivePackageWithOptions(archivePath, fileStage.payload, snapshot, job.Redacted)
 	if err != nil {
 		return err
 	}
@@ -339,6 +346,9 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 	if err != nil {
 		return err
 	}
+	if snapshot.Redacted {
+		warnings = append(warnings, redactedArchiveRestoreNotice)
+	}
 	for _, warning := range warnings {
 		log.Printf("[task-archive] restored task %d with warning: %s", job.TaskID, warning)
 	}
@@ -468,13 +478,42 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务 id 无效")
 		return
 	}
+	var req archiveQueueRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req)
+	}
+	mode := req.Redaction
+	if mode == "" {
+		mode = r.URL.Query().Get("redaction")
+	}
+	reason := req.Reason
+	if reason == "" {
+		reason = r.URL.Query().Get("reason")
+	}
+	dec, status, msg := s.resolveExportRedaction(r, mode, reason)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	if !dec.Redacted {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_archive",
+			Format:    "tar.zst",
+			Scope:     "task",
+			TaskIDs:   []string{id},
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	item, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, dec.Redacted)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
 	}
 	s.notifyTaskArchiveWorker()
+	stampExportHeaders(w, dec.Redacted)
 	writeJSON(w, http.StatusAccepted, item)
 }
 
@@ -514,6 +553,19 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
+	mode := request.Redaction
+	if mode == "" {
+		mode = r.URL.Query().Get("redaction")
+	}
+	reason := request.Reason
+	if reason == "" {
+		reason = r.URL.Query().Get("reason")
+	}
+	dec, status, msg := s.resolveExportRedaction(r, mode, reason)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
 	if len(parsed) == 0 {
 		writeErr(w, 400, "task_ids 不能为空")
@@ -533,9 +585,20 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		ids = append(ids, item.id)
 	}
 	ids = s.orderLiveTaskArchiveBatch(ids)
+	if !dec.Redacted && len(ids) > 0 {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_archive_batch",
+			Format:    "tar.zst",
+			Scope:     "batch",
+			TaskIDs:   ids,
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchive(numeric)
+		archive, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, dec.Redacted)
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -545,6 +608,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		items = append(items, item)
 	}
 	s.notifyTaskArchiveWorker()
+	stampExportHeaders(w, dec.Redacted)
 	writeJSON(w, http.StatusAccepted, map[string]any{"items": items})
 }
 

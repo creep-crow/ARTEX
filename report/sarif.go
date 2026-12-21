@@ -3,12 +3,12 @@ package report
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 const (
@@ -42,11 +42,11 @@ type sarifDriver struct {
 }
 
 type sarifRule struct {
-	ID                   string            `json:"id"`
-	Name                 string            `json:"name,omitempty"`
-	ShortDescription     *sarifMessage     `json:"shortDescription,omitempty"`
-	DefaultConfiguration *sarifRuleConfig  `json:"defaultConfiguration,omitempty"`
-	Properties           map[string]any    `json:"properties,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name,omitempty"`
+	ShortDescription     *sarifMessage    `json:"shortDescription,omitempty"`
+	DefaultConfiguration *sarifRuleConfig `json:"defaultConfiguration,omitempty"`
+	Properties           map[string]any   `json:"properties,omitempty"`
 }
 
 type sarifRuleConfig struct {
@@ -118,147 +118,30 @@ func sarifSeverityMapping(severity string) (level string, securitySeverity strin
 	}
 }
 
-const redactedPlaceholder = "REDACTED"
-
 // sanitizeExportURL masks sensitive components (userinfo credentials and
-// token/signature/credential query or fragment parameters) in URLs before they
-// are written into shareable SARIF or HTML reports.
+// token/signature/credential query or fragment parameters) in URLs using the
+// shared traffic redaction engine.
 func sanitizeExportURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return sanitizeRawURLFallback(trimmed)
-	}
-	if u.User != nil {
-		u.User = url.User(redactedPlaceholder)
-	}
-	if u.RawQuery != "" {
-		u.RawQuery = sanitizeParamPairs(u.RawQuery)
-	}
-	if u.Fragment != "" && strings.Contains(u.Fragment, "=") {
-		u.Fragment = sanitizeFragment(u.Fragment)
-		u.RawFragment = ""
-	}
-	return u.String()
+	return traffic.RedactURL(trimmed)
 }
 
-func sanitizeRawURLFallback(raw string) string {
-	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
-	base, query, hasQuery := strings.Cut(beforeFrag, "?")
-
-	if schemeIdx := strings.Index(base, "://"); schemeIdx >= 0 {
-		afterScheme := base[schemeIdx+3:]
-		authority := afterScheme
-		rest := ""
-		if slashIdx := strings.IndexByte(afterScheme, '/'); slashIdx >= 0 {
-			authority = afterScheme[:slashIdx]
-			rest = afterScheme[slashIdx:]
-		}
-		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
-			base = base[:schemeIdx+3] + redactedPlaceholder + "@" + authority[atIdx+1:] + rest
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString(base)
-	if hasQuery {
-		b.WriteByte('?')
-		b.WriteString(sanitizeParamPairs(query))
-	}
-	if hasFrag {
-		b.WriteByte('#')
-		if strings.Contains(frag, "=") {
-			b.WriteString(sanitizeFragment(frag))
-		} else {
-			b.WriteString(frag)
-		}
-	}
-	return b.String()
-}
-
-func sanitizeFragment(frag string) string {
-	if prefix, q, ok := strings.Cut(frag, "?"); ok {
-		return prefix + "?" + sanitizeParamPairs(q)
-	}
-	return sanitizeParamPairs(frag)
-}
-
-func sanitizeParamPairs(raw string) string {
-	parts := strings.Split(raw, "&")
-	changed := false
-	for i, part := range parts {
-		if part == "" {
-			continue
-		}
-		k, v, hasEq := strings.Cut(part, "=")
-		if !hasEq {
-			continue
-		}
-		if isSensitiveParamKey(k) && v != "" {
-			parts[i] = k + "=" + redactedPlaceholder
-			changed = true
-		}
-	}
-	if !changed {
-		return raw
-	}
-	return strings.Join(parts, "&")
-}
-
-func isSensitiveParamKey(rawKey string) bool {
-	key := rawKey
-	if unescaped, err := url.QueryUnescape(rawKey); err == nil {
-		key = unescaped
-	}
-	lower := strings.ToLower(strings.TrimSpace(key))
-	if lower == "" {
-		return false
-	}
-	for _, sub := range []string{
-		"token",
-		"secret",
-		"password",
-		"passwd",
-		"signature",
-		"credential",
-		"apikey",
-		"bearer",
-		"session",
-		"sessid",
-		"cookie",
-		"accesskey",
-		"privatekey",
-		"authorization",
-		"passphrase",
-	} {
-		if strings.Contains(lower, sub) {
-			return true
-		}
-	}
-	segments := strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '_' || r == '-' || r == '.'
-	})
-	for _, seg := range segments {
-		switch seg {
-		case "auth", "sig", "sign", "pwd", "pass", "jwt", "sid", "hmac", "key":
-			return true
-		}
-	}
-	return false
-}
-
-// assetURI returns a clean, redacted URI/identifier string suitable for SARIF
+// assetURI returns a clean URI/identifier string suitable for SARIF
 // artifactLocation.uri (without HTTP method prefix).
 func assetURI(a *db.Asset) string {
+	return assetURIWithRedactor(a, traffic.DefaultExportRedactor())
+}
+
+func assetURIWithRedactor(a *db.Asset, redactor traffic.ExportRedactor) string {
 	if a == nil {
 		return ""
 	}
 	switch {
 	case strings.TrimSpace(a.URL) != "":
-		return sanitizeExportURL(a.URL)
+		return redactor.RedactURL(strings.TrimSpace(a.URL))
 	case strings.TrimSpace(a.Domain) != "":
 		d := strings.TrimSpace(a.Domain)
 		if a.Port != nil && *a.Port > 0 {
@@ -287,16 +170,20 @@ func assetURI(a *db.Asset) string {
 // assetDisplayLabel renders a compact human-readable label for an asset with
 // sensitive URL parts masked.
 func assetDisplayLabel(a *db.Asset) string {
+	return assetDisplayLabelWithRedactor(a, traffic.DefaultExportRedactor())
+}
+
+func assetDisplayLabelWithRedactor(a *db.Asset, redactor traffic.ExportRedactor) string {
 	if a == nil {
 		return ""
 	}
-	if u := sanitizeExportURL(a.URL); u != "" {
+	if u := redactor.RedactURL(strings.TrimSpace(a.URL)); u != "" {
 		if m := strings.TrimSpace(a.Method); m != "" {
 			return m + " " + u
 		}
 		return u
 	}
-	return assetURI(a)
+	return assetURIWithRedactor(a, redactor)
 }
 
 func sarifRuleID(vulnClass string) string {
@@ -309,9 +196,17 @@ func sarifRuleID(vulnClass string) string {
 
 // FindingsSARIF converts ARTEX findings and resolved asset metadata into an
 // OASIS SARIF 2.1.0 JSON document suitable for GitHub Code Scanning and CI
-// security pipelines.
+// security pipelines, with redaction enabled by default.
 func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time, toolVersion string) ([]byte, error) {
-	items := filterNonNilFindings(fs)
+	return FindingsSARIFWithOptions(fs, assets, generatedAt, toolVersion, DefaultExportOptions())
+}
+
+// FindingsSARIFWithOptions converts ARTEX findings and resolved asset metadata
+// into an OASIS SARIF 2.1.0 JSON document using the given export options.
+func FindingsSARIFWithOptions(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time, toolVersion string, opts ExportOptions) ([]byte, error) {
+	redactor := redactorFor(opts)
+	redactedFS, redactedAssets := redactor.RedactFindings(fs, assets)
+	items := filterNonNilFindings(redactedFS)
 	sortFindingsForExport(items)
 
 	rules := make([]sarifRule, 0)
@@ -364,11 +259,11 @@ func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt t
 		seenURI := make(map[string]bool)
 
 		for _, aid := range f.AssetIDs {
-			a := assets[aid]
+			a := redactedAssets[aid]
 			if a == nil {
 				continue
 			}
-			uri := assetURI(a)
+			uri := assetURIWithRedactor(a, redactor)
 			if uri == "" || seenURI[uri] {
 				continue
 			}
@@ -382,7 +277,7 @@ func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt t
 			if a.Type != "" || a.Method != "" {
 				loc.LogicalLocations = []sarifLogicalLocation{
 					{
-						Name: assetDisplayLabel(a),
+						Name: assetDisplayLabelWithRedactor(a, redactor),
 						Kind: nz(a.Type, "asset"),
 					},
 				}
@@ -392,7 +287,7 @@ func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt t
 
 		var trafficRefs []sarifTrafficEvidence
 		for _, b := range f.TrafficBindings {
-			safeURL := sanitizeExportURL(b.Snapshot.URL)
+			safeURL := redactor.RedactURL(strings.TrimSpace(b.Snapshot.URL))
 			trafficRefs = append(trafficRefs, sarifTrafficEvidence{
 				ID:         b.ID,
 				SnapshotID: b.SnapshotID,
