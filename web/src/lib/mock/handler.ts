@@ -2477,12 +2477,34 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── LLM ──
-  if (path === "/llm/records" && m === "GET") return { records: mockLLMRecords, total: mockLLMRecords.length };
-  if (path === "/llm/records" && m === "DELETE") return { deleted: 0 };
+  if (path === "/llm/records" && m === "GET") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    const filtered = mockLLMRecords.filter((record) => {
+      if (unassigned) return !record.task_id;
+      if (rawTask) return record.task_id === rawTask;
+      return true;
+    });
+    return { records: filtered, total: filtered.length };
+  }
+  if (path === "/llm/records" && m === "DELETE") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    let deleted = 0;
+    for (let i = mockLLMRecords.length - 1; i >= 0; i--) {
+      const match = unassigned ? !mockLLMRecords[i].task_id : rawTask !== "" && mockLLMRecords[i].task_id === rawTask;
+      if (match) {
+        mockLLMRecords.splice(i, 1);
+        deleted++;
+      }
+    }
+    return { deleted };
+  }
   if (path === "/llm/records/tasks") {
     const counts = new Map<string, number>();
     for (const record of mockLLMRecords) {
-      if (record.task_id) counts.set(record.task_id, (counts.get(record.task_id) ?? 0) + 1);
+      const key = record.task_id || "unassigned";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return { tasks: [...counts].map(([task_id, count]) => ({ task_id, count })) };
   }

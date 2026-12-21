@@ -581,6 +581,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
     format_version             INTEGER NOT NULL DEFAULT 2,
+    include_llm_records        BOOLEAN NOT NULL DEFAULT false,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -601,6 +602,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS include_llm_records BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);
@@ -1220,6 +1222,7 @@ CREATE TABLE IF NOT EXISTS server_logs (
     text       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at);
 
 -- Independent /btw history and the latest provider-ready main checkpoint.
 CREATE TABLE IF NOT EXISTS side_question_sessions (

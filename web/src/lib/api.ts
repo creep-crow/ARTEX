@@ -357,9 +357,13 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
-  archiveTasks: (taskIds: string[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
+  archiveTask: (id: string, options?: { include_llm_records?: boolean }) =>
+    post<TaskArchive>(`/tasks/${id}/archive`, options),
+  archiveTasks: (taskIds: string[], options?: { include_llm_records?: boolean }) =>
+    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", {
+      task_ids: taskIds,
+      ...(options?.include_llm_records !== undefined ? { include_llm_records: options.include_llm_records } : {}),
+    }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
   restoreTaskArchives: (archiveIds: number[]) =>
     post<{ items: ArchiveBatchItem[] }>("/task-archives/restore/batch", { archive_ids: archiveIds }),
