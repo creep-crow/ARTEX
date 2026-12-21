@@ -57,7 +57,7 @@ func (d *DB) ToolStats(expID *int64, q string) ([]ToolStat, error) {
 SELECT COALESCE(NULLIF(u.tool,''),'-') AS tool, COUNT(*) AS total,
        COUNT(*) FILTER (WHERE COALESCE(r.is_error,false)) AS errors
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN activity r ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
 `+where+`
 GROUP BY 1
 ORDER BY total DESC, tool ASC`, args...)
@@ -103,7 +103,7 @@ func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandReco
 SELECT u.id, u.exploration_id, COALESCE(u.worker,''), COALESCE(u.tool,''), COALESCE(u.detail,''),
        COALESCE(r.detail,''), COALESCE(r.is_error, false), u.created_at
 FROM activity u
-LEFT JOIN activity r ON r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
+LEFT JOIN activity r ON r.exploration_id = u.exploration_id AND r.tool_use_id = u.tool_use_id AND r.kind = 'tool_result'
 ` + where + `
 ORDER BY u.id DESC
 LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
@@ -176,15 +176,19 @@ CREATE TABLE IF NOT EXISTS llm_records (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
+CREATE INDEX IF NOT EXISTS idx_llm_records_task_id ON llm_records(task_id, id DESC);
 `
 
-// llmRecordsMigrate adds new columns to existing tables.
+// llmRecordsMigrate adds new columns and indexes to existing tables and
+// normalizes any legacy empty-string task_id values to NULL.
 const llmRecordsMigrate = `
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS task_id TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS worker TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS profile_name TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_request TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_response TEXT;
+CREATE INDEX IF NOT EXISTS idx_llm_records_task_id ON llm_records(task_id, id DESC);
+UPDATE llm_records SET task_id = NULL WHERE task_id = '';
 `
 
 // EnsureLLMRecordsTable creates the llm_records table if it does not exist.
@@ -242,7 +246,7 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 		argN++
 	}
 	if task != "" {
-		where += fmt.Sprintf(` AND COALESCE(task_id,'') = $%d`, argN)
+		where += fmt.Sprintf(` AND task_id = $%d`, argN)
 		args = append(args, task)
 		argN++
 	}
@@ -298,7 +302,7 @@ type LLMTask struct {
 // first — powers the LLM-records page's task picker.
 func (d *DB) LLMTasks() ([]LLMTask, error) {
 	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
-WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
+WHERE task_id IS NOT NULL GROUP BY task_id ORDER BY MAX(id) DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +321,15 @@ WHERE COALESCE(task_id,'') <> '' GROUP BY task_id ORDER BY MAX(id) DESC`)
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
 // match the page's task picker/filter uses. Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
-	res, err := d.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'') = $1`, task)
+	var (
+		res sql.Result
+		err error
+	)
+	if task == "" {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id IS NULL`)
+	} else {
+		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id = $1`, task)
+	}
 	if err != nil {
 		return 0, err
 	}
