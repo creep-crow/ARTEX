@@ -327,15 +327,6 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
-// UpstreamProxy returns the currently configured global egress proxy, or nil
-// when targets are dialed directly.
-func (t *Traffic) UpstreamProxy() *url.URL {
-	if t == nil {
-		return nil
-	}
-	return t.upstream.Load()
-}
-
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.

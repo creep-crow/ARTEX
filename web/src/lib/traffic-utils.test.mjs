@@ -4,41 +4,60 @@ import {
   isLikelyBinary,
   isRequestPacket,
   parseRawHttpRequest,
-  syncContentLength,
+  redactRawHttpPacket,
 } from "./traffic-utils.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-test("buildCurlCommand generates POSIX sh command with Host fallback, cookies, and body", () => {
+test("buildCurlCommand generates redacted POSIX sh command by default", () => {
   const raw = [
-    "POST /api/login?next=%2Fadmin HTTP/1.1",
+    "POST /api/login?next=%2Fadmin&X-Amz-Signature=fake_curl_sig_001 HTTP/1.1",
     "Host: app.example.com:8443",
     "Content-Type: application/json",
-    "Cookie: sid=abc; role='admin'",
-    "Content-Length: 27",
+    "Authorization: Bearer fake_curl_bearer_002",
+    "Cookie: sid=fake_curl_cookie_003; role='admin'",
+    "Content-Length: 42",
     "",
-    '{"user":"alice","pass":"x"}',
+    '{"user":"alice","pass":"fake_curl_pass_004"}',
   ].join("\n");
 
   const cmd = buildCurlCommand(raw, {
     shell: "posix",
-    requestUrl: "https://app.example.com:8443/api/login?next=%2Fadmin",
+    requestUrl: "https://app.example.com:8443/api/login?next=%2Fadmin&X-Amz-Signature=fake_curl_sig_001",
   });
   assert.ok(cmd);
-  assert.ok(cmd.startsWith("curl -X POST 'https://app.example.com:8443/api/login?next=%2Fadmin' \\"));
-  assert.ok(cmd.includes(`-H 'Cookie: sid=abc; role='\\''admin'\\'''`));
-  assert.ok(cmd.includes(`--data-raw '{"user":"alice","pass":"x"}'`));
+  assert.ok(
+    cmd.startsWith("curl -X POST 'https://app.example.com:8443/api/login?next=%2Fadmin&X-Amz-Signature=[REDACTED]' \\"),
+  );
+  assert.ok(cmd.includes("-H 'Authorization: Bearer [REDACTED]'"));
+  assert.ok(cmd.includes("-H 'Cookie: sid=[REDACTED]; role=[REDACTED]'"));
+  assert.ok(cmd.includes(`--data-raw '{"user":"alice","pass":"[REDACTED]"}'`));
   assert.ok(!cmd.includes("Content-Length"));
+
+  for (const secret of ["fake_curl_sig_001", "fake_curl_bearer_002", "fake_curl_cookie_003", "fake_curl_pass_004"]) {
+    assert.ok(!cmd.includes(secret), `cURL command leaked synthetic secret: ${secret}`);
+  }
 });
 
-test("buildCurlCommand generates PowerShell curl.exe command with proper quoting", () => {
-  const raw = ["POST /v1/echo HTTP/1.1", "Host: api.example.com", "X-Note: it's $ok", "", "line1\nline2"].join("\n");
+test("buildCurlCommand generates PowerShell curl.exe command with proper quoting and default redaction", () => {
+  const raw = [
+    "POST /v1/echo?token=fake_ps_token_101 HTTP/1.1",
+    "Host: api.example.com",
+    "Authorization: Basic ZmFrZV9wczpwYXNz",
+    "X-Note: it's $ok",
+    "",
+    "line1\npassword=fake_ps_pass_102",
+  ].join("\n");
 
   const cmd = buildCurlCommand(raw, { shell: "powershell" });
   assert.ok(cmd);
-  assert.ok(cmd.startsWith("curl.exe -X POST 'https://api.example.com/v1/echo' `"));
+  assert.ok(cmd.startsWith("curl.exe -X POST 'https://api.example.com/v1/echo?token=[REDACTED]' `"));
+  assert.ok(cmd.includes("-H 'Authorization: Basic [REDACTED]'"));
   assert.ok(cmd.includes("-H 'X-Note: it''s $ok'"));
-  assert.ok(cmd.includes('--data-raw "line1`nline2"'));
+  assert.ok(cmd.includes('--data-raw "line1`npassword=[REDACTED]"'));
+  assert.ok(!cmd.includes("fake_ps_token_101"));
+  assert.ok(!cmd.includes("ZmFrZV9wczpwYXNz"));
+  assert.ok(!cmd.includes("fake_ps_pass_102"));
 });
 
 test("buildCurlCommand supports Host fallback when Host header is missing", () => {
@@ -60,24 +79,59 @@ test("buildCurlCommand supports binary placeholder for spilled bodies", () => {
   assert.ok(!cmd?.includes("@blob"));
 });
 
-test("syncContentLength updates existing Content-Length and adds one when body grows", () => {
-  const withHeader = 'POST /items HTTP/1.1\nHost: api.test\nContent-Length: 2\n\n{"name":"你好"}';
-  const updated = syncContentLength(withHeader);
-  // {"name":"你好"} is 17 UTF-8 bytes
-  assert.ok(updated.text.includes("Content-Length: 17\n\n"));
-  assert.equal(updated.delta, 1);
+test("redactRawHttpPacket redacts Authorization, Cookie, Set-Cookie, signed URLs, and sensitive bodies", () => {
+  const syntheticSecrets = [
+    "fake_pkt_amz_sig_201",
+    "fake_pkt_amz_cred_202",
+    "fake_pkt_bearer_203",
+    "fake_pkt_cookie_204",
+    "fake_pkt_apikey_205",
+    "fake_pkt_referer_tok_206",
+    "fake_pkt_json_secret_207",
+    "fake_pkt_set_cookie_208",
+    "fake_pkt_goog_sig_209",
+    "fake_pkt_resp_jwt_210",
+  ];
 
-  const withoutHeader = "POST /items HTTP/1.1\nHost: api.test\n\nabcdef";
-  const added = syncContentLength(withoutHeader);
-  assert.ok(added.text.includes("Content-Length: 6\n\nabcdef"));
-  assert.ok(added.delta > 0);
+  const rawReq = [
+    "POST /files/get?X-Amz-Signature=fake_pkt_amz_sig_201&X-Amz-Credential=fake_pkt_amz_cred_202&page=3 HTTP/1.1",
+    "Host: storage.example.test",
+    "Content-Type: application/json",
+    "Authorization: Bearer fake_pkt_bearer_203",
+    "Cookie: sid=fake_pkt_cookie_204; theme=dark",
+    "X-API-Key: fake_pkt_apikey_205",
+    "Referer: https://app.example.test/cb?access_token=fake_pkt_referer_tok_206",
+    "",
+    '{"user":"demo","client_secret":"fake_pkt_json_secret_207"}',
+  ].join("\n");
 
-  // Spilled blob marker should not overwrite Content-Length with preview length.
-  const hash = "b".repeat(64);
-  const spilled = `POST /up HTTP/1.1\nHost: api.test\nContent-Length: 999999\n\nprev\n…[truncated] @blob sha256:${hash} (len=999999)`;
-  const untouched = syncContentLength(spilled);
-  assert.equal(untouched.text, spilled);
-  assert.equal(untouched.delta, 0);
+  const rawResp = [
+    "HTTP/1.1 302 Found",
+    "Content-Type: application/json",
+    "Set-Cookie: sid=fake_pkt_set_cookie_208; Path=/; HttpOnly; Secure",
+    "Location: https://cdn.example.test/item?X-Goog-Signature=fake_pkt_goog_sig_209&dl=1",
+    "",
+    '{"ok":true,"token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.fake_pkt_resp_jwt_210"}',
+  ].join("\n");
+
+  const redactedReq = redactRawHttpPacket(rawReq);
+  const redactedResp = redactRawHttpPacket(rawResp);
+  const combined = `${redactedReq}\n${redactedResp}`;
+
+  for (const secret of syntheticSecrets) {
+    assert.ok(!combined.includes(secret), `clipboard packet leaked synthetic secret: ${secret}`);
+  }
+
+  assert.ok(redactedReq.includes("X-Amz-Signature=[REDACTED]"));
+  assert.ok(redactedReq.includes("page=3"));
+  assert.ok(redactedReq.includes("Authorization: Bearer [REDACTED]"));
+  assert.ok(redactedReq.includes("Cookie: sid=[REDACTED]; theme=[REDACTED]"));
+  assert.ok(redactedReq.includes("X-API-Key: [REDACTED]"));
+  assert.ok(redactedReq.includes('{"user":"demo","client_secret":"[REDACTED]"}'));
+
+  assert.ok(redactedResp.includes("Set-Cookie: sid=[REDACTED]; Path=/; HttpOnly; Secure"));
+  assert.ok(redactedResp.includes("Location: https://cdn.example.test/item?X-Goog-Signature=[REDACTED]&dl=1"));
+  assert.ok(redactedResp.includes('{"ok":true,"token":"[REDACTED]"}'));
 });
 
 test("isRequestPacket and isLikelyBinary classify inputs accurately", () => {

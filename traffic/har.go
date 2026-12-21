@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // MaxHARExportBatch caps how many exchanges a single HAR export request can
@@ -232,12 +233,16 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 	}
 	defer src.close()
 
-	reqHTTPVer, reqHeaders := parseHARHead(src.reqHead, true, src.meta.URL, src.meta.Host)
+	reqURL := RedactURL(src.meta.URL)
+	reqHTTPVer, reqHeaders := parseHARHead(src.reqHead, true, reqURL, src.meta.Host)
 	respHTTPVer, respHeaders := parseHARHead(src.respHead, false, "", "")
+
+	reqHeaders = redactHARHeaders(reqHeaders)
+	respHeaders = redactHARHeaders(respHeaders)
 
 	reqCookies := parseRequestCookies(reqHeaders)
 	respCookies := parseResponseCookies(respHeaders)
-	queryParams := parseQueryParams(src.meta.URL)
+	queryParams := parseQueryParams(reqURL)
 
 	reqMime := headerValue(reqHeaders, "content-type")
 	respMime := src.meta.ContentType
@@ -250,7 +255,35 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 
 	redirectURL := ""
 	if src.meta.Status >= 300 && src.meta.Status < 400 {
-		redirectURL = headerValue(respHeaders, "location")
+		redirectURL = RedactURL(headerValue(respHeaders, "location"))
+	}
+
+	reqBinary := src.reqLen > 0 && isBinaryBody(reqMime, src.reqPreview)
+	reqReader := src.reqReader
+	reqBodySize := src.reqLen
+	if src.reqLen > 0 && !reqBinary {
+		redactedReader, redactedSize, rerr := RedactStream(src.reqReader, reqMime)
+		if rerr != nil {
+			return false, rerr
+		}
+		reqReader = redactedReader
+		if redactedSize >= 0 {
+			reqBodySize = redactedSize
+		}
+	}
+
+	respBinary := src.respLen > 0 && isBinaryBody(respMime, src.respPreview)
+	respReader := src.respReader
+	respBodySize := src.respLen
+	if src.respLen > 0 && !respBinary {
+		redactedReader, redactedSize, rerr := RedactStream(src.respReader, respMime)
+		if rerr != nil {
+			return false, rerr
+		}
+		respReader = redactedReader
+		if redactedSize >= 0 {
+			respBodySize = redactedSize
+		}
 	}
 
 	started := time.Unix(src.meta.TS, 0).UTC().Format(time.RFC3339)
@@ -265,7 +298,7 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 	if err := writeJSONField(bw, `"method":`, src.meta.Method); err != nil {
 		return false, err
 	}
-	if err := writeJSONField(bw, `,"url":`, src.meta.URL); err != nil {
+	if err := writeJSONField(bw, `,"url":`, reqURL); err != nil {
 		return false, err
 	}
 	if err := writeJSONField(bw, `,"httpVersion":`, reqHTTPVer); err != nil {
@@ -280,7 +313,7 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 	if err := writeJSONField(bw, `,"queryString":`, queryParams); err != nil {
 		return false, err
 	}
-	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d`, len(src.reqHead), src.reqLen); err != nil {
+	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d`, len(src.reqHead), reqBodySize); err != nil {
 		return false, err
 	}
 
@@ -294,12 +327,12 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 		if _, err := bw.WriteString(`,"text":`); err != nil {
 			return false, err
 		}
-		if isBinaryBody(reqMime, src.reqPreview) {
-			if err := writeJSONBase64Reader(bw, src.reqReader); err != nil {
+		if reqBinary {
+			if err := writeJSONBase64Reader(bw, reqReader); err != nil {
 				return false, err
 			}
 		} else {
-			if err := writeJSONStringReader(bw, src.reqReader); err != nil {
+			if err := writeJSONStringReader(bw, reqReader); err != nil {
 				return false, err
 			}
 		}
@@ -327,8 +360,7 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 	}
 
 	// Response content (streamed)
-	respBinary := src.respLen > 0 && isBinaryBody(respMime, src.respPreview)
-	if _, err := fmt.Fprintf(bw, `,"content":{"size":%d`, src.respLen); err != nil {
+	if _, err := fmt.Fprintf(bw, `,"content":{"size":%d`, respBodySize); err != nil {
 		return false, err
 	}
 	if err := writeJSONField(bw, `,"mimeType":`, respMime); err != nil {
@@ -338,14 +370,14 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 		if _, err := bw.WriteString(`,"encoding":"base64","text":`); err != nil {
 			return false, err
 		}
-		if err := writeJSONBase64Reader(bw, src.respReader); err != nil {
+		if err := writeJSONBase64Reader(bw, respReader); err != nil {
 			return false, err
 		}
 	} else {
 		if _, err := bw.WriteString(`,"text":`); err != nil {
 			return false, err
 		}
-		if err := writeJSONStringReader(bw, src.respReader); err != nil {
+		if err := writeJSONStringReader(bw, respReader); err != nil {
 			return false, err
 		}
 	}
@@ -356,7 +388,7 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 	if err := writeJSONField(bw, `,"redirectURL":`, redirectURL); err != nil {
 		return false, err
 	}
-	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}`, len(src.respHead), src.respLen); err != nil {
+	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}`, len(src.respHead), respBodySize); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -489,6 +521,17 @@ func parseRequestCookies(headers []harNameValue) []harNameValue {
 	return out
 }
 
+func redactHARHeaders(headers []harNameValue) []harNameValue {
+	out := make([]harNameValue, len(headers))
+	for i, h := range headers {
+		out[i] = harNameValue{
+			Name:  h.Name,
+			Value: RedactHeaderValue(h.Name, h.Value),
+		}
+	}
+	return out
+}
+
 func parseResponseCookies(headers []harNameValue) []harNameValue {
 	out := make([]harNameValue, 0)
 	for _, h := range headers {
@@ -503,4 +546,119 @@ func parseResponseCookies(headers []harNameValue) []harNameValue {
 		}
 	}
 	return out
+}
+
+// writeJSONStringReader streams the bytes from r as a JSON string literal
+// (including surrounding quotes) directly into w without buffering the entire
+// payload in memory. Invalid UTF-8 sequences are replaced with U+FFFD.
+func writeJSONStringReader(w *bufio.Writer, r io.Reader) error {
+	if err := w.WriteByte('"'); err != nil {
+		return err
+	}
+	buf := make([]byte, 32*1024)
+	var carry []byte
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if len(carry) > 0 {
+				chunk = append(carry, chunk...)
+				carry = nil
+			}
+			// Keep up to 3 trailing bytes if they form an incomplete UTF-8 rune
+			// and we haven't reached EOF yet.
+			if rerr == nil {
+				tail := trailingIncompleteUTF8(chunk)
+				if tail > 0 {
+					carry = append([]byte(nil), chunk[len(chunk)-tail:]...)
+					chunk = chunk[:len(chunk)-tail]
+				}
+			}
+			if err := writeJSONEscapedChunk(w, chunk); err != nil {
+				return err
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			if len(carry) > 0 {
+				if err := writeJSONEscapedChunk(w, carry); err != nil {
+					return err
+				}
+			}
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	return w.WriteByte('"')
+}
+
+func trailingIncompleteUTF8(b []byte) int {
+	n := len(b)
+	for i := 1; i <= 3 && i <= n; i++ {
+		c := b[n-i]
+		if c < 0x80 {
+			return 0
+		}
+		if c >= 0xC0 {
+			if !utf8.FullRune(b[n-i:]) {
+				return i
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func writeJSONEscapedChunk(w *bufio.Writer, b []byte) error {
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if r == utf8.RuneError && size == 1 {
+			if _, err := w.WriteString(`\ufffd`); err != nil {
+				return err
+			}
+			b = b[1:]
+			continue
+		}
+		switch r {
+		case '"':
+			if _, err := w.WriteString(`\"`); err != nil {
+				return err
+			}
+		case '\\':
+			if _, err := w.WriteString(`\\`); err != nil {
+				return err
+			}
+		case '\b':
+			if _, err := w.WriteString(`\b`); err != nil {
+				return err
+			}
+		case '\f':
+			if _, err := w.WriteString(`\f`); err != nil {
+				return err
+			}
+		case '\n':
+			if _, err := w.WriteString(`\n`); err != nil {
+				return err
+			}
+		case '\r':
+			if _, err := w.WriteString(`\r`); err != nil {
+				return err
+			}
+		case '\t':
+			if _, err := w.WriteString(`\t`); err != nil {
+				return err
+			}
+		default:
+			if r < 0x20 {
+				if _, err := fmt.Fprintf(w, `\u%04x`, r); err != nil {
+					return err
+				}
+			} else if _, err := w.Write(b[:size]); err != nil {
+				return err
+			}
+		}
+		b = b[size:]
+	}
+	return nil
 }

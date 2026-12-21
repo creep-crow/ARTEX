@@ -1,0 +1,477 @@
+package traffic
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// RedactedPlaceholder replaces sensitive values in shareable traffic exports.
+const RedactedPlaceholder = "[REDACTED]"
+
+// maxStructuredRedactBytes bounds how much of a single text body is buffered
+// for structured JSON/form/multipart redaction before falling back to bounded
+// chunked streaming redaction.
+const maxStructuredRedactBytes = 4 * 1024 * 1024
+
+var (
+	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reAuthSchemeVal = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	reKnownTokens   = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
+	reJSONSecretKV  = regexp.MustCompile(`(?i)("(?:password|passwd|pwd|pass|secret|client_secret|token_secret|signing_secret|webhook_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|bearer|authorization|cookie|set-cookie|set_cookie|session|session_id|sid|csrf|csrf_token|xsrf_token|credential|credentials|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|credit_card|card_number|cvv|ssn)"\s*:\s*)"(?:\\.|[^"\\])*"`)
+	reTextSecretKV  = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|client_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|session_id|sid|csrf_token|xsrf_token|signature|sig|sign|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature)=([^&\s"'<>]+)`)
+)
+
+// exactSensitiveKeys matches normalized (lowercased, punctuation-stripped) keys
+// whose values must always be redacted.
+var exactSensitiveKeys = map[string]struct{}{
+	"pass": {}, "passwd": {}, "password": {}, "pwd": {},
+	"secret": {}, "token": {}, "jwt": {}, "bearer": {},
+	"auth": {}, "authorization": {}, "proxyauthorization": {},
+	"cookie": {}, "setcookie": {}, "session": {}, "sessionid": {}, "sid": {},
+	"csrf": {}, "csrftoken": {}, "xsrf": {}, "xsrftoken": {},
+	"key": {}, "apikey": {}, "accesskey": {}, "accesskeyid": {}, "secretaccesskey": {},
+	"privatekey": {}, "securitytoken": {}, "credential": {}, "credentials": {},
+	"sig": {}, "sign": {}, "signature": {}, "hmac": {},
+	"pin": {}, "cvv": {}, "ssn": {}, "creditcard": {}, "cardnumber": {},
+}
+
+// sensitiveKeySubstrings matches longer unambiguous substrings in normalized
+// header/query/body key names.
+var sensitiveKeySubstrings = []string{
+	"password", "passwd", "secret", "token", "apikey", "accesskey",
+	"privatekey", "credential", "authorization", "cookie", "sessionid",
+	"signature", "creditcard", "cardnumber", "xamzcredential", "xgoogcredential",
+	"ossaccesskeyid", "qkeytime", "qak",
+}
+
+func normalizeKey(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte(c + ('a' - 'A'))
+		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isSensitiveKey(name string) bool {
+	norm := normalizeKey(name)
+	if norm == "" {
+		return false
+	}
+	if _, ok := exactSensitiveKeys[norm]; ok {
+		return true
+	}
+	for _, sub := range sensitiveKeySubstrings {
+		if strings.Contains(norm, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveHeaderName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie":
+		return true
+	}
+	return isSensitiveKey(lower)
+}
+
+func looksLikeSecretValue(val string) bool {
+	if reJWT.MatchString(val) || reKnownTokens.MatchString(val) || reAuthSchemeVal.MatchString(val) {
+		return true
+	}
+	return false
+}
+
+// RedactHeaderValue returns a redacted copy of an HTTP header value for
+// shareable outputs. Authorization preserves the auth scheme prefix; Cookie and
+// Set-Cookie preserve cookie names (and Set-Cookie attributes) while redacting
+// every cookie value; Location/Referer redact signed URLs.
+func RedactHeaderValue(name, value string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "proxy-authorization":
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return ""
+		}
+		if scheme, rest, ok := strings.Cut(trimmed, " "); ok && strings.TrimSpace(rest) != "" {
+			return scheme + " " + RedactedPlaceholder
+		}
+		return RedactedPlaceholder
+	case "cookie":
+		return redactCookieHeader(value)
+	case "set-cookie":
+		return redactSetCookieHeader(value)
+	case "location", "referer", "referrer":
+		return RedactURL(value)
+	}
+	if isSensitiveHeaderName(lower) {
+		if strings.TrimSpace(value) == "" {
+			return ""
+		}
+		return RedactedPlaceholder
+	}
+	return RedactTextPatterns(value)
+}
+
+func redactCookieHeader(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	parts := strings.Split(value, ";")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		k, _, hasEq := strings.Cut(trimmed, "=")
+		k = strings.TrimSpace(k)
+		if hasEq && k != "" {
+			out = append(out, k+"="+RedactedPlaceholder)
+		} else {
+			out = append(out, RedactedPlaceholder)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+func redactSetCookieHeader(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	parts := strings.Split(value, ";")
+	out := make([]string, 0, len(parts))
+	for i, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		if i == 0 {
+			k, _, hasEq := strings.Cut(trimmed, "=")
+			k = strings.TrimSpace(k)
+			if hasEq && k != "" {
+				out = append(out, k+"="+RedactedPlaceholder)
+			} else {
+				out = append(out, RedactedPlaceholder)
+			}
+			continue
+		}
+		// Preserve standard Set-Cookie attributes (Path, Domain, Expires,
+		// Max-Age, SameSite, Secure, HttpOnly, Partitioned, Priority).
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, "; ")
+}
+
+// RedactURL redacts userinfo, signed/credential query parameters, and sensitive
+// fragment parameters from absolute or relative URLs while preserving the
+// non-sensitive path and query structure.
+func RedactURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return rawURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return RedactTextPatterns(rawURL)
+	}
+	changed := false
+	if u.User != nil {
+		u.User = url.User(RedactedPlaceholder)
+		changed = true
+	}
+	if u.RawQuery != "" {
+		redactedQuery, qChanged := redactQueryString(u.RawQuery)
+		if qChanged {
+			u.RawQuery = redactedQuery
+			changed = true
+		}
+	}
+	if u.Fragment != "" {
+		redactedFrag, fChanged := redactQueryString(u.Fragment)
+		if fChanged {
+			u.Fragment = redactedFrag
+			changed = true
+		} else if looksLikeSecretValue(u.Fragment) {
+			u.Fragment = RedactedPlaceholder
+			changed = true
+		}
+	}
+	if !changed {
+		return rawURL
+	}
+	return u.String()
+}
+
+func redactQueryString(rawQuery string) (string, bool) {
+	parts := strings.Split(rawQuery, "&")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(part, "=")
+		dk, err := url.QueryUnescape(k)
+		if err != nil {
+			dk = k
+		}
+		dv := v
+		if hasEq {
+			if un, err := url.QueryUnescape(v); err == nil {
+				dv = un
+			}
+		}
+		if isSensitiveKey(dk) || (hasEq && looksLikeSecretValue(dv)) {
+			if hasEq {
+				parts[i] = k + "=" + RedactedPlaceholder
+			} else {
+				parts[i] = RedactedPlaceholder
+			}
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery, false
+	}
+	return strings.Join(parts, "&"), true
+}
+
+// RedactTextPatterns redacts known credential formats (PEM private keys,
+// Bearer/Basic credentials, JWTs, well-known API tokens, and sensitive
+// key=value / JSON-like pairs) in arbitrary text.
+func RedactTextPatterns(s string) string {
+	if s == "" {
+		return s
+	}
+	out := rePEMPrivateKey.ReplaceAllString(s, RedactedPlaceholder)
+	out = reAuthSchemeVal.ReplaceAllString(out, "$1 "+RedactedPlaceholder)
+	out = reJWT.ReplaceAllString(out, RedactedPlaceholder)
+	out = reKnownTokens.ReplaceAllString(out, RedactedPlaceholder)
+	out = reJSONSecretKV.ReplaceAllString(out, `$1"`+RedactedPlaceholder+`"`)
+	out = reTextSecretKV.ReplaceAllString(out, `$1=`+RedactedPlaceholder)
+	return out
+}
+
+// RedactBody redacts sensitive fields and credential patterns in a text HTTP
+// request or response body according to its MIME type (JSON, form-urlencoded,
+// multipart/form-data, or plain text fallback).
+func RedactBody(mimeType string, body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	mediaType, params, _ := mime.ParseMediaType(mimeType)
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+
+	trimmed := bytes.TrimSpace(body)
+	if strings.Contains(mediaType, "json") || (len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')) {
+		if redacted, ok := redactJSONBody(body); ok {
+			return redacted
+		}
+	}
+	if mediaType == "application/x-www-form-urlencoded" {
+		if redacted, changed := redactQueryString(string(body)); changed {
+			return []byte(redacted)
+		}
+		return []byte(RedactTextPatterns(string(body)))
+	}
+	if strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
+		if redacted, ok := redactMultipartBody(body, params["boundary"]); ok {
+			return redacted
+		}
+	}
+	return []byte(RedactTextPatterns(string(body)))
+}
+
+func redactJSONBody(body []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil {
+		return nil, false
+	}
+	// Ensure there is no trailing non-JSON garbage.
+	if dec.More() {
+		return nil, false
+	}
+	redacted, changed := redactJSONValue(parsed)
+	if !changed {
+		return body, true
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(redacted); err != nil {
+		return nil, false
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+}
+
+func redactJSONValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, val := range x {
+			if isSensitiveKey(k) {
+				if val != nil {
+					if s, ok := val.(string); !ok || s != "" {
+						x[k] = RedactedPlaceholder
+						changed = true
+					}
+				}
+				continue
+			}
+			nv, c := redactJSONValue(val)
+			if c {
+				x[k] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case []any:
+		changed := false
+		for i, elem := range x {
+			nv, c := redactJSONValue(elem)
+			if c {
+				x[i] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case string:
+		nv := redactStringValue(x)
+		return nv, nv != x
+	default:
+		return v, false
+	}
+}
+
+func redactStringValue(s string) string {
+	if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+		if ru := RedactURL(s); ru != s {
+			return ru
+		}
+	}
+	return RedactTextPatterns(s)
+}
+
+func redactMultipartBody(body []byte, boundary string) ([]byte, bool) {
+	mr := multipart.NewReader(bytes.NewReader(body), boundary)
+	var out bytes.Buffer
+	mw := multipart.NewWriter(&out)
+	if err := mw.SetBoundary(boundary); err != nil {
+		return nil, false
+	}
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false
+		}
+		data, rerr := io.ReadAll(p)
+		_ = p.Close()
+		if rerr != nil {
+			return nil, false
+		}
+		pw, cerr := mw.CreatePart(p.Header)
+		if cerr != nil {
+			return nil, false
+		}
+		if isSensitiveKey(p.FormName()) {
+			_, _ = pw.Write([]byte(RedactedPlaceholder))
+		} else {
+			_, _ = pw.Write(RedactBody(p.Header.Get("Content-Type"), data))
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return nil, false
+	}
+	return out.Bytes(), true
+}
+
+// RedactStream wraps a text body reader with default redaction. Bodies up to
+// maxStructuredRedactBytes are redacted with full JSON/form/multipart parsing;
+// larger streams fall back to bounded chunked pattern redaction so RAM stays
+// bounded during large HAR exports.
+func RedactStream(r io.Reader, mimeType string) (io.Reader, int64, error) {
+	limited := io.LimitReader(r, maxStructuredRedactBytes+1)
+	buf, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(buf) <= maxStructuredRedactBytes {
+		redacted := RedactBody(mimeType, buf)
+		return bytes.NewReader(redacted), int64(len(redacted)), nil
+	}
+	// Stream exceeds structured buffer cap: stream pattern redaction with
+	// bounded memory over the prefix + remaining reader.
+	combined := io.MultiReader(bytes.NewReader(buf), r)
+	return newChunkedRedactReader(combined), -1, nil
+}
+
+type chunkedRedactReader struct {
+	src    io.Reader
+	pending []byte
+	carry  []byte
+	eof    bool
+}
+
+const (
+	redactChunkSize   = 64 * 1024
+	redactChunkOverlap = 512
+)
+
+func newChunkedRedactReader(src io.Reader) *chunkedRedactReader {
+	return &chunkedRedactReader{src: src}
+}
+
+func (c *chunkedRedactReader) Read(p []byte) (int, error) {
+	for len(c.pending) == 0 {
+		if c.eof {
+			return 0, io.EOF
+		}
+		buf := make([]byte, redactChunkSize)
+		n, err := c.src.Read(buf)
+		if err != nil && err != io.EOF {
+			return 0, err
+		}
+		chunk := append(c.carry, buf[:n]...)
+		c.carry = nil
+		if err == io.EOF {
+			c.eof = true
+			if len(chunk) == 0 {
+				return 0, io.EOF
+			}
+			c.pending = []byte(RedactTextPatterns(string(chunk)))
+		} else {
+			redacted := []byte(RedactTextPatterns(string(chunk)))
+			if len(redacted) > redactChunkOverlap {
+				cut := len(redacted) - redactChunkOverlap
+				c.pending = redacted[:cut]
+				c.carry = append([]byte(nil), redacted[cut:]...)
+			} else {
+				c.carry = redacted
+			}
+		}
+	}
+	n := copy(p, c.pending)
+	c.pending = c.pending[n:]
+	return n, nil
+}

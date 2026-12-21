@@ -6,63 +6,13 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/traffic"
 )
 
-// replayTraffic executes a single stateless HTTP request from either a captured
-// exchange ID or edited raw request text. Requests route through Traffic.upstream
-// when configured, enforce timeout and response-size limits, and block loopback
-// or ARTEX control API targets unless allow_local is explicitly enabled.
-func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
-	tr := s.m.Traffic()
-	var req traffic.ReplayRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024*1024)).Decode(&req); err != nil {
-		writeErr(w, 400, "请求体格式无效")
-		return
-	}
-	if strings.TrimSpace(req.ExchangeID) == "" && strings.TrimSpace(req.RawRequest) == "" {
-		writeErr(w, 400, "需要提供 exchange_id 或 raw_request")
-		return
-	}
-	if strings.TrimSpace(req.ExchangeID) != "" && tr == nil {
-		writeErr(w, 404, "traffic disabled")
-		return
-	}
-
-	// Block requests targeting ARTEX's own HTTP control API or traffic proxy
-	// listener unless allow_local is explicitly enabled.
-	var controlHosts []string
-	if h := strings.TrimSpace(r.Host); h != "" {
-		controlHosts = append(controlHosts, h)
-	}
-	if p := strings.TrimSpace(s.m.ProxyAddr()); p != "" {
-		p = strings.TrimPrefix(strings.TrimPrefix(p, "http://"), "https://")
-		if p != "" {
-			controlHosts = append(controlHosts, p)
-		}
-	}
-	req.ControlHosts = controlHosts
-
-	result, err := tr.Replay(r.Context(), req)
-	if err != nil {
-		switch {
-		case errors.Is(err, traffic.ErrLocalTargetBlocked):
-			writeErr(w, 403, err.Error())
-		case errors.Is(err, traffic.ErrInvalidReplayRequest):
-			writeErr(w, 400, err.Error())
-		default:
-			writeErr(w, 502, err.Error())
-		}
-		return
-	}
-	writeJSON(w, 200, result)
-}
-
-// exportTrafficHAR streams one or more captured exchanges as a HAR 1.2 JSON
-// download, resolving spilled request/response bodies from the blob store.
+// exportTrafficHAR streams one or more captured exchanges as a redacted HAR 1.2
+// JSON download, resolving spilled request/response bodies from the blob store.
 func (s *Server) exportTrafficHAR(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {

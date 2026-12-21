@@ -19,6 +19,7 @@ import {
   isRequestPacket,
   MAX_CURL_INLINE_BYTES,
   parseRawHttpRequest,
+  redactRawHttpPacket,
 } from "@/lib/traffic-utils";
 import { cn, copyText } from "@/lib/utils";
 
@@ -158,9 +159,10 @@ export function HttpCodeBlock({ raw, kind, requestUrl, host, fetchBlob }: HttpCo
   }, [curlCopied]);
 
   const copyPacket = async () => {
-    const ok = await copyText(value);
+    const ok = await copyText(redactRawHttpPacket(value));
     if (ok) {
       setCopied(true);
+      toast.success("已复制脱敏报文");
       return;
     }
     toast.error("复制失败，请使用 Ctrl/Cmd+A 后复制");
@@ -232,7 +234,7 @@ export function HttpCodeBlock({ raw, kind, requestUrl, host, fetchBlob }: HttpCo
     if (ok) {
       setCurlCopied(true);
       if (!warned) {
-        toast.success(shell === "powershell" ? "已复制为 PowerShell cURL" : "已复制为 POSIX cURL");
+        toast.success(shell === "powershell" ? "已复制脱敏 PowerShell cURL" : "已复制脱敏 POSIX cURL");
       }
       return;
     }
@@ -265,14 +267,16 @@ export function HttpCodeBlock({ raw, kind, requestUrl, host, fetchBlob }: HttpCo
                   </Button>
                 </DropdownMenuTrigger>
               </TooltipTrigger>
-              <TooltipContent side="bottom">{curlCopied ? "已复制 cURL" : "复制为 cURL"}</TooltipContent>
+              <TooltipContent side="bottom">
+                {curlCopied ? "已复制脱敏 cURL" : "复制为 cURL（默认脱敏）"}
+              </TooltipContent>
             </Tooltip>
-            <DropdownMenuContent align="end" className="min-w-52">
+            <DropdownMenuContent align="end" className="min-w-60">
               <DropdownMenuItem onSelect={() => void copyAsCurl("posix")}>
-                复制为 cURL (POSIX sh / bash)
+                复制为 cURL (POSIX sh / bash，默认脱敏)
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => void copyAsCurl("powershell")}>
-                复制为 cURL (PowerShell)
+                复制为 cURL (PowerShell，默认脱敏)
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -304,7 +308,7 @@ export function HttpCodeBlock({ raw, kind, requestUrl, host, fetchBlob }: HttpCo
               {copied ? <CheckIcon /> : <CopyIcon />}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom">{copied ? "已复制" : "复制报文"}</TooltipContent>
+          <TooltipContent side="bottom">{copied ? "已复制脱敏报文" : "复制报文（默认脱敏）"}</TooltipContent>
         </Tooltip>
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: textarea cannot preserve line numbers and syntax-highlighting markup. */}

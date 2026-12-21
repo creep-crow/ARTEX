@@ -4,7 +4,381 @@ export type CurlShellMode = "posix" | "powershell";
 // oversized bodies warn the user instead of flooding the system clipboard.
 export const MAX_CURL_INLINE_BYTES = 256 * 1024;
 
+export const REDACTED_PLACEHOLDER = "[REDACTED]";
+
 const BLOB_MARKER_RE = /\n?…\[truncated\] @blob sha256:([0-9a-f]{64}) \(len=(\d+)\)\s*$/;
+
+const RE_PEM_PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const RE_AUTH_SCHEME_VAL = /\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const RE_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const RE_KNOWN_TOKENS =
+  /\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+const RE_JSON_SECRET_KV =
+  /("(?:password|passwd|pwd|pass|secret|client_secret|token_secret|signing_secret|webhook_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|bearer|authorization|cookie|set-cookie|set_cookie|session|session_id|sid|csrf|csrf_token|xsrf_token|credential|credentials|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|credit_card|card_number|cvv|ssn)"\s*:\s*)"(?:\\.|[^"\\])*"/gi;
+const RE_TEXT_SECRET_KV =
+  /\b(password|passwd|pwd|secret|client_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|session_id|sid|csrf_token|xsrf_token|signature|sig|sign|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature)=([^&\s"'<>]+)/gi;
+
+const EXACT_SENSITIVE_KEYS = new Set([
+  "pass",
+  "passwd",
+  "password",
+  "pwd",
+  "secret",
+  "token",
+  "jwt",
+  "bearer",
+  "auth",
+  "authorization",
+  "proxyauthorization",
+  "cookie",
+  "setcookie",
+  "session",
+  "sessionid",
+  "sid",
+  "csrf",
+  "csrftoken",
+  "xsrf",
+  "xsrftoken",
+  "key",
+  "apikey",
+  "accesskey",
+  "accesskeyid",
+  "secretaccesskey",
+  "privatekey",
+  "securitytoken",
+  "credential",
+  "credentials",
+  "sig",
+  "sign",
+  "signature",
+  "hmac",
+  "pin",
+  "cvv",
+  "ssn",
+  "creditcard",
+  "cardnumber",
+]);
+
+const SENSITIVE_KEY_SUBSTRINGS = [
+  "password",
+  "passwd",
+  "secret",
+  "token",
+  "apikey",
+  "accesskey",
+  "privatekey",
+  "credential",
+  "authorization",
+  "cookie",
+  "sessionid",
+  "signature",
+  "creditcard",
+  "cardnumber",
+  "xamzcredential",
+  "xgoogcredential",
+  "ossaccesskeyid",
+  "qkeytime",
+  "qak",
+];
+
+function normalizeKey(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function isSensitiveKey(name: string): boolean {
+  const norm = normalizeKey(name);
+  if (!norm) return false;
+  if (EXACT_SENSITIVE_KEYS.has(norm)) return true;
+  return SENSITIVE_KEY_SUBSTRINGS.some((sub) => norm.includes(sub));
+}
+
+function isSensitiveHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (lower === "authorization" || lower === "proxy-authorization" || lower === "cookie" || lower === "set-cookie") {
+    return true;
+  }
+  return isSensitiveKey(lower);
+}
+
+function looksLikeSecretValue(val: string): boolean {
+  RE_JWT.lastIndex = 0;
+  RE_KNOWN_TOKENS.lastIndex = 0;
+  RE_AUTH_SCHEME_VAL.lastIndex = 0;
+  return RE_JWT.test(val) || RE_KNOWN_TOKENS.test(val) || RE_AUTH_SCHEME_VAL.test(val);
+}
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value.replaceAll("+", " "));
+  } catch {
+    return value;
+  }
+}
+
+function redactQueryString(rawQuery: string): { value: string; changed: boolean } {
+  const parts = rawQuery.split("&");
+  let changed = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part) continue;
+    const eqIdx = part.indexOf("=");
+    const rawKey = eqIdx >= 0 ? part.slice(0, eqIdx) : part;
+    const rawVal = eqIdx >= 0 ? part.slice(eqIdx + 1) : "";
+    const key = safeDecodeURIComponent(rawKey);
+    const val = eqIdx >= 0 ? safeDecodeURIComponent(rawVal) : "";
+    if (isSensitiveKey(key) || (eqIdx >= 0 && looksLikeSecretValue(val))) {
+      parts[i] = eqIdx >= 0 ? `${rawKey}=${REDACTED_PLACEHOLDER}` : REDACTED_PLACEHOLDER;
+      changed = true;
+    }
+  }
+  return { value: changed ? parts.join("&") : rawQuery, changed };
+}
+
+export function redactUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return rawUrl;
+
+  const isAbsolute = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  let target = trimmed;
+  let changed = false;
+
+  if (isAbsolute) {
+    const schemeEnd = target.indexOf("://") + 3;
+    const pathStart = target.indexOf("/", schemeEnd);
+    const queryStart = target.indexOf("?", schemeEnd);
+    const hashStart = target.indexOf("#", schemeEnd);
+    const authorityEnd = [pathStart, queryStart, hashStart]
+      .filter((idx) => idx >= 0)
+      .reduce((min, idx) => Math.min(min, idx), target.length);
+    const authority = target.slice(schemeEnd, authorityEnd);
+    const atIdx = authority.lastIndexOf("@");
+    if (atIdx >= 0) {
+      target = `${target.slice(0, schemeEnd)}${REDACTED_PLACEHOLDER}@${authority.slice(atIdx + 1)}${target.slice(authorityEnd)}`;
+      changed = true;
+    }
+  }
+
+  let hash = "";
+  const hashIdx = target.indexOf("#");
+  if (hashIdx >= 0) {
+    hash = target.slice(hashIdx + 1);
+    target = target.slice(0, hashIdx);
+  }
+
+  let query = "";
+  const queryIdx = target.indexOf("?");
+  if (queryIdx >= 0) {
+    query = target.slice(queryIdx + 1);
+    target = target.slice(0, queryIdx);
+  }
+
+  if (query) {
+    const rq = redactQueryString(query);
+    if (rq.changed) {
+      query = rq.value;
+      changed = true;
+    }
+  }
+  if (hash) {
+    const rh = redactQueryString(hash);
+    if (rh.changed) {
+      hash = rh.value;
+      changed = true;
+    } else if (looksLikeSecretValue(hash)) {
+      hash = REDACTED_PLACEHOLDER;
+      changed = true;
+    }
+  }
+
+  if (!changed) return rawUrl;
+  let result = target;
+  if (queryIdx >= 0) result += `?${query}`;
+  if (hashIdx >= 0) result += `#${hash}`;
+  return result;
+}
+
+function redactCookieHeader(value: string): string {
+  if (!value.trim()) return "";
+  return value
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx > 0) {
+        const key = part.slice(0, eqIdx).trim();
+        if (key) return `${key}=${REDACTED_PLACEHOLDER}`;
+      }
+      return REDACTED_PLACEHOLDER;
+    })
+    .join("; ");
+}
+
+function redactSetCookieHeader(value: string): string {
+  if (!value.trim()) return "";
+  return value
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part, idx) => {
+      if (idx > 0) return part;
+      const eqIdx = part.indexOf("=");
+      if (eqIdx > 0) {
+        const key = part.slice(0, eqIdx).trim();
+        if (key) return `${key}=${REDACTED_PLACEHOLDER}`;
+      }
+      return REDACTED_PLACEHOLDER;
+    })
+    .join("; ");
+}
+
+export function redactHeaderValue(name: string, value: string): string {
+  const lower = name.trim().toLowerCase();
+  if (lower === "authorization" || lower === "proxy-authorization") {
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx > 0 && trimmed.slice(spaceIdx + 1).trim()) {
+      return `${trimmed.slice(0, spaceIdx)} ${REDACTED_PLACEHOLDER}`;
+    }
+    return REDACTED_PLACEHOLDER;
+  }
+  if (lower === "cookie") return redactCookieHeader(value);
+  if (lower === "set-cookie") return redactSetCookieHeader(value);
+  if (lower === "location" || lower === "referer" || lower === "referrer") {
+    return redactUrl(value);
+  }
+  if (isSensitiveHeaderName(lower)) {
+    return value.trim() ? REDACTED_PLACEHOLDER : "";
+  }
+  return redactTextPatterns(value);
+}
+
+export function redactTextPatterns(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(RE_PEM_PRIVATE_KEY, REDACTED_PLACEHOLDER)
+    .replace(RE_AUTH_SCHEME_VAL, `$1 ${REDACTED_PLACEHOLDER}`)
+    .replace(RE_JWT, REDACTED_PLACEHOLDER)
+    .replace(RE_KNOWN_TOKENS, REDACTED_PLACEHOLDER)
+    .replace(RE_JSON_SECRET_KV, `$1"${REDACTED_PLACEHOLDER}"`)
+    .replace(RE_TEXT_SECRET_KV, `$1=${REDACTED_PLACEHOLDER}`);
+}
+
+function redactJsonValue(value: unknown): { value: unknown; changed: boolean } {
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const r = redactJsonValue(item);
+      if (r.changed) changed = true;
+      return r.value;
+    });
+    return { value: changed ? next : value, changed };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (isSensitiveKey(k)) {
+        if (v !== null && v !== undefined && v !== "") {
+          next[k] = REDACTED_PLACEHOLDER;
+          changed = true;
+        } else {
+          next[k] = v;
+        }
+        continue;
+      }
+      const r = redactJsonValue(v);
+      if (r.changed) changed = true;
+      next[k] = r.value;
+    }
+    return { value: changed ? next : value, changed };
+  }
+  if (typeof value === "string") {
+    if (/^https?:\/\//i.test(value)) {
+      const ru = redactUrl(value);
+      if (ru !== value) return { value: ru, changed: true };
+    }
+    const rt = redactTextPatterns(value);
+    return { value: rt, changed: rt !== value };
+  }
+  return { value, changed: false };
+}
+
+export function redactBody(body: string, contentType?: string): string {
+  if (!body) return body;
+  const ct = (contentType ?? "").toLowerCase();
+  const trimmed = body.trim();
+
+  if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      const { value, changed } = redactJsonValue(parsed);
+      return changed ? JSON.stringify(value) : body;
+    } catch {
+      // Fall through to text pattern redaction for truncated or non-JSON bodies.
+    }
+  }
+
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const rq = redactQueryString(body);
+    return rq.changed ? rq.value : redactTextPatterns(body);
+  }
+
+  return redactTextPatterns(body);
+}
+
+/**
+ * Redacts credentials, cookies, signed URLs, and sensitive bodies from a raw
+ * HTTP request or response packet before copying to the clipboard.
+ */
+export function redactRawHttpPacket(raw: string): string {
+  if (!raw) return raw;
+  const crlf = raw.includes("\r\n");
+  const nl = crlf ? "\r\n" : "\n";
+  const normalized = raw.replaceAll("\r\n", "\n");
+  const sepIdx = normalized.indexOf("\n\n");
+  const headPart = sepIdx >= 0 ? normalized.slice(0, sepIdx) : normalized;
+  const bodyPart = sepIdx >= 0 ? normalized.slice(sepIdx + 2) : "";
+
+  const lines = headPart.split("\n");
+  let contentType = "";
+  if (lines.length > 0) {
+    const reqMatch = /^([A-Z]+)(\s+)(\S+)(\s+HTTP\/\S+)?$/i.exec(lines[0].trim());
+    if (reqMatch) {
+      const redactedTarget = redactUrl(reqMatch[3]);
+      lines[0] = `${reqMatch[1]}${reqMatch[2]}${redactedTarget}${reqMatch[4] ?? ""}`;
+    }
+  }
+
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon);
+    const val = line.slice(colon + 1).trim();
+    if (name.trim().toLowerCase() === "content-type") {
+      contentType = val;
+    }
+    const redactedVal = redactHeaderValue(name, val);
+    lines[i] = `${name}: ${redactedVal}`;
+  }
+
+  let redactedBody = bodyPart;
+  if (bodyPart) {
+    const markerMatch = BLOB_MARKER_RE.exec(bodyPart);
+    if (markerMatch) {
+      const preview = bodyPart.slice(0, markerMatch.index);
+      redactedBody = `${redactBody(preview, contentType)}${markerMatch[0]}`;
+    } else {
+      redactedBody = redactBody(bodyPart, contentType);
+    }
+  }
+
+  const joinedHead = lines.join(nl);
+  if (sepIdx < 0) return joinedHead;
+  return `${joinedHead}${nl}${nl}${crlf ? redactedBody.replaceAll("\n", "\r\n") : redactedBody}`;
+}
 
 export interface BlobMarker {
   hash: string;
@@ -157,16 +531,22 @@ export interface BuildCurlOptions {
   host?: string;
   bodyOverride?: string | null;
   binaryPlaceholder?: string;
+  /** Redact credentials, cookies, signed URLs, and sensitive bodies by default. */
+  redact?: boolean;
 }
 
 export function buildCurlCommand(raw: string, options: BuildCurlOptions): string | null {
   const parsed = parseRawHttpRequest(raw, options.requestUrl, options.host);
   if (!parsed) return null;
 
+  const shouldRedact = options.redact !== false;
   const isPS = options.shell === "powershell";
   const quote = isPS ? quotePowerShell : quotePosix;
   const cont = isPS ? " `" : " \\";
   const lines: string[] = [];
+
+  const finalUrl = shouldRedact ? redactUrl(parsed.url) : parsed.url;
+  const contentType = parsed.headers.find((h) => h.name.toLowerCase() === "content-type")?.value ?? "";
 
   const hasBody =
     Boolean(options.binaryPlaceholder) ||
@@ -176,12 +556,12 @@ export function buildCurlCommand(raw: string, options: BuildCurlOptions): string
   if (parsed.method !== "GET" || hasBody) {
     start += ` -X ${parsed.method}`;
   }
-  start += ` ${quote(parsed.url)}`;
+  start += ` ${quote(finalUrl)}`;
   lines.push(start);
 
   let urlHost = "";
   try {
-    urlHost = new URL(parsed.url).host.toLowerCase();
+    urlHost = new URL(finalUrl).host.toLowerCase();
   } catch {
     // Non-standard URL: keep Host header as-is.
   }
@@ -192,59 +572,19 @@ export function buildCurlCommand(raw: string, options: BuildCurlOptions): string
     if (lower === "content-length") continue;
     // Skip redundant Host header when it matches the URL authority verbatim.
     if (lower === "host" && urlHost && h.value.toLowerCase() === urlHost) continue;
-    lines.push(`  -H ${quote(`${h.name}: ${h.value}`)}`);
+    const headerVal = shouldRedact ? redactHeaderValue(h.name, h.value) : h.value;
+    lines.push(`  -H ${quote(`${h.name}: ${headerVal}`)}`);
   }
 
   if (options.binaryPlaceholder) {
     lines.push(`  --data-binary ${quote(`@${options.binaryPlaceholder}`)}`);
   } else {
-    const body = options.bodyOverride !== undefined ? (options.bodyOverride ?? "") : parsed.body;
-    if (body.length > 0) {
-      lines.push(`  --data-raw ${quote(body)}`);
+    const rawBody = options.bodyOverride !== undefined ? (options.bodyOverride ?? "") : parsed.body;
+    const finalBody = shouldRedact ? redactBody(rawBody, contentType) : rawBody;
+    if (finalBody.length > 0) {
+      lines.push(`  --data-raw ${quote(finalBody)}`);
     }
   }
 
   return lines.join(`${cont}\n`);
-}
-
-/**
- * Recalculates UTF-8 byte length of the HTTP body and updates or inserts the
- * Content-Length header. Skips rewriting while a spilled `@blob` marker is
- * still present so the real server-side blob length isn't clobbered.
- */
-export function syncContentLength(raw: string): { text: string; delta: number } {
-  if (!raw.trim()) return { text: raw, delta: 0 };
-  const crlf = raw.includes("\r\n");
-  const nl = crlf ? "\r\n" : "\n";
-  const sep = `${nl}${nl}`;
-  const sepIdx = raw.indexOf(sep);
-  if (sepIdx < 0) return { text: raw, delta: 0 };
-
-  const head = raw.slice(0, sepIdx);
-  const body = raw.slice(sepIdx + sep.length);
-  if (extractBlobMarker(body)) {
-    return { text: raw, delta: 0 };
-  }
-
-  const byteLen = new TextEncoder().encode(body).length;
-  const lines = head.split(nl);
-  if (lines.length === 0) return { text: raw, delta: 0 };
-
-  const clIdx = lines.findIndex((line, i) => i > 0 && /^content-length\s*:/i.test(line));
-  let nextHead: string;
-  if (clIdx >= 0) {
-    const existing = lines[clIdx];
-    const colon = existing.indexOf(":");
-    const headerName = colon > 0 ? existing.slice(0, colon) : "Content-Length";
-    lines[clIdx] = `${headerName}: ${byteLen}`;
-    nextHead = lines.join(nl);
-  } else if (byteLen > 0) {
-    lines.push(`Content-Length: ${byteLen}`);
-    nextHead = lines.join(nl);
-  } else {
-    return { text: raw, delta: 0 };
-  }
-
-  const next = `${nextHead}${sep}${body}`;
-  return { text: next, delta: nextHead.length - head.length };
 }

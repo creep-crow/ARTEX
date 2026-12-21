@@ -99,8 +99,6 @@ import type {
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
-  TrafficReplayRequest,
-  TrafficReplayResult,
   TrafficResp,
   UpdateCheck,
   UsageStats,
@@ -820,7 +818,6 @@ export const api = {
     if (!response.ok) return null;
     return new Uint8Array(await response.arrayBuffer());
   },
-  trafficReplay: (req: TrafficReplayRequest) => post<TrafficReplayResult>(`/traffic/replay`, req),
   trafficExportHar: async (ids: string[]): Promise<void> => {
     if (ids.length === 0) throw new Error("请选择至少一条流量记录");
     if (MOCK) {
