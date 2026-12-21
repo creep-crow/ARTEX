@@ -312,6 +312,29 @@ func createIsolatedAuthTestSchema(t *testing.T) (isolatedDSN, schema string) {
 	return isolatedDSN, schema
 }
 
+// openIsolatedAuthTestDB opens a *db.DB pinned strictly to a freshly created
+// disposable schema. Because createIsolatedAuthTestSchema registers
+// DROP SCHEMA ... CASCADE immediately upon schema creation, any error during
+// subsequent seeding or test execution leaves zero residual data behind.
+func openIsolatedAuthTestDB(t *testing.T) (store *db.DB, isolatedDSN, schema string) {
+	t.Helper()
+	isolatedDSN, schema = createIsolatedAuthTestSchema(t)
+	store, err := db.Open(isolatedDSN)
+	if err != nil {
+		t.Fatalf("open isolated auth test DB in schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	var curSchema string
+	if err := store.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("verify current_schema: %v", err)
+	}
+	if curSchema != schema || curSchema == "public" {
+		t.Fatalf("expected isolated schema %q, got %q", schema, curSchema)
+	}
+	return store, isolatedDSN, schema
+}
+
 func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Handler) {
 	t.Helper()
 	isolatedDSN, schema := createIsolatedAuthTestSchema(t)
@@ -939,58 +962,120 @@ func TestSetupAuthTestServerSkipsWithoutExplicitIsolatedEnv(t *testing.T) {
 	}
 }
 
-func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
-	baseDSN, _, ok := resolveExplicitAuthTestPGDSN()
-	if !ok {
-		t.Skipf("skipping isolation assertion: set %s or ARTEX_PG_DSN", envAuthTestPGDSN)
-	}
-	baseDB, err := db.Open(baseDSN)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	t.Cleanup(func() { _ = baseDB.Close() })
+type preExistingAuthFixtures struct {
+	sentinelSessionID      string
+	sentinelTokenHash      string
+	sentinelAuditSessionID string
+	sentinelSettingKey     string
+	sentinelSettingVal     string
+	origPassHash           string
+	savedAuditID           int64
+}
 
-	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
-	sentinelSessionID := "preexisting-ses-" + suffix
-	sentinelTokenHash := hashSessionToken("preexisting-raw-token-" + suffix)
-	sentinelAuditSessionID := "preexisting-audit-" + suffix
-	sentinelSettingKey := "test.auth.preexisting." + suffix
-	sentinelSettingVal := "keep-me-intact-" + suffix
-
-	if err := baseDB.SetSetting(sentinelSettingKey, sentinelSettingVal); err != nil {
-		t.Fatalf("seed sentinel setting: %v", err)
+// seedPreExistingAuthFixtures seeds simulated pre-existing auth records into an
+// already-isolated disposable schema store. Callers must pass a *db.DB returned
+// by openIsolatedAuthTestDB so schema-level DROP ... CASCADE cleanup is already
+// registered before any write occurs.
+func seedPreExistingAuthFixtures(store *db.DB, suffix string) (*preExistingAuthFixtures, error) {
+	f := &preExistingAuthFixtures{
+		sentinelSessionID:      "preexisting-ses-" + suffix,
+		sentinelTokenHash:      hashSessionToken("preexisting-raw-token-" + suffix),
+		sentinelAuditSessionID: "preexisting-audit-" + suffix,
+		sentinelSettingKey:     "test.auth.preexisting." + suffix,
+		sentinelSettingVal:     "keep-me-intact-" + suffix,
+		origPassHash:           "preexisting-bcrypt-sentinel-" + suffix,
 	}
-	if _, err := baseDB.CreateAuthSession(sentinelSessionID, sentinelTokenHash, "ARTEX", "198.51.100.77", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("seed sentinel auth_session: %v", err)
+	if err := store.SetSetting(authPassKey, f.origPassHash); err != nil {
+		return f, fmt.Errorf("seed sentinel password setting: %w", err)
 	}
-	savedAudit, err := baseDB.RecordAuthAuditEvent(db.AuthAuditEvent{
+	if err := store.SetSetting(f.sentinelSettingKey, f.sentinelSettingVal); err != nil {
+		return f, fmt.Errorf("seed sentinel setting: %w", err)
+	}
+	if _, err := store.CreateAuthSession(f.sentinelSessionID, f.sentinelTokenHash, "ARTEX", "198.51.100.77", time.Now().Add(time.Hour)); err != nil {
+		return f, fmt.Errorf("seed sentinel auth_session: %w", err)
+	}
+	savedAudit, err := store.RecordAuthAuditEvent(db.AuthAuditEvent{
 		Event:     "session.created",
 		Actor:     "ARTEX",
 		Subject:   "ARTEX",
-		SessionID: sentinelAuditSessionID,
+		SessionID: f.sentinelAuditSessionID,
 		Reason:    "preexisting_sentinel",
 		SourceIP:  "198.51.100.77",
 		Transport: "cookie_httponly_secure",
 	})
 	if err != nil {
-		t.Fatalf("seed sentinel auth_audit_event: %v", err)
+		return f, fmt.Errorf("seed sentinel auth_audit_event: %w", err)
 	}
-	t.Cleanup(func() {
-		_, _ = baseDB.Exec(`DELETE FROM auth_sessions WHERE session_id = $1`, sentinelSessionID)
-		_, _ = baseDB.Exec(`DELETE FROM auth_audit_events WHERE id = $1`, savedAudit.ID)
-		_, _ = baseDB.Exec(`DELETE FROM settings WHERE key = $1`, sentinelSettingKey)
-	})
+	f.savedAuditID = savedAudit.ID
+	return f, nil
+}
 
-	origPassHash, origPassOK, err := baseDB.GetSetting(authPassKey)
-	if err != nil {
-		t.Fatalf("read base password setting: %v", err)
+// assertNoSentinelRowsInPublicSchema performs read-only checks against the
+// database's public schema (without running migrations or writing anything) to
+// confirm test fixtures never leaked into the base application schema.
+func assertNoSentinelRowsInPublicSchema(t *testing.T, adminDB *sql.DB, f *preExistingAuthFixtures) {
+	t.Helper()
+	checkTable := func(table, query string, args ...any) {
+		var reg sql.NullString
+		if err := adminDB.QueryRow(`SELECT to_regclass($1)::text`, "public."+table).Scan(&reg); err != nil {
+			t.Fatalf("check public.%s existence: %v", table, err)
+		}
+		if !reg.Valid || reg.String == "" {
+			return
+		}
+		var count int
+		if err := adminDB.QueryRow(query, args...).Scan(&count); err != nil {
+			t.Fatalf("read-only check public.%s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("expected 0 sentinel rows in public.%s, found %d", table, count)
+		}
 	}
+	checkTable("settings", `SELECT count(*) FROM public.settings WHERE key = $1`, f.sentinelSettingKey)
+	checkTable("auth_sessions", `SELECT count(*) FROM public.auth_sessions WHERE session_id = $1`, f.sentinelSessionID)
+	checkTable("auth_audit_events", `SELECT count(*) FROM public.auth_audit_events WHERE session_id = $1`, f.sentinelAuditSessionID)
+}
+
+func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
+	baseDSN, _, ok := resolveExplicitAuthTestPGDSN()
+	if !ok {
+		t.Skipf("skipping isolation assertion: set %s or ARTEX_PG_DSN", envAuthTestPGDSN)
+	}
+
+	// Open a raw read-only admin handle (NOT db.Open) for post-test schema and
+	// public-schema verification so the base application database is never
+	// migrated or written to.
+	adminDB, err := sql.Open("pgx", baseDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	if err := adminDB.Ping(); err != nil {
+		_ = adminDB.Close()
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = adminDB.Close() })
+
+	// Put simulated "pre-existing" records in their own disposable outer schema
+	// rather than writing to the base/public schema.
+	outerDB, outerDSN, outerSchema := openIsolatedAuthTestDB(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	fixtures, err := seedPreExistingAuthFixtures(outerDB, suffix)
+	if err != nil {
+		t.Fatalf("seed outer disposable fixtures: %v", err)
+	}
+
+	// Point setupAuthTestServer at the outer disposable DSN so it creates a
+	// separate sibling disposable schema for the inner auth lifecycle test.
+	t.Setenv(envAuthTestPGDSN, outerDSN)
 
 	var isolatedSchema string
 	t.Run("isolated_auth_lifecycle", func(t *testing.T) {
 		s, h := setupAuthTestServer(t, "isolated-pass-123")
 		if err := s.m.pg.QueryRow(`SELECT current_schema()`).Scan(&isolatedSchema); err != nil {
 			t.Fatalf("read isolated schema: %v", err)
+		}
+		if isolatedSchema == "" || isolatedSchema == "public" || isolatedSchema == outerSchema {
+			t.Fatalf("expected distinct non-public isolated schema, got %q (outer=%q)", isolatedSchema, outerSchema)
 		}
 
 		// Login, change password (bulk revokes sessions inside the isolated schema),
@@ -1038,46 +1123,123 @@ func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
 		}
 	})
 
-	// Pre-existing session in the base schema MUST remain intact and unrevoked.
-	sess, err := baseDB.ValidateAuthSession(sentinelTokenHash)
+	// Pre-existing session in the outer disposable schema MUST remain intact and unrevoked.
+	sess, err := outerDB.ValidateAuthSession(fixtures.sentinelTokenHash)
 	if err != nil {
-		t.Fatalf("ValidateAuthSession on base schema: %v", err)
+		t.Fatalf("ValidateAuthSession on outer schema: %v", err)
 	}
-	if sess == nil || sess.SessionID != sentinelSessionID || sess.RevokedAt != nil {
-		t.Fatalf("pre-existing base session was altered or deleted: %+v", sess)
+	if sess == nil || sess.SessionID != fixtures.sentinelSessionID || sess.RevokedAt != nil {
+		t.Fatalf("pre-existing outer session was altered or deleted: %+v", sess)
 	}
 
-	// Pre-existing audit event in the base schema MUST remain intact.
+	// Pre-existing audit event in the outer disposable schema MUST remain intact.
 	var auditCount int
-	if err := baseDB.QueryRow(`SELECT count(*) FROM auth_audit_events WHERE id = $1 AND session_id = $2`, savedAudit.ID, sentinelAuditSessionID).Scan(&auditCount); err != nil {
+	if err := outerDB.QueryRow(`SELECT count(*) FROM auth_audit_events WHERE id = $1 AND session_id = $2`, fixtures.savedAuditID, fixtures.sentinelAuditSessionID).Scan(&auditCount); err != nil {
 		t.Fatalf("query sentinel audit event: %v", err)
 	}
 	if auditCount != 1 {
-		t.Fatalf("pre-existing base audit event count = %d, want 1", auditCount)
+		t.Fatalf("pre-existing outer audit event count = %d, want 1", auditCount)
 	}
 
 	// Pre-existing settings (sentinel key and auth.password_hash) MUST remain unchanged.
-	gotSentinelVal, sentinelOK, err := baseDB.GetSetting(sentinelSettingKey)
-	if err != nil || !sentinelOK || gotSentinelVal != sentinelSettingVal {
+	gotSentinelVal, sentinelOK, err := outerDB.GetSetting(fixtures.sentinelSettingKey)
+	if err != nil || !sentinelOK || gotSentinelVal != fixtures.sentinelSettingVal {
 		t.Fatalf("pre-existing sentinel setting altered: ok=%v val=%q err=%v", sentinelOK, gotSentinelVal, err)
 	}
-	afterPassHash, afterPassOK, err := baseDB.GetSetting(authPassKey)
+	afterPassHash, afterPassOK, err := outerDB.GetSetting(authPassKey)
 	if err != nil {
-		t.Fatalf("read base password setting after isolated test: %v", err)
+		t.Fatalf("read outer password setting after isolated test: %v", err)
 	}
-	if afterPassOK != origPassOK || afterPassHash != origPassHash {
-		t.Fatalf("base auth.password_hash was altered: before=(%v,%q) after=(%v,%q)", origPassOK, origPassHash, afterPassOK, afterPassHash)
+	if !afterPassOK || afterPassHash != fixtures.origPassHash {
+		t.Fatalf("outer auth.password_hash was altered: before=%q after=(%v,%q)", fixtures.origPassHash, afterPassOK, afterPassHash)
 	}
 
-	// Disposable schema MUST have been dropped during subtest cleanup.
-	if isolatedSchema == "" || isolatedSchema == "public" {
-		t.Fatalf("expected non-public isolated schema name, got %q", isolatedSchema)
+	// Inner disposable schema MUST have been dropped during subtest cleanup.
+	if isolatedSchema == "" || isolatedSchema == "public" || isolatedSchema == outerSchema {
+		t.Fatalf("expected distinct non-public isolated schema name, got %q (outer=%q)", isolatedSchema, outerSchema)
 	}
 	var schemaExists bool
-	if err := baseDB.QueryRow(`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`, isolatedSchema).Scan(&schemaExists); err != nil {
+	if err := adminDB.QueryRow(`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`, isolatedSchema).Scan(&schemaExists); err != nil {
 		t.Fatalf("check dropped schema %s: %v", isolatedSchema, err)
 	}
 	if schemaExists {
 		t.Fatalf("expected isolated test schema %q to be dropped after cleanup", isolatedSchema)
 	}
+
+	// Confirm zero fixture rows were written to the base/public schema.
+	assertNoSentinelRowsInPublicSchema(t, adminDB, fixtures)
+}
+
+func TestIsolatedAuthFixtureSchemaCleansUpOnMidwayError(t *testing.T) {
+	baseDSN, _, ok := resolveExplicitAuthTestPGDSN()
+	if !ok {
+		t.Skipf("skipping midway cleanup assertion: set %s or ARTEX_PG_DSN", envAuthTestPGDSN)
+	}
+
+	adminDB, err := sql.Open("pgx", baseDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	if err := adminDB.Ping(); err != nil {
+		_ = adminDB.Close()
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = adminDB.Close() })
+
+	var outerSchema string
+	var partialFixtures *preExistingAuthFixtures
+
+	t.Run("midway_seed_error", func(t *testing.T) {
+		outerDB, _, schema := openIsolatedAuthTestDB(t)
+		outerSchema = schema
+
+		// Force the 3rd fixture write (auth_audit_events INSERT) to fail midway
+		// after settings and auth_sessions have already been written.
+		if _, err := outerDB.Exec(`
+CREATE FUNCTION fail_midway_audit_insert() RETURNS trigger AS $$
+BEGIN
+	RAISE EXCEPTION 'simulated midway fixture seed failure';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_fail_midway_audit_insert BEFORE INSERT ON auth_audit_events
+	FOR EACH ROW EXECUTE FUNCTION fail_midway_audit_insert();`); err != nil {
+			t.Fatalf("install midway failure trigger: %v", err)
+		}
+
+		suffix := fmt.Sprintf("midway-%d", time.Now().UnixNano())
+		fixtures, seedErr := seedPreExistingAuthFixtures(outerDB, suffix)
+		partialFixtures = fixtures
+		if seedErr == nil {
+			t.Fatalf("expected midway seed error from audit insert trigger, got nil")
+		}
+
+		// Confirm earlier steps DID commit into the disposable schema before
+		// the midway error occurred, so we are genuinely verifying cleanup of
+		// partial writes.
+		gotVal, gotOK, err := outerDB.GetSetting(fixtures.sentinelSettingKey)
+		if err != nil || !gotOK || gotVal != fixtures.sentinelSettingVal {
+			t.Fatalf("expected partial sentinel setting in disposable schema before cleanup, got ok=%v val=%q err=%v", gotOK, gotVal, err)
+		}
+		sess, err := outerDB.ValidateAuthSession(fixtures.sentinelTokenHash)
+		if err != nil || sess == nil || sess.SessionID != fixtures.sentinelSessionID {
+			t.Fatalf("expected partial sentinel session in disposable schema before cleanup, got sess=%+v err=%v", sess, err)
+		}
+		// Exit early after the midway error; t.Cleanup must drop outerSchema
+		// and all partial writes with it.
+	})
+
+	if outerSchema == "" || outerSchema == "public" {
+		t.Fatalf("expected non-public disposable schema name, got %q", outerSchema)
+	}
+	var schemaExists bool
+	if err := adminDB.QueryRow(`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`, outerSchema).Scan(&schemaExists); err != nil {
+		t.Fatalf("check dropped midway schema %s: %v", outerSchema, err)
+	}
+	if schemaExists {
+		t.Fatalf("expected disposable schema %q to be dropped even after midway seed error", outerSchema)
+	}
+	if partialFixtures == nil {
+		t.Fatalf("expected partialFixtures metadata to be populated")
+	}
+	assertNoSentinelRowsInPublicSchema(t, adminDB, partialFixtures)
 }
