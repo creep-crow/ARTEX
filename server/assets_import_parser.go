@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -31,12 +32,11 @@ const (
 // allowPrivateFetchForTest is strictly for unit tests using httptest.NewServer on loopback.
 var allowPrivateFetchForTest bool
 
-// ImportParam describes one parsed endpoint parameter.
+// ImportParam describes one parsed endpoint parameter (metadata only, never runtime values).
 type ImportParam struct {
 	Location string `json:"location"`
 	Name     string `json:"name"`
 	Type     string `json:"type,omitempty"`
-	Value    string `json:"value,omitempty"`
 }
 
 // ImportService describes a parsed HTTP service origin.
@@ -137,14 +137,14 @@ func parseImportContent(raw []byte, format, filename, baseURL string) (*ImportPa
 func validateBaseURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("无效的 URL 格式")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("仅支持 http 或 https 协议: %s", raw)
+		return nil, errors.New("仅支持 http 或 https 协议")
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("缺少主机名: %s", raw)
+		return nil, errors.New("URL 缺少有效主机名")
 	}
 	return u, nil
 }
@@ -353,9 +353,6 @@ func mergeImportParams(base, incoming []ImportParam) []ImportParam {
 			if out[idx].Type == "" && p.Type != "" {
 				out[idx].Type = p.Type
 			}
-			if out[idx].Value == "" && p.Value != "" {
-				out[idx].Value = p.Value
-			}
 			return
 		}
 		seen[k] = len(out)
@@ -500,7 +497,7 @@ func resolveOpenAPIBaseURL(doc map[string]any, override string) (string, error) 
 		return "", errors.New("文档缺少有效的 servers 地址，请填写「基础 URL 覆盖」（例如 https://api.example.com）")
 	}
 	if _, err := validateBaseURL(serverURL); err != nil {
-		return "", fmt.Errorf("servers 地址 %q 为相对路径或无效 URL，请填写「基础 URL 覆盖」", serverURL)
+		return "", errors.New("servers 地址为相对路径或无效 URL，请填写「基础 URL 覆盖」")
 	}
 	return serverURL, nil
 }
@@ -789,7 +786,7 @@ func resolveSwaggerBaseURL(doc map[string]any, override string) (string, error) 
 		raw += basePath
 	}
 	if _, err := validateBaseURL(raw); err != nil {
-		return "", fmt.Errorf("Swagger host/basePath 无效 (%q)，请填写「基础 URL 覆盖」", raw)
+		return "", errors.New("Swagger host/basePath 无效，请填写「基础 URL 覆盖」")
 	}
 	return raw, nil
 }
@@ -922,7 +919,7 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 		}
 		rawURL, params = extractPostmanURL(rm["url"], vars)
 
-		// Enabled request headers
+		// Enabled request headers (metadata only: strip values so Authorization/Cookie/API keys never leak)
 		for _, h := range asSlice(rm["header"]) {
 			hm := asMap(h)
 			if hm == nil || asBool(hm["disabled"]) {
@@ -936,7 +933,6 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 				Location: "header",
 				Name:     k,
 				Type:     "string",
-				Value:    substitutePostmanVars(asString(hm["value"]), vars),
 			})
 		}
 
@@ -1001,7 +997,7 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") || parsed.Hostname() == "" {
-		b.addError(loc, 0, fmt.Sprintf("无法解析请求 URL %q（如有未定义变量，请填写基础 URL 覆盖）", rawURL))
+		b.addError(loc, 0, "无法解析请求 URL（如有未定义变量，请填写基础 URL 覆盖）")
 		return
 	}
 
@@ -1120,7 +1116,7 @@ func parseURLList(data []byte, baseURLOverride string) (*ImportParseResult, erro
 			method = strings.ToUpper(fields[0])
 			target = fields[1]
 		} else if len(fields) > 1 {
-			b.addError(fmt.Sprintf("第 %d 行", lineNum), lineNum, fmt.Sprintf("URL 包含非法空白字符: %q", line))
+			b.addError(fmt.Sprintf("第 %d 行", lineNum), lineNum, "URL 包含非法空白字符")
 			continue
 		}
 		ingestURLEntry(b, target, method, baseURLOverride, fmt.Sprintf("第 %d 行", lineNum), lineNum)
@@ -1230,17 +1226,17 @@ func ingestURLEntry(b *importBuilder, rawURL, explicitMethod, baseURLOverride, l
 	}
 	u, err := url.Parse(target)
 	if err != nil {
-		b.addError(location, lineNum, fmt.Sprintf("无效 URL %q: %v", rawURL, err))
+		b.addError(location, lineNum, "无效的 URL 格式")
 		return
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		b.addError(location, lineNum, fmt.Sprintf("无效 URL 协议 %q（仅支持 http/https）", rawURL))
+		b.addError(location, lineNum, "无效的 URL 协议（仅支持 http/https）")
 		return
 	}
 	host := u.Hostname()
 	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		b.addError(location, lineNum, fmt.Sprintf("无效主机名: %q", rawURL))
+		b.addError(location, lineNum, "URL 缺少有效主机名")
 		return
 	}
 
@@ -1324,6 +1320,8 @@ func validateRemoteSpecURL(rawURL string) (*url.URL, error) {
 	return u, nil
 }
 
+var remoteSpecRoundTripperForTest http.RoundTripper
+
 func fetchRemoteSpec(ctx context.Context, rawURL string) ([]byte, string, error) {
 	parsed, err := validateRemoteSpecURL(rawURL)
 	if err != nil {
@@ -1361,9 +1359,14 @@ func fetchRemoteSpec(ctx context.Context, rawURL string) ([]byte, string, error)
 		},
 	}
 
+	var rt http.RoundTripper = transport
+	if remoteSpecRoundTripperForTest != nil {
+		rt = remoteSpecRoundTripperForTest
+	}
+
 	client := &http.Client{
 		Timeout:   importRemoteTimeout,
-		Transport: transport,
+		Transport: rt,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= importMaxRedirects {
 				return fmt.Errorf("远程 URL 重定向次数超过上限 (%d)", importMaxRedirects)
@@ -1377,14 +1380,14 @@ func fetchRemoteSpec(ctx context.Context, rawURL string) ([]byte, string, error)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", errors.New("构造远程请求失败：URL 无效")
 	}
 	req.Header.Set("Accept", "application/json, application/yaml, text/yaml, text/plain, */*")
 	req.Header.Set("User-Agent", "ARTEX-Asset-Importer/1.0")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("拉取远程规范失败: %w", err)
+		return nil, "", fmt.Errorf("拉取远程规范失败: %s", summarizeRemoteFetchError(err))
 	}
 	defer resp.Body.Close()
 
@@ -1394,7 +1397,7 @@ func fetchRemoteSpec(ctx context.Context, rawURL string) ([]byte, string, error)
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, importMaxBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("读取远程响应失败: %w", err)
+		return nil, "", fmt.Errorf("读取远程响应失败: %s", summarizeRemoteFetchError(err))
 	}
 	if len(data) > importMaxBytes {
 		return nil, "", fmt.Errorf("远程文件超过 %d MB 大小限制", importMaxBytes>>20)
@@ -1418,9 +1421,46 @@ func extractOrigin(raw string) string {
 
 func stripQueryAndFragment(u *url.URL) string {
 	clone := *u
+	clone.User = nil
 	clone.RawQuery = ""
 	clone.Fragment = ""
 	return db.NormalizeURL(clone.String())
+}
+
+var authSchemeValueRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+\S+`)
+
+// summarizeRemoteFetchError unwraps *url.Error chains and strips any raw URLs,
+// query strings, userinfo, or auth tokens so fetch errors never echo credentials.
+func summarizeRemoteFetchError(err error) string {
+	if err == nil {
+		return ""
+	}
+	cur := err
+	for {
+		var ue *url.Error
+		if !errors.As(cur, &ue) || ue.Err == nil || ue.Err == cur {
+			break
+		}
+		cur = ue.Err
+	}
+	if errors.Is(cur, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	if errors.Is(cur, context.Canceled) {
+		return "请求已取消"
+	}
+	var netErr net.Error
+	if errors.As(cur, &netErr) && netErr.Timeout() {
+		return "请求超时"
+	}
+	msg := strings.TrimSpace(cur.Error())
+	if msg == "" {
+		return "网络请求异常"
+	}
+	if strings.Contains(msg, "://") || strings.Contains(msg, "?") || strings.Contains(msg, "@") || authSchemeValueRe.MatchString(msg) {
+		return "远程请求失败"
+	}
+	return msg
 }
 
 func joinBaseAndPath(baseRaw, relPath string) (string, error) {

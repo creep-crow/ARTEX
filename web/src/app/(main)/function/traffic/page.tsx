@@ -12,6 +12,7 @@ import {
   FilterXIcon,
   ListChecksIcon,
   Loader2Icon,
+  PlusIcon,
   RadioTowerIcon,
   SearchIcon,
   Trash2Icon,
@@ -21,6 +22,7 @@ import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
 import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
 import {
   AlertDialog,
@@ -58,7 +60,15 @@ import {
   stateToFilterConfig,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
-import type { Task, TrafficDetail, TrafficExchange, TrafficFilterPreset, TrafficHost, TrafficResp } from "@/lib/types";
+import type {
+  ProxyRewriteRule,
+  Task,
+  TrafficDetail,
+  TrafficExchange,
+  TrafficFilterPreset,
+  TrafficHost,
+  TrafficResp,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function statusTone(status: number) {
@@ -107,6 +117,21 @@ const SORT_STORAGE_KEY = "traffic-sort";
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
+  const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
+  const [tabHydrated, setTabHydrated] = React.useState(false);
+  React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("tab") === "rules") {
+      setActiveTab("rules");
+    }
+    setTabHydrated(true);
+  }, []);
+  const [rewriteRules, setRewriteRules] = React.useState<ProxyRewriteRule[]>([]);
+  const [rulesLoading, setRulesLoading] = React.useState(false);
+  const [ruleDrawerOpen, setRuleDrawerOpen] = React.useState(false);
+  const [editingRule, setEditingRule] = React.useState<ProxyRewriteRule | null>(null);
+  const [enablingCapture, setEnablingCapture] = React.useState(false);
+
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
   const [linking, setLinking] = React.useState(false);
   const [page, setPage] = React.useState(0);
@@ -311,17 +336,21 @@ export default function TrafficPage() {
     };
   }, [applyFilterState, initialFromUrl]);
 
-  // Mirror active filters, exclusions, toggles, and preset selection to URL
+  // Mirror active filters, exclusions, toggles, tab, and preset selection to URL
   // query parameters via replaceState (no history spam).
   React.useEffect(() => {
-    if (typeof window === "undefined") return;
-    const qs = serializeTrafficFiltersToSearch(currentFilterState, activePresetId);
+    if (typeof window === "undefined" || !tabHydrated) return;
+    const params = new URLSearchParams(serializeTrafficFiltersToSearch(currentFilterState, activePresetId));
+    if (activeTab === "rules") {
+      params.set("tab", "rules");
+    }
+    const qs = params.toString();
     const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, "", nextUrl);
     }
-  }, [currentFilterState, activePresetId]);
+  }, [currentFilterState, activePresetId, activeTab, tabHydrated]);
 
   const handleApplyPreset = React.useCallback(
     (preset: TrafficFilterPreset) => {
@@ -642,6 +671,36 @@ export default function TrafficPage() {
     }
   };
 
+  const loadRewriteRules = React.useCallback(async () => {
+    setRulesLoading(true);
+    try {
+      const resp = await api.trafficRewriteRules();
+      setRewriteRules(resp.rules);
+    } catch {
+      // Keep last successful snapshot on transient refresh failure.
+    } finally {
+      setRulesLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadRewriteRules();
+  }, [loadRewriteRules]);
+
+  const handleEnableCapture = async () => {
+    setEnablingCapture(true);
+    try {
+      await api.setSettings({ traffic_capture: true });
+      toast.success("已开启流量捕获，替换规则立即生效");
+      setReloadTick((t) => t + 1);
+      await loadRewriteRules();
+    } catch (e) {
+      toast.error(`开启失败：${(e as Error).message}`);
+    } finally {
+      setEnablingCapture(false);
+    }
+  };
+
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
   const toggleSort = (field: SortField) =>
@@ -683,425 +742,509 @@ export default function TrafficPage() {
         </div>
       </div>
 
-      {/* Toolbar */}
-      <div className="flex flex-wrap items-center gap-2">
-        <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
-          <PopoverTrigger asChild>
-            <Button variant="outline" size="sm" className="h-8">
-              <ListChecksIcon className="size-3.5" />
-              {selectedHosts.length > 0 ? `选择目标（${selectedHosts.length}）` : "选择目标…"}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent
-            className="w-[calc(100vw-2rem)] p-0 data-open:animate-none data-closed:animate-none sm:w-80"
-            align="start"
-            collisionPadding={16}
-          >
-            <div className="flex items-center justify-between border-b px-3 py-2">
-              <span className="text-xs font-medium text-muted-foreground">按目标批量删除</span>
-              <div className="flex items-center gap-1">
-                {hosts.length > 0 && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={() => setHostCountSortDirection((current) => (current === "desc" ? "asc" : "desc"))}
-                        aria-label={
-                          hostCountSortDirection === "desc"
-                            ? "数据包数量当前倒序，点击切换为正序"
-                            : "数据包数量当前正序，点击切换为倒序"
-                        }
-                      >
-                        {hostCountSortDirection === "desc" ? <ArrowDownWideNarrowIcon /> : <ArrowUpNarrowWideIcon />}
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>按数据包数量{hostCountSortDirection === "desc" ? "倒序" : "正序"}</TooltipContent>
-                  </Tooltip>
-                )}
-                {hosts.length > 0 && (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
-                  >
-                    {allSelected ? "取消全选" : "全选"}
-                  </Button>
-                )}
-              </div>
-            </div>
-            <div className="max-h-64 overflow-y-auto">
-              {hosts.length === 0 ? (
-                <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
-              ) : (
-                sortedHosts.map((h, index) => (
-                  <label
-                    key={h.host}
-                    htmlFor={`traffic-host-${index}`}
-                    className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs hover:bg-accent"
-                  >
-                    <Checkbox
-                      id={`traffic-host-${index}`}
-                      checked={selectedHosts.includes(h.host)}
-                      onCheckedChange={() =>
-                        setSelectedHosts((prev) =>
-                          prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
-                        )
-                      }
-                    />
-                    <span className="truncate font-mono">{h.host}</span>
-                    <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{h.count}</span>
-                  </label>
-                ))
-              )}
-            </div>
-            <div className="border-t p-2">
-              <Button
-                variant="destructive"
-                size="sm"
-                className="w-full"
-                disabled={selectedHosts.length === 0}
-                onClick={() => {
-                  setDeleteMode("selected");
-                  setPickerOpen(false);
-                }}
-              >
-                删除选中（{selectedHosts.length}）
-              </Button>
-            </div>
-          </PopoverContent>
-        </Popover>
-        <div className="relative w-48">
-          <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
-        </div>
-        <Button
-          variant="destructive"
-          size="sm"
-          className="h-8"
-          disabled={!hostQ || deleting}
-          title={hostQ ? undefined : "先在左侧选择目标或输入 host"}
-          onClick={() => setDeleteMode("filter")}
+      {/* Segmented Tabs + Primary Action (matching Stitch design) */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          className="inline-flex items-center rounded-lg border bg-muted/60 p-1"
+          role="tablist"
+          aria-label="流量工作区视图切换"
         >
-          <Trash2Icon className="size-3.5" />
-          删除该目标
-        </Button>
-        {/* Outline rather than a second destructive button: this one ignores every
-            filter, so it must not look one mis-click away from "删除该目标". */}
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
-          disabled={!traffic?.count || deleting}
-          title={traffic?.count ? "删除全部流量并压实存储" : "当前没有流量记录"}
-          onClick={() => setDeleteMode("all")}
-        >
-          <EraserIcon className="size-3.5" />
-          清空全部
-        </Button>
-        <div className="relative max-w-sm flex-1">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder="搜索全部（URL / 方法 / 类型 / 状态码…）"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="h-8 pl-8"
-          />
-        </div>
-        <Select value={method} onValueChange={setMethod}>
-          <SelectTrigger size="sm" className="w-32">
-            <SelectValue placeholder="方法" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">全部方法</SelectItem>
-            {METHODS.map((m) => (
-              <SelectItem key={m} value={m}>
-                {m}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((n) => (
-              <SelectItem key={n} value={String(n)}>
-                {n} / 页
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "captured"}
+            onClick={() => setActiveTab("captured")}
+            className={cn(
+              "rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors",
+              activeTab === "captured"
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
           >
-            <ChevronLeftIcon />
-          </Button>
-          <span className="tabular-nums">
-            {page + 1} / {pageCount}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page + 1 >= pageCount}
-            onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+            捕获流量
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "rules"}
+            onClick={() => setActiveTab("rules")}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors",
+              activeTab === "rules"
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground",
+            )}
           >
-            <ChevronRightIcon />
-          </Button>
-        </div>
-      </div>
-
-      {/* Preset & Scope strip */}
-      <TrafficFilterStrip
-        filters={currentFilterState}
-        presets={presets}
-        activePreset={activePreset}
-        tasks={tasks}
-        onApplyPreset={handleApplyPreset}
-        onClearPresetSelection={() => setActivePresetId(null)}
-        onSavePreset={handleSavePreset}
-        onRenamePreset={handleRenamePreset}
-        onDuplicatePreset={handleDuplicatePreset}
-        onDeletePreset={handleDeletePreset}
-        onToggleInScope={() => setInScope((prev) => !prev)}
-        onScopeTaskChange={setScopeTaskId}
-        onToggleHideStatic={() => setHideStatic((prev) => !prev)}
-        onToggleMimeType={handleToggleMimeType}
-        onClearMimeTypes={() => setMimeTypes([])}
-        onAddExclusion={handleAddExclusion}
-        onRemoveExclusion={handleRemoveExclusion}
-      />
-
-      {/* Advanced filters (issue #177) + active exclusion chips */}
-      <div className="space-y-2.5 rounded-xl border bg-muted/30 p-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="shrink-0 pl-0.5 text-xs font-medium text-muted-foreground">高级筛选</span>
-          <div className="relative min-w-[200px] flex-1">
-            <Input
-              placeholder="响应内容（正文关键词，≥3字）"
-              value={body}
-              onChange={(e) => setBody(e.target.value)}
-              className="h-8 bg-background"
-            />
-          </div>
-          <div className="relative w-52">
-            <Input
-              placeholder="路径（如 /api/user/…）"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              className="h-8 bg-background"
-            />
-          </div>
-          <Select value={statusFilter} onValueChange={setStatusFilter}>
-            <SelectTrigger size="sm" className="w-28 bg-background">
-              <SelectValue placeholder="状态码" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">全部状态码</SelectItem>
-              {STATUS_BUCKETS.map((s) => (
-                <SelectItem key={s} value={s}>
-                  {s}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span>响应长度</span>
-            <Input
-              type="number"
-              min={0}
-              placeholder="最小(B)"
-              value={respMin}
-              onChange={(e) => setRespMin(e.target.value)}
-              className="h-8 w-24 bg-background"
-            />
-            <span>–</span>
-            <Input
-              type="number"
-              min={0}
-              placeholder="最大(B)"
-              value={respMax}
-              onChange={(e) => setRespMax(e.target.value)}
-              className="h-8 w-24 bg-background"
-            />
-          </div>
-        </div>
-        {(exclusionChips.length > 0 || hasAnyFilter) && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2">
-            <div className="flex flex-wrap items-center gap-1.5" data-testid="traffic-exclusion-chips">
-              {exclusionChips.map((chip) => (
-                <span
-                  key={`${chip.kind}:${chip.value}`}
-                  className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1 text-xs text-foreground"
-                >
-                  <span>{chip.label}</span>
-                  <button
-                    type="button"
-                    aria-label={`移除 ${chip.label}`}
-                    className="text-muted-foreground hover:text-foreground"
-                    onClick={() => handleRemoveExclusion(chip.kind, chip.value)}
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                </span>
-              ))}
-            </div>
-            {hasAnyFilter ? (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="ml-auto h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
-                onClick={resetAllFilters}
-                data-testid="traffic-clear-filters-btn"
-              >
-                <FilterXIcon className="size-3.5" />
-                清除筛选
-              </Button>
+            替换规则
+            {rewriteRules.length > 0 ? (
+              <span className="rounded-full bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums">
+                {rewriteRules.length}
+              </span>
             ) : null}
-          </div>
-        )}
-      </div>
+          </button>
+        </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm text-muted-foreground">已选 {selectedFlows.size} 条流量</span>
-        <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
-          关联到漏洞
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={selectedFlows.size === 0 || exportingHar}
-          onClick={() => void handleExportHar([...selectedFlows])}
-        >
-          {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
-          导出 HAR
-        </Button>
-        {selectedFlows.size > 0 ? (
-          <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
-            清空选择
+        {activeTab === "rules" ? (
+          <Button
+            size="sm"
+            onClick={() => {
+              setEditingRule(null);
+              setRuleDrawerOpen(true);
+            }}
+          >
+            <PlusIcon className="size-3.5" />
+            新建规则
           </Button>
         ) : null}
       </div>
-      {/* History table */}
-      <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
-        <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-          <div className="min-h-0 flex-1 overflow-auto">
-            <Table>
-              <TableHeader className="sticky top-0 z-10 bg-card">
-                <TableRow>
-                  <TableHead className="w-10">
-                    <Checkbox
-                      aria-label="选择本页流量"
-                      checked={exchanges.length > 0 && exchanges.every((e) => selectedFlows.has(e.id))}
-                      onCheckedChange={(checked) =>
-                        setSelectedFlows((previous) => {
-                          const next = new Set(previous);
-                          for (const e of exchanges) {
-                            if (checked === true) next.add(e.id);
-                            else next.delete(e.id);
+
+      {activeTab === "rules" ? (
+        <MatchReplaceRulesPanel
+          rules={rewriteRules}
+          loading={rulesLoading}
+          trafficCaptureEnabled={Boolean(traffic?.enabled)}
+          enablingCapture={enablingCapture}
+          onEnableCapture={() => void handleEnableCapture()}
+          drawerOpen={ruleDrawerOpen}
+          onDrawerOpenChange={setRuleDrawerOpen}
+          editingRule={editingRule}
+          onEditRule={(rule) => {
+            setEditingRule(rule);
+            setRuleDrawerOpen(true);
+          }}
+          onReload={loadRewriteRules}
+        />
+      ) : (
+        <>
+          {/* Toolbar */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="sm" className="h-8">
+                  <ListChecksIcon className="size-3.5" />
+                  {selectedHosts.length > 0 ? `选择目标（${selectedHosts.length}）` : "选择目标…"}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                className="w-[calc(100vw-2rem)] p-0 data-open:animate-none data-closed:animate-none sm:w-80"
+                align="start"
+                collisionPadding={16}
+              >
+                <div className="flex items-center justify-between border-b px-3 py-2">
+                  <span className="text-xs font-medium text-muted-foreground">按目标批量删除</span>
+                  <div className="flex items-center gap-1">
+                    {hosts.length > 0 && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="icon-xs"
+                            onClick={() =>
+                              setHostCountSortDirection((current) => (current === "desc" ? "asc" : "desc"))
+                            }
+                            aria-label={
+                              hostCountSortDirection === "desc"
+                                ? "数据包数量当前倒序，点击切换为正序"
+                                : "数据包数量当前正序，点击切换为倒序"
+                            }
+                          >
+                            {hostCountSortDirection === "desc" ? (
+                              <ArrowDownWideNarrowIcon />
+                            ) : (
+                              <ArrowUpNarrowWideIcon />
+                            )}
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          按数据包数量{hostCountSortDirection === "desc" ? "倒序" : "正序"}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                    {hosts.length > 0 && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-xs"
+                        onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
+                      >
+                        {allSelected ? "取消全选" : "全选"}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <div className="max-h-64 overflow-y-auto">
+                  {hosts.length === 0 ? (
+                    <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
+                  ) : (
+                    sortedHosts.map((h, index) => (
+                      <label
+                        key={h.host}
+                        htmlFor={`traffic-host-${index}`}
+                        className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs hover:bg-accent"
+                      >
+                        <Checkbox
+                          id={`traffic-host-${index}`}
+                          checked={selectedHosts.includes(h.host)}
+                          onCheckedChange={() =>
+                            setSelectedHosts((prev) =>
+                              prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
+                            )
                           }
-                          return next;
-                        })
-                      }
-                    />
-                  </TableHead>
-                  <SortableHead
-                    field="ts"
-                    label="时间"
-                    activeField={sort.field}
-                    direction={sort.direction}
-                    onSort={toggleSort}
-                    className="w-36"
-                  />
-                  <TableHead className="w-44">host</TableHead>
-                  <TableHead className="w-20">方法</TableHead>
-                  <TableHead>URL</TableHead>
-                  <SortableHead
-                    field="status"
-                    label="状态码"
-                    activeField={sort.field}
-                    direction={sort.direction}
-                    onSort={toggleSort}
-                    className="w-20"
-                  />
-                  <TableHead className="w-36">content-type</TableHead>
-                  <SortableHead
-                    field="resp_len"
-                    label="响应长度"
-                    activeField={sort.field}
-                    direction={sort.direction}
-                    onSort={toggleSort}
-                    align="right"
-                    className="w-24 text-right"
-                  />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {exchanges.map((e) => (
-                  <TableRow
-                    key={e.id}
-                    className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
-                    onClick={() => setSelected(e)}
+                        />
+                        <span className="truncate font-mono">{h.host}</span>
+                        <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{h.count}</span>
+                      </label>
+                    ))
+                  )}
+                </div>
+                <div className="border-t p-2">
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    className="w-full"
+                    disabled={selectedHosts.length === 0}
+                    onClick={() => {
+                      setDeleteMode("selected");
+                      setPickerOpen(false);
+                    }}
                   >
-                    <TableCell>
-                      <Checkbox
-                        aria-label={`选择流量 ${e.id}`}
-                        checked={selectedFlows.has(e.id)}
-                        onClick={(event) => event.stopPropagation()}
-                        onCheckedChange={(checked) =>
-                          setSelectedFlows((previous) => {
-                            const next = new Set(previous);
-                            if (checked === true) next.add(e.id);
-                            else next.delete(e.id);
-                            return next;
-                          })
-                        }
-                      />
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground tabular-nums">
-                      {formatTimestamp(e.ts, { style: "zh-short-sec" })}
-                    </TableCell>
-                    <TableCell className="font-mono text-xs">{e.host}</TableCell>
-                    <TableCell>
-                      <MethodBadge method={e.method} />
-                    </TableCell>
-                    <TableCell className="max-w-0">
-                      <span className="block truncate font-mono text-xs">{e.url}</span>
-                    </TableCell>
-                    <TableCell>
-                      <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>
-                        {e.status}
-                      </span>
-                    </TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">
-                      {formatBytes(e.resp_len, { maxUnit: "GB", zeroFallback: "0 B" })}
-                    </TableCell>
-                  </TableRow>
+                    删除选中（{selectedHosts.length}）
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+            <div className="relative w-48">
+              <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
+            </div>
+            <Button
+              variant="destructive"
+              size="sm"
+              className="h-8"
+              disabled={!hostQ || deleting}
+              title={hostQ ? undefined : "先在左侧选择目标或输入 host"}
+              onClick={() => setDeleteMode("filter")}
+            >
+              <Trash2Icon className="size-3.5" />
+              删除该目标
+            </Button>
+            {/* Outline rather than a second destructive button: this one ignores every
+            filter, so it must not look one mis-click away from "删除该目标". */}
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={!traffic?.count || deleting}
+              title={traffic?.count ? "删除全部流量并压实存储" : "当前没有流量记录"}
+              onClick={() => setDeleteMode("all")}
+            >
+              <EraserIcon className="size-3.5" />
+              清空全部
+            </Button>
+            <div className="relative max-w-sm flex-1">
+              <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder="搜索全部（URL / 方法 / 类型 / 状态码…）"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="h-8 pl-8"
+              />
+            </div>
+            <Select value={method} onValueChange={setMethod}>
+              <SelectTrigger size="sm" className="w-32">
+                <SelectValue placeholder="方法" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">全部方法</SelectItem>
+                {METHODS.map((m) => (
+                  <SelectItem key={m} value={m}>
+                    {m}
+                  </SelectItem>
                 ))}
-                {exchanges.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
-                      {traffic === null ? "加载中…" : "没有匹配的流量。"}
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
+              </SelectContent>
+            </Select>
+            <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
+              <SelectTrigger size="sm" className="w-28">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {PAGE_SIZES.map((n) => (
+                  <SelectItem key={n} value={String(n)}>
+                    {n} / 页
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+              <span className="tabular-nums">
+                {rangeStart}–{rangeEnd} / {total}
+              </span>
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-8"
+                disabled={page <= 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+              >
+                <ChevronLeftIcon />
+              </Button>
+              <span className="tabular-nums">
+                {page + 1} / {pageCount}
+              </span>
+              <Button
+                variant="outline"
+                size="icon"
+                className="size-8"
+                disabled={page + 1 >= pageCount}
+                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+              >
+                <ChevronRightIcon />
+              </Button>
+            </div>
           </div>
-        </Card>
-      </div>
+
+          {/* Preset & Scope strip */}
+          <TrafficFilterStrip
+            filters={currentFilterState}
+            presets={presets}
+            activePreset={activePreset}
+            tasks={tasks}
+            onApplyPreset={handleApplyPreset}
+            onClearPresetSelection={() => setActivePresetId(null)}
+            onSavePreset={handleSavePreset}
+            onRenamePreset={handleRenamePreset}
+            onDuplicatePreset={handleDuplicatePreset}
+            onDeletePreset={handleDeletePreset}
+            onToggleInScope={() => setInScope((prev) => !prev)}
+            onScopeTaskChange={setScopeTaskId}
+            onToggleHideStatic={() => setHideStatic((prev) => !prev)}
+            onToggleMimeType={handleToggleMimeType}
+            onClearMimeTypes={() => setMimeTypes([])}
+            onAddExclusion={handleAddExclusion}
+            onRemoveExclusion={handleRemoveExclusion}
+          />
+
+          {/* Advanced filters (issue #177) + active exclusion chips */}
+          <div className="space-y-2.5 rounded-xl border bg-muted/30 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 pl-0.5 text-xs font-medium text-muted-foreground">高级筛选</span>
+              <div className="relative min-w-[200px] flex-1">
+                <Input
+                  placeholder="响应内容（正文关键词，≥3字）"
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  className="h-8 bg-background"
+                />
+              </div>
+              <div className="relative w-52">
+                <Input
+                  placeholder="路径（如 /api/user/…）"
+                  value={path}
+                  onChange={(e) => setPath(e.target.value)}
+                  className="h-8 bg-background"
+                />
+              </div>
+              <Select value={statusFilter} onValueChange={setStatusFilter}>
+                <SelectTrigger size="sm" className="w-28 bg-background">
+                  <SelectValue placeholder="状态码" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部状态码</SelectItem>
+                  {STATUS_BUCKETS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {s}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>响应长度</span>
+                <Input
+                  type="number"
+                  min={0}
+                  placeholder="最小(B)"
+                  value={respMin}
+                  onChange={(e) => setRespMin(e.target.value)}
+                  className="h-8 w-24 bg-background"
+                />
+                <span>–</span>
+                <Input
+                  type="number"
+                  min={0}
+                  placeholder="最大(B)"
+                  value={respMax}
+                  onChange={(e) => setRespMax(e.target.value)}
+                  className="h-8 w-24 bg-background"
+                />
+              </div>
+            </div>
+            {(exclusionChips.length > 0 || hasAnyFilter) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2">
+                <div className="flex flex-wrap items-center gap-1.5" data-testid="traffic-exclusion-chips">
+                  {exclusionChips.map((chip) => (
+                    <span
+                      key={`${chip.kind}:${chip.value}`}
+                      className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1 text-xs text-foreground"
+                    >
+                      <span>{chip.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${chip.label}`}
+                        className="text-muted-foreground hover:text-foreground"
+                        onClick={() => handleRemoveExclusion(chip.kind, chip.value)}
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                {hasAnyFilter ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="ml-auto h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={resetAllFilters}
+                    data-testid="traffic-clear-filters-btn"
+                  >
+                    <FilterXIcon className="size-3.5" />
+                    清除筛选
+                  </Button>
+                ) : null}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm text-muted-foreground">已选 {selectedFlows.size} 条流量</span>
+            <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
+              关联到漏洞
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={selectedFlows.size === 0 || exportingHar}
+              onClick={() => void handleExportHar([...selectedFlows])}
+            >
+              {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+              导出 HAR
+            </Button>
+            {selectedFlows.size > 0 ? (
+              <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
+                清空选择
+              </Button>
+            ) : null}
+          </div>
+          {/* History table */}
+          <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
+            <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
+              <div className="min-h-0 flex-1 overflow-auto">
+                <Table>
+                  <TableHeader className="sticky top-0 z-10 bg-card">
+                    <TableRow>
+                      <TableHead className="w-10">
+                        <Checkbox
+                          aria-label="选择本页流量"
+                          checked={exchanges.length > 0 && exchanges.every((e) => selectedFlows.has(e.id))}
+                          onCheckedChange={(checked) =>
+                            setSelectedFlows((previous) => {
+                              const next = new Set(previous);
+                              for (const e of exchanges) {
+                                if (checked === true) next.add(e.id);
+                                else next.delete(e.id);
+                              }
+                              return next;
+                            })
+                          }
+                        />
+                      </TableHead>
+                      <SortableHead
+                        field="ts"
+                        label="时间"
+                        activeField={sort.field}
+                        direction={sort.direction}
+                        onSort={toggleSort}
+                        className="w-36"
+                      />
+                      <TableHead className="w-44">host</TableHead>
+                      <TableHead className="w-20">方法</TableHead>
+                      <TableHead>URL</TableHead>
+                      <SortableHead
+                        field="status"
+                        label="状态码"
+                        activeField={sort.field}
+                        direction={sort.direction}
+                        onSort={toggleSort}
+                        className="w-20"
+                      />
+                      <TableHead className="w-36">content-type</TableHead>
+                      <SortableHead
+                        field="resp_len"
+                        label="响应长度"
+                        activeField={sort.field}
+                        direction={sort.direction}
+                        onSort={toggleSort}
+                        align="right"
+                        className="w-24 text-right"
+                      />
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {exchanges.map((e) => (
+                      <TableRow
+                        key={e.id}
+                        className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
+                        onClick={() => setSelected(e)}
+                      >
+                        <TableCell>
+                          <Checkbox
+                            aria-label={`选择流量 ${e.id}`}
+                            checked={selectedFlows.has(e.id)}
+                            onClick={(event) => event.stopPropagation()}
+                            onCheckedChange={(checked) =>
+                              setSelectedFlows((previous) => {
+                                const next = new Set(previous);
+                                if (checked === true) next.add(e.id);
+                                else next.delete(e.id);
+                                return next;
+                              })
+                            }
+                          />
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground tabular-nums">
+                          {formatTimestamp(e.ts, { style: "zh-short-sec" })}
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{e.host}</TableCell>
+                        <TableCell>
+                          <MethodBadge method={e.method} />
+                        </TableCell>
+                        <TableCell className="max-w-0">
+                          <span className="block truncate font-mono text-xs">{e.url}</span>
+                        </TableCell>
+                        <TableCell>
+                          <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>
+                            {e.status}
+                          </span>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">
+                          {formatBytes(e.resp_len, { maxUnit: "GB", zeroFallback: "0 B" })}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                    {exchanges.length === 0 && (
+                      <TableRow>
+                        <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                          {traffic === null ? "加载中…" : "没有匹配的流量。"}
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </TableBody>
+                </Table>
+              </div>
+            </Card>
+          </div>
+        </>
+      )}
 
       {linking ? (
         <LinkTrafficDialog

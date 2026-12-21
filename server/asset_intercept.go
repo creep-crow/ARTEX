@@ -44,9 +44,9 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateAssetInterceptRule(req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.CreateAssetInterceptRuleAudited(r.Context(), req.Kind, req.Pattern, req.Note, req.Enabled, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, rule)
@@ -71,15 +71,23 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateAssetInterceptRule(id, req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.UpdateAssetInterceptRuleAudited(r.Context(), id, req.Kind, req.Pattern, req.Note, req.Enabled, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	s.assetInterceptRevokeRuleWithRequirement(w, r, false)
+}
+
+func (s *Server) assetInterceptRevokeRule(w http.ResponseWriter, r *http.Request) {
+	s.assetInterceptRevokeRuleWithRequirement(w, r, true)
+}
+
+func (s *Server) assetInterceptRevokeRuleWithRequirement(w http.ResponseWriter, r *http.Request, requireReason bool) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -89,11 +97,22 @@ func (s *Server) assetInterceptDeleteRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	if err := pg.DeleteAssetInterceptRule(id); err != nil {
-		writeErr(w, 500, err.Error())
+	bodyReason, err := decodeOptionalReason(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": id})
+	audit := s.auditInput(r, bodyReason)
+	if requireReason && audit.Reason == "" {
+		writeErr(w, 400, "撤销规则必须填写变更原因")
+		return
+	}
+	rule, err := pg.RevokeAssetInterceptRuleAudited(r.Context(), id, audit)
+	if err != nil {
+		writeGovernanceErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": id, "revoked": true, "rule": rule})
 }
 
 func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
@@ -107,14 +126,15 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool   `json:"enabled"`
+		Reason  string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.ToggleAssetInterceptRule(id, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
+	if _, err := pg.ToggleAssetInterceptRuleAudited(r.Context(), id, req.Enabled, s.auditInput(r, req.Reason)); err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
@@ -127,6 +147,7 @@ type assetInterceptRuleReq struct {
 	Kind    string `json:"kind"`
 	Pattern string `json:"pattern"`
 	Note    string `json:"note"`
+	Reason  string `json:"reason"`
 }
 
 // validateAssetInterceptRuleReq normalizes and validates a rule. It trims the
