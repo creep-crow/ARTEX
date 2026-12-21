@@ -2589,59 +2589,69 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/traffic/export/har" && m === "POST") {
-    const ids = Array.isArray(b.ids) ? (b.ids as string[]) : [];
+    const rawIds = Array.isArray(b.ids)
+      ? (b.ids as unknown[]).filter((id): id is string => typeof id === "string")
+      : [];
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const raw of rawIds) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    if (ids.length === 0) throw new Error("请选择至少一条流量记录");
     const isBinaryMime = (ct: string) =>
       /^(?:image\/|audio\/|video\/|font\/|application\/(?:octet-stream|pdf|zip|gzip|x-gzip|x-tar|x-7z-compressed|x-rar|x-msdownload|msword|vnd\.ms-|vnd\.openxmlformats-officedocument\.|protobuf|x-protobuf|grpc|msgpack|cbor|bson|wasm))/i.test(
         ct.split(";")[0]?.trim() ?? "",
       );
     let omittedBodies = 0;
-    const entries = ids
-      .map((id) => mockExchangeById.get(id))
-      .filter((e): e is NonNullable<typeof e> => Boolean(e))
-      .map((e) => {
-        const mimeType = e.content_type || "application/octet-stream";
-        const binaryResp = e.resp_len > 0 && isBinaryMime(mimeType);
-        const omitComment = "Body omitted from redacted HAR export: binary content cannot be reliably redacted";
-        if (binaryResp) omittedBodies += 1;
-        return {
-          startedDateTime: new Date(e.ts).toISOString(),
-          time: 0,
-          request: {
-            method: e.method,
-            url: redactUrl(e.url),
-            httpVersion: "HTTP/1.1",
-            cookies: [],
-            headers: [{ name: "Host", value: e.host }],
-            queryString: [],
-            headersSize: -1,
-            bodySize: 0,
-          },
-          response: {
-            status: e.status,
-            statusText: "",
-            httpVersion: "HTTP/1.1",
-            cookies: [],
-            headers: [{ name: "Content-Type", value: mimeType }],
-            content: binaryResp
-              ? {
-                  size: e.resp_len,
-                  mimeType,
-                  comment: omitComment,
-                }
-              : {
-                  size: e.resp_len,
-                  mimeType,
-                  text: redactBody(D.trafficDetail.resp, e.content_type),
-                },
-            redirectURL: "",
-            headersSize: -1,
-            bodySize: e.resp_len,
-          },
-          cache: {},
-          timings: { send: 0, wait: 0, receive: 0 },
-          ...(binaryResp ? { comment: `response ${omitComment}` } : {}),
-        };
-      });
+    const matched = ids.map((id) => mockExchangeById.get(id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
+    if (matched.length === 0) throw new Error("未找到可导出的流量记录");
+    const entries = matched.map((e) => {
+      const mimeType = e.content_type || "application/octet-stream";
+      const binaryResp = e.resp_len > 0 && isBinaryMime(mimeType);
+      const omitComment = "Body omitted from redacted HAR export: binary content cannot be reliably redacted";
+      if (binaryResp) omittedBodies += 1;
+      return {
+        startedDateTime: new Date(e.ts).toISOString(),
+        time: 0,
+        request: {
+          method: e.method,
+          url: redactUrl(e.url),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Host", value: e.host }],
+          queryString: [],
+          headersSize: -1,
+          bodySize: 0,
+        },
+        response: {
+          status: e.status,
+          statusText: "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Content-Type", value: mimeType }],
+          content: binaryResp
+            ? {
+                size: e.resp_len,
+                mimeType,
+                comment: omitComment,
+              }
+            : {
+                size: e.resp_len,
+                mimeType,
+                text: redactBody(D.trafficDetail.resp, e.content_type),
+              },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: e.resp_len,
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        ...(binaryResp ? { comment: `response ${omitComment}` } : {}),
+      };
+    });
     return {
       log: {
         version: "1.2",

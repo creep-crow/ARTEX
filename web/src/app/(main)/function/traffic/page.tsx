@@ -58,6 +58,7 @@ import {
   stateToFilterConfig,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
+import { executeHarExport } from "@/lib/traffic-har-export";
 import type { Task, TrafficDetail, TrafficExchange, TrafficFilterPreset, TrafficHost, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -633,10 +634,11 @@ export default function TrafficPage() {
     if (ids.length === 0 || exportingHar) return;
     setExportingHar(true);
     try {
-      await api.trafficExportHar(ids);
-      toast.success(`已导出 ${ids.length} 条脱敏流量为 HAR`);
-    } catch (e) {
-      toast.error((e as Error).message || "导出 HAR 失败");
+      await executeHarExport(ids, {
+        exportHar: api.trafficExportHar,
+        onSuccess: (message) => toast.success(message),
+        onError: (message) => toast.error(message),
+      });
     } finally {
       setExportingHar(false);
     }

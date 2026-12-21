@@ -15,6 +15,11 @@ import type { ChatMention } from "@/lib/chat-mentions";
 import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import {
+  extractHarEntryCountFromBlob,
+  extractHarEntryCountFromPayload,
+  type HarExportResult,
+} from "@/lib/traffic-har-export";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -1008,20 +1013,24 @@ export const api = {
     if (!response.ok) return null;
     return new Uint8Array(await response.arrayBuffer());
   },
-  trafficExportHar: async (ids: string[]): Promise<void> => {
+  trafficExportHar: async (ids: string[]): Promise<HarExportResult> => {
     if (ids.length === 0) throw new Error("请选择至少一条流量记录");
     if (MOCK) {
       const payload = await mockHandle<Record<string, unknown>>("POST", "/traffic/export/har", JSON.stringify({ ids }));
+      const filename = `artex-traffic-mock-${Date.now()}.har`;
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `artex-traffic-mock-${Date.now()}.har`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      return;
+      return {
+        exportedCount: extractHarEntryCountFromPayload(payload),
+        filename,
+      };
     }
     const token = getToken();
     const response = await fetch(`/api/traffic/export/har`, {
@@ -1054,6 +1063,7 @@ export const api = {
     const match = /filename="?([^";]+)"?/i.exec(disposition);
     const filename = match?.[1] || `artex-traffic-${Date.now()}.har`;
     const blob = await response.blob();
+    const exportedCount = await extractHarEntryCountFromBlob(blob);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1062,6 +1072,7 @@ export const api = {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    return { exportedCount, filename };
   },
 
   // ---- app settings (runtime toggles) ----
