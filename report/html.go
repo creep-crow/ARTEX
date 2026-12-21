@@ -102,15 +102,12 @@ func statusDisplay(status string) string {
 // single self-contained, offline-readable, print-ready HTML5 report with
 // embedded CSS and XSS-safe escaping.
 func FindingsHTML(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time) ([]byte, error) {
-	items := append([]*db.DBFinding(nil), fs...)
+	items := filterNonNilFindings(fs)
 	sortFindingsForExport(items)
 
 	counts := map[string]int{}
 	views := make([]htmlFindingView, 0, len(items))
 	for _, f := range items {
-		if f == nil {
-			continue
-		}
 		sevKey, sevLabel := severityDisplay(f.Severity)
 		counts[sevKey]++
 
@@ -133,7 +130,7 @@ func FindingsHTML(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt ti
 				ID:     b.ID,
 				Role:   nz(b.Role, "supporting"),
 				Method: b.Snapshot.Method,
-				URL:    b.Snapshot.URL,
+				URL:    sanitizeExportURL(b.Snapshot.URL),
 				Status: b.Snapshot.Status,
 				Note:   strings.TrimSpace(b.Note),
 			})

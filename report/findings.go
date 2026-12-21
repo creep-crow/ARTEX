@@ -23,6 +23,16 @@ func severityRank(sev string) int {
 	return 4
 }
 
+func filterNonNilFindings(fs []*db.DBFinding) []*db.DBFinding {
+	items := make([]*db.DBFinding, 0, len(fs))
+	for _, f := range fs {
+		if f != nil {
+			items = append(items, f)
+		}
+	}
+	return items
+}
+
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
@@ -42,7 +52,7 @@ func findingTitle(f *db.DBFinding) string {
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
 // 每条含类别/状态/所属任务/证据/详细报告)。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
-	items := append([]*db.DBFinding(nil), fs...)
+	items := filterNonNilFindings(fs)
 	sortFindingsForExport(items)
 
 	var b strings.Builder
@@ -150,7 +160,7 @@ func FindingFilename(f *db.DBFinding) string {
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
 func FindingsCSV(fs []*db.DBFinding) []byte {
-	items := append([]*db.DBFinding(nil), fs...)
+	items := filterNonNilFindings(fs)
 	sortFindingsForExport(items)
 
 	var buf bytes.Buffer

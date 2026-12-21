@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -117,7 +118,139 @@ func sarifSeverityMapping(severity string) (level string, securitySeverity strin
 	}
 }
 
-// assetURI returns a clean URI/identifier string suitable for SARIF
+const redactedPlaceholder = "REDACTED"
+
+// sanitizeExportURL masks sensitive components (userinfo credentials and
+// token/signature/credential query or fragment parameters) in URLs before they
+// are written into shareable SARIF or HTML reports.
+func sanitizeExportURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return sanitizeRawURLFallback(trimmed)
+	}
+	if u.User != nil {
+		u.User = url.User(redactedPlaceholder)
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = sanitizeParamPairs(u.RawQuery)
+	}
+	if u.Fragment != "" && strings.Contains(u.Fragment, "=") {
+		u.Fragment = sanitizeFragment(u.Fragment)
+		u.RawFragment = ""
+	}
+	return u.String()
+}
+
+func sanitizeRawURLFallback(raw string) string {
+	beforeFrag, frag, hasFrag := strings.Cut(raw, "#")
+	base, query, hasQuery := strings.Cut(beforeFrag, "?")
+
+	if schemeIdx := strings.Index(base, "://"); schemeIdx >= 0 {
+		afterScheme := base[schemeIdx+3:]
+		authority := afterScheme
+		rest := ""
+		if slashIdx := strings.IndexByte(afterScheme, '/'); slashIdx >= 0 {
+			authority = afterScheme[:slashIdx]
+			rest = afterScheme[slashIdx:]
+		}
+		if atIdx := strings.LastIndexByte(authority, '@'); atIdx >= 0 {
+			base = base[:schemeIdx+3] + redactedPlaceholder + "@" + authority[atIdx+1:] + rest
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(base)
+	if hasQuery {
+		b.WriteByte('?')
+		b.WriteString(sanitizeParamPairs(query))
+	}
+	if hasFrag {
+		b.WriteByte('#')
+		if strings.Contains(frag, "=") {
+			b.WriteString(sanitizeFragment(frag))
+		} else {
+			b.WriteString(frag)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeFragment(frag string) string {
+	if prefix, q, ok := strings.Cut(frag, "?"); ok {
+		return prefix + "?" + sanitizeParamPairs(q)
+	}
+	return sanitizeParamPairs(frag)
+}
+
+func sanitizeParamPairs(raw string) string {
+	parts := strings.Split(raw, "&")
+	changed := false
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
+		}
+		if isSensitiveParamKey(k) && v != "" {
+			parts[i] = k + "=" + redactedPlaceholder
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	return strings.Join(parts, "&")
+}
+
+func isSensitiveParamKey(rawKey string) bool {
+	key := rawKey
+	if unescaped, err := url.QueryUnescape(rawKey); err == nil {
+		key = unescaped
+	}
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "" {
+		return false
+	}
+	for _, sub := range []string{
+		"token",
+		"secret",
+		"password",
+		"passwd",
+		"signature",
+		"credential",
+		"apikey",
+		"bearer",
+		"session",
+		"sessid",
+		"cookie",
+		"accesskey",
+		"privatekey",
+		"authorization",
+		"passphrase",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	segments := strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '_' || r == '-' || r == '.'
+	})
+	for _, seg := range segments {
+		switch seg {
+		case "auth", "sig", "sign", "pwd", "pass", "jwt", "sid", "hmac", "key":
+			return true
+		}
+	}
+	return false
+}
+
+// assetURI returns a clean, redacted URI/identifier string suitable for SARIF
 // artifactLocation.uri (without HTTP method prefix).
 func assetURI(a *db.Asset) string {
 	if a == nil {
@@ -125,7 +258,7 @@ func assetURI(a *db.Asset) string {
 	}
 	switch {
 	case strings.TrimSpace(a.URL) != "":
-		return strings.TrimSpace(a.URL)
+		return sanitizeExportURL(a.URL)
 	case strings.TrimSpace(a.Domain) != "":
 		d := strings.TrimSpace(a.Domain)
 		if a.Port != nil && *a.Port > 0 {
@@ -151,12 +284,13 @@ func assetURI(a *db.Asset) string {
 	}
 }
 
-// assetDisplayLabel renders a compact human-readable label for an asset.
+// assetDisplayLabel renders a compact human-readable label for an asset with
+// sensitive URL parts masked.
 func assetDisplayLabel(a *db.Asset) string {
 	if a == nil {
 		return ""
 	}
-	if u := strings.TrimSpace(a.URL); u != "" {
+	if u := sanitizeExportURL(a.URL); u != "" {
 		if m := strings.TrimSpace(a.Method); m != "" {
 			return m + " " + u
 		}
@@ -177,7 +311,7 @@ func sarifRuleID(vulnClass string) string {
 // OASIS SARIF 2.1.0 JSON document suitable for GitHub Code Scanning and CI
 // security pipelines.
 func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time, toolVersion string) ([]byte, error) {
-	items := append([]*db.DBFinding(nil), fs...)
+	items := filterNonNilFindings(fs)
 	sortFindingsForExport(items)
 
 	rules := make([]sarifRule, 0)
@@ -186,9 +320,6 @@ func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt t
 	results := make([]sarifResult, 0, len(items))
 
 	for _, f := range items {
-		if f == nil {
-			continue
-		}
 		level, secSev, rank := sarifSeverityMapping(f.Severity)
 		rID := sarifRuleID(f.VulnClass)
 
@@ -261,21 +392,22 @@ func FindingsSARIF(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt t
 
 		var trafficRefs []sarifTrafficEvidence
 		for _, b := range f.TrafficBindings {
+			safeURL := sanitizeExportURL(b.Snapshot.URL)
 			trafficRefs = append(trafficRefs, sarifTrafficEvidence{
 				ID:         b.ID,
 				SnapshotID: b.SnapshotID,
 				Role:       b.Role,
 				Method:     b.Snapshot.Method,
-				URL:        b.Snapshot.URL,
+				URL:        safeURL,
 				Status:     b.Snapshot.Status,
 				Note:       strings.TrimSpace(b.Note),
 			})
 			if len(assetURIs) == 0 {
-				if u := strings.TrimSpace(b.Snapshot.URL); u != "" && !seenURI[u] {
-					seenURI[u] = true
+				if safeURL != "" && !seenURI[safeURL] {
+					seenURI[safeURL] = true
 					locations = append(locations, sarifLocation{
 						PhysicalLocation: &sarifPhysicalLocation{
-							ArtifactLocation: sarifArtifactLocation{URI: u},
+							ArtifactLocation: sarifArtifactLocation{URI: safeURL},
 						},
 					})
 				}

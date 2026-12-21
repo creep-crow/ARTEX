@@ -319,3 +319,235 @@ func TestFindingsHTMLEmpty(t *testing.T) {
 		t.Fatalf("expected empty-state message in HTML report")
 	}
 }
+
+func TestExportRedactsSensitiveURLParts(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
+
+	// Fictitious secret values that must never appear in plaintext in either
+	// display text or structured SARIF/HTML export fields.
+	secrets := []string{
+		"fict_user",
+		"fict_pass_999",
+		"fict_access_tok_123",
+		"fict_sig_456",
+		"fict_frag_tok_abc",
+		"fict_amz_sig_def",
+		"fict_amz_cred_ghi",
+		"fict_sess_jkl",
+		"fict_bearer_user",
+		"fict_api_key_789",
+		"fict_sign_000",
+	}
+
+	assets := map[int64]*db.Asset{
+		10: {
+			ID:     10,
+			Type:   "endpoint",
+			Method: "GET",
+			URL:    "https://fict_user:fict_pass_999@app.example.test/export?page=2&access_token=fict_access_tok_123&sig=fict_sig_456#access_token=fict_frag_tok_abc&tab=1",
+		},
+	}
+
+	fs := []*db.DBFinding{
+		{
+			ID:        201,
+			VulnClass: "Broken Access Control",
+			Name:      "带凭据与令牌的资产导出测试",
+			Severity:  db.SeverityCritical,
+			Status:    db.FindingConfirmed,
+			Summary:   "验证资产与流量 URL 脱敏",
+			AssetIDs:  []int64{10},
+			CreatedAt: now.Add(-1 * time.Hour),
+			TrafficBindings: []db.FindingTrafficBinding{
+				{
+					ID:         601,
+					SnapshotID: "snap-601",
+					Role:       "proof",
+					Snapshot: db.TrafficEvidenceSnapshot{
+						Method: "GET",
+						URL:    "https://files.example.test/download?view=detail&X-Amz-Credential=fict_amz_cred_ghi&X-Amz-Signature=fict_amz_sig_def&session_id=fict_sess_jkl",
+						Status: 200,
+					},
+				},
+			},
+		},
+		{
+			ID:        202,
+			VulnClass: "SSRF",
+			Name:      "无资产回退流量 URL 脱敏测试",
+			Severity:  db.SeverityHigh,
+			Status:    db.FindingPending,
+			Summary:   "验证回退 location 的流量 URL 脱敏",
+			CreatedAt: now.Add(-30 * time.Minute),
+			TrafficBindings: []db.FindingTrafficBinding{
+				{
+					ID:         602,
+					SnapshotID: "snap-602",
+					Role:       "proof",
+					Snapshot: db.TrafficEvidenceSnapshot{
+						Method: "POST",
+						URL:    "https://fict_bearer_user@api.example.test/hook?id=42&api_key=fict_api_key_789&sign=fict_sign_000",
+						Status: 200,
+					},
+				},
+			},
+		},
+	}
+
+	// 1. Verify SARIF output (both raw JSON and structured fields).
+	sarifRaw, err := FindingsSARIF(fs, assets, now, "v2.2.0")
+	if err != nil {
+		t.Fatalf("FindingsSARIF error: %v", err)
+	}
+	sarifStr := string(sarifRaw)
+	for _, secret := range secrets {
+		if strings.Contains(sarifStr, secret) {
+			t.Fatalf("SARIF export leaked plaintext secret %q", secret)
+		}
+	}
+
+	var doc struct {
+		Runs []struct {
+			Results []struct {
+				Locations []struct {
+					PhysicalLocation *struct {
+						ArtifactLocation struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+					LogicalLocations []struct {
+						Name string `json:"name"`
+					} `json:"logicalLocations"`
+				} `json:"locations"`
+				Properties struct {
+					Assets          []string `json:"assets"`
+					TrafficEvidence []struct {
+						URL string `json:"url"`
+					} `json:"trafficEvidence"`
+				} `json:"properties"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(sarifRaw, &doc); err != nil {
+		t.Fatalf("SARIF unmarshal error: %v", err)
+	}
+	if len(doc.Runs) != 1 || len(doc.Runs[0].Results) != 2 {
+		t.Fatalf("unexpected SARIF results count: %+v", doc.Runs)
+	}
+
+	wantAssetURL := "https://REDACTED@app.example.test/export?page=2&access_token=REDACTED&sig=REDACTED#access_token=REDACTED&tab=1"
+	wantTraffic1URL := "https://files.example.test/download?view=detail&X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED&session_id=REDACTED"
+	wantTraffic2URL := "https://REDACTED@api.example.test/hook?id=42&api_key=REDACTED&sign=REDACTED"
+
+	r0 := doc.Runs[0].Results[0]
+	if got := r0.Locations[0].PhysicalLocation.ArtifactLocation.URI; got != wantAssetURL {
+		t.Fatalf("SARIF r0 location URI = %q, want %q", got, wantAssetURL)
+	}
+	if got := r0.Locations[0].LogicalLocations[0].Name; got != "GET "+wantAssetURL {
+		t.Fatalf("SARIF r0 logicalLocation name = %q, want %q", got, "GET "+wantAssetURL)
+	}
+	if len(r0.Properties.Assets) != 1 || r0.Properties.Assets[0] != wantAssetURL {
+		t.Fatalf("SARIF r0 properties.assets = %#v, want [%q]", r0.Properties.Assets, wantAssetURL)
+	}
+	if len(r0.Properties.TrafficEvidence) != 1 || r0.Properties.TrafficEvidence[0].URL != wantTraffic1URL {
+		t.Fatalf("SARIF r0 trafficEvidence[0].url = %#v, want %q", r0.Properties.TrafficEvidence, wantTraffic1URL)
+	}
+
+	r1 := doc.Runs[0].Results[1]
+	if got := r1.Locations[0].PhysicalLocation.ArtifactLocation.URI; got != wantTraffic2URL {
+		t.Fatalf("SARIF r1 fallback location URI = %q, want %q", got, wantTraffic2URL)
+	}
+	if len(r1.Properties.TrafficEvidence) != 1 || r1.Properties.TrafficEvidence[0].URL != wantTraffic2URL {
+		t.Fatalf("SARIF r1 trafficEvidence[0].url = %#v, want %q", r1.Properties.TrafficEvidence, wantTraffic2URL)
+	}
+
+	// 2. Verify HTML output (both raw HTML and rendered display text).
+	htmlRaw, err := FindingsHTML(fs, assets, now)
+	if err != nil {
+		t.Fatalf("FindingsHTML error: %v", err)
+	}
+	htmlStr := string(htmlRaw)
+	for _, secret := range secrets {
+		if strings.Contains(htmlStr, secret) {
+			t.Fatalf("HTML export leaked plaintext secret %q", secret)
+		}
+	}
+	for _, want := range []string{
+		"GET https://REDACTED@app.example.test/export?page=2&amp;access_token=REDACTED&amp;sig=REDACTED#access_token=REDACTED&amp;tab=1",
+		"https://files.example.test/download?view=detail&amp;X-Amz-Credential=REDACTED&amp;X-Amz-Signature=REDACTED&amp;session_id=REDACTED",
+		"https://REDACTED@api.example.test/hook?id=42&amp;api_key=REDACTED&amp;sign=REDACTED",
+	} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("HTML export missing expected redacted URL %q", want)
+		}
+	}
+
+	// 3. Verify helper edge cases (password containing '@', SPA hash query, malformed URL fallback, non-sensitive params).
+	if got := sanitizeExportURL("https://u:p@ss@host.example.test/a b?token=fict_tok&author=alice&keyword=go#/cb?id_token=fict_id"); got != "https://REDACTED@host.example.test/a%20b?token=REDACTED&author=alice&keyword=go#/cb?id_token=REDACTED" {
+		t.Fatalf("sanitizeExportURL with @ in password = %q", got)
+	}
+	if got := sanitizeExportURL("https://u:p@ss@host.example.test:badport/path?token=fict_tok&author=alice#/cb?id_token=fict_id"); got != "https://REDACTED@host.example.test:badport/path?token=REDACTED&author=alice#/cb?id_token=REDACTED" {
+		t.Fatalf("sanitizeExportURL malformed fallback = %q", got)
+	}
+}
+
+func TestExportMixedNilFindings(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
+	fs := []*db.DBFinding{
+		nil,
+		{
+			ID:        301,
+			VulnClass: "Info Disclosure",
+			Name:      "低危信息泄露",
+			Severity:  db.SeverityLow,
+			Status:    db.FindingPending,
+			CreatedAt: now.Add(-1 * time.Hour),
+		},
+		nil,
+		{
+			ID:        302,
+			VulnClass: "RCE",
+			Name:      "严重远程代码执行",
+			Severity:  db.SeverityCritical,
+			Status:    db.FindingConfirmed,
+			CreatedAt: now.Add(-2 * time.Hour),
+		},
+		nil,
+	}
+
+	sarifRaw, err := FindingsSARIF(fs, nil, now, "v2.2.0")
+	if err != nil {
+		t.Fatalf("FindingsSARIF mixed nil error: %v", err)
+	}
+	var doc struct {
+		Runs []struct {
+			Results []struct {
+				PartialFingerprints map[string]string `json:"partialFingerprints"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(sarifRaw, &doc); err != nil {
+		t.Fatalf("SARIF unmarshal error: %v", err)
+	}
+	if len(doc.Runs) != 1 || len(doc.Runs[0].Results) != 2 {
+		t.Fatalf("expected 2 SARIF results after filtering nils, got %+v", doc.Runs)
+	}
+	if doc.Runs[0].Results[0].PartialFingerprints["artexFindingId"] != "302" ||
+		doc.Runs[0].Results[1].PartialFingerprints["artexFindingId"] != "301" {
+		t.Fatalf("unexpected SARIF sort order: %+v", doc.Runs[0].Results)
+	}
+
+	htmlRaw, err := FindingsHTML(fs, nil, now)
+	if err != nil {
+		t.Fatalf("FindingsHTML mixed nil error: %v", err)
+	}
+	htmlStr := string(htmlRaw)
+	if !strings.Contains(htmlStr, "发现总数：<strong>2</strong> 个") {
+		t.Fatalf("HTML report expected total count 2 after filtering nils")
+	}
+	idxCrit := strings.Index(htmlStr, `id="finding-302"`)
+	idxLow := strings.Index(htmlStr, `id="finding-301"`)
+	if idxCrit < 0 || idxLow < 0 || idxCrit >= idxLow {
+		t.Fatalf("expected critical finding #302 before low finding #301 in HTML output (crit=%d, low=%d)", idxCrit, idxLow)
+	}
+}
