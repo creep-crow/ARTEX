@@ -245,6 +245,72 @@ test("onerror exhausts bounded reconnects and clears busy with an actionable err
   assert.match(h.state.errors[0], /连接中断/);
 });
 
+test("duplicate progress snapshots on SSE reconnect preserve reconnectAttempt and stop after maxReconnects", async () => {
+  const h = createHarness({
+    maxReconnects: 2,
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ version: "v0.3.8" }),
+    }),
+  });
+
+  await h.controller.startUpdate("v0.3.8");
+  const snapshot = { run_id: 2, phase: "downloading", percent: 0, message: "准备中…" };
+
+  // Simulate server resending the same initial snapshot on every subscribe before dropping.
+  for (let round = 0; round < 5; round += 1) {
+    const es = h.streams[h.streams.length - 1];
+    if (!es || es.closed) break;
+    es.emitMessage(snapshot);
+    es.emitError();
+    await flushMicrotasks(12);
+  }
+
+  // 1 initial connection + 2 reconnects = 3 total; must stop retrying and unlock buttons.
+  assert.equal(h.streams.length, 3);
+  assert.equal(h.streams[2].closed, true);
+  assert.equal(h.state.busy, false);
+  assert.equal(h.state.errors.length, 1);
+  assert.match(h.state.errors[0], /连接中断/);
+});
+
+test("genuine progress advancement after reconnect resets reconnectAttempt budget", async () => {
+  const h = createHarness({
+    maxReconnects: 2,
+    fetchFn: async () => ({
+      ok: true,
+      json: async () => ({ version: "v0.3.8" }),
+    }),
+  });
+
+  await h.controller.startUpdate("v0.3.8");
+  // Connection 1: initial 0% snapshot, then drops -> reconnect #1 (connection 2).
+  h.streams[0].emitMessage({ run_id: 2, phase: "downloading", percent: 0, message: "准备中…" });
+  h.streams[0].emitError();
+  await flushMicrotasks(12);
+  assert.equal(h.streams.length, 2);
+
+  // Connection 2: duplicate 0% snapshot (keeps attempt=1), then advances to 40% (resets attempt=0), then drops.
+  h.streams[1].emitMessage({ run_id: 2, phase: "downloading", percent: 0, message: "准备中…" });
+  h.streams[1].emitMessage({ run_id: 2, phase: "downloading", percent: 40, message: "下载中 40%" });
+  h.streams[1].emitError();
+  await flushMicrotasks(12);
+  assert.equal(h.streams.length, 3);
+
+  // Because attempt was reset to 0 on 40%, we still have the full 2 reconnects budget if 40% repeats and drops.
+  h.streams[2].emitMessage({ run_id: 2, phase: "downloading", percent: 40, message: "下载中 40%" });
+  h.streams[2].emitError();
+  await flushMicrotasks(12);
+  assert.equal(h.streams.length, 4);
+
+  h.streams[3].emitMessage({ run_id: 2, phase: "downloading", percent: 40, message: "下载中 40%" });
+  h.streams[3].emitError();
+  await flushMicrotasks(12);
+  assert.equal(h.streams.length, 4);
+  assert.equal(h.state.busy, false);
+  assert.equal(h.state.errors.length, 1);
+});
+
 test("onerror when /api/health is unreachable transitions to waitForNewVersion and reloads once new version comes up", async () => {
   let healthAttempt = 0;
   const h = createHarness({

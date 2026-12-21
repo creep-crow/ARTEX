@@ -30,6 +30,18 @@ export function isStaleUpdateProgress(event: UpdateProgress, activeRunId: number
   return typeof event.run_id === "number" && event.run_id < activeRunId;
 }
 
+/** 生成用于判断进度是否推进的指纹，避免重连后服务端补发相同快照把重试计数清零。 */
+function progressFingerprint(event: UpdateProgress): string {
+  return JSON.stringify([
+    event.run_id ?? 0,
+    event.phase,
+    event.percent,
+    event.message,
+    event.version ?? "",
+    event.error ?? "",
+  ]);
+}
+
 /** 可被 AbortSignal 中断的 sleep；正常结束返回 true，被中止返回 false。 */
 export function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
@@ -188,6 +200,8 @@ export function createUpdateLifecycle(deps: UpdateLifecycleDeps): UpdateLifecycl
     reconnectDelayMs = STREAM_RECONNECT_DELAY_MS,
   } = deps;
 
+  let lastProgressFingerprint: string | null = null;
+
   const closeStream = () => {
     const es = streamRef.current;
     if (!es) return;
@@ -213,6 +227,7 @@ export function createUpdateLifecycle(deps: UpdateLifecycleDeps): UpdateLifecycl
 
   const dispose = () => {
     mountedRef.current = false;
+    lastProgressFingerprint = null;
     closeStream();
     abortPendingWork();
   };
@@ -264,6 +279,9 @@ export function createUpdateLifecycle(deps: UpdateLifecycleDeps): UpdateLifecycl
 
     let passive = options?.passive ?? false;
     let reconnectAttempt = options?.reconnectAttempt ?? 0;
+    if (reconnectAttempt === 0) {
+      lastProgressFingerprint = null;
+    }
     if (runId > 0) {
       activeRunIdRef.current = runId;
     }
@@ -290,6 +308,7 @@ export function createUpdateLifecycle(deps: UpdateLifecycleDeps): UpdateLifecycl
         if (typeof p.run_id === "number" && p.run_id > 0) {
           activeRunIdRef.current = p.run_id;
         }
+        lastProgressFingerprint = progressFingerprint(p);
         setBusy(true);
         setProgress(p);
         if (p.phase === "staged") {
@@ -313,7 +332,14 @@ export function createUpdateLifecycle(deps: UpdateLifecycleDeps): UpdateLifecycl
       if (typeof p.run_id === "number" && p.run_id > activeRunIdRef.current) {
         activeRunIdRef.current = p.run_id;
       }
-      reconnectAttempt = 0;
+      const fingerprint = progressFingerprint(p);
+      // 服务端每次订阅都会先补发当前进度快照；同一轮更新的重复快照不能清零重试计数，
+      // 仅在观察到进度真实推进（状态变化）时才重置 reconnectAttempt。
+      const hasNewProgress = lastProgressFingerprint !== null && fingerprint !== lastProgressFingerprint;
+      lastProgressFingerprint = fingerprint;
+      if (hasNewProgress) {
+        reconnectAttempt = 0;
+      }
 
       setProgress(p);
       if (p.phase === "failed") {
