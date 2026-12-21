@@ -3,7 +3,11 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/hook"
 )
@@ -33,6 +37,212 @@ func TestPreToolUsePassthrough(t *testing.T) {
 	// audit still records every gated call
 	if len(g.Audit()) == 0 {
 		t.Error("audit should record gated calls")
+	}
+}
+
+type memAuditStore struct {
+	mu          sync.Mutex
+	nextID      int64
+	entries     []AuditEntry
+	attrib      map[string]int
+	appendErr   error
+	attribErr   error
+	listErr     error
+	loadAttrErr error
+}
+
+func newMemAuditStore() *memAuditStore {
+	return &memAuditStore{attrib: map[string]int{}}
+}
+
+func (s *memAuditStore) AppendAudit(entry AuditEntry) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.appendErr != nil {
+		return 0, s.appendErr
+	}
+	s.nextID++
+	entry.ID = s.nextID
+	s.entries = append(s.entries, entry)
+	return entry.ID, nil
+}
+
+func (s *memAuditStore) IncrementAttribution(class string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attribErr != nil {
+		return s.attribErr
+	}
+	s.attrib[class]++
+	return nil
+}
+
+func (s *memAuditStore) ListAudit(limit int, beforeID int64) ([]AuditEntry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, false, s.listErr
+	}
+	var filtered []AuditEntry
+	for _, e := range s.entries {
+		if beforeID > 0 && e.ID >= beforeID {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	hasMore := false
+	if limit > 0 && len(filtered) > limit {
+		hasMore = true
+		filtered = filtered[len(filtered)-limit:]
+	}
+	out := make([]AuditEntry, len(filtered))
+	copy(out, filtered)
+	return out, hasMore, nil
+}
+
+func (s *memAuditStore) LoadAttributions() (map[string]int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadAttrErr != nil {
+		return nil, s.loadAttrErr
+	}
+	out := make(map[string]int, len(s.attrib))
+	for k, v := range s.attrib {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func TestGuardPersistsToAuditStoreAndSurvivesReload(t *testing.T) {
+	store := newMemAuditStore()
+	g := NewWithOptions(Options{Store: store})
+
+	in, _ := json.Marshal(map[string]string{"command": "echo hello"})
+	if b, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", in); b {
+		t.Fatal("expected passthrough")
+	}
+	g.Hooks().PostToolUse(context.Background(), "Bash", in, []byte("ok output"), false)
+	g.Hooks().PostToolUse(context.Background(), "Bash", in, []byte("HTTP 403 Forbidden by WAF"), true)
+	g.Hooks().PostToolUse(context.Background(), "Bash", in, []byte("command failed"), true)
+
+	// Simulate a restart by constructing a brand new Guard backed by the same store.
+	reloaded := NewWithOptions(Options{Store: store})
+	entries, hasMore, err := reloaded.AuditPage(10, 0)
+	if err != nil {
+		t.Fatalf("AuditPage: %v", err)
+	}
+	if hasMore {
+		t.Fatal("expected hasMore=false")
+	}
+	if len(entries) != 1 || entries[0].ID != 1 || entries[0].Command != "echo hello" || entries[0].Action != "allow" {
+		t.Fatalf("unexpected reloaded entries: %+v", entries)
+	}
+	attrib := reloaded.Attributions()
+	if attrib["ok"] != 1 || attrib["blocked"] != 1 || attrib["error"] != 1 {
+		t.Fatalf("unexpected reloaded attributions: %v", attrib)
+	}
+}
+
+func TestGuardStoreWriteErrorsDoNotCrashOrAlterExecution(t *testing.T) {
+	store := newMemAuditStore()
+	store.appendErr = errors.New("db write timeout")
+	store.attribErr = errors.New("db write timeout")
+	store.listErr = errors.New("db read timeout")
+	store.loadAttrErr = errors.New("db read timeout")
+
+	g := NewWithOptions(Options{Store: store})
+	in, _ := json.Marshal(map[string]string{"command": "ls -la"})
+	if b, _, _ := g.Hooks().PreToolUse(context.Background(), "Bash", in); b {
+		t.Fatal("store error must not block tool execution")
+	}
+	g.Hooks().PostToolUse(context.Background(), "Bash", in, []byte("done"), false)
+
+	// Audit() and Attributions() fall back to in-memory state when store reads fail.
+	if got := g.Audit(); len(got) != 1 || got[0].Command != "ls -la" {
+		t.Fatalf("expected in-memory audit fallback, got %+v", got)
+	}
+	if got := g.Attributions(); got["ok"] != 1 {
+		t.Fatalf("expected in-memory attribution fallback ok=1, got %v", got)
+	}
+}
+
+func TestSanitizeCommandRedactsSecretsAndBoundsLength(t *testing.T) {
+	cases := []struct {
+		name      string
+		cmd       string
+		forbidden []string
+		mustKeep  []string
+	}{
+		{
+			name:      "bearer_and_jwt",
+			cmd:       `curl -H "Authorization: Bearer super_secret_token_12345" https://api.example.test/?token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart12345`,
+			forbidden: []string{"super_secret_token_12345", "signaturepart12345"},
+			mustKeep:  []string{"curl", "Bearer [REDACTED]", "https://api.example.test/"},
+		},
+		{
+			name:      "env_and_url_userinfo",
+			cmd:       `PGPASSWORD="myDbSecret99" psql postgres://admin:dbPass123@127.0.0.1:5432/artex`,
+			forbidden: []string{"myDbSecret99", "dbPass123"},
+			mustKeep:  []string{"PGPASSWORD=[REDACTED]", "postgres://admin:[REDACTED]@127.0.0.1:5432/artex"},
+		},
+		{
+			name:      "cli_flags_and_known_tokens",
+			cmd:       `mycli --api-key=sk-proj-abcdefghijklmnopqrstuvwxyz1234 --password secretpass -u alice:wonderland https://example.test`,
+			forbidden: []string{"sk-proj-abcdefghijklmnopqrstuvwxyz1234", "secretpass", "wonderland"},
+			mustKeep:  []string{"mycli", "--api-key=[REDACTED]", "--password [REDACTED]", "-u alice:[REDACTED]"},
+		},
+		{
+			name:      "github_aws_and_nul",
+			cmd:       "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop\x00 && echo ok",
+			forbidden: []string{"AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnop", "\x00"},
+			mustKeep:  []string{"[REDACTED]", "echo ok"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeCommand(tc.cmd, DefaultMaxCommandLen, true)
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Errorf("sanitized command leaked %q: %s", bad, got)
+				}
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(got, keep) {
+					t.Errorf("sanitized command missing %q: %s", keep, got)
+				}
+			}
+		})
+	}
+
+	// Length bound with multi-byte UTF-8 characters must stay valid UTF-8 and <= maxLen.
+	longCmd := strings.Repeat("测试命令", 40)
+	bounded := SanitizeCommand(longCmd, 64, true)
+	if len(bounded) > 64 {
+		t.Fatalf("bounded length %d exceeds 64: %q", len(bounded), bounded)
+	}
+	if !utf8.ValidString(bounded) {
+		t.Fatalf("bounded string is not valid UTF-8: %q", bounded)
+	}
+	if !strings.HasSuffix(bounded, truncatedSuffix) {
+		t.Fatalf("expected truncated suffix, got %q", bounded)
+	}
+
+	// Redaction can be disabled via Guard Options while still applying length bounds.
+	redactOff := false
+	store := newMemAuditStore()
+	g := NewWithOptions(Options{Store: store, MaxCommandLen: 48, RedactSecrets: &redactOff})
+	in, _ := json.Marshal(map[string]string{"command": "TOKEN=visible_when_disabled " + strings.Repeat("x", 50)})
+	g.Hooks().PreToolUse(context.Background(), "Bash", in)
+	entries, _, err := g.AuditPage(10, 0)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("AuditPage: err=%v entries=%v", err, entries)
+	}
+	if !strings.Contains(entries[0].Command, "visible_when_disabled") {
+		t.Fatalf("expected redaction disabled, got %q", entries[0].Command)
+	}
+	if len(entries[0].Command) > 48 {
+		t.Fatalf("expected max len 48, got %d (%q)", len(entries[0].Command), entries[0].Command)
 	}
 }
 
