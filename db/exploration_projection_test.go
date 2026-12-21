@@ -1,6 +1,8 @@
 package db
 
 import (
+	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -215,5 +217,125 @@ func TestActiveDigestSummariesAndCount(t *testing.T) {
 	}
 	if got[2].ID != dEmpty || got[2].Body != "empty digest" || got[2].MemberCount != 0 || got[2].Freshness != 0 {
 		t.Fatalf("got[2]=%+v want dEmpty(%d, count=0, fresh=0)", got[2], dEmpty)
+	}
+}
+
+func TestSummaryProjectionPreservesJSONTypes(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("summary json type compat", "verify non-string summary values")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	samples := []struct {
+		name       string
+		payload    map[string]any
+		want       any
+		hasSummary bool
+	}{
+		{name: "number", payload: map[string]any{"summary": 42}, want: float64(42), hasSummary: true},
+		{name: "boolean", payload: map[string]any{"summary": true}, want: true, hasSummary: true},
+		{name: "object", payload: map[string]any{"summary": map[string]any{"k": "v", "n": 1}}, want: map[string]any{"k": "v", "n": float64(1)}, hasSummary: true},
+		{name: "array", payload: map[string]any{"summary": []any{"a", 2}}, want: []any{"a", float64(2)}, hasSummary: true},
+		{name: "null", payload: map[string]any{"summary": nil}, want: nil, hasSummary: false},
+		{name: "missing", payload: map[string]any{"other": "x"}, want: nil, hasSummary: false},
+		{name: "empty_string", payload: map[string]any{"summary": ""}, want: "", hasSummary: true},
+		{name: "string", payload: map[string]any{"summary": "hello"}, want: "hello", hasSummary: true},
+	}
+
+	findingIDs := make([]int64, len(samples))
+	factIDs := make([]int64, len(samples))
+	for i, tc := range samples {
+		fID, err := es.AddNode(KindFinding, tc.payload, 9, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatalf("add finding %s: %v", tc.name, err)
+		}
+		findingIDs[i] = fID
+
+		factID, err := es.AddNode(KindFact, tc.payload, 0, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatalf("add fact %s: %v", tc.name, err)
+		}
+		factIDs[i] = factID
+	}
+
+	// Legacy helper: unmarshal full node payload into map[string]any and read p["summary"].
+	legacySummary := func(nodes []*Node) map[int64]any {
+		out := make(map[int64]any, len(nodes))
+		for _, n := range nodes {
+			var p map[string]any
+			_ = json.Unmarshal(n.Payload, &p)
+			out[n.ID] = p["summary"]
+		}
+		return out
+	}
+
+	legacyFindings, err := es.ListByKind(KindFinding, 100)
+	if err != nil {
+		t.Fatalf("ListByKind(finding): %v", err)
+	}
+	wantFindingByID := legacySummary(legacyFindings)
+
+	gotFindings, err := es.RecentFindingSummaries(20)
+	if err != nil {
+		t.Fatalf("RecentFindingSummaries: %v", err)
+	}
+	gotFindingByID := make(map[int64]FindingSummary, len(gotFindings))
+	for _, r := range gotFindings {
+		gotFindingByID[r.ID] = r
+	}
+	for i, tc := range samples {
+		id := findingIDs[i]
+		got, ok := gotFindingByID[id]
+		if !ok {
+			t.Fatalf("finding %s (id=%d) missing from RecentFindingSummaries", tc.name, id)
+		}
+		if !reflect.DeepEqual(got.Summary, tc.want) {
+			t.Fatalf("finding %s: got Summary=%#v (%T), want %#v (%T)", tc.name, got.Summary, got.Summary, tc.want, tc.want)
+		}
+		if !reflect.DeepEqual(got.Summary, wantFindingByID[id]) {
+			t.Fatalf("finding %s: projection=%#v (%T) != legacy=%#v (%T)", tc.name, got.Summary, got.Summary, wantFindingByID[id], wantFindingByID[id])
+		}
+		if got.HasSummary != tc.hasSummary {
+			t.Fatalf("finding %s: HasSummary=%v want %v", tc.name, got.HasSummary, tc.hasSummary)
+		}
+	}
+
+	legacyFacts, err := es.ListByKind(KindFact, 100)
+	if err != nil {
+		t.Fatalf("ListByKind(fact): %v", err)
+	}
+	wantFactByID := legacySummary(legacyFacts)
+
+	gotFacts, err := es.RecentFactSummaries(20, nil)
+	if err != nil {
+		t.Fatalf("RecentFactSummaries: %v", err)
+	}
+	gotFactByID := make(map[int64]FactSummary, len(gotFacts))
+	for _, r := range gotFacts {
+		gotFactByID[r.ID] = r
+	}
+	for i, tc := range samples {
+		id := factIDs[i]
+		got, ok := gotFactByID[id]
+		if !ok {
+			t.Fatalf("fact %s (id=%d) missing from RecentFactSummaries", tc.name, id)
+		}
+		if !reflect.DeepEqual(got.Summary, tc.want) {
+			t.Fatalf("fact %s: got Summary=%#v (%T), want %#v (%T)", tc.name, got.Summary, got.Summary, tc.want, tc.want)
+		}
+		if !reflect.DeepEqual(got.Summary, wantFactByID[id]) {
+			t.Fatalf("fact %s: projection=%#v (%T) != legacy=%#v (%T)", tc.name, got.Summary, got.Summary, wantFactByID[id], wantFactByID[id])
+		}
+		if got.HasSummary != tc.hasSummary {
+			t.Fatalf("fact %s: HasSummary=%v want %v", tc.name, got.HasSummary, tc.hasSummary)
+		}
 	}
 }

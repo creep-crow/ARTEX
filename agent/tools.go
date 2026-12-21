@@ -451,11 +451,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
 	findingList := make([]map[string]any, 0, len(findingRows))
 	for _, f := range findingRows {
-		var summary any
-		if f.HasSummary {
-			summary = f.Summary
-		}
-		m := map[string]any{"id": f.ID, "summary": summary}
+		m := map[string]any{"id": f.ID, "summary": f.Summary}
 		if from := factFrom[f.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
@@ -467,11 +463,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
 	recentFacts := make([]map[string]any, 0, len(factRows))
 	for _, f := range factRows {
-		var summary any
-		if f.HasSummary {
-			summary = f.Summary
-		}
-		m := map[string]any{"id": f.ID, "state": f.State, "summary": summary}
+		m := map[string]any{"id": f.ID, "state": f.State, "summary": f.Summary}
 		if from := factFrom[f.ID]; from > 0 {
 			m["from_intent"] = from // 本事实由哪个意图产生
 		}
