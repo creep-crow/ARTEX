@@ -827,6 +827,124 @@ func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	return n, err
 }
 
+// NodeMeta is the lightweight metadata projection of exploration_nodes without
+// reading the JSONB payload column, used for hot/cold graph traversal.
+type NodeMeta struct {
+	ID    int64
+	Kind  string
+	State string
+}
+
+// NodeMetas lists (id, kind, state) for all nodes in this exploration in id
+// order without transferring the JSONB payload column.
+func (s *ExplorationStore) NodeMetas(limit int) ([]NodeMeta, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.db.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NodeMeta
+	for rows.Next() {
+		var m NodeMeta
+		if err := rows.Scan(&m.ID, &m.Kind, &m.State); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// FindingSummary is the lightweight projection of a finding node for
+// graph_overview's finding_list window (avoids transferring full JSONB payloads).
+type FindingSummary struct {
+	ID         int64
+	Summary    string
+	HasSummary bool
+}
+
+// RecentFindingSummaries returns the newest `limit` findings with only id and
+// payload->>'summary', ordered newest-first by id.
+func (s *ExplorationStore) RecentFindingSummaries(limit int) ([]FindingSummary, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := s.db.Query(`SELECT id, payload->>'summary'
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2
+ORDER BY id DESC LIMIT $3`, s.expID, KindFinding, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FindingSummary
+	for rows.Next() {
+		var item FindingSummary
+		var summary sql.NullString
+		if err := rows.Scan(&item.ID, &summary); err != nil {
+			return nil, err
+		}
+		item.Summary = summary.String
+		item.HasSummary = summary.Valid
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// FactSummary is the lightweight projection of a fact node for
+// graph_overview's recent_facts window (avoids transferring full JSONB payloads).
+type FactSummary struct {
+	ID         int64
+	State      string
+	Summary    string
+	HasSummary bool
+	Confidence string
+}
+
+// RecentFactSummaries returns up to `limit` newest facts (id DESC) excluding
+// any IDs in excludeIDs, projecting only id, state, payload->>'summary', and
+// string payload->>'confidence'.
+func (s *ExplorationStore) RecentFactSummaries(limit int, excludeIDs []int64) ([]FactSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(excludeIDs) == 0 {
+		rows, err = s.db.Query(`SELECT id, state, payload->>'summary',
+       CASE WHEN jsonb_typeof(payload->'confidence')='string' THEN payload->>'confidence' ELSE '' END
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2
+ORDER BY id DESC LIMIT $3`, s.expID, KindFact, limit)
+	} else {
+		rows, err = s.db.Query(`SELECT id, state, payload->>'summary',
+       CASE WHEN jsonb_typeof(payload->'confidence')='string' THEN payload->>'confidence' ELSE '' END
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2 AND NOT (id = ANY($3::bigint[]))
+ORDER BY id DESC LIMIT $4`, s.expID, KindFact, excludeIDs, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FactSummary
+	for rows.Next() {
+		var item FactSummary
+		var summary sql.NullString
+		if err := rows.Scan(&item.ID, &item.State, &summary, &item.Confidence); err != nil {
+			return nil, err
+		}
+		item.Summary = summary.String
+		item.HasSummary = summary.Valid
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // Nodes lists all nodes (for graph viz).
 func (s *ExplorationStore) Nodes(limit int) ([]*Node, error) {
 	if limit <= 0 {

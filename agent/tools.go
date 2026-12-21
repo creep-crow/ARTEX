@@ -376,11 +376,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
+	// cold-digest §6: members folded into an active digest are shown via cold_digests
+	// (below), not the flat recent_* lists. §6 render-time revival check: a covered
+	// member that has become hot again (a new intent derived from it) must reappear
+	// this round — so `hidden` folds a member out only when it is covered AND still
+	// cold. Reuse the edge slice loaded for the cold-graph view so exploration_edges
+	// is queried at most once.
+	hidden, hiddenIDs, edges := hiddenMembersAndEdges(t.ts)
 	// lineage from the exploration edges: an intent's parents (what it
 	// derived_from — possibly several facts combined) and its yields (the
 	// facts/findings it produced). factFrom maps a fact → the intent that
 	// produced it. This is the relationship layer the flat lists lacked.
-	edges, _ := t.ts.Edges(5000)
 	parentsOf := map[int64][]int64{}
 	yieldsOf := map[int64][]int64{}
 	factFrom := map[int64]int64{}
@@ -393,21 +399,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			factFrom[e.To] = e.From
 		}
 	}
-	// cold-digest §6: members folded into an active digest are shown via cold_digests
-	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
-	// §6 render-time revival check: a covered member that has become hot again (a new
-	// intent derived from it) must reappear this round — so `hidden` folds a member out
-	// only when it is covered AND still cold.
-	covered, _ := t.ts.CoveredMembers()
-	// Render-time hot set (ancestor of a live intent / fact under a live intent).
-	// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-	// — hidden() only folds a member out when it is covered AND still cold. Computed
-	// every round (cheap for real graph sizes); nil map degrades safely.
-	var hotAtRender map[int64]bool
-	if cg, _, err := loadColdGraph(t.ts); err == nil {
-		hotAtRender = cg.hotSet()
-	}
-	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
 	const openIntentsCap = 30
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
@@ -440,53 +431,54 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// findings (confirmed vulns) and facts (worker exploration results) are
 	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
 	// negative results) so the planner sees them in one call; full content
-	// via node_detail(id).
-	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)                      // 探索事实/结论数（含否定结论）
-	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
+	// via node_detail(id). Totals come from SQL Stats() and windows use
+	// bounded column projections so full JSONB payloads are never transferred.
+	const findingListCap = 10
+	const recentFactsCap = 20
+	stats, statsErr := t.ts.Stats()
+	findingRows, _ := t.ts.RecentFindingSummaries(findingListCap)
+	factRows, _ := t.ts.RecentFactSummaries(recentFactsCap, hiddenIDs)
+	if statsErr == nil {
+		out["findings_total"] = stats[db.KindFinding] // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
+		out["facts"] = stats[db.KindFact]             // 探索事实/结论数（含否定结论）
+	} else {
+		out["findings_total"] = len(findingRows)
+		out["facts"] = len(factRows)
+	}
+	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
-	const findingListCap = 10
-	findingList := make([]map[string]any, 0, findingListCap)
-	for _, n := range vulnNodes {
-		if len(findingList) >= findingListCap {
-			break
+	findingList := make([]map[string]any, 0, len(findingRows))
+	for _, f := range findingRows {
+		var summary any
+		if f.HasSummary {
+			summary = f.Summary
 		}
-		var fp map[string]any
-		_ = json.Unmarshal(n.Payload, &fp)
-		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
-		if from := factFrom[n.ID]; from > 0 {
+		m := map[string]any{"id": f.ID, "summary": summary}
+		if from := factFrom[f.ID]; from > 0 {
 			m["from_intent"] = from // 本漏洞由哪个意图产生
 		}
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
-	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
+	// recent_facts：非折叠事实里最新的一窗（≤N，按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
-	const recentFactsCap = 20
-	recentFacts := make([]map[string]any, 0, recentFactsCap)
-	for _, n := range factNodes {
-		if len(recentFacts) >= recentFactsCap {
-			break
+	recentFacts := make([]map[string]any, 0, len(factRows))
+	for _, f := range factRows {
+		var summary any
+		if f.HasSummary {
+			summary = f.Summary
 		}
-		if hidden(n.ID) {
-			continue // 已折进 digest 且仍冷 —— 见 cold_digests
-		}
-		m := compactNode(n)
-		if from := factFrom[n.ID]; from > 0 {
+		m := map[string]any{"id": f.ID, "state": f.State, "summary": summary}
+		if from := factFrom[f.ID]; from > 0 {
 			m["from_intent"] = from // 本事实由哪个意图产生
 		}
 		// confidence 带进概览：让规划者一眼看出哪条结论只是 inferred（尤其否定结论
 		// 别当铁案）；evidence 较长，留给 node_detail(id)。
-		var fp map[string]any
-		if json.Unmarshal(n.Payload, &fp) == nil {
-			if c, ok := fp["confidence"].(string); ok && c != "" {
-				m["confidence"] = c
-			}
+		if f.Confidence != "" {
+			m["confidence"] = f.Confidence
 		}
 		recentFacts = append(recentFacts, m)
 	}
@@ -666,7 +658,9 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		ts := source.Store
 		// §2 cross-task: render the source task's OWN folded view — fold out the
 		// members it has already folded, and surface its cold_digests read-only.
-		hidden := hiddenMembersFor(ts)
+		// Reuse the edge slice loaded for the cold-graph view so exploration_edges
+		// is queried at most once per source store.
+		hidden, _, edges := hiddenMembersAndEdges(ts)
 		budget := overviewTextBudget{remaining: perSourceTextBudget}
 		item := map[string]any{
 			"source_task_id": source.Task.TaskID,
@@ -679,7 +673,6 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 		}
 		stats, statsErr := ts.Stats()
 
-		edges, _ := ts.Edges(5000)
 		parentsOf := map[int64][]int64{}
 		yieldsOf := map[int64][]int64{}
 		factFrom := map[int64]int64{}

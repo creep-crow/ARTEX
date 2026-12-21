@@ -116,6 +116,59 @@ func (s *ExplorationStore) ActiveDigests() ([]*Node, error) {
 	return scanNodes(rows)
 }
 
+// CountActiveDigests returns the number of active digest nodes without reading
+// their JSONB payloads.
+func (s *ExplorationStore) CountActiveDigests() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind=$2 AND state=$3`, s.expID, KindDigest, StateDigestActive).Scan(&n)
+	return n, err
+}
+
+// ActiveDigestSummary is the aggregated view of an active digest returned by
+// ActiveDigestSummaries for graph_overview's cold_digests section.
+type ActiveDigestSummary struct {
+	ID          int64
+	Body        string
+	MemberCount int
+	Freshness   int64
+}
+
+// ActiveDigestSummaries returns all active digests for this exploration with
+// their body, covered member count, and freshness (max covered member id) in
+// one aggregated SQL query, ordered by freshness descending.
+func (s *ExplorationStore) ActiveDigestSummaries() ([]ActiveDigestSummary, error) {
+	rows, err := s.db.Query(`
+SELECT d.id,
+       COALESCE(d.payload->>'body', ''),
+       COUNT(e.dst_id)::int AS member_count,
+       COALESCE(MAX(e.dst_id), 0) AS freshness
+FROM exploration_nodes d
+LEFT JOIN exploration_edges e
+  ON e.exploration_id = d.exploration_id
+ AND e.src_id = d.id
+ AND e.rel = $4
+WHERE d.exploration_id = $1
+  AND d.kind = $2
+  AND d.state = $3
+GROUP BY d.id
+ORDER BY freshness DESC, d.id ASC`,
+		s.expID, KindDigest, StateDigestActive, RelCovers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActiveDigestSummary
+	for rows.Next() {
+		var item ActiveDigestSummary
+		if err := rows.Scan(&item.ID, &item.Body, &item.MemberCount, &item.Freshness); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // AddDigest writes one digest node and its covers edges (digest→member) in a
 // single transaction. payload is the digest body + member_ids + generation +
 // signature (see cold-digest §1). Returns the new digest id.

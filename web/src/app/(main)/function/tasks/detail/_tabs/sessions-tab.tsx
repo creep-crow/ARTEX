@@ -53,8 +53,10 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
+import { applyActivityBatch, createFrameBatcher, type FrameBatcher, mergeBySeq } from "@/lib/sse-stream-batch";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   Activity,
@@ -76,13 +78,6 @@ import { cn } from "@/lib/utils";
 // so fall back to the model id rather than rendering an empty badge.
 function resolutionLabel(r: TaskLLMResolution): string {
   return r.name || r.model || "未命名配置";
-}
-
-// fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
 }
 
 // ── Reliability model (see docs/task-session-history-sse-remediation.md) ──────────
@@ -152,17 +147,6 @@ function sessionKeyOf(a: Activity): string {
   return "unknown";
 }
 
-// mergeBySeq unions two activity lists by seq (dedup) in ascending seq order. Every
-// data source — latest page, older page, SSE compensation, live tail — goes through
-// this, so history responses can never clobber live records received meanwhile.
-function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
-  if (!incoming.length) return current;
-  const bySeq = new Map<number, Activity>();
-  for (const a of current) bySeq.set(a.seq, a);
-  for (const a of incoming) bySeq.set(a.seq, a);
-  return [...bySeq.values()].sort((p, q) => p.seq - q.seq);
-}
-
 // statusIcon maps a session status to its icon. Worker terminal states are
 // distinct & color-coded: 完成(绿勾圈) / 取消停止(琥珀斜杠圈) / 出错(红叉圈) /
 // 步数耗尽(紫). running=蓝色转圈, pending(待领取)=灰时钟.
@@ -187,13 +171,6 @@ function statusIcon(status: SessionStatus) {
   }
 }
 
-// fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
-  return String(n);
-}
-
 const TokenMetrics = React.forwardRef<
   HTMLSpanElement,
   React.ComponentPropsWithoutRef<"span"> & {
@@ -215,7 +192,7 @@ const TokenMetrics = React.forwardRef<
         <React.Fragment key={names[index]}>
           <span>{names[index]}</span>
           <Badge variant="secondary" className="h-5 px-1.5 font-mono tabular-nums">
-            {fmtTokens(value)}
+            {formatTokens(value)}
           </Badge>
         </React.Fragment>
       ))}
@@ -223,16 +200,6 @@ const TokenMetrics = React.forwardRef<
   );
 });
 TokenMetrics.displayName = "TokenMetrics";
-
-// fmtDuration renders an elapsed milliseconds span compactly (90s → 1m30s).
-function fmtDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h${String(m % 60).padStart(2, "0")}m`;
-}
 
 const roleMeta = {
   mainagent: { label: "主 Agent", icon: UserIcon },
@@ -645,6 +612,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
   const esRef = React.useRef<EventSource | null>(null);
+  const sseBatcherRef = React.useRef<FrameBatcher<Activity> | null>(null);
   const activeKeyRef = React.useRef(mainSessionKey(0)); // current session key (for SSE dispatch/unread)
   const atBottomRef = React.useRef(true); // transcript pinned to bottom?
   const llmToastSeqRef = React.useRef<Set<number>>(new Set());
@@ -1001,6 +969,19 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
         );
         esRef.current = es;
+        const batcher = createFrameBatcher<Activity>((batch) => {
+          if (!alive) return;
+          setStore((prev) =>
+            applyActivityBatch(prev, batch, {
+              activeKey: activeKeyRef.current,
+              atBottom: atBottomRef.current,
+              maxKeep: MAX_KEEP,
+              emptyState,
+              sessionKeyOf,
+            }),
+          );
+        });
+        sseBatcherRef.current = batcher;
         es.onopen = () => setSseLive(true);
         es.onerror = () => setSseLive(false); // EventSource auto-reconnects; DB compensates the gap
         es.onmessage = (e) => {
@@ -1032,36 +1013,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 if (alive) setPollError("llmResolution", err);
               });
           }
-          const k = sessionKeyOf(a);
-          setStore((prev) => {
-            const cur = prev[k] ?? emptyState();
-            const activeK = activeKeyRef.current;
-            // Merge into sessions that are loaded, actively loading, or the current
-            // view (so returning is instant + a frame that lands mid-load isn't lost).
-            // A cold, inactive session also keeps a tiny accounting tail so the
-            // sidebar can add the latest unfinished usage without loading history.
-            if (!cur.loaded && !cur.loading && k !== activeK) {
-              const accountingItems =
-                a.kind === "usage" || a.kind === "result" ? mergeBySeq(cur.items, [a]).slice(-4) : cur.items;
-              return {
-                ...prev,
-                [k]: { ...cur, items: accountingItems, lastTs: a.ts, unread: cur.unread + 1 },
-              };
-            }
-            let items = mergeBySeq(cur.items, [a]);
-            // Memory bound: trim oldest when over cap (older re-fetched on scroll-up),
-            // but never while the user is reading this session's history (scrolled up).
-            let hasMore = cur.hasMore;
-            let earliestSeq = cur.earliestSeq;
-            const trimmable = k !== activeK || atBottomRef.current;
-            if (trimmable && items.length > MAX_KEEP) {
-              items = items.slice(items.length - MAX_KEEP);
-              hasMore = true;
-              earliestSeq = items[0].seq;
-            }
-            const unread = k === activeK ? 0 : cur.unread + 1;
-            return { ...prev, [k]: { ...cur, items, lastTs: a.ts, unread, hasMore, earliestSeq } };
-          });
+          batcher.push(a);
         };
       })
       .catch((err) => {
@@ -1073,6 +1025,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
     return () => {
       alive = false;
+      sseBatcherRef.current?.cancel();
+      sseBatcherRef.current = null;
       esRef.current?.close();
       esRef.current = null;
     };
@@ -1864,7 +1818,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 {runDuration != null && (
                   <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
                     <ClockIcon className="size-3" />
-                    {fmtDuration(runDuration)}
+                    {formatDurationMs(runDuration)}
                   </span>
                 )}
                 {isMain && <span>可交互</span>}
@@ -1958,7 +1912,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       >
                         <PaperclipIcon className="size-3 shrink-0 text-primary" />
                         <span className="max-w-[160px] truncate">{a.name}</span>
-                        <span className="text-muted-foreground">{fmtBytes(a.size)}</span>
+                        <span className="text-muted-foreground">{formatBytes(a.size)}</span>
                         <button
                           type="button"
                           className="ml-0.5 text-muted-foreground hover:text-foreground"
