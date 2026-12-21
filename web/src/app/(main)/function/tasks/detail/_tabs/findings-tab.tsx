@@ -11,11 +11,14 @@ import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { useTaskDetail } from "../task-detail-context";
 
 type FindingSortField = "time";
 
@@ -142,7 +145,10 @@ function Row({
 }
 
 export function FindingsTab({ taskId }: { taskId: string }) {
+  const { isTerminal } = useTaskDetail();
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const mountedRef = React.useRef(true);
+  const reqIdRef = React.useRef(0);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -151,24 +157,30 @@ export function FindingsTab({ taskId }: { taskId: string }) {
   );
 
   React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(load, 3000);
+    mountedRef.current = true;
     return () => {
-      active = false;
-      clearInterval(t);
+      mountedRef.current = false;
     };
+  }, []);
+
+  const loadFindings = React.useCallback(async () => {
+    const reqId = ++reqIdRef.current;
+    try {
+      const fs = await api.findings(taskId);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setFindings(fs);
+      }
+    } catch {
+      // Keep the last successful snapshot during transient refresh failures.
+    }
   }, [taskId]);
+
+  useVisibilityPoll(loadFindings, {
+    intervalMs: 3000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: taskId,
+  });
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;

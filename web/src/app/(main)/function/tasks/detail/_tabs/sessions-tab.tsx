@@ -51,6 +51,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSideQuestions } from "@/hooks/use-side-questions";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
@@ -60,7 +61,6 @@ import type {
   Activity,
   ChatAttachment,
   IntentAsset,
-  InterceptApprovalRow,
   Session,
   SessionStatus,
   SessionTokenUsage,
@@ -70,6 +70,8 @@ import type {
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { useTaskDetail } from "../task-detail-context";
 
 // resolutionLabel names the LLM a session runs on. The badge shows this alone and
 // keeps the model id in its tooltip. Env-backed configs can arrive without a name,
@@ -479,7 +481,69 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
   );
 }
 
+/**
+ * Tracks whether a session's last activity timestamp is within `windowMs`,
+ * decaying to `false` via a single one-shot timeout instead of a continuous interval.
+ */
+function useRecentLive(lastTs: string | undefined, windowMs = STREAM_WINDOW_MS): boolean {
+  const [live, setLive] = React.useState(() => {
+    if (!lastTs) return false;
+    const t = Date.parse(lastTs);
+    return t > 0 && Date.now() - t < windowMs;
+  });
+
+  React.useEffect(() => {
+    if (!lastTs) {
+      setLive(false);
+      return;
+    }
+    const t = Date.parse(lastTs);
+    if (!(t > 0)) {
+      setLive(false);
+      return;
+    }
+    const remaining = windowMs - (Date.now() - t);
+    if (remaining <= 0) {
+      setLive(false);
+      return;
+    }
+    setLive(true);
+    const timer = setTimeout(() => setLive(false), remaining);
+    return () => clearTimeout(timer);
+  }, [lastTs, windowMs]);
+
+  return live;
+}
+
+/**
+ * Leaf elapsed-duration display so 1.5s live timer ticks only re-render this span
+ * instead of the entire SessionsTab tree.
+ */
+function SessionElapsedDuration({ minTs, maxTs, live }: { minTs: number; maxTs: number; live: boolean }) {
+  const [now, setNow] = React.useState(() => Date.now());
+
+  const tickNow = React.useCallback(() => {
+    setNow(Date.now());
+  }, []);
+
+  useVisibilityPoll(tickNow, {
+    intervalMs: 1500,
+    enabled: live,
+    immediate: live,
+    resetKey: live ? minTs : "static",
+  });
+
+  const duration = Math.max(0, (live ? now : maxTs) - minTs);
+  return (
+    <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
+      <ClockIcon className="size-3" />
+      {fmtDuration(duration)}
+    </span>
+  );
+}
+
 export function SessionsTab({ taskId }: { taskId: string }) {
+  const { task, pendingIntercepts, interceptError, isTerminal } = useTaskDetail();
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
   const focusSession = React.useMemo<Session | undefined>(() => {
@@ -639,8 +703,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
-  // Pending intercept requests for this task — used to show warning icons on sessions.
-  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
+
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
@@ -795,107 +865,85 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   }, []);
   const activePollError = React.useMemo(() => {
     const first = Object.values(pollErrors)[0];
-    return first ?? null;
-  }, [pollErrors]);
+    return first ?? interceptError ?? null;
+  }, [pollErrors, interceptError]);
+
+  const tokenReqIdRef = React.useRef(0);
+  const llmResReqIdRef = React.useRef(0);
+  const intentAssetsReqIdRef = React.useRef(0);
+  const intentsReqIdRef = React.useRef(0);
+
+  // Operators can still chat with the main agent after task completion, so keep
+  // chatStatus and tokenStats polling active while a main-agent turn is in flight.
+  const mainChatTurnActive = Boolean(sending || mainChatRunning);
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-          setPollError("tokens", null);
-        })
-        .catch((err) => {
-          if (alive) setPollError("tokens", err);
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const loadTokenStats = React.useCallback(async () => {
+    const reqId = ++tokenReqIdRef.current;
+    try {
+      const r = await api.tokenStats(taskId);
+      if (!mountedRef.current || reqId !== tokenReqIdRef.current) return;
+      setTaskTokens(r.total);
+      setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+      setPollError("tokens", null);
+    } catch (err) {
+      if (mountedRef.current && reqId === tokenReqIdRef.current) {
+        setPollError("tokens", err);
+      }
+    }
   }, [setPollError, taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) {
-            setMainChatRunning(running);
-            setPollError("chatStatus", null);
-          }
-        })
-        .catch((err) => {
-          if (alive) setPollError("chatStatus", err);
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  useVisibilityPoll(loadTokenStats, {
+    intervalMs: 5000,
+    enabled: !isTerminal || mainChatTurnActive,
+    immediate: true,
+    resetKey: taskId,
+  });
+
+  const loadChatStatus = React.useCallback(async () => {
+    const request = ++chatStatusRequestRef.current;
+    try {
+      const { running } = await api.chatStatus(taskId);
+      if (mountedRef.current && chatStatusRequestRef.current === request) {
+        setMainChatRunning(running);
+        setPollError("chatStatus", null);
+      }
+    } catch (err) {
+      if (mountedRef.current && chatStatusRequestRef.current === request) {
+        setPollError("chatStatus", err);
+      }
+    }
   }, [setPollError, taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) {
-            setLLMResolutions(value);
-            setPollError("llmResolution", null);
-          }
-        })
-        .catch((err) => {
-          if (alive) setPollError("llmResolution", err);
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  useVisibilityPoll(loadChatStatus, {
+    intervalMs: 2000,
+    enabled: !isTerminal || mainChatTurnActive,
+    immediate: true,
+    resetKey: taskId,
+  });
+
+  const loadLLMResolution = React.useCallback(async () => {
+    const reqId = ++llmResReqIdRef.current;
+    try {
+      const value = await api.taskLLMResolution(taskId);
+      if (mountedRef.current && reqId === llmResReqIdRef.current) {
+        setLLMResolutions(value);
+        setPollError("llmResolution", null);
+      }
+    } catch (err) {
+      if (mountedRef.current && reqId === llmResReqIdRef.current) {
+        setPollError("llmResolution", err);
+      }
+    }
   }, [setPollError, taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) {
-            setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-            setPollError("intercepts", null);
-          }
-        })
-        .catch((err) => {
-          if (alive) setPollError("intercepts", err);
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [setPollError, taskId]);
-
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
-  const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+  const llmConfigKey = `${taskId}:${task?.active_llm_profile_id ?? ""}:${task?.llm_profile_ids?.join(",") ?? ""}`;
+  useVisibilityPoll(loadLLMResolution, {
+    intervalMs: 10_000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: llmConfigKey,
+  });
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -904,6 +952,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // by session_key. EventSource auto-reconnects and (via our `id:` lines → Last-Event-
   // ID) resumes from the DB, so a dropped realtime link self-heals; seq-merge dedups.
   React.useEffect(() => {
+    tokenReqIdRef.current += 1;
+    llmResReqIdRef.current += 1;
+    intentAssetsReqIdRef.current += 1;
+    intentsReqIdRef.current += 1;
+    chatStatusRequestRef.current += 1;
+    firstIntentsRef.current = [];
+    setMainChatRunning(null);
     setStore({});
     setIntents([]);
     setIntentAssets([]);
@@ -1078,68 +1133,63 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId, patchStore, setPollError]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) {
-            setIntentAssets(assets);
-            setPollError("intentAssets", null);
-          }
-        })
-        .catch((err) => {
-          if (active) setPollError("intentAssets", err);
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+  const loadIntentAssets = React.useCallback(async () => {
+    const reqId = ++intentAssetsReqIdRef.current;
+    try {
+      const assets = await api.taskIntentAssets(taskId);
+      if (mountedRef.current && reqId === intentAssetsReqIdRef.current) {
+        setIntentAssets(assets);
+        setPollError("intentAssets", null);
+      }
+    } catch (err) {
+      if (mountedRef.current && reqId === intentAssetsReqIdRef.current) {
+        setPollError("intentAssets", err);
+      }
+    }
   }, [setPollError, taskId]);
 
+  useVisibilityPoll(loadIntentAssets, {
+    intervalMs: 5000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: taskId,
+  });
+
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
-  React.useEffect(() => {
-    let active = true;
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (!active) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-          setPollError("intents", null);
-        })
-        .catch((err) => {
-          if (active) setPollError("intents", err);
+  const loadIntentsPage = React.useCallback(async () => {
+    const reqId = ++intentsReqIdRef.current;
+    try {
+      const r = await api.intentsPage(taskId, 0, 300);
+      if (!mountedRef.current || reqId !== intentsReqIdRef.current) return;
+      const freshIds = new Set(r.items.map((item) => item.id));
+      const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+      const displaced = r.hasMore
+        ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+        : [];
+      if (displaced.length > 0) {
+        setOlderIntents((previous) => {
+          const byId = new Map(previous.map((item) => [item.id, item]));
+          for (const item of displaced) byId.set(item.id, item);
+          return [...byId.values()];
         });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+      }
+      firstIntentsRef.current = r.items;
+      setIntents(r.items);
+      setFirstIntentsHasMore(r.hasMore);
+      setPollError("intents", null);
+    } catch (err) {
+      if (mountedRef.current && reqId === intentsReqIdRef.current) {
+        setPollError("intents", err);
+      }
+    }
   }, [setPollError, taskId]);
+
+  useVisibilityPoll(loadIntentsPage, {
+    intervalMs: 5000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: taskId,
+  });
 
   const loadOlderIntents = React.useCallback(() => {
     if (loadingOlderIntents) return;
@@ -1226,18 +1276,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     [pendingIntercepts],
   );
 
-  // Liveness from each session's last-seen activity time (kept fresh by the 1.5s tick).
-  const recentLive = React.useCallback(
-    (key: string) => {
-      const ts = store[key]?.lastTs;
-      if (!ts) return false;
-      const t = Date.parse(ts);
-      return t > 0 && Date.now() - t < STREAM_WINDOW_MS;
-    },
-    [store],
-  );
   const currentMainKey = mainSessionKey(currentSeg);
-  const plannerLive = recentLive("plan");
+  // Liveness from planner's last-seen activity time (decays via a one-shot timeout).
+  const plannerLive = useRecentLive(store.plan?.lastTs);
 
   // Which main segment is streaming RIGHT NOW. A main turn is serialized per task, so at
   // most one segment is live. Gate on the real running flag (sending / mainChatRunning)
@@ -1306,6 +1347,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const isSystem = active.role === "system";
   const activeKey = keyForSession(active);
   const activeState = store[activeKey];
+  const activeRecentLive = useRecentLive(activeState?.lastTs);
   // A main turn is serialized per task (chat lock), so "busy" is task-wide: while any
   // main segment is mid-turn the active composer is disabled. Clear it the moment the
   // active session's terminal record (kind='result', or an error) lands, so the input
@@ -1314,7 +1356,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeLast = activeItems[activeItems.length - 1];
   const activeSettled =
     !!activeLast && (activeLast.kind === "result" || (activeLast.kind === "text" && activeLast.is_error));
-  const mainBusy = isMain && (sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
+  const mainBusy = isMain && (sending || (!activeSettled && (mainChatRunning ?? activeRecentLive)));
   // 折叠态（手机端）标题栏要替代整张列表：显示当前会话名 + 其它会话的未读合计，
   // 否则收起后既不知道自己在看哪个会话，也看不到别处有新消息。
   const activeDisplayTitle = (active.role === "worker" ? sessionMeta.get(active.id)?.title : "") || active.title;
@@ -1449,9 +1491,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       0,
   };
 
-  // Run duration = span from this session's first step to its last (for a live
-  // session, "now" so it ticks up — the 1.5s setTick above re-renders it).
-  const runDuration = React.useMemo(() => {
+  // Run duration span from this session's first step to its last. Live ticking is
+  // isolated inside <SessionElapsedDuration /> so 1.5s ticks never re-render SessionsTab.
+  const activitySpan = React.useMemo(() => {
     let min = Infinity,
       max = 0;
     for (const a of activity) {
@@ -1461,9 +1503,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       if (t > max) max = t;
     }
     if (!Number.isFinite(min) || max === 0) return null;
-    const end = active.live ? Date.now() : max;
-    return Math.max(0, end - min);
-  }, [activity, active.live]);
+    return { minTs: min, maxTs: max };
+  }, [activity]);
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -1861,11 +1902,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     </TooltipContent>
                   </Tooltip>
                 )}
-                {runDuration != null && (
-                  <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
-                    <ClockIcon className="size-3" />
-                    {fmtDuration(runDuration)}
-                  </span>
+                {activitySpan != null && (
+                  <SessionElapsedDuration minTs={activitySpan.minTs} maxTs={activitySpan.maxTs} live={active.live} />
                 )}
                 {isMain && <span>可交互</span>}
               </div>

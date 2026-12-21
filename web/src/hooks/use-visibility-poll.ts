@@ -1,0 +1,86 @@
+"use client";
+
+import * as React from "react";
+
+import { createVisibilityPoller, type VisibilityPoller } from "@/lib/visibility-poll";
+
+export interface UseVisibilityPollOptions {
+  /** Polling interval in milliseconds. Values <= 0 disable periodic ticks. */
+  intervalMs: number;
+  /** Whether periodic polling and visibility catch-up are enabled. Defaults to true. */
+  enabled?: boolean;
+  /** Whether to run one initial fetch on mount and when resetKey changes, even if enabled is false. Defaults to true. */
+  immediate?: boolean;
+  /** Changing resetKey tears down the current poller and triggers a fresh cycle (including initial load when immediate is true). */
+  resetKey?: unknown;
+}
+
+export interface UseVisibilityPollResult {
+  /** Manually invoke the polling callback immediately, even when periodic polling is disabled. */
+  refresh: () => Promise<void>;
+}
+
+/**
+ * Runs an async callback on a visibility-aware interval with an in-flight guard.
+ *
+ * - Skips interval and visibility-return ticks while a previous request is still in flight.
+ * - Pauses interval ticks while `document.hidden` is true, and fires one catch-up fetch on return.
+ * - Supports `enabled: false` (e.g. terminal tasks) to stop periodic polling while still running
+ *   the initial load (`immediate: true`) and allowing manual `refresh()` calls.
+ */
+export function useVisibilityPoll(
+  callback: () => Promise<void> | void,
+  options: UseVisibilityPollOptions,
+): UseVisibilityPollResult {
+  const { intervalMs, enabled = true, immediate = true, resetKey } = options;
+
+  const callbackRef = React.useRef(callback);
+  const enabledRef = React.useRef(enabled);
+  const intervalMsRef = React.useRef(intervalMs);
+  const pollerRef = React.useRef<VisibilityPoller | null>(null);
+
+  React.useEffect(() => {
+    callbackRef.current = callback;
+  }, [callback]);
+
+  React.useEffect(() => {
+    enabledRef.current = enabled;
+    pollerRef.current?.setEnabled(enabled);
+  }, [enabled]);
+
+  React.useEffect(() => {
+    intervalMsRef.current = intervalMs;
+    pollerRef.current?.setIntervalMs(intervalMs);
+  }, [intervalMs]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: resetKey intentionally resets and restarts the polling lifecycle.
+  React.useEffect(() => {
+    const poller = createVisibilityPoller(() => callbackRef.current(), {
+      intervalMs: intervalMsRef.current,
+      enabled: enabledRef.current,
+      immediate,
+    });
+    pollerRef.current = poller;
+    poller.start();
+    return () => {
+      poller.dispose();
+      if (pollerRef.current === poller) {
+        pollerRef.current = null;
+      }
+    };
+  }, [immediate, resetKey]);
+
+  const refresh = React.useCallback(async () => {
+    if (pollerRef.current) {
+      await pollerRef.current.refresh();
+      return;
+    }
+    try {
+      await callbackRef.current();
+    } catch {
+      // Callers handle their own errors.
+    }
+  }, []);
+
+  return { refresh };
+}

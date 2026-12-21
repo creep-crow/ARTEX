@@ -29,6 +29,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
@@ -166,23 +167,26 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
 // count badge when there are unresolved approval requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
+  const aliveRef = React.useRef(true);
+
   React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch {
-        /* ignore */
-      }
-    }
-    void poll();
-    const t = setInterval(poll, 5000);
+    aliveRef.current = true;
     return () => {
-      live = false;
-      clearInterval(t);
+      aliveRef.current = false;
     };
   }, []);
+
+  const poll = React.useCallback(async () => {
+    try {
+      const list = await api.interceptPending();
+      if (aliveRef.current) setCount(list.length);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useVisibilityPoll(poll, { intervalMs: 5000, enabled: true, immediate: true });
+
   if (count === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">

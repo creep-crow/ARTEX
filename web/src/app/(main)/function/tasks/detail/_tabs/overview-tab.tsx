@@ -27,19 +27,20 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
   Finding,
   ModelTokenStat,
-  Stats,
-  Task,
   TaskConstraint,
   TaskGoal,
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
+
+import { useTaskDetail } from "../task-detail-context";
 
 // 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
 function fmtTokens(n: number): string {
@@ -104,8 +105,7 @@ function StatCard({
 }
 
 export function OverviewTab({ taskId }: { taskId: string }) {
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [stats, setStats] = React.useState<Stats | null>(null);
+  const { task, stats, isTerminal, refreshTask } = useTaskDetail();
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [coverage, setCoverage] = React.useState<{
@@ -182,6 +182,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setGoalText("");
       setGoalVuln("");
       await loadGoals();
+      void refreshTask();
     } catch (e) {
       setGoalErr(e instanceof Error ? e.message : "添加失败");
     } finally {
@@ -210,6 +211,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined);
       cancelEditGoal();
       await loadGoals();
+      void refreshTask();
     } catch (e) {
       setGoalErr(e instanceof Error ? e.message : "保存失败");
     } finally {
@@ -327,6 +329,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.rerunIntent(taskId, id);
       setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
+      void refreshTask();
     } catch {
       // 失败忽略：下次轮询仍显示 blocked，用户可再点
     } finally {
@@ -340,6 +343,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.rerunBlocked(taskId);
       setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
+      void refreshTask();
     } catch {
       // ignore
     } finally {
@@ -347,70 +351,47 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  React.useEffect(() => {
-    let cancelled = false;
-    let loading = false;
+  const mountedRef = React.useRef(true);
+  const overviewReqIdRef = React.useRef(0);
 
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
-        ]);
-        if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResp,
-        );
-        setStats(statsResp);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    overviewReqIdRef.current += 1;
+    void loadScope();
+  }, [loadScope]);
+
+  const loadOverview = React.useCallback(async () => {
+    const reqId = ++overviewReqIdRef.current;
+    await Promise.allSettled([
+      Promise.all([api.intents(taskId), api.findings(taskId)]).then(([intentsResp, findingsResp]) => {
+        if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
         setIntents(intentsResp);
         setFindings(findingsResp);
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (!cancelled) setCoverage(c);
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
-      } catch {
-        // transient errors are ignored; the next poll will retry
-      } finally {
-        loading = false;
-      }
-    };
+      }),
+      // coverage is independent + may 503 when no asset store — fetch separately so
+      // its failure never blocks the others.
+      api.taskCoverage(taskId).then((c) => {
+        if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
+        setCoverage(c);
+      }),
+      loadTokens(),
+      loadGoals(),
+      loadConstraints(),
+    ]);
+  }, [taskId, loadTokens, loadGoals, loadConstraints]);
 
-    void load();
-    void loadScope();
-    void loadTokens();
-    void loadGoals();
-    void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  useVisibilityPoll(loadOverview, {
+    intervalMs: 3000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: taskId,
+  });
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
