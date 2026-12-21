@@ -89,6 +89,15 @@ func TestInterceptDetailHTTP(t *testing.T) {
 	if err := d.DeleteConversation(conv.ID); err != nil {
 		t.Fatal(err)
 	}
+	retainedDetailReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d", sourceID), "", true)
+	var retainedDetail db.InterceptDetail
+	if retainedDetailReply.Code != 200 || json.Unmarshal(retainedDetailReply.Body.Bytes(), &retainedDetail) != nil || retainedDetail.ConversationID != nil || retainedDetail.ConvTitle != "approval navigation" || retainedDetail.Audit == nil {
+		t.Fatalf("retained detail after conversation delete: %d %s", retainedDetailReply.Code, retainedDetailReply.Body.String())
+	}
+	deletedNoQueryReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d/execution", sourceID), "", true)
+	if deletedNoQueryReply.Code != 410 || !strings.Contains(deletedNoQueryReply.Body.String(), "对话已被删除") {
+		t.Fatalf("deleted conversation without query param: %d %s", deletedNoQueryReply.Code, deletedNoQueryReply.Body.String())
+	}
 	deletedReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d/execution?conversation=%d", sourceID, conv.ID), "", true)
 	if deletedReply.Code != 410 || !strings.Contains(deletedReply.Body.String(), "对话已被删除") {
 		t.Fatalf("deleted conversation: %d %s", deletedReply.Code, deletedReply.Body.String())

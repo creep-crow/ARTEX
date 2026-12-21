@@ -8,6 +8,7 @@ import (
 
 var ErrInterceptTaskDeleted = errors.New("任务已被删除或归档")
 var ErrInterceptSessionDeleted = errors.New("对应会话或执行记录已被删除或不存在")
+var ErrInterceptConversationDeleted = errors.New("对话已被删除")
 
 var ErrInterceptExecutionUnavailable = errors.New("未找到可唯一关联的原始工具调用；记录可能已删除，或旧审批没有保存关联 ID")
 
@@ -27,6 +28,9 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 		return nil, err
 	}
 	audit := approval.Audit
+	if approval.ConversationID == nil && approval.TaskID == nil && audit != nil && audit.ConversationID != nil {
+		return nil, ErrInterceptConversationDeleted
+	}
 	if audit == nil || audit.Correlation != "exact" || audit.ToolUseID == "" {
 		return nil, ErrInterceptExecutionUnavailable
 	}

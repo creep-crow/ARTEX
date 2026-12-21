@@ -105,12 +105,7 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	days := atoiDefault(r.URL.Query().Get("days"), 365)
-	byProfile, err := pg.UsageByProfile()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	daily, err := pg.UsageDaily(days)
+	byProfile, daily, err := pg.UsageStats(days)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

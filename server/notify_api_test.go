@@ -949,3 +949,91 @@ func TestNotifyTickBudgetFitsWithinLease(t *testing.T) {
 			worst, notifyLease, notifyMaxSendsPerChannelPerTick, notifySendTimeout)
 	}
 }
+
+func TestNotifyDeleteChannelPreservesHistoryAndBlocksRetry(t *testing.T) {
+	f := newNotifyFixture(t)
+	chID := f.createChannel(t, map[string]any{
+		"name":   "待删除渠道",
+		"kind":   notify.KindDingTalk,
+		"config": map[string]any{"webhook": "https://example.com/secret-token-123"},
+	})
+	f.record(t, "已发送记录", "high")
+	f.record(t, "待发记录", "medium")
+	ctx := context.Background()
+	if _, _, err := f.pg.FanOutPendingEvents(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.pg.Query(`SELECT id FROM notification_deliveries WHERE channel_id=$1 ORDER BY id`, chID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 deliveries, got %d", len(ids))
+	}
+	if err := f.pg.MarkDeliveriesSent(ctx, []int64{ids[0]}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 通过 HTTP 接口删除渠道。
+	if r := f.request("DELETE", fmt.Sprintf("/api/notify/channels/%d", chID), ""); r.Code != 200 {
+		t.Fatalf("删除渠道失败 %d: %s", r.Code, r.Body)
+	}
+
+	// 读取投递历史：两条记录均保留，channel_id=null，渠道名与类型快照完整。
+	r := f.request("GET", "/api/notify/deliveries?page_size=200", "")
+	if r.Code != 200 {
+		t.Fatalf("查投递历史失败 %d: %s", r.Code, r.Body)
+	}
+	var hist struct {
+		Deliveries []struct {
+			ID          int64  `json:"id"`
+			ChannelID   *int64 `json:"channel_id"`
+			ChannelName string `json:"channel_name"`
+			ChannelKind string `json:"channel_kind"`
+			State       string `json:"state"`
+		} `json:"deliveries"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &hist); err != nil {
+		t.Fatal(err)
+	}
+	found := map[int64]struct {
+		chID *int64
+		name string
+		kind string
+		st   string
+	}{}
+	for _, dl := range hist.Deliveries {
+		if dl.ID == ids[0] || dl.ID == ids[1] {
+			found[dl.ID] = struct {
+				chID *int64
+				name string
+				kind string
+				st   string
+			}{dl.ChannelID, dl.ChannelName, dl.ChannelKind, dl.State}
+		}
+	}
+	if len(found) != 2 {
+		t.Fatalf("expected both historical deliveries to remain readable, found %d", len(found))
+	}
+	if found[ids[0]].chID != nil || found[ids[0]].st != db.NotifyStateSent || found[ids[0]].name != "待删除渠道" || found[ids[0]].kind != notify.KindDingTalk {
+		t.Fatalf("sent delivery mismatch: %+v", found[ids[0]])
+	}
+	if found[ids[1]].chID != nil || found[ids[1]].st != db.NotifyStateSkipped || found[ids[1]].name != "待删除渠道" || found[ids[1]].kind != notify.KindDingTalk {
+		t.Fatalf("skipped delivery mismatch: %+v", found[ids[1]])
+	}
+
+	// 对已删渠道的投递手动重发必须返回 400 校验错误。
+	if r := f.request("POST", fmt.Sprintf("/api/notify/deliveries/%d/retry", ids[1]), ""); r.Code != 400 {
+		t.Fatalf("expected 400 for retrying deleted-channel delivery, got %d: %s", r.Code, r.Body)
+	}
+}
