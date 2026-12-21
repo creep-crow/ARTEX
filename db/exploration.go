@@ -861,17 +861,28 @@ func (s *ExplorationStore) NodeMetas(limit int) ([]NodeMeta, error) {
 // graph_overview's finding_list window (avoids transferring full JSONB payloads).
 type FindingSummary struct {
 	ID         int64
-	Summary    string
+	Summary    any
 	HasSummary bool
 }
 
+func decodeJSONField(raw []byte) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
 // RecentFindingSummaries returns the newest `limit` findings with only id and
-// payload->>'summary', ordered newest-first by id.
+// payload->'summary' (preserving original JSON value types), ordered newest-first by id.
 func (s *ExplorationStore) RecentFindingSummaries(limit int) ([]FindingSummary, error) {
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.Query(`SELECT id, payload->>'summary'
+	rows, err := s.db.Query(`SELECT id, payload->'summary'
 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2
 ORDER BY id DESC LIMIT $3`, s.expID, KindFinding, limit)
@@ -882,12 +893,16 @@ ORDER BY id DESC LIMIT $3`, s.expID, KindFinding, limit)
 	var out []FindingSummary
 	for rows.Next() {
 		var item FindingSummary
-		var summary sql.NullString
-		if err := rows.Scan(&item.ID, &summary); err != nil {
+		var rawSummary []byte
+		if err := rows.Scan(&item.ID, &rawSummary); err != nil {
 			return nil, err
 		}
-		item.Summary = summary.String
-		item.HasSummary = summary.Valid
+		summary, err := decodeJSONField(rawSummary)
+		if err != nil {
+			return nil, err
+		}
+		item.Summary = summary
+		item.HasSummary = summary != nil
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -898,14 +913,14 @@ ORDER BY id DESC LIMIT $3`, s.expID, KindFinding, limit)
 type FactSummary struct {
 	ID         int64
 	State      string
-	Summary    string
+	Summary    any
 	HasSummary bool
 	Confidence string
 }
 
 // RecentFactSummaries returns up to `limit` newest facts (id DESC) excluding
-// any IDs in excludeIDs, projecting only id, state, payload->>'summary', and
-// string payload->>'confidence'.
+// any IDs in excludeIDs, projecting only id, state, payload->'summary'
+// (preserving original JSON value types), and string payload->>'confidence'.
 func (s *ExplorationStore) RecentFactSummaries(limit int, excludeIDs []int64) ([]FactSummary, error) {
 	if limit <= 0 {
 		limit = 20
@@ -915,13 +930,13 @@ func (s *ExplorationStore) RecentFactSummaries(limit int, excludeIDs []int64) ([
 		err  error
 	)
 	if len(excludeIDs) == 0 {
-		rows, err = s.db.Query(`SELECT id, state, payload->>'summary',
+		rows, err = s.db.Query(`SELECT id, state, payload->'summary',
        CASE WHEN jsonb_typeof(payload->'confidence')='string' THEN payload->>'confidence' ELSE '' END
 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2
 ORDER BY id DESC LIMIT $3`, s.expID, KindFact, limit)
 	} else {
-		rows, err = s.db.Query(`SELECT id, state, payload->>'summary',
+		rows, err = s.db.Query(`SELECT id, state, payload->'summary',
        CASE WHEN jsonb_typeof(payload->'confidence')='string' THEN payload->>'confidence' ELSE '' END
 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind=$2 AND NOT (id = ANY($3::bigint[]))
@@ -934,12 +949,16 @@ ORDER BY id DESC LIMIT $4`, s.expID, KindFact, excludeIDs, limit)
 	var out []FactSummary
 	for rows.Next() {
 		var item FactSummary
-		var summary sql.NullString
-		if err := rows.Scan(&item.ID, &item.State, &summary, &item.Confidence); err != nil {
+		var rawSummary []byte
+		if err := rows.Scan(&item.ID, &item.State, &rawSummary, &item.Confidence); err != nil {
 			return nil, err
 		}
-		item.Summary = summary.String
-		item.HasSummary = summary.Valid
+		summary, err := decodeJSONField(rawSummary)
+		if err != nil {
+			return nil, err
+		}
+		item.Summary = summary
+		item.HasSummary = summary != nil
 		out = append(out, item)
 	}
 	return out, rows.Err()

@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"io"
 	"iter"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -747,5 +749,104 @@ func TestGraphOverviewOutputSemanticsAndRevival(t *testing.T) {
 	}
 	if cds[1]["id"] != d1 || cds[1]["body"] != "older cold digest" || cds[1]["member_count"] != 13 {
 		t.Fatalf("cds[1]=%+v want d1(%d, count=13)", cds[1], d1)
+	}
+}
+
+func TestGraphOverviewSummaryJSONTypeCompatibility(t *testing.T) {
+	d, spy, closeDB := openSpyDB(t)
+	defer closeDB()
+
+	expID, err := d.CreateExploration("summary compat test", "verify non-string summary JSON types in graph_overview")
+	if err != nil {
+		t.Fatalf("CreateExploration: %v", err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	samples := []struct {
+		name        string
+		payload     map[string]any
+		wantSummary any
+		wantJSON    string
+	}{
+		{name: "number", payload: map[string]any{"summary": 42, "evidence": strings.Repeat("E", 512)}, wantSummary: float64(42), wantJSON: `42`},
+		{name: "boolean", payload: map[string]any{"summary": true, "evidence": strings.Repeat("E", 512)}, wantSummary: true, wantJSON: `true`},
+		{name: "object", payload: map[string]any{"summary": map[string]any{"a": 1, "b": "x"}, "evidence": strings.Repeat("E", 512)}, wantSummary: map[string]any{"a": float64(1), "b": "x"}, wantJSON: `{"a":1,"b":"x"}`},
+		{name: "null", payload: map[string]any{"summary": nil, "evidence": strings.Repeat("E", 512)}, wantSummary: nil, wantJSON: `null`},
+		{name: "missing", payload: map[string]any{"evidence": strings.Repeat("E", 512)}, wantSummary: nil, wantJSON: `null`},
+		{name: "empty_string", payload: map[string]any{"summary": "", "evidence": strings.Repeat("E", 512)}, wantSummary: "", wantJSON: `""`},
+		{name: "string", payload: map[string]any{"summary": "plain text", "evidence": strings.Repeat("E", 512)}, wantSummary: "plain text", wantJSON: `"plain text"`},
+	}
+
+	findingIDs := make([]int64, len(samples))
+	factIDs := make([]int64, len(samples))
+	for i, tc := range samples {
+		fID, err := es.AddNode(db.KindFinding, tc.payload, 9, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatalf("add finding %s: %v", tc.name, err)
+		}
+		findingIDs[i] = fID
+
+		factID, err := es.AddNode(db.KindFact, tc.payload, 0, "confirmed", "worker", nil)
+		if err != nil {
+			t.Fatalf("add fact %s: %v", tc.name, err)
+		}
+		factIDs[i] = factID
+	}
+
+	ts := NewToolSet(es, "planner")
+	spy.reset()
+	ov := ts.graphOverviewData()
+	qs, _ := spy.snapshot()
+	for _, q := range qs {
+		if isFullGraphNodesSelect(q) {
+			t.Fatalf("graphOverviewData selected full payload column: %s", q)
+		}
+	}
+
+	fl, ok := ov["finding_list"].([]map[string]any)
+	if !ok {
+		t.Fatalf("finding_list unexpected type: %T", ov["finding_list"])
+	}
+	findingByID := make(map[int64]map[string]any, len(fl))
+	for _, item := range fl {
+		findingByID[item["id"].(int64)] = item
+	}
+
+	rf, ok := ov["recent_facts"].([]map[string]any)
+	if !ok {
+		t.Fatalf("recent_facts unexpected type: %T", ov["recent_facts"])
+	}
+	factByID := make(map[int64]map[string]any, len(rf))
+	for _, item := range rf {
+		factByID[item["id"].(int64)] = item
+	}
+
+	for i, tc := range samples {
+		// Check finding_list item
+		fItem, ok := findingByID[findingIDs[i]]
+		if !ok {
+			t.Fatalf("finding %s missing from finding_list", tc.name)
+		}
+		if !reflect.DeepEqual(fItem["summary"], tc.wantSummary) {
+			t.Fatalf("finding_list[%s] summary=%#v (%T), want %#v (%T)", tc.name, fItem["summary"], fItem["summary"], tc.wantSummary, tc.wantSummary)
+		}
+		raw, err := json.Marshal(fItem["summary"])
+		if err != nil || string(raw) != tc.wantJSON {
+			t.Fatalf("finding_list[%s] json=%s (err=%v), want %s", tc.name, string(raw), err, tc.wantJSON)
+		}
+
+		// Check recent_facts item
+		factItem, ok := factByID[factIDs[i]]
+		if !ok {
+			t.Fatalf("fact %s missing from recent_facts", tc.name)
+		}
+		if !reflect.DeepEqual(factItem["summary"], tc.wantSummary) {
+			t.Fatalf("recent_facts[%s] summary=%#v (%T), want %#v (%T)", tc.name, factItem["summary"], factItem["summary"], tc.wantSummary, tc.wantSummary)
+		}
+		raw, err = json.Marshal(factItem["summary"])
+		if err != nil || string(raw) != tc.wantJSON {
+			t.Fatalf("recent_facts[%s] json=%s (err=%v), want %s", tc.name, string(raw), err, tc.wantJSON)
+		}
 	}
 }
