@@ -178,14 +178,6 @@ func (d *DB) GetTaskArchive(id int64) (*TaskArchive, error) {
 	return item, err
 }
 
-func (d *DB) GetTaskArchiveByTask(taskID int64) (*TaskArchive, error) {
-	item, err := scanTaskArchive(d.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE task_id=$1`, taskID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return item, err
-}
-
 func (d *DB) ListTaskArchives(search, state string, page, size int) (TaskArchivePage, error) {
 	if page < 1 {
 		page = 1
@@ -228,18 +220,6 @@ type TaskArchiveQueueOptions struct {
 // task row. A failed archive can be explicitly retried through the same API.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, TaskArchiveQueueOptions{}, GovernanceAuditInput{})
-}
-
-// QueueTaskArchiveWithOptions queues a task archive with an explicit policy
-// snapshot persisted on the task_archives row.
-func (d *DB) QueueTaskArchiveWithOptions(taskID int64, opts TaskArchiveQueueOptions) (*TaskArchive, error) {
-	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, opts, GovernanceAuditInput{})
-}
-
-// QueueTaskArchiveAudited queues a task archive and records an archive.queued
-// audit event in the same SQL transaction.
-func (d *DB) QueueTaskArchiveAudited(ctx context.Context, taskID int64, audit GovernanceAuditInput) (*TaskArchive, error) {
-	return d.QueueTaskArchiveWithOptionsAudited(ctx, taskID, TaskArchiveQueueOptions{}, audit)
 }
 
 // QueueTaskArchiveWithOptionsAudited queues a task archive with an explicit
@@ -403,10 +383,6 @@ WHERE id=$1 AND state IN ('ready','restore_failed') RETURNING `+taskArchiveCols,
 		return nil, err
 	}
 	return item, tx.Commit()
-}
-
-func (d *DB) QueueTaskArchiveDelete(id int64) (*TaskArchive, error) {
-	return d.QueueTaskArchiveDeleteAudited(context.Background(), id, GovernanceAuditInput{})
 }
 
 func (d *DB) QueueTaskArchiveDeleteAudited(ctx context.Context, id int64, audit GovernanceAuditInput) (*TaskArchive, error) {
