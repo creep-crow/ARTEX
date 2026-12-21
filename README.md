@@ -4,7 +4,7 @@
 
 AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
-🌐 **在线 Demo**： [https://artex-demo.vercel.app/](https://artex-demo.vercel.app/)
+
 
 **由 creep-crow 个人维护的 ARTEX 修改版**
 
