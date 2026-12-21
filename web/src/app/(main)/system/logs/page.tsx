@@ -6,6 +6,13 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
+import {
+  appendLogLines,
+  createFrameBatcher,
+  dedupeIncomingLogs,
+  type FrameBatcher,
+  prependOlderLogLines,
+} from "@/lib/sse-stream-batch";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -84,6 +91,21 @@ export default function LogsPage() {
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
+  const seenSeqsRef = React.useRef<Set<number>>(new Set());
+  const batcherRef = React.useRef<FrameBatcher<LogLine> | null>(null);
+  const scrollRafRef = React.useRef<number | null>(null);
+
+  // Discard queued log frames and pending auto-scroll immediately on pause.
+  React.useEffect(() => {
+    pausedRef.current = paused;
+    if (paused) {
+      batcherRef.current?.cancel();
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    }
+  }, [paused]);
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -98,20 +120,32 @@ export default function LogsPage() {
   // DB-restored history from the last 100 rows written before restart).
   React.useEffect(() => {
     if (MOCK) {
+      seenSeqsRef.current = new Set(MOCK_LOGS.map((l) => l.seq));
       setLines(MOCK_LOGS);
       return;
     }
+    const batcher = createFrameBatcher<LogLine>((batch) => {
+      if (pausedRef.current) return;
+      const fresh = dedupeIncomingLogs(batch, seenSeqsRef.current);
+      if (fresh.length === 0) return;
+      setLines((prev) => appendLogLines(prev, fresh, seenSeqsRef.current));
+    });
+    batcherRef.current = batcher;
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"));
     es.onmessage = (e) => {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        batcher.push(l);
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      batcher.cancel();
+      batcherRef.current = null;
+      es.close();
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -129,23 +163,7 @@ export default function LogsPage() {
       const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
-        });
+        setLines((prev) => prependOlderLogLines(prev, data.items, seenSeqsRef.current));
       }
       setHasMore(data.has_more ?? false);
     } finally {
@@ -164,8 +182,24 @@ export default function LogsPage() {
 
   React.useEffect(() => {
     void filtered;
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
+    if (!stick.current || paused) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (stick.current && !pausedRef.current) {
+        bottom.current?.scrollIntoView();
+      }
+    });
   }, [filtered, paused]);
+
+  React.useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, []);
 
   const counts = React.useMemo(() => {
     let warn = 0,
@@ -208,11 +242,27 @@ export default function LogsPage() {
             size="sm"
             variant={paused ? "default" : "outline"}
             className="h-8"
-            onClick={() => setPaused((p) => !p)}
+            onClick={() =>
+              setPaused((p) => {
+                const next = !p;
+                pausedRef.current = next;
+                if (next) batcherRef.current?.cancel();
+                return next;
+              })
+            }
           >
             {paused ? "已暂停" : "暂停"}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            onClick={() => {
+              batcherRef.current?.cancel();
+              seenSeqsRef.current.clear();
+              setLines([]);
+            }}
+          >
             清空
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
