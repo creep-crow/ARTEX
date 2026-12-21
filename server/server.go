@@ -803,6 +803,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
+	mux.HandleFunc("POST /api/traffic/query", s.queryTraffic)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
 	mux.HandleFunc("DELETE /api/traffic", s.deleteTraffic)
 	mux.HandleFunc("DELETE /api/traffic/hosts", s.deleteTrafficHosts)
@@ -3281,12 +3282,30 @@ func taskActivityDetail(t *Task, seq int64) (string, error) {
 	return t.Store.ActivityDetailWithSources(seq)
 }
 
+type trafficQueryRequest struct {
+	Page          int      `json:"page"`
+	Size          int      `json:"size"`
+	Host          string   `json:"host"`
+	Method        string   `json:"method"`
+	Q             string   `json:"q"`
+	Body          string   `json:"body"`
+	Path          string   `json:"path"`
+	Status        string   `json:"status"`
+	RespMin       *int64   `json:"resp_min"`
+	RespMax       *int64   `json:"resp_max"`
+	Mime          []string `json:"mime"`
+	HideStatic    bool     `json:"hide_static"`
+	InScope       bool     `json:"in_scope"`
+	ScopeTaskID   int64    `json:"scope_task_id"`
+	ExcludeHost   []string `json:"exclude_host"`
+	ExcludePath   []string `json:"exclude_path"`
+	ExcludeStatus []string `json:"exclude_status"`
+	ExcludeMime   []string `json:"exclude_mime"`
+	Sort          string   `json:"sort"`
+	Order         string   `json:"order"`
+}
+
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
-	tr := s.m.Traffic()
-	if tr == nil {
-		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
-		return
-	}
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
@@ -3310,8 +3329,71 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		Sort:          q.Get("sort"),
 		Order:         q.Get("order"),
 	}
-	if inScope && s.m.pg != nil {
-		scopeTaskID := int64(atoiDefault(q.Get("scope_task_id"), 0))
+	scopeTaskID := int64(atoiDefault(q.Get("scope_task_id"), 0))
+	s.serveTrafficQuery(w, pq, page, size, scopeTaskID)
+}
+
+func (s *Server) queryTraffic(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxTrafficPresetRequestBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+		} else {
+			writeErr(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	var req trafficQueryRequest
+	if strings.TrimSpace(string(raw)) != "" {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	page := max(req.Page, 0)
+	size := req.Size
+	if size <= 0 {
+		size = 100
+	}
+	respMin := int64(-1)
+	if req.RespMin != nil {
+		respMin = *req.RespMin
+	}
+	respMax := int64(-1)
+	if req.RespMax != nil {
+		respMax = *req.RespMax
+	}
+	pq := traffic.PageQuery{
+		Host:          req.Host,
+		Method:        req.Method,
+		Query:         req.Q,
+		Body:          req.Body,
+		Path:          req.Path,
+		Status:        req.Status,
+		RespMin:       respMin,
+		RespMax:       respMax,
+		MimeTypes:     parseQueryList(req.Mime),
+		HideStatic:    req.HideStatic,
+		ExcludeHosts:  parseQueryList(req.ExcludeHost),
+		ExcludePaths:  parseQueryList(req.ExcludePath),
+		ExcludeStatus: parseQueryList(req.ExcludeStatus),
+		ExcludeMimes:  parseQueryList(req.ExcludeMime),
+		InScope:       req.InScope,
+		Sort:          req.Sort,
+		Order:         req.Order,
+	}
+	s.serveTrafficQuery(w, pq, page, size, req.ScopeTaskID)
+}
+
+func (s *Server) serveTrafficQuery(w http.ResponseWriter, pq traffic.PageQuery, page, size int, scopeTaskID int64) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
+		return
+	}
+	if pq.InScope && s.m.pg != nil {
 		rules, err := s.m.pg.ResolveTrafficScope(scopeTaskID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())

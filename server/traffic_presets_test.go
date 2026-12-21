@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -287,5 +289,65 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.id, i+1, r.host, r.method, r.path, r.url, r.st
 	first := ex[0].(map[string]any)
 	if first["id"] != "t-1" {
 		t.Fatalf("got exchange id=%v, want t-1", first["id"])
+	}
+
+	// POST /api/traffic/query keeps sensitive search terms in the JSON body (never in the request URL).
+	const fakeQuery = "orders"
+	const fakeSensitiveToken = "FAKE_SENSITIVE_QUERY a+b&c=d/e"
+	postQuery := func(payload map[string]any) (int, int, []any, string) {
+		body, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/traffic/query", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		exList, _ := out["exchanges"].([]any)
+		var totalCount int
+		if v, ok := out["total"].(float64); ok {
+			totalCount = int(v)
+		}
+		return rec.Code, totalCount, exList, req.URL.String()
+	}
+
+	code, total, ex, reqURL := postQuery(map[string]any{
+		"page":           0,
+		"size":           50,
+		"q":              fakeQuery,
+		"hide_static":    true,
+		"exclude_status": []string{"304"},
+		"in_scope":       true,
+		"scope_task_id":  task.ID,
+	})
+	if code != http.StatusOK || total != 1 || len(ex) != 1 || ex[0].(map[string]any)["id"] != "t-1" {
+		t.Fatalf("POST /api/traffic/query filtered got code=%d total=%d len=%d", code, total, len(ex))
+	}
+	if reqURL != "/api/traffic/query" {
+		t.Fatalf("expected clean request URL /api/traffic/query, got %q", reqURL)
+	}
+
+	code, total, _, reqURL = postQuery(map[string]any{
+		"page": 0,
+		"size": 50,
+		"q":    fakeSensitiveToken,
+		"body": fakeSensitiveToken,
+	})
+	if code != http.StatusOK || total != 0 {
+		t.Fatalf("POST /api/traffic/query sensitive non-match got code=%d total=%d", code, total)
+	}
+	for _, needle := range []string{fakeSensitiveToken, url.QueryEscape(fakeSensitiveToken), url.PathEscape(fakeSensitiveToken)} {
+		if strings.Contains(reqURL, needle) {
+			t.Fatalf("request URL %q must not contain sensitive term %q", reqURL, needle)
+		}
+	}
+
+	// Invalid JSON returns 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/traffic/query", strings.NewReader("{bad json"))
+	badReq.Header.Set("Authorization", "Bearer "+token)
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid JSON status=%d, want 400", badRec.Code)
 	}
 }

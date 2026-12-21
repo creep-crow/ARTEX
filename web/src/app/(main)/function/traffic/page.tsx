@@ -51,13 +51,13 @@ import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import {
   buildExclusionChips,
+  buildTrafficPageUrl,
   clearDeletedPresetFromState,
   DEFAULT_TRAFFIC_FILTER_STATE,
   filterConfigToState,
   hasAnyTrafficFilter,
   normalizeTokenList,
   parseTrafficFiltersFromSearch,
-  serializeTrafficFiltersToSearch,
   stateToFilterConfig,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
@@ -352,12 +352,10 @@ export default function TrafficPage() {
   // query parameters via replaceState (no history spam).
   React.useEffect(() => {
     if (typeof window === "undefined" || !tabHydrated) return;
-    const params = new URLSearchParams(serializeTrafficFiltersToSearch(currentFilterState, activePresetId));
-    if (activeTab === "rules") {
-      params.set("tab", "rules");
-    }
-    const qs = params.toString();
-    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+    const nextUrl = buildTrafficPageUrl(window.location.pathname, currentFilterState, activePresetId, {
+      tab: activeTab,
+      hash: window.location.hash,
+    });
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, "", nextUrl);

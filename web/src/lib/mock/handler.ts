@@ -2869,40 +2869,37 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       return { deleted: id };
     }
   }
-  if (path === "/traffic") {
+  if (path === "/traffic" || (path === "/traffic/query" && m === "POST")) {
+    const isPost = path === "/traffic/query" && m === "POST";
+    const readStr = (key: string) => (isPost ? String(b[key] ?? "") : (q.get(key) ?? ""));
+    const readBool = (key: string) =>
+      isPost ? Boolean(b[key]) : ["1", "true"].includes((q.get(key) ?? "").toLowerCase());
+    const readList = (key: string, lower = false) => {
+      const raw = isPost
+        ? Array.isArray(b[key])
+          ? (b[key] as unknown[]).map((x) => String(x ?? ""))
+          : []
+        : q.getAll(key);
+      return raw
+        .flatMap((x) => x.split(","))
+        .map((x) => (lower ? x.trim().toLowerCase() : x.trim()))
+        .filter(Boolean);
+    };
+
     const all = D.traffic.exchanges ?? [];
-    const hostNeedle = (q.get("host") ?? "").trim().toLowerCase();
-    const methodNeedle = (q.get("method") ?? "").trim().toUpperCase();
-    const pathNeedle = (q.get("path") ?? "").trim().toLowerCase();
-    const qNeedle = (q.get("q") ?? "").trim().toLowerCase();
-    const statusNeedle = (q.get("status") ?? "").trim().toLowerCase();
-    const mimes = q
-      .getAll("mime")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const hideStatic = ["1", "true"].includes((q.get("hide_static") ?? "").toLowerCase());
-    const inScope = ["1", "true"].includes((q.get("in_scope") ?? "").toLowerCase());
-    const excludeHosts = q
-      .getAll("exclude_host")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const excludePaths = q
-      .getAll("exclude_path")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const excludeStatus = q
-      .getAll("exclude_status")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const excludeMimes = q
-      .getAll("exclude_mime")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
+    const hostNeedle = readStr("host").trim().toLowerCase();
+    const methodNeedle = readStr("method").trim().toUpperCase();
+    const pathNeedle = readStr("path").trim().toLowerCase();
+    const qNeedle = readStr("q").trim().toLowerCase();
+    const bodyNeedle = readStr("body").trim().toLowerCase();
+    const statusNeedle = readStr("status").trim().toLowerCase();
+    const mimes = readList("mime");
+    const hideStatic = readBool("hide_static");
+    const inScope = readBool("in_scope");
+    const excludeHosts = readList("exclude_host", true);
+    const excludePaths = readList("exclude_path", true);
+    const excludeStatus = readList("exclude_status");
+    const excludeMimes = readList("exclude_mime");
 
     const filtered = all.filter((item) => {
       if (hostNeedle && !item.host.toLowerCase().includes(hostNeedle)) return false;
@@ -2914,6 +2911,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         !`${item.host} ${item.method} ${item.url} ${item.content_type} ${item.status}`.toLowerCase().includes(qNeedle)
       ) {
         return false;
+      }
+      if (bodyNeedle) {
+        const corpus = `${item.host} ${item.url} ${item.content_type}`.toLowerCase();
+        if (!corpus.includes(bodyNeedle)) return false;
       }
       if (mimes.length > 0 && !mimes.some((tok) => mockMatchesMime(item.content_type, tok))) return false;
       if (
@@ -2932,8 +2933,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (excludeMimes.some((em) => mockMatchesMime(item.content_type, em))) return false;
       return true;
     });
-    const page = Number(q.get("page") ?? "0") || 0;
-    const size = Number(q.get("size") ?? "50") || 50;
+    const page = isPost ? Number(b.page ?? 0) || 0 : Number(q.get("page") ?? "0") || 0;
+    const size = isPost ? Number(b.size ?? 50) || 50 : Number(q.get("size") ?? "50") || 50;
     return {
       ...D.traffic,
       enabled: mockSettings.traffic_capture,

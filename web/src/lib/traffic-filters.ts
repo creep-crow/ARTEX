@@ -166,6 +166,119 @@ export function serializeTrafficFiltersToSearch(
   return params.toString();
 }
 
+export function buildTrafficPageUrl(
+  basePath: string,
+  filters: TrafficFilterState,
+  presetId: number | null,
+  opts?: { tab?: string; hash?: string },
+): string {
+  const params = new URLSearchParams(serializeTrafficFiltersToSearch(filters, presetId));
+  if (opts?.tab === "rules") {
+    params.set("tab", "rules");
+  }
+  const qs = params.toString();
+  const hash = opts?.hash ?? "";
+  return `${basePath}${qs ? `?${qs}` : ""}${hash}`;
+}
+
+export interface TrafficQueryOptions {
+  body?: string;
+  path?: string;
+  status?: string;
+  respMin?: string;
+  respMax?: string;
+  mimeTypes?: string[];
+  hideStatic?: boolean;
+  inScope?: boolean;
+  scopeTaskId?: string;
+  excludeHosts?: string[];
+  excludePaths?: string[];
+  excludeStatus?: string[];
+  excludeMimes?: string[];
+  sort?: string;
+  order?: string;
+}
+
+export interface TrafficQueryPayload {
+  page: number;
+  size: number;
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  resp_min?: number;
+  resp_max?: number;
+  mime?: string[];
+  hide_static?: boolean;
+  in_scope?: boolean;
+  scope_task_id?: number;
+  exclude_host?: string[];
+  exclude_path?: string[];
+  exclude_status?: string[];
+  exclude_mime?: string[];
+  sort?: string;
+  order?: string;
+}
+
+export interface TrafficQueryRequestSpec {
+  method: "POST";
+  path: "/traffic/query";
+  body: TrafficQueryPayload;
+}
+
+/**
+ * Builds the backend traffic query request using POST /traffic/query with a
+ * JSON body so sensitive free-text search terms (`q` and `body`) never appear
+ * in request URLs or access logs.
+ */
+export function buildTrafficQueryRequest(
+  page = 0,
+  size = 100,
+  host = "",
+  method = "",
+  q = "",
+  opts: TrafficQueryOptions = {},
+): TrafficQueryRequestSpec {
+  const payload: TrafficQueryPayload = { page, size };
+  if (host) payload.host = host;
+  if (method && method !== "all") payload.method = method;
+  if (q) payload.q = q;
+  if (opts.body) payload.body = opts.body;
+  if (opts.path) payload.path = opts.path;
+  if (opts.status && opts.status !== "all") payload.status = opts.status;
+  if (opts.respMin && /^\d+$/.test(opts.respMin.trim())) {
+    payload.resp_min = Number.parseInt(opts.respMin.trim(), 10);
+  }
+  if (opts.respMax && /^\d+$/.test(opts.respMax.trim())) {
+    payload.resp_max = Number.parseInt(opts.respMax.trim(), 10);
+  }
+  const mime = normalizeTokenList(opts.mimeTypes);
+  if (mime.length > 0) payload.mime = mime;
+  if (opts.hideStatic) payload.hide_static = true;
+  if (opts.inScope) payload.in_scope = true;
+  if (opts.inScope && opts.scopeTaskId && /^\d+$/.test(opts.scopeTaskId.trim())) {
+    payload.scope_task_id = Number.parseInt(opts.scopeTaskId.trim(), 10);
+  }
+  const excludeHost = normalizeTokenList(opts.excludeHosts);
+  if (excludeHost.length > 0) payload.exclude_host = excludeHost;
+  const excludePath = normalizeTokenList(opts.excludePaths);
+  if (excludePath.length > 0) payload.exclude_path = excludePath;
+  const excludeStatus = normalizeTokenList(opts.excludeStatus);
+  if (excludeStatus.length > 0) payload.exclude_status = excludeStatus;
+  const excludeMime = normalizeTokenList(opts.excludeMimes);
+  if (excludeMime.length > 0) payload.exclude_mime = excludeMime;
+  if (opts.sort) payload.sort = opts.sort;
+  if (opts.order) payload.order = opts.order;
+
+  return {
+    method: "POST",
+    path: "/traffic/query",
+    body: payload,
+  };
+}
+
 export function hasSensitiveTrafficFilterText(state: TrafficFilterState): boolean {
   return Boolean(state.query.trim() || state.body.trim());
 }

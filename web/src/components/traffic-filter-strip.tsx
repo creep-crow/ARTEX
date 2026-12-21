@@ -705,14 +705,14 @@ export function TrafficFilterStrip({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="private">仅自己可见（默认）</SelectItem>
+                    <SelectItem value="private">仅当前账号可见（默认）</SelectItem>
                     <SelectItem value="shared">工作区共享（实例内已登录用户可见）</SelectItem>
                   </SelectContent>
                 </Select>
                 <p className="text-[11px] text-muted-foreground">
                   {saveVisibility === "shared"
                     ? "工作区共享预设对当前实例的其他已登录用户可见，仅创建者可修改或删除。"
-                    : "私有预设仅当前账号可见与管理，不会出现在其他用户的预设列表中。"}
+                    : "私有预设仅当前账号可见与管理，不会出现在其他账号的预设列表中。"}
                 </p>
               </div>
               {hasSensitiveTrafficFilterText(filters) && (
