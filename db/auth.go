@@ -126,6 +126,61 @@ RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at
 	return revoked, nil
 }
 
+// UpdatePasswordAndRevokeAllSessions atomically updates the password hash
+// setting and revokes all currently active sessions in a single transaction.
+// If either write fails, both changes are rolled back.
+func (d *DB) UpdatePasswordAndRevokeAllSessions(settingKey, passwordHash, reason string) ([]AuthSession, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+		settingKey, passwordHash,
+	); err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.Query(`
+UPDATE auth_sessions
+SET revoked_at = now(), revoked_reason = $1
+WHERE revoked_at IS NULL
+RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
+		reason,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var revoked []AuthSession
+	for rows.Next() {
+		var s AuthSession
+		var revokedAt time.Time
+		if err := rows.Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		t := revokedAt
+		s.RevokedAt = &t
+		revoked = append(revoked, s)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revoked, nil
+}
+
 // RecordAuthAuditEvent inserts a structured authentication audit event.
 func (d *DB) RecordAuthAuditEvent(ev AuthAuditEvent) (*AuthAuditEvent, error) {
 	var out AuthAuditEvent

@@ -2,6 +2,7 @@ package db
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -181,5 +182,128 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("saved audit event id=%d not found in ListAuthAuditEvents", saved.ID)
+	}
+}
+
+func TestUpdatePasswordAndRevokeAllSessionsRollbackOnRevokeFailure(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer d.Close()
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	settingKey := "test.auth.password_hash." + suffix
+	oldHash := "old-hash-" + suffix
+	newHash := "new-hash-" + suffix
+	sessID1 := "test-tx-ses-1-" + suffix
+	sessID2 := "test-tx-ses-2-" + suffix
+	hash1 := sha256Hex("raw-tx-token-1-" + suffix)
+	hash2 := sha256Hex("raw-tx-token-2-" + suffix)
+	fnName := "fail_auth_sessions_update_" + suffix
+	trgName := "trg_fail_auth_sessions_update_" + suffix
+
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+		_, _ = d.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
+		_, _ = d.Exec(`DELETE FROM auth_sessions WHERE session_id IN ($1, $2)`, sessID1, sessID2)
+		_, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, settingKey)
+	})
+
+	if err := d.SetSetting(settingKey, oldHash); err != nil {
+		t.Fatalf("SetSetting(old): %v", err)
+	}
+	if _, err := d.CreateAuthSession(sessID1, hash1, "ARTEX", "198.51.100.10", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateAuthSession(1): %v", err)
+	}
+	if _, err := d.CreateAuthSession(sessID2, hash2, "ARTEX", "198.51.100.11", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateAuthSession(2): %v", err)
+	}
+
+	// Inject a failure during the UPDATE auth_sessions statement (on the 2nd
+	// session row) to verify both the settings write and any partial session
+	// update roll back together.
+	if _, err := d.Exec(fmt.Sprintf(`
+CREATE FUNCTION %s() RETURNS trigger AS $$
+BEGIN
+	IF NEW.session_id = '%s' AND NEW.revoked_reason = 'password_changed' THEN
+		RAISE EXCEPTION 'simulated session revoke failure';
+	END IF;
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
+	FOR EACH ROW EXECUTE FUNCTION %s();`, fnName, sessID2, trgName, fnName)); err != nil {
+		t.Fatalf("install failure trigger: %v", err)
+	}
+
+	revoked, err := d.UpdatePasswordAndRevokeAllSessions(settingKey, newHash, "password_changed")
+	if err == nil {
+		t.Fatalf("expected UpdatePasswordAndRevokeAllSessions to fail, got revoked=%+v", revoked)
+	}
+
+	// Both the password hash update and all session revocations must be rolled back.
+	gotHash, ok, err := d.GetSetting(settingKey)
+	if err != nil || !ok {
+		t.Fatalf("GetSetting after rollback: ok=%v err=%v", ok, err)
+	}
+	if gotHash != oldHash {
+		t.Fatalf("password setting was not rolled back: got %q, want %q", gotHash, oldHash)
+	}
+	for name, tokenHash := range map[string]string{"session1": hash1, "session2": hash2} {
+		sess, err := d.ValidateAuthSession(tokenHash)
+		if err != nil {
+			t.Fatalf("ValidateAuthSession(%s): %v", name, err)
+		}
+		if sess == nil {
+			t.Fatalf("expected %s to remain active after transaction rollback", name)
+		}
+	}
+}
+
+func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing.T) {
+	d1, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer d1.Close()
+
+	// Re-apply schema.sql via a second Open to verify repeated migration is idempotent.
+	d2, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatalf("second Open (repeated migration): %v", err)
+	}
+	defer d2.Close()
+
+	for _, table := range []string{
+		"guard_audit_entries",
+		"guard_attributions",
+		"auth_sessions",
+		"auth_audit_events",
+	} {
+		var reg sql.NullString
+		if err := d2.QueryRow(`SELECT to_regclass($1)::text`, table).Scan(&reg); err != nil {
+			t.Fatalf("check table %s: %v", table, err)
+		}
+		if !reg.Valid || reg.String == "" {
+			t.Fatalf("expected table %q to exist after repeated migration", table)
+		}
+	}
+
+	for _, idx := range []string{
+		"idx_guard_audit_entries_task_id",
+		"idx_auth_sessions_active",
+		"idx_auth_sessions_subject_active",
+		"idx_auth_sessions_expires_at",
+		"idx_auth_audit_events_created_at",
+		"idx_auth_audit_events_event",
+	} {
+		var exists bool
+		if err := d2.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)`, idx).Scan(&exists); err != nil {
+			t.Fatalf("check index %s: %v", idx, err)
+		}
+		if !exists {
+			t.Fatalf("expected index %q to exist after repeated migration", idx)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -479,6 +480,91 @@ func TestAuthChangePasswordRevokesAllSessionsAndWritesAuditEvent(t *testing.T) {
 	}
 	if revokedCount < 2 {
 		t.Fatalf("expected at least 2 session.revoked(password_changed) audit events, got %d (%+v)", revokedCount, events)
+	}
+}
+
+func TestAuthChangePasswordRollsBackOnSessionRevocationFailure(t *testing.T) {
+	s, h := setupAuthTestServer(t, "old-password-123")
+
+	login := func(password, ip string) (*httptest.ResponseRecorder, *http.Cookie) {
+		body := fmt.Sprintf(`{"username":"ARTEX","password":%q}`, password)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+		req.RemoteAddr = ip + ":51500"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec, findCookie(rec.Result().Cookies(), sessionCookieName)
+	}
+
+	recA, sessionA := login("old-password-123", "198.51.100.20")
+	if recA.Code != http.StatusOK || sessionA == nil {
+		t.Fatalf("login A failed: status=%d body=%s", recA.Code, recA.Body.String())
+	}
+	recB, sessionB := login("old-password-123", "198.51.100.21")
+	if recB.Code != http.StatusOK || sessionB == nil {
+		t.Fatalf("login B failed: status=%d body=%s", recB.Code, recB.Body.String())
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	fnName := "fail_change_pw_revoke_" + suffix
+	trgName := "trg_fail_change_pw_revoke_" + suffix
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+		_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
+	})
+
+	if _, err := s.m.pg.Exec(fmt.Sprintf(`
+CREATE FUNCTION %s() RETURNS trigger AS $$
+BEGIN
+	IF NEW.revoked_reason = 'password_changed' THEN
+		RAISE EXCEPTION 'simulated session revocation outage';
+	END IF;
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
+	FOR EACH ROW EXECUTE FUNCTION %s();`, fnName, trgName, fnName)); err != nil {
+		t.Fatalf("install failure trigger: %v", err)
+	}
+
+	changeReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"old-password-123","new_password":"new-password-456"}`))
+	changeReq.RemoteAddr = "198.51.100.20:51502"
+	changeReq.Header.Set("X-Forwarded-Proto", "https")
+	changeReq.AddCookie(sessionA)
+	changeRec := httptest.NewRecorder()
+	h.ServeHTTP(changeRec, changeReq)
+	if changeRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("change-password status=%d want 503; body=%s", changeRec.Code, changeRec.Body.String())
+	}
+	if cleared := findCookie(changeRec.Result().Cookies(), sessionCookieName); cleared != nil {
+		t.Fatalf("expected session cookie not to be cleared on rolled-back password change, got %+v", cleared)
+	}
+
+	// Remove the trigger so normal auth operations can be inspected cleanly.
+	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+	_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
+
+	// Both existing sessions MUST still be valid (session revocation rolled back).
+	for name, c := range map[string]*http.Cookie{"sessionA": sessionA, "sessionB": sessionB} {
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s after rolled-back password change: status=%d want 200; body=%s", name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// New password MUST NOT have taken effect.
+	newLoginRec, _ := login("new-password-456", "198.51.100.22")
+	if newLoginRec.Code != http.StatusUnauthorized {
+		t.Fatalf("login with rolled-back new password: status=%d want 401; body=%s", newLoginRec.Code, newLoginRec.Body.String())
+	}
+
+	// Old password MUST still work.
+	oldLoginRec, _ := login("old-password-123", "198.51.100.23")
+	if oldLoginRec.Code != http.StatusOK {
+		t.Fatalf("login with original password after rollback: status=%d want 200; body=%s", oldLoginRec.Code, oldLoginRec.Body.String())
 	}
 }
 

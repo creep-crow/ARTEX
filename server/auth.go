@@ -592,11 +592,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
-		return
-	}
-	revokedSessions, err := pg.RevokeAllAuthSessions("password_changed")
+	revokedSessions, err := pg.UpdatePasswordAndRevokeAllSessions(authPassKey, string(newHash), "password_changed")
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
