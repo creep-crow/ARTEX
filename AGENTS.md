@@ -10,20 +10,22 @@ This file documents the local verification commands that match `.github/workflow
 
 ## Go & PostgreSQL Verification
 
-Start a local PostgreSQL 16 instance matching `docker-compose.yml` and CI:
+Start a **temporary, disposable** local PostgreSQL 16 test database matching `docker-compose.yml` and CI (bound strictly to loopback `127.0.0.1` so the container with fixed example credentials is not exposed on other host interfaces):
 
 ```bash
 docker run -d --name artex-ci-pg \
   -e POSTGRES_USER=artex \
   -e POSTGRES_PASSWORD=artex \
   -e POSTGRES_DB=artex \
-  -p 5432:5432 \
+  -p 127.0.0.1:5432:5432 \
   --health-cmd "pg_isready -U artex -d artex" \
   --health-interval 5s \
   --health-timeout 3s \
   --health-retries 10 \
   postgres:16-alpine
 ```
+
+> **Note:** This container is strictly for ephemeral local test runs. Do **not** point `ARTEX_PG_DSN` at an existing development or production database, as tests create, mutate, and clean up tables and records. If `127.0.0.1:5432` is already in use by an existing local PostgreSQL instance, bind a different loopback port (for example, `-p 127.0.0.1:5433:5432`) and update the port in `ARTEX_PG_DSN` accordingly.
 
 Wait until the container is healthy, then export `ARTEX_PG_DSN` and run the exact CI commands from the repository root:
 
