@@ -188,6 +188,49 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 	if res := req(http.MethodPut, "/api/settings", `{"llm_records_retention_days":-1}`); res.Code != http.StatusBadRequest {
 		t.Fatalf("negative ttl status=%d, want 400", res.Code)
 	}
+	// Overflowing / above-upper-bound retention days (e.g. 106752, MaxRetentionDays+1) rejected with 400.
+	for _, body := range []string{
+		`{"llm_records_retention_days":106752}`,
+		`{"llm_usage_retention_days":106752}`,
+		`{"server_logs_retention_days":106752}`,
+		`{"llm_records_retention_days":36501}`,
+	} {
+		if res := req(http.MethodPut, "/api/settings", body); res.Code != http.StatusBadRequest {
+			t.Fatalf("oversized ttl %s status=%d, want 400", body, res.Code)
+		}
+	}
+	// Upper bound MaxRetentionDays is accepted.
+	if res := req(http.MethodPut, "/api/settings", `{"llm_records_retention_days":36500}`); res.Code != http.StatusOK {
+		t.Fatalf("max retention days status=%d body=%s, want 200", res.Code, res.Body.String())
+	}
+
+	// If an invalid/overflowing value is written directly to settings in DB,
+	// pruneExpiredAuditRows must halt and NOT delete current rows.
+	guardTag := "ret-guard-" + uuid.NewString()
+	nowTS := time.Now().UTC()
+	if _, err := m.pg.Exec(`INSERT INTO llm_records(ts, model, session_id, status) VALUES ($1, 'm', $2, 'ok')`, nowTS, guardTag); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = m.pg.Exec(`DELETE FROM llm_records WHERE session_id=$1`, guardTag)
+	}()
+	if err := m.pg.SetSetting(settingLLMRecordsRetentionDays, "106752"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RetentionPolicyValidated(); err == nil {
+		t.Fatal("RetentionPolicyValidated should reject 106752 days from DB")
+	}
+	s.pruneExpiredAuditRows(context.Background())
+	var kept int
+	if err := m.pg.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE session_id=$1`, guardTag).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 1 {
+		t.Fatalf("corrupted overflowing retention setting deleted current row: kept=%d, want 1", kept)
+	}
+	if err := m.SetRetentionDays(settingLLMRecordsRetentionDays, 0); err != nil {
+		t.Fatal(err)
+	}
 
 	// Seed an expired row in each table, enable retention via PUT /api/settings, and verify pruner deletes them.
 	tag := "ret-sched-" + uuid.NewString()

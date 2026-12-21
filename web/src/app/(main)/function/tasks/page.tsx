@@ -48,6 +48,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { QueryErrorState, StaleDataBanner, TableSkeleton } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskArchiveConfirmDialog } from "@/components/task-archive-confirm-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
@@ -1457,39 +1458,12 @@ function ArchiveConfirmDialog({
   trigger: React.ReactNode;
   onConfirm: () => Promise<void>;
 }) {
-  const [open, setOpen] = React.useState(false);
-  const [pending, setPending] = React.useState(false);
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !pending && setOpen(next)}>
-      <AlertDialogTrigger asChild>{trigger}</AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{count === 1 ? "归档任务" : `归档 ${count} 个任务`}</AlertDialogTitle>
-          <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            归档会停止任务调度，将图谱、LLM 历史、文件以及独占资产和流量压缩到本地冷存储。归档完成后可从“已归档”中还原。
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={pending}>取消</AlertDialogCancel>
-          <AlertDialogAction
-            disabled={pending}
-            onClick={async (event) => {
-              event.preventDefault();
-              setPending(true);
-              try {
-                await onConfirm();
-                setOpen(false);
-              } finally {
-                setPending(false);
-              }
-            }}
-          >
-            {pending && <Spinner data-icon="inline-start" />}
-            确认归档
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <TaskArchiveConfirmDialog
+      title={count === 1 ? "归档任务" : `归档 ${count} 个任务`}
+      trigger={trigger}
+      onConfirm={onConfirm}
+    />
   );
 }
 

@@ -16,6 +16,16 @@ import (
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
 // as minimal ID stubs; all heavyweight task-owned rows move into the package.
+func snapshotIncludesLLMRecords(snapshot *TaskArchiveSnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	if snapshot.StreamedTables["llm_records"] != "" {
+		return true
+	}
+	return rawRowCount(snapshot.Tables["llm_records"]) > 0
+}
+
 func (d *DB) CompleteTaskArchive(
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
@@ -68,8 +78,10 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
-		return err
+	if snapshotIncludesLLMRecords(snapshot) {
+		if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID); err != nil {
 		return err

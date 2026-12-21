@@ -483,6 +483,7 @@ func TestTaskArchiveExcludesLLMRecordsByDefaultAndRedactsOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
 		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID))
 		_ = d.DeleteTask(task.ID)
 	})
@@ -545,6 +546,61 @@ func TestTaskArchiveExcludesLLMRecordsByDefaultAndRedactsOptIn(t *testing.T) {
 	}
 	if !strings.Contains(exported, redact.Placeholder) {
 		t.Fatalf("exported llm_records.ndjson missing redaction placeholder: %s", exported)
+	}
+
+	// Full archive -> restore round-trip under the default policy (llm_records excluded):
+	// CompleteTaskArchive must NOT delete online llm_records when they are not captured
+	// in the archive snapshot, and RestoreTaskArchive must succeed with online llm_records intact.
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='snapshot_database',progress=10 WHERE id=$1`, queued.ID, Archiving); err != nil {
+		t.Fatal(err)
+	}
+	defaultCommitSnap, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(queued.ID, defaultCommitSnap, "/tmp/test-default-policy.tar.zst", "sha256-default", 100, 50); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := d.GetTask(task.ID); err != nil || live != nil {
+		t.Fatalf("archived task must be hidden after default archive, got %+v, %v", live, err)
+	}
+	var onlineCountAfterArchive int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&onlineCountAfterArchive); err != nil {
+		t.Fatal(err)
+	}
+	if onlineCountAfterArchive != 1 {
+		t.Fatalf("default archive deleted unarchived online llm_records: count=%d, want 1", onlineCountAfterArchive)
+	}
+
+	if _, err := d.QueueTaskArchiveRestore(queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='restore_database',progress=40 WHERE id=$1`, queued.ID, Restoring); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RestoreTaskArchive(queued.ID, defaultCommitSnap, 0); err != nil {
+		t.Fatalf("RestoreTaskArchive under default policy failed: %v", err)
+	}
+	if err := d.CompleteTaskArchiveRestore(queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	restoredTask, err := d.GetTask(task.ID)
+	if err != nil || restoredTask == nil {
+		t.Fatalf("restored task missing after default archive restore: task=%+v err=%v", restoredTask, err)
+	}
+	var onlineCountAfterRestore int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&onlineCountAfterRestore); err != nil {
+		t.Fatal(err)
+	}
+	if onlineCountAfterRestore != 1 {
+		t.Fatalf("online llm_records missing after default archive restore: count=%d, want 1", onlineCountAfterRestore)
 	}
 }
 

@@ -602,7 +602,7 @@ func (m *Manager) SetArchiveIncludeLLMRecords(on bool) error {
 }
 
 // RetentionPolicy returns the configured TTL windows (in days; 0 = disabled)
-// for llm_records, llm_usage, and server_logs.
+// for llm_records, llm_usage, and server_logs. Out-of-range values fall back to 0.
 func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
 	if m.pg == nil {
 		return pgdb.RetentionPolicy{}
@@ -613,7 +613,7 @@ func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
 			return 0
 		}
 		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil || n < 0 {
+		if err != nil || pgdb.ValidateRetentionDays(n) != nil {
 			return 0
 		}
 		return n
@@ -626,11 +626,59 @@ func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
 	}
 }
 
-// SetRetentionDays persists a non-negative TTL (in days; 0 disables pruning) for
+// RetentionPolicyValidated parses and validates all configured retention TTL
+// settings, returning an error if any persisted value is non-numeric or outside
+// [0, pgdb.MaxRetentionDays]. Callers should halt pruning when this returns an error.
+func (m *Manager) RetentionPolicyValidated() (pgdb.RetentionPolicy, error) {
+	if m.pg == nil {
+		return pgdb.RetentionPolicy{}, nil
+	}
+	readDays := func(key string) (int, error) {
+		v, ok, err := m.pg.GetSetting(key)
+		if err != nil {
+			return 0, fmt.Errorf("read %s: %w", key, err)
+		}
+		if !ok || strings.TrimSpace(v) == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, fmt.Errorf("%s 值无效: %q", key, v)
+		}
+		if err := pgdb.ValidateRetentionDays(n); err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		return n, nil
+	}
+	llmRecords, err := readDays(settingLLMRecordsRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	llmUsage, err := readDays(settingLLMUsageRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	serverLogs, err := readDays(settingServerLogsRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	policy := pgdb.RetentionPolicy{
+		LLMRecordsTTLDays: llmRecords,
+		LLMUsageTTLDays:   llmUsage,
+		ServerLogsTTLDays: serverLogs,
+		BatchSize:         pgdb.DefaultRetentionBatchSize,
+	}
+	if err := policy.Validate(); err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	return policy, nil
+}
+
+// SetRetentionDays persists a validated TTL (in days; 0 disables pruning) for
 // one retention setting key.
 func (m *Manager) SetRetentionDays(key string, days int) error {
-	if days < 0 {
-		return fmt.Errorf("%s 必须 >= 0", key)
+	if err := pgdb.ValidateRetentionDays(days); err != nil {
+		return fmt.Errorf("%s 需在 0 到 %d 天之间", key, pgdb.MaxRetentionDays)
 	}
 	return m.pg.SetSetting(key, strconv.Itoa(days))
 }

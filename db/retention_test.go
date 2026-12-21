@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 )
@@ -92,6 +93,81 @@ func TestPruneAuditRetentionBoundedBatches(t *testing.T) {
 		}
 		if remaining != 2 {
 			t.Errorf("%s remaining=%d, want 2 fresh rows", table, remaining)
+		}
+	}
+
+	// Boundary check: MaxRetentionDays is valid and must not delete current rows.
+	maxRes, err := d.PruneAuditRetention(context.Background(), RetentionPolicy{
+		LLMRecordsTTLDays: MaxRetentionDays,
+		LLMUsageTTLDays:   MaxRetentionDays,
+		ServerLogsTTLDays: MaxRetentionDays,
+		BatchSize:         2,
+	}, now)
+	if err != nil {
+		t.Fatalf("PruneAuditRetention at MaxRetentionDays=%d failed: %v", MaxRetentionDays, err)
+	}
+	if maxRes.LLMRecordsDeleted != 0 || maxRes.LLMUsageDeleted != 0 || maxRes.ServerLogsDeleted != 0 {
+		t.Fatalf("MaxRetentionDays unexpectedly deleted fresh rows: %+v", maxRes)
+	}
+
+	// Overflow and out-of-range values (including 106752 days which overflows int64 time.Duration)
+	// must be rejected before running any DELETE so fresh rows are never deleted.
+	invalidPolicies := []RetentionPolicy{
+		{LLMRecordsTTLDays: -1},
+		{LLMUsageTTLDays: -5},
+		{ServerLogsTTLDays: -1},
+		{LLMRecordsTTLDays: MaxRetentionDays + 1},
+		{LLMUsageTTLDays: MaxRetentionDays + 1},
+		{ServerLogsTTLDays: MaxRetentionDays + 1},
+		{LLMRecordsTTLDays: 106752},
+		{LLMUsageTTLDays: 106752},
+		{ServerLogsTTLDays: 106752},
+		{LLMRecordsTTLDays: math.MaxInt},
+		// Valid table mixed with an invalid table must halt the entire cycle.
+		{LLMRecordsTTLDays: 1, ServerLogsTTLDays: 106752},
+	}
+	for _, pol := range invalidPolicies {
+		res, err := d.PruneAuditRetention(context.Background(), pol, now)
+		if err == nil {
+			t.Fatalf("PruneAuditRetention(%+v) succeeded, want validation error", pol)
+		}
+		if res.LLMRecordsDeleted != 0 || res.LLMUsageDeleted != 0 || res.ServerLogsDeleted != 0 {
+			t.Fatalf("invalid policy %+v deleted rows: %+v", pol, res)
+		}
+	}
+	for _, table := range []string{"llm_records", "llm_usage", "server_logs"} {
+		var remaining int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&remaining); err != nil {
+			t.Fatal(err)
+		}
+		if remaining != 2 {
+			t.Errorf("%s remaining=%d after invalid policies, want 2 fresh rows", table, remaining)
+		}
+	}
+}
+
+func TestValidateRetentionDaysBoundaries(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	for _, valid := range []int{0, 1, 7, 365, MaxRetentionDays} {
+		if err := ValidateRetentionDays(valid); err != nil {
+			t.Errorf("ValidateRetentionDays(%d) = %v, want nil", valid, err)
+		}
+		if valid > 0 {
+			cutoff, err := retentionCutoff(now, valid)
+			if err != nil {
+				t.Errorf("retentionCutoff(%d) = %v, want nil", valid, err)
+			}
+			if !cutoff.Before(now) {
+				t.Errorf("retentionCutoff(%d) = %s is not before %s", valid, cutoff, now)
+			}
+		}
+	}
+	for _, invalid := range []int{-1, -100, MaxRetentionDays + 1, 106752, math.MaxInt} {
+		if err := ValidateRetentionDays(invalid); err == nil {
+			t.Errorf("ValidateRetentionDays(%d) = nil, want error", invalid)
+		}
+		if _, err := retentionCutoff(now, invalid); err == nil {
+			t.Errorf("retentionCutoff(%d) = nil, want error", invalid)
 		}
 	}
 }

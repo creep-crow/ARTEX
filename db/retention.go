@@ -10,8 +10,22 @@ import (
 // statement during retention pruning so cleanup does not lock active tables.
 const DefaultRetentionBatchSize = 1000
 
+// MaxRetentionDays is the maximum allowed TTL window (100 years). It stays well
+// below the int64 time.Duration overflow threshold (106,752 days = ~292 years),
+// preventing cutoff calculations from wrapping into the future.
+const MaxRetentionDays = 36500
+
+// ValidateRetentionDays checks that a retention TTL in days is within [0, MaxRetentionDays].
+// Zero disables pruning for that table.
+func ValidateRetentionDays(days int) error {
+	if days < 0 || days > MaxRetentionDays {
+		return fmt.Errorf("retention days %d out of range [0, %d]", days, MaxRetentionDays)
+	}
+	return nil
+}
+
 // RetentionPolicy configures TTL windows (in days) for audit and log tables.
-// A non-positive value disables pruning for that table.
+// A zero value disables pruning for that table.
 type RetentionPolicy struct {
 	LLMRecordsTTLDays int
 	LLMUsageTTLDays   int
@@ -19,9 +33,34 @@ type RetentionPolicy struct {
 	BatchSize         int
 }
 
+// Validate checks that all configured retention windows are within [0, MaxRetentionDays].
+func (p RetentionPolicy) Validate() error {
+	if err := ValidateRetentionDays(p.LLMRecordsTTLDays); err != nil {
+		return fmt.Errorf("llm_records_retention_days: %w", err)
+	}
+	if err := ValidateRetentionDays(p.LLMUsageTTLDays); err != nil {
+		return fmt.Errorf("llm_usage_retention_days: %w", err)
+	}
+	if err := ValidateRetentionDays(p.ServerLogsTTLDays); err != nil {
+		return fmt.Errorf("server_logs_retention_days: %w", err)
+	}
+	return nil
+}
+
 // Enabled reports whether at least one table has a positive retention window.
 func (p RetentionPolicy) Enabled() bool {
 	return p.LLMRecordsTTLDays > 0 || p.LLMUsageTTLDays > 0 || p.ServerLogsTTLDays > 0
+}
+
+func retentionCutoff(now time.Time, days int) (time.Time, error) {
+	if days <= 0 || days > MaxRetentionDays {
+		return time.Time{}, fmt.Errorf("retention days %d out of range [1, %d]", days, MaxRetentionDays)
+	}
+	cutoff := now.Add(-time.Duration(days) * 24 * time.Hour)
+	if !cutoff.Before(now) {
+		return time.Time{}, fmt.Errorf("retention cutoff %s is not before %s", cutoff.Format(time.RFC3339), now.Format(time.RFC3339))
+	}
+	return cutoff, nil
 }
 
 // RetentionPruneResult summarizes rows removed in a single pruning cycle.
@@ -57,6 +96,9 @@ func (d *DB) PruneServerLogs(ctx context.Context, cutoff time.Time, batchSize in
 // server_logs using bounded-batch deletes.
 func (d *DB) PruneAuditRetention(ctx context.Context, policy RetentionPolicy, now time.Time) (RetentionPruneResult, error) {
 	var res RetentionPruneResult
+	if err := policy.Validate(); err != nil {
+		return res, fmt.Errorf("invalid retention policy: %w", err)
+	}
 	if !policy.Enabled() {
 		return res, nil
 	}
@@ -68,7 +110,10 @@ func (d *DB) PruneAuditRetention(ctx context.Context, policy RetentionPolicy, no
 		batchSize = DefaultRetentionBatchSize
 	}
 	if policy.LLMRecordsTTLDays > 0 {
-		cutoff := now.Add(-time.Duration(policy.LLMRecordsTTLDays) * 24 * time.Hour)
+		cutoff, err := retentionCutoff(now, policy.LLMRecordsTTLDays)
+		if err != nil {
+			return res, fmt.Errorf("prune llm_records: %w", err)
+		}
 		n, err := d.PruneLLMRecords(ctx, cutoff, batchSize)
 		res.LLMRecordsDeleted = n
 		if err != nil {
@@ -76,7 +121,10 @@ func (d *DB) PruneAuditRetention(ctx context.Context, policy RetentionPolicy, no
 		}
 	}
 	if policy.LLMUsageTTLDays > 0 {
-		cutoff := now.Add(-time.Duration(policy.LLMUsageTTLDays) * 24 * time.Hour)
+		cutoff, err := retentionCutoff(now, policy.LLMUsageTTLDays)
+		if err != nil {
+			return res, fmt.Errorf("prune llm_usage: %w", err)
+		}
 		n, err := d.PruneLLMUsage(ctx, cutoff, batchSize)
 		res.LLMUsageDeleted = n
 		if err != nil {
@@ -84,7 +132,10 @@ func (d *DB) PruneAuditRetention(ctx context.Context, policy RetentionPolicy, no
 		}
 	}
 	if policy.ServerLogsTTLDays > 0 {
-		cutoff := now.Add(-time.Duration(policy.ServerLogsTTLDays) * 24 * time.Hour)
+		cutoff, err := retentionCutoff(now, policy.ServerLogsTTLDays)
+		if err != nil {
+			return res, fmt.Errorf("prune server_logs: %w", err)
+		}
 		n, err := d.PruneServerLogs(ctx, cutoff, batchSize)
 		res.ServerLogsDeleted = n
 		if err != nil {

@@ -20,19 +20,9 @@ import { toast } from "sonner";
 import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { SectionErrorBoundary } from "@/components/section-error-boundary";
 import { StatusBadge } from "@/components/status-badge";
+import { TaskArchiveConfirmDialog } from "@/components/task-archive-confirm-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -592,22 +582,11 @@ function TaskDetailInner() {
             <TaskLLMControl task={task} profiles={profiles} onUpdated={() => void refreshTask()} />
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
             {canArchive ? (
-              <AlertDialog>
-                <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      任务图谱、关联记录、独占资产与流量、工作文件和 LLM
-                      历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>取消</AlertDialogCancel>
-                    <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
+              <TaskArchiveConfirmDialog
+                title={`归档任务 #${task.id}？`}
+                trigger={archiveTrigger}
+                onConfirm={archiveTask}
+              />
             ) : (
               <Tooltip>
                 <TooltipTrigger asChild>

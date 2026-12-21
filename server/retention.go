@@ -46,7 +46,11 @@ func (s *Server) runRetentionPruner(ctx context.Context) {
 }
 
 func (s *Server) pruneExpiredAuditRows(ctx context.Context) {
-	policy := s.m.RetentionPolicy()
+	policy, err := s.m.RetentionPolicyValidated()
+	if err != nil {
+		log.Printf("[retention] invalid retention policy, skipping prune: %v", err)
+		return
+	}
 	if !policy.Enabled() {
 		return
 	}
