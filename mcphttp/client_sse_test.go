@@ -502,3 +502,300 @@ func TestInsecureTLSPreservedOnCustomTransport(t *testing.T) {
 	}
 	defer c.Close()
 }
+
+func clearProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(key, "")
+	}
+}
+
+func newDualMCPTestHandler() http.Handler {
+	messages := make(chan []byte, 8)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mcp":
+			var req rpcRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if req.ID == 0 {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{}}`),
+			})
+		case "/sse":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprint(w, "event: endpoint\ndata: /message?sessionId=proxy-test\n\n")
+			flusher.Flush()
+			for {
+				select {
+				case payload := <-messages:
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", payload)
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		case "/message":
+			var req rpcRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			if req.ID == 0 {
+				return
+			}
+			payload, _ := json.Marshal(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{}}`),
+			})
+			messages <- payload
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+func TestEnvProxyPolicyForNewAndNewSSE(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		// Answer with valid MCP responses if accidentally reached so a broken
+		// proxy guard would visibly hit the mock proxy.
+		if strings.HasSuffix(r.URL.Path, "/sse") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "event: endpoint\ndata: /message?sessionId=from-proxy\n\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rpcResponse{
+			JSONRPC: "2.0",
+			ID:      1,
+			Result:  json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{}}`),
+		})
+	}))
+	defer proxySrv.Close()
+
+	t.Run("insecure=false rejects HTTP_PROXY for New and NewSSE", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		// Even with ARTEX_MCP_ALLOW_LOCAL=1 (which would otherwise allow dialing
+		// the local mock proxy on 127.0.0.1), proxying to an unverified target
+		// must fail closed before contacting the proxy.
+		t.Setenv(AllowLocalTargetsEnv, "1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if c, err := New(ctx, "proxied-http", "http://169.254.169.254/mcp", map[string]string{
+			"Authorization": "Bearer INERT_CANARY_TOKEN",
+		}, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected New(insecure=false) to reject HTTP_PROXY")
+		} else if !strings.Contains(err.Error(), "environment proxy") {
+			t.Fatalf("expected explicit environment proxy error from New, got: %v", err)
+		}
+
+		if c, err := NewSSE(ctx, "proxied-sse", "http://169.254.169.254/sse", map[string]string{
+			"Authorization": "Bearer INERT_CANARY_TOKEN",
+		}, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected NewSSE(insecure=false) to reject HTTP_PROXY")
+		} else if !strings.Contains(err.Error(), "environment proxy") {
+			t.Fatalf("expected explicit environment proxy error from NewSSE, got: %v", err)
+		}
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("insecure=false rejects HTTPS_PROXY for New and NewSSE", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+		t.Setenv(AllowLocalTargetsEnv, "1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if c, err := New(ctx, "proxied-https", "https://169.254.169.254/mcp", nil, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected New(insecure=false) to reject HTTPS_PROXY")
+		} else if !strings.Contains(err.Error(), "environment proxy") {
+			t.Fatalf("expected explicit environment proxy error from New, got: %v", err)
+		}
+
+		if c, err := NewSSE(ctx, "proxied-https-sse", "https://169.254.169.254/sse", nil, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected NewSSE(insecure=false) to reject HTTPS_PROXY")
+		} else if !strings.Contains(err.Error(), "environment proxy") {
+			t.Fatalf("expected explicit environment proxy error from NewSSE, got: %v", err)
+		}
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("insecure=false respects NO_PROXY and still enforces dial guard", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("NO_PROXY", "169.254.169.254")
+		t.Setenv(AllowLocalTargetsEnv, "1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		if c, err := New(ctx, "noproxy-http", "http://169.254.169.254/mcp", nil, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected New to block direct metadata dial under NO_PROXY")
+		} else if !strings.Contains(err.Error(), "blocked dial target IP 169.254.169.254") {
+			t.Fatalf("expected dial guard error under NO_PROXY for New, got: %v", err)
+		}
+
+		if c, err := NewSSE(ctx, "noproxy-sse", "http://169.254.169.254/sse", nil, false); err == nil {
+			_ = c.Close()
+			t.Fatal("expected NewSSE to block direct metadata dial under NO_PROXY")
+		} else if !strings.Contains(err.Error(), "blocked dial target IP 169.254.169.254") {
+			t.Fatalf("expected dial guard error under NO_PROXY for NewSSE, got: %v", err)
+		}
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("insecure=true preserves direct-connect behavior and dial guard when env proxy is set", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+		t.Setenv(AllowLocalTargetsEnv, "1")
+
+		u, err := url.Parse("https://mcp.example.test/mcp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tr := newHTTPTransport(u, true); tr.Proxy != nil {
+			t.Fatal("expected insecure=true transport to keep Proxy=nil (direct only)")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// Because insecure=true ignores HTTP_PROXY, it attempts a direct dial to
+		// 169.254.169.254 and is blocked by dialControl rather than hitting the proxy
+		// or returning an environment-proxy error.
+		if c, err := New(ctx, "insecure-direct-http", "http://169.254.169.254/mcp", nil, true); err == nil {
+			_ = c.Close()
+			t.Fatal("expected New(insecure=true) to block direct metadata dial")
+		} else if !strings.Contains(err.Error(), "blocked dial target IP 169.254.169.254") {
+			t.Fatalf("expected dial guard error from New(insecure=true), got: %v", err)
+		}
+
+		if c, err := NewSSE(ctx, "insecure-direct-sse", "http://169.254.169.254/sse", nil, true); err == nil {
+			_ = c.Close()
+			t.Fatal("expected NewSSE(insecure=true) to block direct metadata dial")
+		} else if !strings.Contains(err.Error(), "blocked dial target IP 169.254.169.254") {
+			t.Fatalf("expected dial guard error from NewSSE(insecure=true), got: %v", err)
+		}
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("insecure=true connects directly to self-signed TLS server when HTTPS_PROXY is set", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("HTTPS_PROXY", proxySrv.URL)
+
+		tlsSrv := httptest.NewTLSServer(newDualMCPTestHandler())
+		defer tlsSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		c, err := New(ctx, "tls-direct-http", tlsSrv.URL+"/mcp", nil, true)
+		if err != nil {
+			t.Fatalf("expected New(insecure=true) to connect directly with HTTPS_PROXY set: %v", err)
+		}
+		_ = c.Close()
+
+		sseClient, err := NewSSE(ctx, "tls-direct-sse", tlsSrv.URL+"/sse", nil, true)
+		if err != nil {
+			t.Fatalf("expected NewSSE(insecure=true) to connect directly with HTTPS_PROXY set: %v", err)
+		}
+		_ = sseClient.Close()
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("insecure=false connects directly to loopback server when HTTP_PROXY is set", func(t *testing.T) {
+		clearProxyEnv(t)
+		proxyHits.Store(0)
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+
+		localSrv := httptest.NewServer(newDualMCPTestHandler())
+		defer localSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		c, err := New(ctx, "local-http", localSrv.URL+"/mcp", nil, false)
+		if err != nil {
+			t.Fatalf("expected New(insecure=false) to connect directly to loopback: %v", err)
+		}
+		_ = c.Close()
+
+		sseClient, err := NewSSE(ctx, "local-sse", localSrv.URL+"/sse", nil, false)
+		if err != nil {
+			t.Fatalf("expected NewSSE(insecure=false) to connect directly to loopback: %v", err)
+		}
+		_ = sseClient.Close()
+
+		if proxyHits.Load() != 0 {
+			t.Fatalf("expected 0 requests to mock proxy, got %d", proxyHits.Load())
+		}
+	})
+
+	t.Run("envProxyGuard redacts proxy credentials in error message", func(t *testing.T) {
+		clearProxyEnv(t)
+		t.Setenv("HTTP_PROXY", "http://proxyuser:secretpass@127.0.0.1:8888")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		c, err := New(ctx, "cred-redact", "http://mcp.example.test/mcp", nil, false)
+		if err == nil {
+			_ = c.Close()
+			t.Fatal("expected New(insecure=false) to reject proxied request")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "environment proxy") {
+			t.Fatalf("expected environment proxy error, got: %v", err)
+		}
+		if strings.Contains(msg, "secretpass") || strings.Contains(msg, "proxyuser") {
+			t.Fatalf("expected proxy credentials to be redacted from error, got: %v", err)
+		}
+	})
+}

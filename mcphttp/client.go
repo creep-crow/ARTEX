@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/net/http/httpproxy"
 )
 
 const protocolVersion = "2025-06-18"
@@ -222,6 +223,51 @@ func dialControl(allowLoopback bool) func(network, address string, c syscall.Raw
 	}
 }
 
+func redactProxyURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host
+	}
+	return u.Redacted()
+}
+
+// envProxyGuard returns a Transport.Proxy function for verified-TLS (insecure=false)
+// clients. Requests that connect directly (no matching environment proxy, excluded
+// by NO_PROXY, or loopback targets) proceed with DialContext enforcing dialControl
+// on the actual destination IP. When an environment proxy would intercept the
+// request, DialContext only sees the proxy's address and cannot verify that the
+// final target complies with the dial IP policy, so the request fails closed.
+func envProxyGuard() func(*http.Request) (*url.URL, error) {
+	proxyFunc := httpproxy.FromEnvironment().ProxyFunc()
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		proxyURL, err := proxyFunc(req.URL)
+		if err != nil {
+			return nil, fmt.Errorf("mcphttp: invalid environment proxy configuration: %w", err)
+		}
+		if proxyURL != nil {
+			return nil, fmt.Errorf(
+				"mcphttp: refusing to route %s through environment proxy %s because dial IP restrictions cannot be verified for the final target (add the host to NO_PROXY or unset HTTP_PROXY/HTTPS_PROXY)",
+				req.URL.Host,
+				redactProxyURL(proxyURL),
+			)
+		}
+		return nil, nil
+	}
+}
+
+// newHTTPTransport builds the HTTP transport for both New and NewSSE with explicit
+// proxy policies for each TLS configuration:
+//   - insecure=true: preserves the historical direct-connect behavior (Proxy=nil,
+//     ignoring HTTP_PROXY/HTTPS_PROXY) while skipping TLS verification and enforcing
+//     dialControl directly on the target IP.
+//   - insecure=false: permits direct connections (including NO_PROXY bypasses) with
+//     dialControl on the target IP, and fails closed when an environment proxy would
+//     be used because DialContext only sees the proxy address.
 func newHTTPTransport(baseURL *url.URL, insecure bool) *http.Transport {
 	var transport *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -237,6 +283,7 @@ func newHTTPTransport(baseURL *url.URL, insecure bool) *http.Transport {
 	}
 	transport.DialContext = dialer.DialContext
 	if insecure {
+		transport.Proxy = nil
 		if transport.TLSClientConfig == nil {
 			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 		} else {
@@ -244,6 +291,8 @@ func newHTTPTransport(baseURL *url.URL, insecure bool) *http.Transport {
 			cfg.InsecureSkipVerify = true
 			transport.TLSClientConfig = cfg
 		}
+	} else {
+		transport.Proxy = envProxyGuard()
 	}
 	return transport
 }
@@ -269,7 +318,11 @@ func newHTTPClient(baseURL *url.URL, timeout time.Duration, insecure bool) *http
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
-// present a self-signed certificate can still be reached (issue #108).
+// present a self-signed certificate can still be reached (issue #108), and
+// connections always dial directly without inheriting environment proxies.
+// When insecure is false, requests that would route through HTTP_PROXY or
+// HTTPS_PROXY fail closed because dial IP restrictions cannot be verified on
+// the final target.
 func New(ctx context.Context, server, rawURL string, headers map[string]string, insecure bool) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
@@ -295,7 +348,8 @@ func New(ctx context.Context, server, rawURL string, headers map[string]string, 
 
 // NewSSE connects to the legacy MCP SSE transport: a long-lived GET /sse
 // announces a per-session POST /message endpoint, while JSON-RPC responses are
-// delivered asynchronously as SSE message events.
+// delivered asynchronously as SSE message events. It enforces the same TLS and
+// environment-proxy policy as New.
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
