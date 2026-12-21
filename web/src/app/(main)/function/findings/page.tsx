@@ -40,6 +40,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import {
+  partitionSelectedIds,
+  pruneSelectionAfterBatchDelete,
+  pruneSelectionAfterBatchStatus,
+  syncSelectedSummaries,
+} from "@/lib/findings-bulk-triage";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
 import type {
@@ -293,53 +299,13 @@ export default function FindingsPage() {
 
   const selectedIdList = React.useMemo(() => [...selectedIds], [selectedIds]);
   const hiddenSelectedCount = React.useMemo(
-    () => selectedIdList.filter((id) => !visibleIds.has(id)).length,
+    () => partitionSelectedIds(selectedIdList, visibleIds).hiddenSelectedIds.length,
     [selectedIdList, visibleIds],
   );
 
   // 同步已选项的元数据快照，便于在跨页/改筛选/刷新后于确认弹窗中展示每条待操作记录。
   React.useEffect(() => {
-    if (selectedIds.size === 0) {
-      setSelectedSummaries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-      return;
-    }
-    const visibleById = new Map<string, Finding>();
-    for (const item of visibleFindings) {
-      if (item.finding_id) visibleById.set(item.finding_id, item);
-    }
-    setSelectedSummaries((prev) => {
-      let changed = false;
-      const next: Record<string, SelectedFindingSummary> = {};
-      for (const id of selectedIds) {
-        const live = visibleById.get(id);
-        if (live) {
-          const summary: SelectedFindingSummary = {
-            id,
-            name: live.name ?? "",
-            vulnclass: live.vulnclass,
-            severity: live.severity,
-            status: live.status,
-            task_id: live.task_id ?? null,
-          };
-          const old = prev[id];
-          if (
-            !old ||
-            old.name !== summary.name ||
-            old.vulnclass !== summary.vulnclass ||
-            old.severity !== summary.severity ||
-            old.status !== summary.status ||
-            old.task_id !== summary.task_id
-          ) {
-            changed = true;
-          }
-          next[id] = summary;
-        } else if (prev[id]) {
-          next[id] = prev[id];
-        }
-      }
-      if (!changed && Object.keys(next).length === Object.keys(prev).length) return prev;
-      return next;
-    });
+    setSelectedSummaries((prev) => syncSelectedSummaries(prev, selectedIds, visibleFindings));
   }, [selectedIds, visibleFindings]);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
@@ -637,18 +603,7 @@ export default function FindingsPage() {
         } else {
           toast.info("未找到可更新的漏洞");
         }
-        const dropFromSelection = new Set<string>(result.missing_ids);
-        if (status !== "all" && nextStatus !== status) {
-          for (const id of result.updated_ids) dropFromSelection.add(id);
-          for (const id of result.unchanged_ids) dropFromSelection.add(id);
-        }
-        if (dropFromSelection.size > 0) {
-          setSelectedIds((prev) => {
-            const next = new Set(prev);
-            for (const id of dropFromSelection) next.delete(id);
-            return next;
-          });
-        }
+        setSelectedIds((prev) => pruneSelectionAfterBatchStatus(prev, result, status, nextStatus));
         setPendingBulkAction(null);
         refreshAfterBatchMutation();
       } catch (e) {
@@ -667,11 +622,7 @@ export default function FindingsPage() {
       try {
         const result = await api.batchDeleteFindings(ids);
         const removed = new Set<string>([...result.deleted_ids, ...result.missing_ids]);
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of removed) next.delete(id);
-          return next;
-        });
+        setSelectedIds((prev) => pruneSelectionAfterBatchDelete(prev, result));
         setExpanded((cur) => {
           if (cur?.startsWith("finding:") && removed.has(cur.slice("finding:".length))) {
             setEdit(null);
