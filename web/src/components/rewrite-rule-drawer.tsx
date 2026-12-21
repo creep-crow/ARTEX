@@ -12,13 +12,16 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  buildRewriteRuleUpdatePayload,
   inferScopeType,
   isSensitiveRewriteKey,
+  isSensitiveRewriteRule,
   REWRITE_ACTION_OPTIONS,
   REWRITE_HTTP_METHODS,
   REWRITE_MATCH_MODE_OPTIONS,
   REWRITE_SCOPE_OPTIONS,
   REWRITE_SECTION_OPTIONS,
+  sanitizeRewriteRuleFields,
   validateRewriteRuleClient,
 } from "@/lib/rewrite-rules";
 import type {
@@ -26,6 +29,8 @@ import type {
   ProxyRewriteMatchMode,
   ProxyRewriteRule,
   ProxyRewriteRuleInput,
+  ProxyRewriteRuleRevealResp,
+  ProxyRewriteRuleUpdateInput,
   ProxyRewriteScopeType,
   ProxyRewriteSection,
 } from "@/lib/types";
@@ -37,7 +42,8 @@ interface RewriteRuleDrawerProps {
   editing: ProxyRewriteRule | null;
   defaultPriority?: number;
   titlePrefix?: string;
-  onSubmit: (input: ProxyRewriteRuleInput) => Promise<void>;
+  onReveal?: (id: number) => Promise<ProxyRewriteRuleRevealResp>;
+  onSubmit: (input: ProxyRewriteRuleUpdateInput) => Promise<void>;
 }
 
 const EMPTY_FORM: ProxyRewriteRuleInput = {
@@ -61,17 +67,31 @@ export function RewriteRuleDrawer({
   editing,
   defaultPriority = 10,
   titlePrefix,
+  onReveal,
   onSubmit,
 }: RewriteRuleDrawerProps) {
   const [form, setForm] = React.useState<ProxyRewriteRuleInput>(EMPTY_FORM);
   const [showSecret, setShowSecret] = React.useState(false);
+  const [revealing, setRevealing] = React.useState(false);
+  const [secretLoaded, setSecretLoaded] = React.useState(false);
+  const [dirty, setDirty] = React.useState({ matchPattern: false, replaceValue: false });
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      // Clear form state immediately on close so sensitive drafts do not linger in memory.
+      setForm(EMPTY_FORM);
+      setShowSecret(false);
+      setSecretLoaded(false);
+      setDirty({ matchPattern: false, replaceValue: false });
+      setError("");
+      return;
+    }
     setError("");
     setShowSecret(false);
+    setSecretLoaded(false);
+    setDirty({ matchPattern: false, replaceValue: false });
     if (editing) {
       setForm({
         name: editing.name,
@@ -99,6 +119,13 @@ export function RewriteRuleDrawer({
   const showMatchPattern = form.action === "replace" || (isBody && form.action === "remove");
   const showValue = form.action !== "remove";
   const isSecret = isSensitiveRewriteKey(form.section, form.match_key);
+  const editingSensitive = Boolean(editing && isSensitiveRewriteRule(editing) && editing.section === form.section);
+  const hasStoredReplaceValue = Boolean(
+    editingSensitive && editing?.has_replace_value && !dirty.replaceValue && !secretLoaded,
+  );
+  const hasStoredMatchPattern = Boolean(
+    editingSensitive && editing?.has_match_pattern && !dirty.matchPattern && !secretLoaded,
+  );
 
   const scopePlaceholder =
     REWRITE_SCOPE_OPTIONS.find((o) => o.value === form.scope_type)?.placeholder ?? "api.acme.com";
@@ -111,9 +138,52 @@ export function RewriteRuleDrawer({
     });
   };
 
+  const handleToggleReveal = async () => {
+    if (showSecret) {
+      setShowSecret(false);
+      return;
+    }
+    if (editing && editingSensitive && !secretLoaded && onReveal) {
+      setRevealing(true);
+      setError("");
+      try {
+        const revealed = await onReveal(editing.id);
+        setForm((prev) => ({
+          ...prev,
+          match_pattern: dirty.matchPattern ? prev.match_pattern : revealed.match_pattern,
+          replace_value: dirty.replaceValue ? prev.replace_value : revealed.replace_value,
+        }));
+        setSecretLoaded(true);
+        setShowSecret(true);
+      } catch (err) {
+        setError(`获取敏感值失败：${(err as Error).message}`);
+      } finally {
+        setRevealing(false);
+      }
+      return;
+    }
+    setShowSecret(true);
+  };
+
+  const handleSectionChange = (section: ProxyRewriteSection) => {
+    setShowSecret(false);
+    setForm((p) => sanitizeRewriteRuleFields({ ...p, section }));
+  };
+
+  const handleActionChange = (action: ProxyRewriteAction) => {
+    setShowSecret(false);
+    setForm((p) => sanitizeRewriteRuleFields({ ...p, action }));
+    if (action === "remove") {
+      setDirty((d) => ({ ...d, replaceValue: true, matchPattern: isBody ? d.matchPattern : true }));
+    } else if (action === "set" || action === "add") {
+      setDirty((d) => ({ ...d, matchPattern: true }));
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const validationErr = validateRewriteRuleClient(form);
+    const sanitized = sanitizeRewriteRuleFields(form);
+    const validationErr = validateRewriteRuleClient(sanitized);
     if (validationErr) {
       setError(validationErr);
       return;
@@ -121,13 +191,8 @@ export function RewriteRuleDrawer({
     setSaving(true);
     setError("");
     try {
-      await onSubmit({
-        ...form,
-        name: form.name.trim(),
-        scope_pattern: form.scope_pattern.trim(),
-        match_key: form.match_key.trim(),
-        priority: Number.isFinite(form.priority) && form.priority > 0 ? Math.floor(form.priority) : defaultPriority,
-      });
+      const payload = buildRewriteRuleUpdatePayload(sanitized, editing, dirty, defaultPriority);
+      await onSubmit(payload);
       onOpenChange(false);
     } catch (err) {
       setError((err as Error).message || "保存失败");
@@ -216,7 +281,7 @@ export function RewriteRuleDrawer({
                 id="rw-section"
                 className="w-full"
                 value={form.section}
-                onChange={(e) => setForm((p) => ({ ...p, section: e.target.value as ProxyRewriteSection }))}
+                onChange={(e) => handleSectionChange(e.target.value as ProxyRewriteSection)}
               >
                 {REWRITE_SECTION_OPTIONS.map((o) => (
                   <NativeSelectOption key={o.value} value={o.value}>
@@ -233,7 +298,7 @@ export function RewriteRuleDrawer({
                 id="rw-action"
                 className="w-full"
                 value={form.action}
-                onChange={(e) => setForm((p) => ({ ...p, action: e.target.value as ProxyRewriteAction }))}
+                onChange={(e) => handleActionChange(e.target.value as ProxyRewriteAction)}
               >
                 {REWRITE_ACTION_OPTIONS.map((o) => (
                   <NativeSelectOption key={o.value} value={o.value}>
@@ -285,10 +350,21 @@ export function RewriteRuleDrawer({
                 </Label>
                 <Input
                   id="rw-match-pattern"
+                  type={isSecret && !showSecret ? "password" : "text"}
+                  autoComplete="off"
                   className="font-mono text-xs"
-                  placeholder={form.match_mode === "regex" ? "正则表达式，如 token=[a-z0-9]+" : "待替换子串"}
+                  placeholder={
+                    hasStoredMatchPattern
+                      ? "已保存敏感匹配内容（留空保持不变）"
+                      : form.match_mode === "regex"
+                        ? "正则表达式，如 token=[a-z0-9]+"
+                        : "待替换子串"
+                  }
                   value={form.match_pattern}
-                  onChange={(e) => setForm((p) => ({ ...p, match_pattern: e.target.value }))}
+                  onChange={(e) => {
+                    setDirty((d) => ({ ...d, matchPattern: true }));
+                    setForm((p) => ({ ...p, match_pattern: e.target.value }));
+                  }}
                 />
               </div>
             </div>
@@ -307,7 +383,10 @@ export function RewriteRuleDrawer({
                   className="font-mono text-xs"
                   placeholder="替换后的正文内容"
                   value={form.replace_value}
-                  onChange={(e) => setForm((p) => ({ ...p, replace_value: e.target.value }))}
+                  onChange={(e) => {
+                    setDirty((d) => ({ ...d, replaceValue: true }));
+                    setForm((p) => ({ ...p, replace_value: e.target.value }));
+                  }}
                 />
               ) : (
                 <div className="relative">
@@ -316,18 +395,34 @@ export function RewriteRuleDrawer({
                     type={isSecret && !showSecret ? "password" : "text"}
                     autoComplete="off"
                     className={cn("font-mono text-xs", isSecret && "pr-9")}
-                    placeholder={isHeader ? "Bearer eyJhbGciOi..." : "值"}
+                    placeholder={
+                      hasStoredReplaceValue
+                        ? "已保存敏感凭据（留空保持不变）"
+                        : isHeader
+                          ? "Bearer eyJhbGciOi..."
+                          : "值"
+                    }
                     value={form.replace_value}
-                    onChange={(e) => setForm((p) => ({ ...p, replace_value: e.target.value }))}
+                    onChange={(e) => {
+                      setDirty((d) => ({ ...d, replaceValue: true }));
+                      setForm((p) => ({ ...p, replace_value: e.target.value }));
+                    }}
                   />
                   {isSecret ? (
                     <button
                       type="button"
+                      disabled={revealing}
                       aria-label={showSecret ? "隐藏敏感值" : "显示敏感值"}
-                      className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
-                      onClick={() => setShowSecret((v) => !v)}
+                      className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground disabled:opacity-50"
+                      onClick={() => void handleToggleReveal()}
                     >
-                      {showSecret ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
+                      {revealing ? (
+                        <Loader2Icon className="size-4 animate-spin" />
+                      ) : showSecret ? (
+                        <EyeOffIcon className="size-4" />
+                      ) : (
+                        <EyeIcon className="size-4" />
+                      )}
                     </button>
                   ) : null}
                 </div>

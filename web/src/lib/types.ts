@@ -974,10 +974,30 @@ export interface ProxyRewriteRuleInput {
   replace_value: string;
 }
 
+export type ProxyRewriteRuleUpdateInput = Omit<ProxyRewriteRuleInput, "match_pattern" | "replace_value"> & {
+  match_pattern?: string;
+  replace_value?: string;
+};
+
+export interface ProxyRewriteRuleRevealResp {
+  id: number;
+  match_pattern: string;
+  replace_value: string;
+}
+
+export interface ProxyRewriteRuleDeleteResp {
+  deleted: boolean;
+  reload_error?: string;
+}
+
 export interface ProxyRewriteRule extends ProxyRewriteRuleInput {
   id: number;
   task_id?: number;
   methods: string[];
+  sensitive?: boolean;
+  has_match_pattern?: boolean;
+  has_replace_value?: boolean;
+  masked_summary?: string;
   created_at: string;
   updated_at: string;
 }
