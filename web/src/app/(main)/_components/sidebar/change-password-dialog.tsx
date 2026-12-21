@@ -16,6 +16,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
+import { auth } from "@/lib/auth";
 
 export function ChangePasswordDialog({
   open,
@@ -52,8 +53,10 @@ export function ChangePasswordDialog({
     api
       .changePassword(oldPassword, newPassword)
       .then(() => {
-        toast.success("密码已修改");
+        auth.clearCachedUser();
+        toast.success("密码已修改，所有设备会话已失效，请重新登录");
         onOpenChange(false);
+        window.location.href = "/login";
       })
       .catch((err) => toast.error(`修改失败：${(err as Error).message}`))
       .finally(() => setSaving(false));
@@ -65,7 +68,9 @@ export function ChangePasswordDialog({
         <form onSubmit={submit}>
           <DialogHeader>
             <DialogTitle>修改密码</DialogTitle>
-            <DialogDescription>需先输入当前密码验证；修改后您的个人登录密码将立即更新。</DialogDescription>
+            <DialogDescription>
+              需先输入当前密码验证；修改后所有设备的现有会话将立即失效，需要重新登录。
+            </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-4">
             <div className="flex flex-col gap-1.5">

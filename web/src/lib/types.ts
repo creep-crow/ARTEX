@@ -1280,7 +1280,7 @@ export interface AuthStatusResponse {
 }
 
 export interface AuthSessionResponse {
-  token: string;
+  ok?: boolean;
   user: UserAccount;
 }
 

@@ -1,9 +1,5 @@
 import type { UserAccount, UserRole } from "@/lib/types";
 
-const TOKEN_KEY = "artex_token";
-const USER_CACHE_KEY = "artex_user";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 天（秒）
-
 export interface CurrentUser {
   id: string;
   name: string;
@@ -13,85 +9,118 @@ export interface CurrentUser {
   role: UserRole;
 }
 
+const MOCK_USER: CurrentUser = {
+  id: "usr-mock-admin",
+  name: "Admin",
+  username: "admin",
+  email: "admin@example.invalid",
+  avatar: "",
+  role: "admin",
+};
+
 function isValidRole(value: unknown): value is UserRole {
   return value === "reviewer" || value === "operator" || value === "admin";
 }
 
-export function toCurrentUser(user: UserAccount): CurrentUser {
+export function toCurrentUser(user: UserAccount | CurrentUser): CurrentUser {
+  const displayName = "display_name" in user ? user.display_name : user.name;
   return {
     id: user.id,
-    name: user.display_name || user.username,
+    name: displayName || user.username,
     username: user.username,
-    email: user.email,
-    avatar: "",
+    email: user.email ?? "",
+    avatar: "avatar" in user ? (user.avatar ?? "") : "",
     role: isValidRole(user.role) ? user.role : "reviewer",
   };
 }
 
+// In-memory UI display cache only; session credentials live exclusively in the
+// server-managed HttpOnly cookie and are never stored in browser-readable storage.
+let cachedUser: CurrentUser | null = null;
+let inflightMe: Promise<CurrentUser | null> | null = null;
+
 export const auth = {
-  getToken(): string | null {
-    if (typeof window === "undefined") return null;
-    // Mock demo：无真实登录，返回一个假 token 让路由守卫放行、直接进主界面。
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+  getCachedUser(): CurrentUser | null {
+    if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
+    return cachedUser;
   },
 
-  setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // 同步写 cookie，供 Next.js middleware 服务端读取
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
+  // 仅用于内存中的 UI 展示缓存；权限校验始终由后端服务端强制执行。
+  setCachedUser(user: UserAccount | CurrentUser | null): void {
+    cachedUser = user ? toCurrentUser(user) : null;
   },
 
-  // 仅用于 UI 展示缓存；权限校验始终由后端服务端强制执行。
-  setCachedUser(user: UserAccount): void {
-    if (typeof window === "undefined") return;
-    localStorage.setItem(USER_CACHE_KEY, JSON.stringify(toCurrentUser(user)));
+  clearCachedUser(): void {
+    cachedUser = null;
+    inflightMe = null;
   },
 
-  clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_CACHE_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
-  },
+  async fetchCurrentUser(force = false): Promise<CurrentUser | null> {
+    if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
+    if (!force && cachedUser) return cachedUser;
+    if (!force && inflightMe !== null) return inflightMe;
 
-  // 返回最近一次由后端 /api/auth/me 或登录接口下发的展示元数据，
-  // 若本地尚无缓存则仅从 JWT payload 读取非权威展示字段（绝不用于安全判断）。
-  getCurrentUser(): CurrentUser | null {
-    if (typeof window === "undefined") return null;
-    const token = this.getToken();
-    if (!token) return null;
-    try {
-      const cached = localStorage.getItem(USER_CACHE_KEY);
-      if (cached) {
-        const parsed = JSON.parse(cached) as Partial<CurrentUser>;
-        if (parsed.id && parsed.username && isValidRole(parsed.role)) {
-          return {
-            id: parsed.id,
-            name: parsed.name || parsed.username,
-            username: parsed.username,
-            email: parsed.email ?? "",
-            avatar: parsed.avatar ?? "",
-            role: parsed.role,
-          };
+    inflightMe = fetch("/api/auth/me", {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          cachedUser = null;
+          return null;
         }
-      }
-    } catch {
-      // ignore corrupted cache
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          user?: UserAccount | CurrentUser;
+        };
+        if (data.authenticated === false || !data.user) {
+          cachedUser = null;
+          return null;
+        }
+        const normalized = toCurrentUser(data.user);
+        cachedUser = normalized;
+        return normalized;
+      })
+      .catch(() => {
+        cachedUser = null;
+        return null;
+      })
+      .finally(() => {
+        inflightMe = null;
+      });
+
+    return inflightMe;
+  },
+
+  async logout(): Promise<void> {
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      cachedUser = null;
+      inflightMe = null;
+      return;
     }
+    let res: Response;
     try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      if (!payload.sub || !payload.username || !isValidRole(payload.role)) return null;
-      return {
-        id: String(payload.sub),
-        name: String(payload.username),
-        username: String(payload.username),
-        email: typeof payload.email === "string" ? payload.email : "",
-        avatar: "",
-        role: payload.role,
-      };
-    } catch {
-      return null;
+      res = await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+    } catch (err) {
+      throw new Error("无法连接到服务，退出登录未确认，请检查网络后重试", { cause: err });
     }
+    if (!res.ok) {
+      let message = res.status >= 500 ? "服务暂时不可用，退出登录未确认，请稍后重试" : "退出登录未确认，请稍后重试";
+      try {
+        const data = (await res.json()) as { error?: unknown };
+        if (typeof data?.error === "string" && data.error.trim()) {
+          message = data.error.trim();
+        }
+      } catch {
+        // Ignore non-JSON error bodies and keep the fallback message.
+      }
+      throw new Error(message);
+    }
+    cachedUser = null;
+    inflightMe = null;
   },
 };

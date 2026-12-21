@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	jwtKeyFilename = "jwt.key"
-	minJWTKeyLen   = 32
-	authPassKey    = "auth.password_hash"
-	jwtTTL         = 7 * 24 * time.Hour
-	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	jwtKeyFilename    = "jwt.key"
+	minJWTKeyLen      = 32
+	authPassKey       = "auth.password_hash"
+	sessionCookieName = "artex_token"
+	jwtTTL            = 7 * 24 * time.Hour
+	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -190,16 +191,67 @@ func verifyJWT(tokenStr string, key []byte) (*authClaims, error) {
 	return claims, nil
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
-func extractToken(r *http.Request) string {
+func isSecureRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
+		first := strings.TrimSpace(strings.Split(proto, ",")[0])
+		if strings.EqualFold(first, "https") {
+			return true
+		}
+	}
+	return false
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(jwtTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isSecureRequest(r),
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   isSecureRequest(r),
+	})
+}
+
+// extractTokenWithSource reads the session token from the artex_token HttpOnly
+// cookie or Authorization: Bearer header. Query-string credentials (?token=)
+// are intentionally never accepted to prevent credential leakage in URLs/logs.
+func extractTokenWithSource(r *http.Request) (token string, fromCookie bool) {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value, true
+	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimPrefix(h, "Bearer ")
+		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" {
+			return tok, false
+		}
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
-		return c.Value
-	}
-	return r.URL.Query().Get("token")
+	return "", false
+}
+
+// extractToken reads the session token from the artex_token HttpOnly cookie
+// or Authorization: Bearer header.
+func extractToken(r *http.Request) string {
+	tok, _ := extractTokenWithSource(r)
+	return tok
 }
 
 // requireAuth wraps rr with JWT verification, live PostgreSQL user/session checks,
@@ -212,13 +264,16 @@ func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 			return
 		}
 
-		tok := extractToken(r)
+		tok, fromCookie := extractTokenWithSource(r)
 		if tok == "" {
 			writeErr(w, 401, "未授权")
 			return
 		}
 		claims, err := verifyJWT(tok, s.jwtKey)
 		if err != nil {
+			if fromCookie {
+				clearSessionCookie(w, r)
+			}
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
@@ -231,6 +286,9 @@ func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 				return
 			}
 			if user == nil || !user.IsActive || user.TokenVersion != claims.TokenVersion {
+				if fromCookie {
+					clearSessionCookie(w, r)
+				}
 				writeErr(w, 401, "账户已停用或凭证已失效")
 				return
 			}
@@ -240,6 +298,9 @@ func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 				return
 			}
 			if sess == nil {
+				if fromCookie {
+					clearSessionCookie(w, r)
+				}
 				writeErr(w, 401, "会话已失效，请重新登录")
 				return
 			}
@@ -392,7 +453,8 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = pg.TouchUserLogin(user.ID)
 	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.init", "user", user.ID, map[string]any{"username": user.Username})
-	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
+	setSessionCookie(w, r, tok)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
 // POST /api/auth/migrate — one-time migration converting a legacy
@@ -485,7 +547,8 @@ func (s *Server) authMigrate(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = pg.TouchUserLogin(user.ID)
 	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.migrate", "user", user.ID, map[string]any{"username": user.Username})
-	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
+	setSessionCookie(w, r, tok)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
 // POST /api/auth/login — validates per-user username/email and password and
@@ -541,7 +604,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
+	setSessionCookie(w, r, tok)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
 // GET /api/auth/me — returns the authoritative authenticated user profile.
@@ -558,13 +622,15 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if user == nil || !user.IsActive {
+			clearSessionCookie(w, r)
 			writeErr(w, 401, "账户已停用或不存在")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"user": user})
+		writeJSON(w, 200, map[string]any{"authenticated": true, "user": user})
 		return
 	}
 	writeJSON(w, 200, map[string]any{
+		"authenticated": true,
 		"user": map[string]any{
 			"id":           actor.ID,
 			"username":     actor.Username,
@@ -576,7 +642,8 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// POST /api/auth/logout — revokes the caller's current session immediately.
+// POST /api/auth/logout — revokes the caller's current session immediately and
+// clears the HttpOnly cookie only after server-side revocation succeeds.
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	actor, ok := actorFromContext(r.Context())
 	if !ok {
@@ -585,10 +652,11 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.m != nil && s.m.pg != nil && actor.SessionID != "" {
 		if err := s.m.pg.RevokeSession(actor.SessionID); err != nil {
-			writeErr(w, 500, "注销失败: "+err.Error())
+			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
 	}
+	clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -641,6 +709,11 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	if err := pg.RevokeAllUserSessions(user.ID); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	clearSessionCookie(w, r)
 	s.recordAudit(r, "user.change_password", "user", user.ID, map[string]any{"username": user.Username})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

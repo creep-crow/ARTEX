@@ -68,26 +68,31 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 		}
 	}
 	wantExplicitPolicies := map[string][]string{
-		"GET /api/llm/pricing":                            {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"PUT /api/llm/pricing":                            {db.RoleAdmin},
-		"GET /api/intercept/history/export":               {db.RoleAdmin, db.RoleReviewer},
-		"POST /api/assets/import":                         {db.RoleAdmin, db.RoleOperator},
-		"GET /api/traffic/presets":                        {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"POST /api/traffic/presets":                       {db.RoleAdmin, db.RoleOperator},
-		"PATCH /api/traffic/presets/{id}":                 {db.RoleAdmin, db.RoleOperator},
-		"DELETE /api/traffic/presets/{id}":                {db.RoleAdmin, db.RoleOperator},
-		"GET /api/traffic/rewrite-rules":                  {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"POST /api/traffic/rewrite-rules":                 {db.RoleAdmin},
-		"PUT /api/traffic/rewrite-rules/{id}":             {db.RoleAdmin},
-		"DELETE /api/traffic/rewrite-rules/{id}":          {db.RoleAdmin},
-		"POST /api/traffic/rewrite-rules/{id}/toggle":     {db.RoleAdmin},
-		"POST /api/traffic/rewrite-rules/reorder":         {db.RoleAdmin},
-		"GET /api/tasks/{id}/rewrite-rules":               {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"POST /api/tasks/{id}/rewrite-rules":              {db.RoleAdmin, db.RoleOperator},
-		"PUT /api/tasks/{id}/rewrite-rules/{rid}":         {db.RoleAdmin, db.RoleOperator},
-		"DELETE /api/tasks/{id}/rewrite-rules/{rid}":      {db.RoleAdmin, db.RoleOperator},
-		"POST /api/tasks/{id}/rewrite-rules/{rid}/toggle": {db.RoleAdmin, db.RoleOperator},
-		"POST /api/tasks/{id}/rewrite-rules/reorder":      {db.RoleAdmin, db.RoleOperator},
+		"GET /api/audit/governance":                         {db.RoleAdmin, db.RoleReviewer},
+		"GET /api/governance/audit-events":                  {db.RoleAdmin, db.RoleReviewer},
+		"POST /api/intercept/rules/{id}/revoke":             {db.RoleAdmin},
+		"POST /api/asset-intercept/rules/{id}/revoke":       {db.RoleAdmin},
+		"POST /api/tasks/{id}/intercept-rules/{rid}/revoke": {db.RoleAdmin},
+		"GET /api/llm/pricing":                              {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"PUT /api/llm/pricing":                              {db.RoleAdmin},
+		"GET /api/intercept/history/export":                 {db.RoleAdmin, db.RoleReviewer},
+		"POST /api/assets/import":                           {db.RoleAdmin, db.RoleOperator},
+		"GET /api/traffic/presets":                          {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/traffic/presets":                         {db.RoleAdmin, db.RoleOperator},
+		"PATCH /api/traffic/presets/{id}":                   {db.RoleAdmin, db.RoleOperator},
+		"DELETE /api/traffic/presets/{id}":                  {db.RoleAdmin, db.RoleOperator},
+		"GET /api/traffic/rewrite-rules":                    {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/traffic/rewrite-rules":                   {db.RoleAdmin},
+		"PUT /api/traffic/rewrite-rules/{id}":               {db.RoleAdmin},
+		"DELETE /api/traffic/rewrite-rules/{id}":            {db.RoleAdmin},
+		"POST /api/traffic/rewrite-rules/{id}/toggle":       {db.RoleAdmin},
+		"POST /api/traffic/rewrite-rules/reorder":           {db.RoleAdmin},
+		"GET /api/tasks/{id}/rewrite-rules":                 {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/tasks/{id}/rewrite-rules":                {db.RoleAdmin, db.RoleOperator},
+		"PUT /api/tasks/{id}/rewrite-rules/{rid}":           {db.RoleAdmin, db.RoleOperator},
+		"DELETE /api/tasks/{id}/rewrite-rules/{rid}":        {db.RoleAdmin, db.RoleOperator},
+		"POST /api/tasks/{id}/rewrite-rules/{rid}/toggle":   {db.RoleAdmin, db.RoleOperator},
+		"POST /api/tasks/{id}/rewrite-rules/reorder":        {db.RoleAdmin, db.RoleOperator},
 	}
 	for pattern, want := range wantExplicitPolicies {
 		got, ok := policies[pattern]
@@ -214,18 +219,38 @@ func TestLegacyMigrationAndMultiUserLoginFlow(t *testing.T) {
 		t.Fatalf("email login status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var loginResp struct {
+		OK    bool    `json:"ok"`
 		Token string  `json:"token"`
 		User  db.User `json:"user"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
-	if loginResp.Token == "" || loginResp.User.Role != db.RoleAdmin || loginResp.User.Email != "lead.admin@example.invalid" {
-		t.Fatalf("unexpected login response: %+v", loginResp)
+	if !loginResp.OK || loginResp.Token != "" || loginResp.User.Role != db.RoleAdmin || loginResp.User.Email != "lead.admin@example.invalid" {
+		t.Fatalf("unexpected login response (token must not be exposed in JSON): %+v", loginResp)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" || !sessionCookie.HttpOnly || sessionCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax %s cookie, got %+v", sessionCookieName, sessionCookie)
 	}
 
-	// /api/auth/me returns authoritative identity
-	rec = doAuthJSON(t, h, loginResp.Token, "GET", "/api/auth/me", nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "lead.admin@example.invalid") {
+	// /api/auth/me returns authoritative identity via HttpOnly cookie
+	meReq := httptest.NewRequest("GET", "/api/auth/me", nil)
+	meReq.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, meReq)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "lead.admin@example.invalid") || !strings.Contains(rec.Body.String(), `"authenticated":true`) {
 		t.Fatalf("auth/me status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Query-string ?token= must be rejected to prevent credential leakage in URLs/logs
+	rec = doAuthJSON(t, h, "", "GET", "/api/auth/me?token="+sessionCookie.Value, nil)
+	if rec.Code != 401 {
+		t.Fatalf("?token= query param returned %d, want 401", rec.Code)
 	}
 }
 
@@ -244,8 +269,11 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 		{"PUT", "/api/settings", map[string]any{"llm_record": false}},
 		{"POST", "/api/intercept/rules", map[string]any{"name": "r1"}},
 		{"DELETE", "/api/intercept/rules/999999", nil},
+		{"POST", "/api/intercept/rules/999999/revoke", map[string]any{"reason": "test"}},
 		{"DELETE", "/api/asset-intercept/rules/999999", nil},
+		{"POST", "/api/asset-intercept/rules/999999/revoke", map[string]any{"reason": "test"}},
 		{"DELETE", "/api/tasks/1/intercept-rules/999999", nil},
+		{"POST", "/api/tasks/1/intercept-rules/999999/revoke", map[string]any{"reason": "test"}},
 		{"PUT", "/api/agents/worker/prompt", map[string]any{"template": "hi"}},
 		{"PUT", "/api/llm/pricing", map[string]any{"pricing": []any{}}},
 		{"POST", "/api/traffic/rewrite-rules", map[string]any{"name": "global-rw"}},
@@ -289,6 +317,21 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/audit/governance", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/audit/governance = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, adminTok, "GET", "/api/audit/governance", nil); rec.Code != 200 {
+		t.Errorf("admin GET /api/audit/governance = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, operatorTok, "GET", "/api/audit/governance", nil); rec.Code != 403 {
+		t.Errorf("operator GET /api/audit/governance = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/governance/audit-events", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/governance/audit-events = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, adminTok, "GET", "/api/governance/audit-events", nil); rec.Code != 200 {
+		t.Errorf("admin GET /api/governance/audit-events = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, operatorTok, "GET", "/api/governance/audit-events", nil); rec.Code != 403 {
+		t.Errorf("operator GET /api/governance/audit-events = %d, want 403", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/intercept/history/export?format=json", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/intercept/history/export = %d, want 200", rec.Code)
@@ -348,10 +391,16 @@ func TestSyntheticReviewerApprovalAttributionAndPromptAttribution(t *testing.T) 
 	if rec.Code != 200 {
 		t.Fatalf("reviewer login status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var loginResp struct {
-		Token string `json:"token"`
+	var reviewerToken string
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			reviewerToken = c.Value
+			break
+		}
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+	if reviewerToken == "" {
+		t.Fatalf("reviewer login missing %s cookie", sessionCookieName)
+	}
 
 	// Create a pending approval and have reviewer.alice deny it with justification
 	pendingID, err := pg.CreateInterceptPending(0, 0, "apr-synth-20261221-0001", "worker", "Bash", []byte(`{"cmd":"echo test"}`), "manual review required", &db.InterceptAudit{
@@ -365,7 +414,7 @@ func TestSyntheticReviewerApprovalAttributionAndPromptAttribution(t *testing.T) 
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM intercept_pending WHERE id=$1`, pendingID) })
 
 	const justification = "Denied apr-synth-20261221-0001: exceeds approved review scope"
-	rec = doAuthJSON(t, h, loginResp.Token, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), map[string]any{
+	rec = doAuthJSON(t, h, reviewerToken, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), map[string]any{
 		"decision":      "denied",
 		"justification": justification,
 	})
@@ -391,7 +440,7 @@ func TestSyntheticReviewerApprovalAttributionAndPromptAttribution(t *testing.T) 
 	if rec.Code != 200 {
 		t.Fatalf("deactivate reviewer status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	rec = doAuthJSON(t, h, loginResp.Token, "GET", "/api/auth/me", nil)
+	rec = doAuthJSON(t, h, reviewerToken, "GET", "/api/auth/me", nil)
 	if rec.Code != 401 {
 		t.Fatalf("deactivated reviewer token returned %d, want 401", rec.Code)
 	}

@@ -621,13 +621,13 @@ func mustPostAuthToken(t *testing.T, client *http.Client, endpoint, password str
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST %s status=%d body=%s", endpoint, resp.StatusCode, string(raw))
 	}
-	var res struct {
-		Token string `json:"token"`
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookieName && c.Value != "" {
+			return c.Value
+		}
 	}
-	if err := json.Unmarshal(raw, &res); err != nil || res.Token == "" {
-		t.Fatalf("POST %s invalid token response: %s", endpoint, string(raw))
-	}
-	return res.Token
+	t.Fatalf("POST %s missing %s session cookie: %s", endpoint, sessionCookieName, string(raw))
+	return ""
 }
 
 func assertMarkersAndShutdown(t *testing.T, source string, texts []string, markerCount int) {

@@ -72,14 +72,13 @@ export default function SetupPage() {
       setLoading(true);
       setError("");
       try {
-        const { token, user } = await api.migrateAdmin({
+        const { user } = await api.migrateAdmin({
           username: trimmedUser,
           email: trimmedEmail,
           display_name: displayName.trim() || undefined,
           current_password: currentPassword,
           new_password: password || undefined,
         });
-        auth.setToken(token);
         if (user) auth.setCachedUser(user);
         window.location.replace("/function/tasks");
       } catch (err) {
@@ -101,13 +100,12 @@ export default function SetupPage() {
     setLoading(true);
     setError("");
     try {
-      const { token, user } = await api.initAdmin({
+      const { user } = await api.initAdmin({
         username: trimmedUser,
         email: trimmedEmail,
         display_name: displayName.trim() || undefined,
         password,
       });
-      auth.setToken(token);
       if (user) auth.setCachedUser(user);
       window.location.replace("/function/tasks");
     } catch (err) {

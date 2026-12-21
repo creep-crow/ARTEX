@@ -1386,9 +1386,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     updated_at: new Date().toISOString(),
   };
   if (path === "/auth/status") return { initialized: true, needs_migration: false };
-  if (path === "/auth/me") return { user: mockAdminUser };
+  if (path === "/auth/me") return { authenticated: true, user: mockAdminUser };
   if (path === "/auth/login" || path === "/auth/init" || path === "/auth/migrate") {
-    return { token: "mock-demo", user: mockAdminUser };
+    return { ok: true, user: mockAdminUser };
   }
   if (path === "/auth/logout" || path === "/auth/change-password") return { ok: true };
   if (path === "/users" && m === "GET") return { users: [mockAdminUser] };
