@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
@@ -122,6 +123,10 @@ type Server struct {
 	archiveWG     sync.WaitGroup
 	retentionWake chan struct{}
 	side          *sideQuestionState
+
+	// Export/archive redaction opt-out policy (disabled by default) and audit log mutex.
+	allowUnredactedExports bool
+	auditMu                sync.Mutex
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -154,7 +159,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
-		retentionWake: make(chan struct{}, 1)}
+		retentionWake:          make(chan struct{}, 1),
+		allowUnredactedExports: config.AllowUnredactedExports()}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -2146,6 +2152,18 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scope := q.Get("scope")
 	format := q.Get("format")
+	switch format {
+	case "md-single", "md-zip", "csv", "json", "sarif", "html":
+	default:
+		writeErr(w, 400, "bad format: "+format)
+		return
+	}
+
+	dec, status, msg := s.resolveExportRedaction(r, q.Get("redaction"), q.Get("reason"))
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
 
 	var ids []int64
 	var filter db.FindingFilter
@@ -2189,18 +2207,41 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	stamp := now.Format("20060102-150405")
+	if !dec.Redacted {
+		findingIDs := make([]int64, 0, len(fs))
+		for _, f := range fs {
+			if f != nil {
+				findingIDs = append(findingIDs, f.ID)
+			}
+		}
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation:  "findings_export",
+			Format:     format,
+			Scope:      scope,
+			FindingIDs: findingIDs,
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		stampExportHeaders(w, dec.Redacted)
+	}
+	exportOpts := report.ExportOptions{Redact: dec.Redacted}
+	redactor := traffic.DefaultExportRedactor()
+	if !dec.Redacted {
+		redactor = traffic.NoopExportRedactor()
 	}
 
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, _ = w.Write([]byte(report.FindingsMarkdownWithOptions(fs, now, exportOpts)))
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZip(path, fs, stage, now, dec.Redacted); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -2214,16 +2255,20 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write(report.FindingsCSVWithOptions(fs, exportOpts))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
-		out := make([]FindingDTO, 0, len(fs))
-		for _, f := range fs {
+		redactedFS, redactedAssets := redactor.RedactFindings(fs, assets)
+		out := make([]FindingDTO, 0, len(redactedFS))
+		for _, f := range redactedFS {
+			if f == nil {
+				continue
+			}
 			for i := range f.TrafficBindings {
 				f.TrafficBindings[i].Snapshot.ReqHead = ""
 				f.TrafficBindings[i].Snapshot.RespHead = ""
 			}
-			out = append(out, findingFromDB(f, assets))
+			out = append(out, findingFromDB(f, redactedAssets))
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
@@ -2231,7 +2276,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(out)
 	case "sarif":
 		assets := s.resolveFindingAssets(fs)
-		out, err := report.FindingsSARIF(fs, assets, now, BuildVersion)
+		out, err := report.FindingsSARIFWithOptions(fs, assets, now, BuildVersion, exportOpts)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -2240,7 +2285,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 	case "html":
 		assets := s.resolveFindingAssets(fs)
-		out, err := report.FindingsHTML(fs, assets, now)
+		out, err := report.FindingsHTMLWithOptions(fs, assets, now, exportOpts)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -4138,10 +4183,27 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	q := r.URL.Query()
+	dec, status, msg := s.resolveExportRedaction(r, q.Get("redaction"), q.Get("reason"))
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	t := s.m.ResolveTask(q.Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
+	}
+	if !dec.Redacted {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_report",
+			Format:    "markdown",
+			Scope:     "task",
+			TaskIDs:   []string{t.ID},
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
 	counts := map[string]int{}
@@ -4151,11 +4213,12 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			counts[ty] = len(ns)
 		}
 	}
-	md := report.Markdown(report.Input{
+	md := report.MarkdownWithOptions(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings,
-	})
+	}, report.ExportOptions{Redact: dec.Redacted})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	stampExportHeaders(w, dec.Redacted)
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))
 }
