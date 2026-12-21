@@ -76,7 +76,7 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	s, in, _ := evidenceFixture(t)
 	ctx := context.Background()
 	large := bytes.Repeat([]byte{0, 1, 2, 255, 'a', 'b'}, 180000)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		seedExchange(t, s, fmt.Sprint(i), large, i == 2)
 	}
 	refs := []db.TrafficRef{{TrafficID: "0", Role: "baseline", Note: "normal"}, {TrafficID: "1", Role: "proof", Note: "proof"}, {TrafficID: "2", Role: "verification", Note: "binary"}}
@@ -231,13 +231,11 @@ func TestEvidenceConcurrentBindAndDelete(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 10)
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			_, err := s.Bind(ctx, r.FindingID, []db.TrafficRef{{TrafficID: "race"}})
 			errs <- err
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)

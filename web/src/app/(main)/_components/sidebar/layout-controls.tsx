@@ -1,5 +1,7 @@
 "use client";
 
+import { useId } from "react";
+
 import { Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -23,6 +25,15 @@ import { applyThemePreset } from "@/lib/preferences/theme-utils";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 export function LayoutControls() {
+  const baseId = useId();
+  const themePresetId = `${baseId}-theme-preset`;
+  const fontId = `${baseId}-font`;
+  const themeModeLabelId = `${baseId}-theme-mode-label`;
+  const pageLayoutLabelId = `${baseId}-page-layout-label`;
+  const navbarStyleLabelId = `${baseId}-navbar-style-label`;
+  const sidebarStyleLabelId = `${baseId}-sidebar-style-label`;
+  const sidebarCollapsibleLabelId = `${baseId}-sidebar-collapsible-label`;
+
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const resolvedThemeMode = usePreferencesStore((s) => s.resolvedThemeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
@@ -99,7 +110,7 @@ export function LayoutControls() {
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button size="icon" aria-label="布局与外观设置">
+        <Button size="icon" aria-label="界面布局设置">
           <Settings aria-hidden="true" />
         </Button>
       </PopoverTrigger>
@@ -111,9 +122,11 @@ export function LayoutControls() {
           </div>
           <div className="space-y-3 **:data-[slot=toggle-group]:w-full **:data-[slot=toggle-group-item]:flex-1 **:data-[slot=toggle-group-item]:text-xs">
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Theme Preset</Label>
+              <Label htmlFor={themePresetId} className="font-medium text-xs">
+                Theme Preset
+              </Label>
               <Select value={themePreset} onValueChange={onThemePresetChange}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger id={themePresetId} size="sm" className="w-full text-xs">
                   <SelectValue placeholder="Preset" />
                 </SelectTrigger>
                 <SelectContent>
@@ -136,9 +149,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Fonts</Label>
+              <Label htmlFor={fontId} className="font-medium text-xs">
+                Fonts
+              </Label>
               <Select value={font} onValueChange={onFontChange}>
-                <SelectTrigger size="sm" className="w-full text-xs">
+                <SelectTrigger id={fontId} size="sm" className="w-full text-xs">
                   <SelectValue placeholder="Select font" />
                 </SelectTrigger>
                 <SelectContent>
@@ -154,8 +169,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Theme Mode</Label>
+              <Label id={themeModeLabelId} className="font-medium text-xs">
+                Theme Mode
+              </Label>
               <ToggleGroup
+                aria-labelledby={themeModeLabelId}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -176,8 +194,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Page Layout</Label>
+              <Label id={pageLayoutLabelId} className="font-medium text-xs">
+                Page Layout
+              </Label>
               <ToggleGroup
+                aria-labelledby={pageLayoutLabelId}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -195,8 +216,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Navbar Behavior</Label>
+              <Label id={navbarStyleLabelId} className="font-medium text-xs">
+                Navbar Behavior
+              </Label>
               <ToggleGroup
+                aria-labelledby={navbarStyleLabelId}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -214,8 +238,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Sidebar Style</Label>
+              <Label id={sidebarStyleLabelId} className="font-medium text-xs">
+                Sidebar Style
+              </Label>
               <ToggleGroup
+                aria-labelledby={sidebarStyleLabelId}
                 size="sm"
                 spacing={0}
                 variant="outline"
@@ -236,8 +263,11 @@ export function LayoutControls() {
             </div>
 
             <div className="space-y-1">
-              <Label className="font-medium text-xs">Sidebar Collapse Mode</Label>
+              <Label id={sidebarCollapsibleLabelId} className="font-medium text-xs">
+                Sidebar Collapse Mode
+              </Label>
               <ToggleGroup
+                aria-labelledby={sidebarCollapsibleLabelId}
                 size="sm"
                 spacing={0}
                 variant="outline"

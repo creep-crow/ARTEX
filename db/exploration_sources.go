@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"maps"
 	"sort"
 )
 
@@ -198,9 +199,7 @@ func (s *ExplorationStore) FindingIntentsWithSources() (map[int64]int64, error) 
 		if err != nil {
 			return nil, err
 		}
-		for findingID, intentID := range items {
-			out[findingID] = intentID
-		}
+		maps.Copy(out, items)
 	}
 	return out, nil
 }

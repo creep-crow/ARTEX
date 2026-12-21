@@ -46,8 +46,8 @@ export function AccountSwitcher({
         <DropdownMenuTrigger asChild>
           <button
             type="button"
-            aria-label={`账号菜单：${activeUser.name}`}
-            className="rounded-lg outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+            aria-label={`账户菜单：${activeUser.name}`}
+            className="inline-flex cursor-pointer items-center justify-center rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Avatar className="size-8 rounded-lg">
               <AvatarImage src={activeUser.avatar || undefined} alt={activeUser.name} />
