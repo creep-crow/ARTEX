@@ -1386,7 +1386,31 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
 
 -- =====================================================================
--- N. 代理 Match & Replace 替换规则（全局 + 任务级）
+-- N. Guard 审计日志与失败归因计数持久化
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS guard_audit_entries (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    ts         BIGINT NOT NULL,
+    tool       TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    command    TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_guard_audit_entries_task_id
+    ON guard_audit_entries(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS guard_attributions (
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    class      TEXT NOT NULL,
+    count      BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, class)
+);
+
+-- =====================================================================
+-- O. 代理 Match & Replace 替换规则（全局 + 任务级）
 -- task_id IS NULL 表示全局规则；task_id 非空表示任务级规则（随任务级联删除）。
 -- 每次增删改/启停/排序后由 Manager 原子重载到运行中的 go-mitmproxy 实例。
 -- =====================================================================

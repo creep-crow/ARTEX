@@ -876,6 +876,7 @@ export interface Session {
 
 // ---- Security ----
 export interface AuditEntry {
+  id?: number;
   ts: string;
   tool: string;
   action: "allow" | "block";
@@ -886,6 +887,7 @@ export interface AuditEntry {
 export interface Audit {
   entries?: AuditEntry[];
   attributions?: Record<string, number>;
+  has_more?: boolean;
 }
 
 // ---- Traffic ----
@@ -1298,6 +1300,7 @@ export interface Tool {
 // ---- Stats ----
 export interface Stats {
   assets: number;
+  asset_counts?: Record<string, number>;
   engine_mode: EngineMode;
   llm_configured: boolean;
   roe_enabled: boolean;
