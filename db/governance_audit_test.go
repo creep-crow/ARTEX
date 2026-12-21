@@ -6,22 +6,213 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
+var governanceTestDBSeq atomic.Uint64
+
+type governanceAuditRowSnapshot struct {
+	ID             int64
+	EventID        string
+	ResourceType   string
+	ResourceID     string
+	Action         string
+	Actor          string
+	ActorRole      string
+	DecidedAt      time.Time
+	Reason         string
+	BeforeSnapshot string
+	AfterSnapshot  string
+}
+
+type governanceAuditTableSnapshot struct {
+	DatabaseExists bool
+	TableExists    bool
+	Rows           []governanceAuditRowSnapshot
+}
+
+func snapshotGovernanceAuditTable(t *testing.T, adminConn *sql.DB, origDBName, baseDSN string) governanceAuditTableSnapshot {
+	t.Helper()
+
+	var dbExists bool
+	if err := adminConn.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, origDBName).Scan(&dbExists); err != nil {
+		t.Fatalf("check original database %q: %v", origDBName, err)
+	}
+	if !dbExists {
+		return governanceAuditTableSnapshot{DatabaseExists: false}
+	}
+
+	origConn, err := sql.Open("pgx", baseDSN)
+	if err != nil {
+		t.Fatalf("open original database %q: %v", origDBName, err)
+	}
+	defer func() {
+		if err := origConn.Close(); err != nil {
+			t.Errorf("close original database snapshot conn: %v", err)
+		}
+	}()
+
+	var regclass sql.NullString
+	if err := origConn.QueryRow(`SELECT to_regclass('governance_audit_events')::text`).Scan(&regclass); err != nil {
+		t.Fatalf("check governance_audit_events in original database %q: %v", origDBName, err)
+	}
+	if !regclass.Valid {
+		return governanceAuditTableSnapshot{DatabaseExists: true, TableExists: false}
+	}
+
+	rows, err := origConn.Query(`
+		SELECT id, event_id, resource_type, resource_id, action, actor, actor_role,
+		       decided_at, reason,
+		       COALESCE(before_snapshot::text, ''),
+		       COALESCE(after_snapshot::text, '')
+		FROM governance_audit_events
+		ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query governance_audit_events snapshot in original database %q: %v", origDBName, err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close governance_audit_events snapshot rows: %v", err)
+		}
+	}()
+
+	var snap []governanceAuditRowSnapshot
+	for rows.Next() {
+		var r governanceAuditRowSnapshot
+		if err := rows.Scan(
+			&r.ID, &r.EventID, &r.ResourceType, &r.ResourceID, &r.Action,
+			&r.Actor, &r.ActorRole, &r.DecidedAt, &r.Reason,
+			&r.BeforeSnapshot, &r.AfterSnapshot,
+		); err != nil {
+			t.Fatalf("scan governance_audit_events snapshot: %v", err)
+		}
+		r.DecidedAt = r.DecidedAt.UTC()
+		snap = append(snap, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate governance_audit_events snapshot: %v", err)
+	}
+	return governanceAuditTableSnapshot{
+		DatabaseExists: true,
+		TableExists:    true,
+		Rows:           snap,
+	}
+}
+
+func assertGovernanceAuditTableUnchanged(t *testing.T, before, after governanceAuditTableSnapshot) {
+	t.Helper()
+	if before.DatabaseExists != after.DatabaseExists {
+		t.Errorf("original database existence changed: before=%v after=%v", before.DatabaseExists, after.DatabaseExists)
+		return
+	}
+	if before.TableExists != after.TableExists {
+		t.Errorf("original database governance_audit_events table existence changed: before=%v after=%v", before.TableExists, after.TableExists)
+		return
+	}
+	if len(before.Rows) != len(after.Rows) {
+		t.Errorf("original database governance_audit_events row count changed: before=%d after=%d", len(before.Rows), len(after.Rows))
+		return
+	}
+	for i := range before.Rows {
+		b, a := before.Rows[i], after.Rows[i]
+		if b.ID != a.ID ||
+			b.EventID != a.EventID ||
+			b.ResourceType != a.ResourceType ||
+			b.ResourceID != a.ResourceID ||
+			b.Action != a.Action ||
+			b.Actor != a.Actor ||
+			b.ActorRole != a.ActorRole ||
+			!b.DecidedAt.Equal(a.DecidedAt) ||
+			b.Reason != a.Reason ||
+			b.BeforeSnapshot != a.BeforeSnapshot ||
+			b.AfterSnapshot != a.AfterSnapshot {
+			t.Errorf("original database governance_audit_events row %d changed:\nbefore=%+v\nafter =%+v", i, b, a)
+		}
+	}
+}
+
+// openGovernanceTestDB creates a disposable PostgreSQL database for governance
+// audit tests so append-only audit rows written during tests never pollute the
+// configured database. It also snapshots governance_audit_events in the
+// original database before the test and verifies in cleanup that both row count
+// and contents remain unchanged.
 func openGovernanceTestDB(t *testing.T) *DB {
 	t.Helper()
-	dsn, _, err := DSN()
+	baseDSN, _, err := DSN()
 	if err != nil {
 		t.Skip("no test database configured")
 	}
-	d, err := Open(dsn)
+	u, err := url.Parse(baseDSN)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatalf("governance audit tests require a postgres:// DSN for disposable database isolation, got parse err=%v scheme=%q", err, u.Scheme)
+	}
+	origDBName := strings.TrimPrefix(u.Path, "/")
+	if origDBName == "" {
+		origDBName = "postgres"
+	}
+
+	adminURL := *u
+	adminURL.Path = "/postgres"
+	adminConn, err := sql.Open("pgx", adminURL.String())
+	if err != nil {
+		t.Fatalf("open postgres admin conn: %v", err)
+	}
+	if err := adminConn.Ping(); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("ping postgres admin conn: %v", err)
+	}
+
+	beforeSnap := snapshotGovernanceAuditTable(t, adminConn, origDBName, baseDSN)
+
+	tempDBName := fmt.Sprintf("artex_gov_audit_%d_%d", time.Now().UnixNano(), governanceTestDBSeq.Add(1))
+	if _, err := adminConn.Exec(`CREATE DATABASE "` + tempDBName + `"`); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("create disposable test database %s: %v", tempDBName, err)
+	}
+
+	// Register cleanups in LIFO order:
+	// 1. Test-local cleanups run while d is still open.
+	// 2. d.Close() closes all connections to the disposable database.
+	// 3. DROP DATABASE drops the disposable database.
+	// 4. Verify the original database's governance_audit_events is untouched, then close adminConn.
+	t.Cleanup(func() {
+		defer func() {
+			if err := adminConn.Close(); err != nil {
+				t.Errorf("close postgres admin conn: %v", err)
+			}
+		}()
+		afterSnap := snapshotGovernanceAuditTable(t, adminConn, origDBName, baseDSN)
+		assertGovernanceAuditTableUnchanged(t, beforeSnap, afterSnap)
+	})
+	t.Cleanup(func() {
+		if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + tempDBName + `" WITH (FORCE)`); err != nil {
+			t.Errorf("drop disposable test database %s: %v", tempDBName, err)
+		}
+	})
+
+	tempURL := *u
+	tempURL.Path = "/" + tempDBName
+	d, err := Open(tempURL.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close disposable test database %s: %v", tempDBName, err)
+		}
+	})
+
+	var curDB string
+	if err := d.QueryRow(`SELECT current_database()`).Scan(&curDB); err != nil {
+		t.Fatalf("query current_database(): %v", err)
+	}
+	if curDB != tempDBName {
+		t.Fatalf("expected disposable database %q, got %q", tempDBName, curDB)
+	}
 	return d
 }
 
@@ -682,5 +873,20 @@ func TestTaskInterceptRuleAuditedLifecycleAndRollback(t *testing.T) {
 	}
 	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit); !errors.Is(err, ErrRuleRevoked) {
 		t.Fatalf("expected ErrRuleRevoked on second revoke, got %v", err)
+	}
+
+	// 5. Verify all four lifecycle audit events were persisted and append-only protection remains active.
+	allEvents, allTotal, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "task_intercept_rule",
+		ResourceID:   resID,
+	})
+	if err != nil || allTotal != 4 || len(allEvents) != 4 {
+		t.Fatalf("expected 4 lifecycle audit events for %s, total=%d len=%d err=%v", resID, allTotal, len(allEvents), err)
+	}
+	if _, err := d.Exec(`UPDATE governance_audit_events SET reason = 'tampered' WHERE id = $1`, allEvents[0].ID); err == nil {
+		t.Fatal("expected UPDATE on governance_audit_events to fail via append-only trigger")
+	}
+	if _, err := d.Exec(`DELETE FROM governance_audit_events WHERE id = $1`, allEvents[0].ID); err == nil {
+		t.Fatal("expected DELETE on governance_audit_events to fail via append-only trigger")
 	}
 }
