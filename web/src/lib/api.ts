@@ -23,6 +23,8 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetImportFormat,
+  AssetImportResponse,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -86,6 +88,9 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyRewriteRule,
+  ProxyRewriteRuleInput,
+  ProxyRewriteRulesResp,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -113,6 +118,8 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficFilterConfig,
+  TrafficFilterPreset,
   TrafficHost,
   TrafficResp,
   UpdateCheck,
@@ -337,6 +344,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    rewriteRules?: ProxyRewriteRuleInput[];
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -351,6 +359,7 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      rewrite_rules: input.rewriteRules ?? [], // 任务级代理 Match & Replace 规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -502,6 +511,20 @@ export const api = {
   toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
 
+  // ---- 任务级代理 Match & Replace 规则（总览）----
+  taskRewriteRules: (id: string) =>
+    get<{ rules: ProxyRewriteRule[] | null }>(`/tasks/${id}/rewrite-rules`).then((r) => arr(r.rules)),
+  createTaskRewriteRule: (id: string, rule: ProxyRewriteRuleInput) =>
+    post<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules`, rule),
+  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules/${ruleId}`, rule),
+  deleteTaskRewriteRule: (id: string, ruleId: number) =>
+    del<{ deleted: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}`),
+  toggleTaskRewriteRule: (id: string, ruleId: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
+  reorderTaskRewriteRules: (id: string, ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
+
   // 本任务测试范围列表（含继承自来源任务的范围）。
   taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
@@ -568,6 +591,120 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
+  importAssets: async (opts: {
+    file?: File | null;
+    content?: string;
+    url?: string;
+    filename?: string;
+    format?: AssetImportFormat;
+    baseUrl?: string;
+    companyId?: number;
+    dryRun: boolean;
+  }): Promise<AssetImportResponse> => {
+    if (MOCK) {
+      const base = opts.baseUrl?.trim() || "https://api.acme.com";
+      const cleanBase = base.replace(/\/+$/, "");
+      return {
+        dry_run: opts.dryRun,
+        committed: !opts.dryRun,
+        detected_format: opts.format && opts.format !== "auto" ? opts.format : "openapi",
+        detected_label:
+          opts.format === "swagger"
+            ? "Swagger 2.0"
+            : opts.format === "postman"
+              ? "Postman v2.1"
+              : opts.format === "urls"
+                ? "URL 列表"
+                : opts.format === "csv"
+                  ? "CSV 列表"
+                  : "OpenAPI 3.0",
+        filename: opts.file?.name ?? opts.filename ?? "acme-api-openapi.yaml",
+        services_total: 1,
+        endpoints_total: 4,
+        total_assets: 5,
+        new_count: 3,
+        existing_count: 2,
+        error_count: 0,
+        truncated: false,
+        total_before_cap: 5,
+        imported_services: opts.dryRun ? undefined : 1,
+        imported_endpoints: opts.dryRun ? undefined : 4,
+        company_id: opts.companyId,
+        items: [
+          { type: "service", url: cleanBase, param_count: 0, status: "existing" },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "query", name: "page", type: "integer" },
+              { location: "query", name: "status", type: "string" },
+            ],
+            param_count: 2,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "POST",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "body", name: "sku", type: "string" },
+              { location: "body", name: "quantity", type: "integer" },
+              { location: "body", name: "currency", type: "string" },
+              { location: "body", name: "coupon", type: "string" },
+            ],
+            param_count: 4,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/users/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "existing",
+          },
+          {
+            type: "endpoint",
+            method: "DELETE",
+            url: `${cleanBase}/v1/sessions/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "new",
+          },
+        ],
+        errors: [],
+      };
+    }
+
+    const token = getToken();
+    if (opts.file) {
+      const fd = new FormData();
+      fd.append("file", opts.file);
+      if (opts.format && opts.format !== "auto") fd.append("format", opts.format);
+      if (opts.baseUrl?.trim()) fd.append("base_url", opts.baseUrl.trim());
+      if (opts.companyId && opts.companyId > 0) fd.append("company_id", String(opts.companyId));
+      fd.append("dry_run", opts.dryRun ? "true" : "false");
+      const r = await fetch("/api/assets/import", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: fd,
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body?.error || `导入失败 (${r.status})`);
+      return body as AssetImportResponse;
+    }
+
+    return post<AssetImportResponse>("/assets/import", {
+      content: opts.content ?? "",
+      url: opts.url ?? "",
+      filename: opts.filename ?? "",
+      format: opts.format ?? "auto",
+      base_url: opts.baseUrl?.trim() ?? "",
+      company_id: opts.companyId ?? 0,
+      dry_run: opts.dryRun,
+    });
+  },
   // task-scoped view of the same endpoint — server-side paginated like `assets`
   taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(
@@ -872,23 +1009,48 @@ export const api = {
       status?: string;
       respMin?: string;
       respMax?: string;
+      mimeTypes?: string[];
+      hideStatic?: boolean;
+      inScope?: boolean;
+      scopeTaskId?: string;
+      excludeHosts?: string[];
+      excludePaths?: string[];
+      excludeStatus?: string[];
+      excludeMimes?: string[];
       sort?: string;
       order?: string;
     } = {},
-  ) =>
-    get<TrafficResp>(
-      `/traffic?page=${page}&size=${size}` +
-        (host ? `&host=${encodeURIComponent(host)}` : "") +
-        (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
-        (q ? `&q=${encodeURIComponent(q)}` : "") +
-        (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
-        (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
-        (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
-        (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
-        (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
-        (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
-    ),
+  ) => {
+    const params = new URLSearchParams();
+    params.set("page", String(page));
+    params.set("size", String(size));
+    if (host) params.set("host", host);
+    if (method && method !== "all") params.set("method", method);
+    if (q) params.set("q", q);
+    if (opts.body) params.set("body", opts.body);
+    if (opts.path) params.set("path", opts.path);
+    if (opts.status && opts.status !== "all") params.set("status", opts.status);
+    if (opts.respMin) params.set("resp_min", opts.respMin);
+    if (opts.respMax) params.set("resp_max", opts.respMax);
+    for (const m of opts.mimeTypes ?? []) if (m.trim()) params.append("mime", m.trim());
+    if (opts.hideStatic) params.set("hide_static", "1");
+    if (opts.inScope) params.set("in_scope", "1");
+    if (opts.inScope && opts.scopeTaskId) params.set("scope_task_id", opts.scopeTaskId);
+    for (const eh of opts.excludeHosts ?? []) if (eh.trim()) params.append("exclude_host", eh.trim());
+    for (const ep of opts.excludePaths ?? []) if (ep.trim()) params.append("exclude_path", ep.trim());
+    for (const es of opts.excludeStatus ?? []) if (es.trim()) params.append("exclude_status", es.trim());
+    for (const em of opts.excludeMimes ?? []) if (em.trim()) params.append("exclude_mime", em.trim());
+    if (opts.sort) params.set("sort", opts.sort);
+    if (opts.order) params.set("order", opts.order);
+    return get<TrafficResp>(`/traffic?${params.toString()}`);
+  },
+  trafficPresets: () =>
+    get<{ presets: TrafficFilterPreset[] }>(`/traffic/presets`).then((r) => ({ presets: arr(r.presets) })),
+  createTrafficPreset: (body: { name: string; description?: string; filters: TrafficFilterConfig }) =>
+    post<TrafficFilterPreset>(`/traffic/presets`, body),
+  updateTrafficPreset: (id: number, body: { name?: string; description?: string; filters?: TrafficFilterConfig }) =>
+    patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
+  deleteTrafficPreset: (id: number) => del<{ deleted: number }>(`/traffic/presets/${id}`),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
@@ -896,6 +1058,20 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // ---- 全局代理 Match & Replace 规则 ----
+  trafficRewriteRules: () =>
+    get<ProxyRewriteRulesResp>(`/traffic/rewrite-rules`).then((r) => ({
+      ...r,
+      rules: arr(r.rules),
+    })),
+  createTrafficRewriteRule: (rule: ProxyRewriteRuleInput) => post<ProxyRewriteRule>(`/traffic/rewrite-rules`, rule),
+  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
+  deleteTrafficRewriteRule: (id: number) => del<{ deleted: boolean }>(`/traffic/rewrite-rules/${id}`),
+  toggleTrafficRewriteRule: (id: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+  reorderTrafficRewriteRules: (ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/traffic/rewrite-rules/reorder`, { ids }),
   trafficBlob: async (hash: string): Promise<Uint8Array | null> => {
     if (MOCK) return null;
     const token = getToken();

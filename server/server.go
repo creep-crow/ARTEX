@@ -715,6 +715,13 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("PUT /api/tasks/{id}/intercept-rules/{rid}", rolesOperatorAdmin, s.taskInterceptUpdateRule)
 	rr.Handle("DELETE /api/tasks/{id}/intercept-rules/{rid}", rolesAdminOnly, s.taskInterceptDeleteRule)
 	rr.Handle("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", rolesOperatorAdmin, s.taskInterceptToggleRule)
+	// 任务级代理 Match & Replace 规则（全角色可读，运维与管理员可写）
+	rr.Handle("GET /api/tasks/{id}/rewrite-rules", rolesAll, s.taskListRewriteRules)
+	rr.Handle("POST /api/tasks/{id}/rewrite-rules", rolesOperatorAdmin, s.taskCreateRewriteRule)
+	rr.Handle("PUT /api/tasks/{id}/rewrite-rules/{rid}", rolesOperatorAdmin, s.taskUpdateRewriteRule)
+	rr.Handle("DELETE /api/tasks/{id}/rewrite-rules/{rid}", rolesOperatorAdmin, s.taskDeleteRewriteRule)
+	rr.Handle("POST /api/tasks/{id}/rewrite-rules/{rid}/toggle", rolesOperatorAdmin, s.taskToggleRewriteRule)
+	rr.Handle("POST /api/tasks/{id}/rewrite-rules/reorder", rolesOperatorAdmin, s.taskReorderRewriteRules)
 	rr.Handle("POST /api/tasks/control/batch", rolesOperatorAdmin, s.controlTasksBatch)
 	rr.Handle("GET /api/task-archives", rolesAll, s.listTaskArchives)
 	rr.Handle("GET /api/task-archives/{id}", rolesAll, s.getTaskArchive)
@@ -767,6 +774,7 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("GET /api/assets", rolesAll, s.listAssets)
 	rr.Handle("GET /api/assets/counts", rolesAll, s.assetCounts)
 	rr.Handle("POST /api/assets", rolesOperatorAdmin, s.insertAssets)
+	rr.Handle("POST /api/assets/import", rolesOperatorAdmin, s.importAssets)
 	rr.Handle("DELETE /api/assets", rolesOperatorAdmin, s.deleteAssets)
 
 	// company system
@@ -818,6 +826,18 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("GET /api/traffic/exchange", rolesAll, s.getTrafficExchange)
 	rr.Handle("GET /api/traffic/blob", rolesAll, s.getTrafficBlob)
 	rr.Handle("POST /api/traffic/export/har", rolesAll, s.exportTrafficHAR)
+	// 流量筛选预设（全角色可读，运维与管理员可写）
+	rr.Handle("GET /api/traffic/presets", rolesAll, s.pgListTrafficPresets)
+	rr.Handle("POST /api/traffic/presets", rolesOperatorAdmin, s.pgCreateTrafficPreset)
+	rr.Handle("PATCH /api/traffic/presets/{id}", rolesOperatorAdmin, s.pgUpdateTrafficPreset)
+	rr.Handle("DELETE /api/traffic/presets/{id}", rolesOperatorAdmin, s.pgDeleteTrafficPreset)
+	// 全局代理 Match & Replace 规则 — 全局代理改写策略写入与删除仅限管理员
+	rr.Handle("GET /api/traffic/rewrite-rules", rolesAll, s.trafficListRewriteRules)
+	rr.Handle("POST /api/traffic/rewrite-rules", rolesAdminOnly, s.trafficCreateRewriteRule)
+	rr.Handle("PUT /api/traffic/rewrite-rules/{id}", rolesAdminOnly, s.trafficUpdateRewriteRule)
+	rr.Handle("DELETE /api/traffic/rewrite-rules/{id}", rolesAdminOnly, s.trafficDeleteRewriteRule)
+	rr.Handle("POST /api/traffic/rewrite-rules/{id}/toggle", rolesAdminOnly, s.trafficToggleRewriteRule)
+	rr.Handle("POST /api/traffic/rewrite-rules/reorder", rolesAdminOnly, s.trafficReorderRewriteRules)
 	rr.Handle("GET /api/commands", rolesAll, s.pgListCommands)
 	rr.Handle("GET /api/commands/stats", rolesAll, s.pgToolStats) // 按工具聚合调用次数
 	rr.Handle("GET /api/llm/records", rolesAll, s.pgListLLMRecords)
@@ -1488,6 +1508,8 @@ type createTaskReq struct {
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	// RewriteRules 任务级代理 Match & Replace 规则(创建时录入,存 proxy_rewrite_rules)。
+	RewriteRules []proxyRewriteRuleReq `json:"rewrite_rules,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1539,12 +1561,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
+	rewriteRules, err := buildTaskRewriteRules(req.RewriteRules)
+	if err != nil {
+		writeErr(w, 400, "任务级替换规则无效："+err.Error())
+		return
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
+		RewriteRules:    rewriteRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3278,27 +3306,52 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
-	ex, matched, _ := tr.Page(traffic.PageQuery{
-		Host:    q.Get("host"),
-		Method:  q.Get("method"),
-		Query:   q.Get("q"),
-		Body:    q.Get("body"),
-		Path:    q.Get("path"),
-		Status:  q.Get("status"),
-		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:    q.Get("sort"),
-		Order:   q.Get("order"),
-	}, page, size)
+	inScope := parseQueryBool(q.Get("in_scope"))
+	pq := traffic.PageQuery{
+		Host:          q.Get("host"),
+		Method:        q.Get("method"),
+		Query:         q.Get("q"),
+		Body:          q.Get("body"),
+		Path:          q.Get("path"),
+		Status:        q.Get("status"),
+		RespMin:       int64(atoiDefault(q.Get("resp_min"), -1)),
+		RespMax:       int64(atoiDefault(q.Get("resp_max"), -1)),
+		MimeTypes:     parseQueryList(q["mime"]),
+		HideStatic:    parseQueryBool(q.Get("hide_static")),
+		ExcludeHosts:  parseQueryList(q["exclude_host"]),
+		ExcludePaths:  parseQueryList(q["exclude_path"]),
+		ExcludeStatus: parseQueryList(q["exclude_status"]),
+		ExcludeMimes:  parseQueryList(q["exclude_mime"]),
+		InScope:       inScope,
+		Sort:          q.Get("sort"),
+		Order:         q.Get("order"),
+	}
+	if inScope && s.m.pg != nil {
+		scopeTaskID := int64(atoiDefault(q.Get("scope_task_id"), 0))
+		rules, err := s.m.pg.ResolveTrafficScope(scopeTaskID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pq.ScopeHosts = rules.Hosts
+		pq.ScopeDomains = rules.Domains
+		pq.ScopeCIDRs = rules.CIDRs
+	}
+	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"enabled":              s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":                s.m.ProxyAddr(),
+		"count":                count,   // total recorded (unfiltered)
+		"total":                matched, // rows matching the current filter (for pagination)
+		"page":                 page,
+		"size":                 size,
+		"exchanges":            trafficDTOs(ex),
+		"active_rewrite_rules": activeRewriteRules,
 	})
 }
 
@@ -3460,9 +3513,14 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
 	retPolicy := s.m.RetentionPolicy()
 	return map[string]any{
 		"traffic_capture":                  s.m.TrafficEnabled(),
+		"active_rewrite_rules":             activeRewriteRules,
 		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":                       s.m.LLMRecordEnabled(),
 		"llm_record_redact_patterns":       s.m.LLMRecordRedactPatterns(),

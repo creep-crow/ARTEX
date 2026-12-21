@@ -23,6 +23,7 @@ import type {
   FindingTrafficBinding,
   IntentAsset,
   ModelPricing,
+  ProxyRewriteRule,
   ScopeRow,
   Task,
   TaskArchive,
@@ -34,6 +35,8 @@ import type {
   TaskTemplate,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
+  TrafficFilterConfig,
+  TrafficFilterPreset,
 } from "../types";
 import * as D from "./data";
 
@@ -44,6 +47,98 @@ const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
+
+const nowISO = new Date().toISOString();
+const mockTrafficPresets: TrafficFilterPreset[] = [
+  {
+    id: 1,
+    key: "hide_static",
+    name: "隐藏静态资源",
+    description: "隐藏图片、样式表、字体和音视频等静态资源",
+    builtin: true,
+    filters: { hide_static: true },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+  {
+    id: 2,
+    key: "json_api",
+    name: "JSON API 流量",
+    description: "聚焦 JSON 接口响应并隐藏静态资源",
+    builtin: true,
+    filters: { hide_static: true, mime_types: ["json"] },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+  {
+    id: 3,
+    name: "目标 API 排查",
+    description: "范围内接口排查视图",
+    builtin: false,
+    filters: {
+      in_scope: true,
+      hide_static: true,
+      mime_types: ["json", "html"],
+      exclude_hosts: ["cdn.acme.com"],
+      exclude_status: ["304"],
+    },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+];
+let nextMockTrafficPresetId = 4;
+
+function mockMatchesMime(contentType: string, token: string): boolean {
+  const ct = (contentType || "").toLowerCase();
+  const tok = token.trim().toLowerCase();
+  switch (tok) {
+    case "json":
+      return ct.includes("json");
+    case "html":
+      return ct.startsWith("text/html") || ct.startsWith("application/xhtml");
+    case "xml":
+      return ct.includes("xml");
+    case "script":
+    case "js":
+    case "javascript":
+      return ct.includes("javascript") || ct.includes("ecmascript");
+    case "css":
+    case "stylesheet":
+      return ct.startsWith("text/css");
+    case "image":
+    case "images":
+      return ct.startsWith("image/");
+    case "font":
+    case "fonts":
+      return ct.startsWith("font/") || ct.includes("font");
+    case "media":
+    case "audio":
+    case "video":
+      return ct.startsWith("audio/") || ct.startsWith("video/");
+    case "text":
+    case "plain":
+      return ct.startsWith("text/plain");
+    case "binary":
+      return (
+        ct.startsWith("application/octet-stream") ||
+        ct.startsWith("application/pdf") ||
+        ct.startsWith("application/zip") ||
+        ct.startsWith("application/wasm")
+      );
+    default:
+      return ct.includes(tok);
+  }
+}
+
+function mockMatchesStatus(status: number, token: string): boolean {
+  const s = token.trim().toLowerCase();
+  if (/^[1-5]xx$/.test(s)) {
+    const base = Number(s[0]) * 100;
+    return status >= base && status < base + 100;
+  }
+  const exact = Number(s);
+  return Number.isFinite(exact) && status === exact;
+}
 const mockTasks = structuredClone(D.tasks);
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
@@ -52,6 +147,79 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+const mockSettings = structuredClone(D.settings);
+let mockRewriteNextId = 100;
+const mockGlobalRewriteRules: ProxyRewriteRule[] = [
+  {
+    id: 1,
+    name: "Acme API Bearer 认证",
+    priority: 10,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "api.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Authorization",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "Bearer eyJhbGciOiJIUzI1NiJ9.mock-token-value",
+    created_at: "2026-12-20T08:00:00Z",
+    updated_at: "2026-12-20T08:00:00Z",
+  },
+  {
+    id: 2,
+    name: "Bug Bounty 标识头",
+    priority: 20,
+    enabled: true,
+    scope_type: "wildcard_host",
+    scope_pattern: "*.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "add",
+    match_key: "X-Bug-Bounty",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "researcher-01",
+    created_at: "2026-12-20T08:05:00Z",
+    updated_at: "2026-12-20T08:05:00Z",
+  },
+  {
+    id: 3,
+    name: "Admin 会话 Cookie",
+    priority: 30,
+    enabled: false,
+    scope_type: "exact_host",
+    scope_pattern: "admin.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Cookie",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "sid=s3cr3t-admin-session-99",
+    created_at: "2026-12-20T08:10:00Z",
+    updated_at: "2026-12-20T08:10:00Z",
+  },
+  {
+    id: 4,
+    name: "移除响应 CSP 限制",
+    priority: 40,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "www.acme.com",
+    methods: [],
+    section: "response_header",
+    action: "remove",
+    match_key: "Content-Security-Policy",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "",
+    created_at: "2026-12-20T08:15:00Z",
+    updated_at: "2026-12-20T08:15:00Z",
+  },
+];
+const mockTaskRewriteRules = new Map<number, ProxyRewriteRule[]>();
 let mockModelPricing: ModelPricing[] = [
   {
     model: "claude-opus-4-8",
@@ -2390,7 +2558,253 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
-  if (path === "/traffic") return D.traffic;
+  if (path === "/traffic/rewrite-rules" && m === "GET") {
+    const active = mockGlobalRewriteRules.filter((r) => r.enabled).length;
+    return {
+      rules: [...mockGlobalRewriteRules].sort((a, b2) => a.priority - b2.priority || a.id - b2.id),
+      traffic_capture: mockSettings.traffic_capture,
+      active_rewrite_rules: active,
+    };
+  }
+  if (path === "/traffic/rewrite-rules" && m === "POST") {
+    const now = new Date().toISOString();
+    const created: ProxyRewriteRule = {
+      id: ++mockRewriteNextId,
+      name: String(b.name ?? ""),
+      priority: Number(b.priority ?? 100),
+      enabled: b.enabled !== false,
+      scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+      scope_pattern: String(b.scope_pattern ?? ""),
+      methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+      section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+      action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+      match_key: String(b.match_key ?? ""),
+      match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+      match_pattern: String(b.match_pattern ?? ""),
+      replace_value: String(b.replace_value ?? ""),
+      created_at: now,
+      updated_at: now,
+    };
+    mockGlobalRewriteRules.push(created);
+    return created;
+  }
+  if (path === "/traffic/rewrite-rules/reorder" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+    ids.forEach((id, idx) => {
+      const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+      if (rule) rule.priority = (idx + 1) * 10;
+    });
+    mockGlobalRewriteRules.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+    return { ok: true, rules: mockGlobalRewriteRules };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "toggle" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+    if (rule) rule.enabled = Boolean(b.enabled);
+    return { ok: true, enabled: Boolean(b.enabled) };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "PUT") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) {
+      mockGlobalRewriteRules[idx] = {
+        ...mockGlobalRewriteRules[idx],
+        ...b,
+        id,
+        updated_at: new Date().toISOString(),
+      };
+      return mockGlobalRewriteRules[idx];
+    }
+    return { error: "not found" };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) mockGlobalRewriteRules.splice(idx, 1);
+    return { deleted: idx >= 0 };
+  }
+  if (seg[0] === "tasks" && seg[2] === "rewrite-rules") {
+    const taskId = Number(seg[1]);
+    if (!mockTaskRewriteRules.has(taskId)) mockTaskRewriteRules.set(taskId, []);
+    const list = mockTaskRewriteRules.get(taskId)!;
+    if (seg.length === 3 && m === "GET") {
+      return { rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id) };
+    }
+    if (seg.length === 3 && m === "POST") {
+      const now = new Date().toISOString();
+      const created: ProxyRewriteRule = {
+        id: ++mockRewriteNextId,
+        task_id: taskId,
+        name: String(b.name ?? ""),
+        priority: Number(b.priority ?? (list.length + 1) * 10),
+        enabled: b.enabled !== false,
+        scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+        scope_pattern: String(b.scope_pattern ?? ""),
+        methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+        section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+        action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+        match_key: String(b.match_key ?? ""),
+        match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+        match_pattern: String(b.match_pattern ?? ""),
+        replace_value: String(b.replace_value ?? ""),
+        created_at: now,
+        updated_at: now,
+      };
+      list.push(created);
+      return created;
+    }
+    if (seg.length === 4 && seg[3] === "reorder" && m === "POST") {
+      const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+      ids.forEach((id, idx) => {
+        const rule = list.find((r) => r.id === id);
+        if (rule) rule.priority = (idx + 1) * 10;
+      });
+      list.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+      return { ok: true, rules: list };
+    }
+    if (seg.length === 5 && seg[4] === "toggle" && m === "POST") {
+      const rid = Number(seg[3]);
+      const rule = list.find((r) => r.id === rid);
+      if (rule) rule.enabled = Boolean(b.enabled);
+      return { ok: true, enabled: Boolean(b.enabled) };
+    }
+    if (seg.length === 4 && m === "PUT") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...b, id: rid, task_id: taskId, updated_at: new Date().toISOString() };
+        return list[idx];
+      }
+      return { error: "not found" };
+    }
+    if (seg.length === 4 && m === "DELETE") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) list.splice(idx, 1);
+      return { deleted: idx >= 0 };
+    }
+  }
+  if (path === "/traffic/presets" && m === "GET") {
+    return { presets: structuredClone(mockTrafficPresets) };
+  }
+  if (path === "/traffic/presets" && m === "POST") {
+    const name = String(b.name ?? "").trim();
+    if (!name) throw new Error("name is required");
+    if (mockTrafficPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("预设名称已存在");
+    }
+    const ts = new Date().toISOString();
+    const created: TrafficFilterPreset = {
+      id: nextMockTrafficPresetId++,
+      name,
+      description: String(b.description ?? "").trim(),
+      builtin: false,
+      filters: (b.filters as TrafficFilterConfig) ?? {},
+      created_at: ts,
+      updated_at: ts,
+    };
+    mockTrafficPresets.push(created);
+    return structuredClone(created);
+  }
+  if (seg[0] === "traffic" && seg[1] === "presets" && seg.length === 3) {
+    const id = Number(seg[2]);
+    const idx = mockTrafficPresets.findIndex((p) => p.id === id);
+    if (idx < 0) throw new Error("traffic filter preset not found");
+    if (mockTrafficPresets[idx].builtin) throw new Error("内置预设不可修改或删除，可复制后自定义");
+    if (m === "PATCH") {
+      if (b.name !== undefined) {
+        const nextName = String(b.name).trim();
+        if (!nextName) throw new Error("name is required");
+        if (mockTrafficPresets.some((p) => p.id !== id && p.name.toLowerCase() === nextName.toLowerCase())) {
+          throw new Error("预设名称已存在");
+        }
+        mockTrafficPresets[idx].name = nextName;
+      }
+      if (b.description !== undefined) mockTrafficPresets[idx].description = String(b.description).trim();
+      if (b.filters !== undefined) mockTrafficPresets[idx].filters = b.filters as TrafficFilterConfig;
+      mockTrafficPresets[idx].updated_at = new Date().toISOString();
+      return structuredClone(mockTrafficPresets[idx]);
+    }
+    if (m === "DELETE") {
+      mockTrafficPresets.splice(idx, 1);
+      return { deleted: id };
+    }
+  }
+  if (path === "/traffic") {
+    const all = D.traffic.exchanges ?? [];
+    const hostNeedle = (q.get("host") ?? "").trim().toLowerCase();
+    const methodNeedle = (q.get("method") ?? "").trim().toUpperCase();
+    const pathNeedle = (q.get("path") ?? "").trim().toLowerCase();
+    const qNeedle = (q.get("q") ?? "").trim().toLowerCase();
+    const statusNeedle = (q.get("status") ?? "").trim().toLowerCase();
+    const mimes = q
+      .getAll("mime")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const hideStatic = ["1", "true"].includes((q.get("hide_static") ?? "").toLowerCase());
+    const inScope = ["1", "true"].includes((q.get("in_scope") ?? "").toLowerCase());
+    const excludeHosts = q
+      .getAll("exclude_host")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const excludePaths = q
+      .getAll("exclude_path")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const excludeStatus = q
+      .getAll("exclude_status")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const excludeMimes = q
+      .getAll("exclude_mime")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+
+    const filtered = all.filter((item) => {
+      if (hostNeedle && !item.host.toLowerCase().includes(hostNeedle)) return false;
+      if (methodNeedle && item.method.toUpperCase() !== methodNeedle) return false;
+      if (pathNeedle && !item.url.toLowerCase().includes(pathNeedle)) return false;
+      if (statusNeedle && !mockMatchesStatus(item.status, statusNeedle)) return false;
+      if (
+        qNeedle &&
+        !`${item.host} ${item.method} ${item.url} ${item.content_type} ${item.status}`.toLowerCase().includes(qNeedle)
+      ) {
+        return false;
+      }
+      if (mimes.length > 0 && !mimes.some((tok) => mockMatchesMime(item.content_type, tok))) return false;
+      if (
+        hideStatic &&
+        (mockMatchesMime(item.content_type, "image") ||
+          mockMatchesMime(item.content_type, "css") ||
+          mockMatchesMime(item.content_type, "font") ||
+          mockMatchesMime(item.content_type, "media"))
+      ) {
+        return false;
+      }
+      if (inScope && !item.host.toLowerCase().endsWith("acme.com")) return false;
+      if (excludeHosts.some((eh) => item.host.toLowerCase().includes(eh))) return false;
+      if (excludePaths.some((ep) => item.url.toLowerCase().includes(ep))) return false;
+      if (excludeStatus.some((es) => mockMatchesStatus(item.status, es))) return false;
+      if (excludeMimes.some((em) => mockMatchesMime(item.content_type, em))) return false;
+      return true;
+    });
+    const page = Number(q.get("page") ?? "0") || 0;
+    const size = Number(q.get("size") ?? "50") || 50;
+    return {
+      ...D.traffic,
+      enabled: mockSettings.traffic_capture,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+      total: filtered.length,
+      page,
+      size,
+      exchanges: filtered.slice(page * size, page * size + size),
+    };
+  }
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/traffic/export/har" && m === "POST") {
     const ids = Array.isArray(b.ids) ? (b.ids as string[]) : [];
@@ -2459,8 +2873,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       },
     };
   }
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") {
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
+  if (path === "/settings" && m === "PUT") {
+    Object.assign(mockSettings, b);
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")

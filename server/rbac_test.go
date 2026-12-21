@@ -68,9 +68,26 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 		}
 	}
 	wantExplicitPolicies := map[string][]string{
-		"GET /api/llm/pricing":              {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"PUT /api/llm/pricing":              {db.RoleAdmin},
-		"GET /api/intercept/history/export": {db.RoleAdmin, db.RoleReviewer},
+		"GET /api/llm/pricing":                            {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"PUT /api/llm/pricing":                            {db.RoleAdmin},
+		"GET /api/intercept/history/export":               {db.RoleAdmin, db.RoleReviewer},
+		"POST /api/assets/import":                         {db.RoleAdmin, db.RoleOperator},
+		"GET /api/traffic/presets":                        {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/traffic/presets":                       {db.RoleAdmin, db.RoleOperator},
+		"PATCH /api/traffic/presets/{id}":                 {db.RoleAdmin, db.RoleOperator},
+		"DELETE /api/traffic/presets/{id}":                {db.RoleAdmin, db.RoleOperator},
+		"GET /api/traffic/rewrite-rules":                  {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/traffic/rewrite-rules":                 {db.RoleAdmin},
+		"PUT /api/traffic/rewrite-rules/{id}":             {db.RoleAdmin},
+		"DELETE /api/traffic/rewrite-rules/{id}":          {db.RoleAdmin},
+		"POST /api/traffic/rewrite-rules/{id}/toggle":     {db.RoleAdmin},
+		"POST /api/traffic/rewrite-rules/reorder":         {db.RoleAdmin},
+		"GET /api/tasks/{id}/rewrite-rules":               {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"POST /api/tasks/{id}/rewrite-rules":              {db.RoleAdmin, db.RoleOperator},
+		"PUT /api/tasks/{id}/rewrite-rules/{rid}":         {db.RoleAdmin, db.RoleOperator},
+		"DELETE /api/tasks/{id}/rewrite-rules/{rid}":      {db.RoleAdmin, db.RoleOperator},
+		"POST /api/tasks/{id}/rewrite-rules/{rid}/toggle": {db.RoleAdmin, db.RoleOperator},
+		"POST /api/tasks/{id}/rewrite-rules/reorder":      {db.RoleAdmin, db.RoleOperator},
 	}
 	for pattern, want := range wantExplicitPolicies {
 		got, ok := policies[pattern]
@@ -231,6 +248,9 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 		{"DELETE", "/api/tasks/1/intercept-rules/999999", nil},
 		{"PUT", "/api/agents/worker/prompt", map[string]any{"template": "hi"}},
 		{"PUT", "/api/llm/pricing", map[string]any{"pricing": []any{}}},
+		{"POST", "/api/traffic/rewrite-rules", map[string]any{"name": "global-rw"}},
+		{"DELETE", "/api/traffic/rewrite-rules/999999", nil},
+		{"POST", "/api/traffic/rewrite-rules/reorder", map[string]any{"ids": []int64{}}},
 	}
 
 	for _, tc := range adminOnlyRoutes {
@@ -242,9 +262,24 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 		}
 	}
 
-	// Reviewer cannot mutate tasks or triage findings, but can read findings & audit history
+	// Reviewer cannot mutate tasks, assets, traffic presets, rewrite rules, or triage findings
 	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/tasks", map[string]any{"goal": "test"}); rec.Code != 403 {
 		t.Errorf("reviewer POST /api/tasks = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/assets/import", map[string]any{}); rec.Code != 403 {
+		t.Errorf("reviewer POST /api/assets/import = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/traffic/presets", map[string]any{"name": "rev"}); rec.Code != 403 {
+		t.Errorf("reviewer POST /api/traffic/presets = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/tasks/1/rewrite-rules", map[string]any{"name": "rev"}); rec.Code != 403 {
+		t.Errorf("reviewer POST /api/tasks/1/rewrite-rules = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/traffic/presets", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/traffic/presets = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/traffic/rewrite-rules", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/traffic/rewrite-rules = %d, want 200", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "PATCH", "/api/exploration/findings/1", map[string]any{"status": "confirmed"}); rec.Code != 403 {
 		t.Errorf("reviewer PATCH finding = %d, want 403", rec.Code)

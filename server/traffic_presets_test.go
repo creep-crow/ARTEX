@@ -1,0 +1,174 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestTrafficPresetsHTTPCRUD(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	h := s.Handler()
+	token := testAdminToken(t, s)
+
+	do := func(method, path string, body any) (int, map[string]any) {
+		var data []byte
+		if body != nil {
+			data, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// List includes built-in presets.
+	code, listed := do(http.MethodGet, "/api/traffic/presets", nil)
+	if code != http.StatusOK || listed["presets"] == nil {
+		t.Fatalf("list status=%d body=%v", code, listed)
+	}
+	presets := listed["presets"].([]any)
+	var builtinID int64
+	for _, raw := range presets {
+		p := raw.(map[string]any)
+		if p["builtin"] == true {
+			builtinID = int64(p["id"].(float64))
+			break
+		}
+	}
+	if builtinID <= 0 {
+		t.Fatalf("expected seeded built-in preset in %v", presets)
+	}
+
+	// Built-in preset cannot be deleted or patched directly (403).
+	if code, _ = do(http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", builtinID), nil); code != http.StatusForbidden {
+		t.Fatalf("delete builtin status=%d, want 403", code)
+	}
+	if code, _ = do(http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", builtinID), map[string]any{"name": "hacked"}); code != http.StatusForbidden {
+		t.Fatalf("patch builtin status=%d, want 403", code)
+	}
+
+	// Create custom preset.
+	name := fmt.Sprintf("Target API %d", time.Now().UnixNano())
+	code, created := do(http.MethodPost, "/api/traffic/presets", map[string]any{
+		"name":        name,
+		"description": "Custom API view",
+		"filters": map[string]any{
+			"hide_static":    true,
+			"in_scope":       true,
+			"mime_types":     []string{"json"},
+			"exclude_hosts":  []string{"cdn.acme.com"},
+			"exclude_status": []string{"304"},
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%v", code, created)
+	}
+	id := int64(created["id"].(float64))
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id) })
+
+	// Duplicate name -> 409.
+	if code, _ = do(http.MethodPost, "/api/traffic/presets", map[string]any{"name": " " + name + " "}); code != http.StatusConflict {
+		t.Fatalf("duplicate status=%d, want 409", code)
+	}
+
+	// Rename custom preset -> 200.
+	newName := name + " renamed"
+	code, patched := do(http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", id), map[string]any{"name": newName})
+	if code != http.StatusOK || patched["name"] != newName {
+		t.Fatalf("patch status=%d body=%v", code, patched)
+	}
+
+	// Delete custom preset -> 200.
+	code, deleted := do(http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil)
+	if code != http.StatusOK || int64(deleted["deleted"].(float64)) != id {
+		t.Fatalf("delete status=%d body=%v", code, deleted)
+	}
+}
+
+func TestGetTrafficWithExclusionsHideStaticAndInScope(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	h := s.Handler()
+	token := testAdminToken(t, s)
+
+	tr := m.Traffic()
+	if tr == nil {
+		t.Fatal("expected traffic store to be initialized")
+	}
+	seed := []struct {
+		id, host, method, path, url, ct string
+		status                          int
+	}{
+		{"t-1", "api.acme.test", "GET", "/v1/orders", "https://api.acme.test/v1/orders", "application/json", 200},
+		{"t-2", "cdn.acme.test", "GET", "/logo.png", "https://cdn.acme.test/logo.png", "image/png", 200},
+		{"t-3", "api.acme.test", "GET", "/v1/cache", "https://api.acme.test/v1/cache", "application/json", 304},
+		{"t-4", "outside.other.test", "GET", "/v1/orders", "https://outside.other.test/v1/orders", "application/json", 200},
+	}
+	for i, r := range seed {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, r.id, i+1, r.host, r.method, r.path, r.url, r.status, r.ct, 0, 128, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	task, err := m.pg.CreateTask("traffic-scope-http", "in-scope traffic filter test", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.pg.DeleteTask(task.ID) })
+
+	assets := m.pg.Assets()
+	if _, err := assets.AddAgentScope(task.ID, "subdomain", "api.acme.test", "target api", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	get := func(path string) (int, int, []any) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		ex, _ := out["exchanges"].([]any)
+		return rec.Code, int(out["total"].(float64)), ex
+	}
+
+	// Backward compatibility: no new params returns all 4 exchanges.
+	code, total, ex := get("/api/traffic?page=0&size=50")
+	if code != http.StatusOK || total != 4 || len(ex) != 4 {
+		t.Fatalf("unfiltered got code=%d total=%d len=%d", code, total, len(ex))
+	}
+
+	// hide_static + exclude_status=304 + in_scope=1&scope_task_id=<id> returns only t-1.
+	q := fmt.Sprintf("/api/traffic?page=0&size=50&hide_static=1&exclude_status=304&in_scope=1&scope_task_id=%d", task.ID)
+	code, total, ex = get(q)
+	if code != http.StatusOK || total != 1 || len(ex) != 1 {
+		t.Fatalf("filtered got code=%d total=%d len=%d", code, total, len(ex))
+	}
+	first := ex[0].(map[string]any)
+	if first["id"] != "t-1" {
+		t.Fatalf("got exchange id=%v, want t-1", first["id"])
+	}
+}
