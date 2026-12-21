@@ -25,6 +25,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
 import type {
@@ -643,7 +644,15 @@ function ApprovalTable({
   );
 }
 
-export function ApprovalRecords({ taskId }: { taskId?: string }) {
+export function ApprovalRecords({
+  taskId,
+  pollingEnabled = true,
+  onMutated,
+}: {
+  taskId?: string;
+  pollingEnabled?: boolean;
+  onMutated?: () => void;
+}) {
   const [rows, setRows] = React.useState<InterceptApprovalRow[]>([]);
   const [pendingRows, setPendingRows] = React.useState<InterceptPending[]>([]);
   const [page, setPage] = React.useState(1);
@@ -712,13 +721,20 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   latestLoad.current = load;
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
     };
-  }, [load]);
+  }, []);
+
+  const pollLoad = React.useCallback(() => load(false), [load]);
+  const resetKey = `${taskId ?? ""}:${page}:${pageSize}:${filter.status ?? ""}:${filter.decision_source ?? ""}`;
+
+  useVisibilityPoll(pollLoad, {
+    intervalMs: 5000,
+    enabled: pollingEnabled,
+    immediate: true,
+    resetKey,
+  });
 
   const changePageSize = (next: number) => {
     setPageSize(next);
@@ -754,9 +770,11 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       toast.success(decision === "allowed" ? "已允许执行" : "已拒绝执行");
       // Re-fetch counts and rows: a decided item may no longer match the filter.
       await latestLoad.current(true);
+      onMutated?.();
     } catch (e) {
       toast.error((e as Error).message);
       await latestLoad.current(true);
+      onMutated?.();
     } finally {
       decisionLock.current = false;
       setDeciding(false);

@@ -28,6 +28,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { getActiveSubItemUrl, isNestedPathMatch, normalizePathname } from "@/lib/navigation-utils";
 import { cn } from "@/lib/utils";
@@ -91,23 +92,16 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 
 function useInterceptPendingCount() {
   const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch {
-        /* ignore */
-      }
+  const poll = React.useCallback(async (ctx: VisibilityPollContext) => {
+    try {
+      const list = await api.interceptPending();
+      if (ctx.isCurrent()) setCount(list.length);
+    } catch {
+      /* ignore */
     }
-    void poll();
-    const t = setInterval(poll, 5000);
-    return () => {
-      live = false;
-      clearInterval(t);
-    };
   }, []);
+
+  useVisibilityPoll(poll, { intervalMs: 5000, enabled: true, immediate: true });
   return count;
 }
 

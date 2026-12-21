@@ -55,10 +55,10 @@ import { Separator } from "@/components/ui/separator";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { usePollingQuery } from "@/hooks/use-polling-query";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, isNotFoundError } from "@/lib/api";
 import { buildTabUrl, resolveTabParam, resolveVisibleTabs } from "@/lib/navigation-utils";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { InterceptApprovalRow, LLMProfile, Stats, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -71,6 +71,7 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { isTerminalTaskStatus, TaskDetailContext } from "./task-detail-context";
 
 const PRIMARY_TABS = [
   { value: "sessions", label: "会话" },
@@ -280,9 +281,28 @@ function TaskDetailInner() {
   const tab = resolveTabParam(searchParams.get("tab"), TASK_TAB_VALUES, DEFAULT_TASK_TAB);
   const { visibleTabs, activeOverflowTab } = resolveVisibleTabs(PRIMARY_TABS, OVERFLOW_TABS, tab);
   const [paused, setPaused] = React.useState(false);
-  const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [task, setTask] = React.useState<Task | null>(null);
+  const [stats, setStats] = React.useState<Stats | null>(null);
+  const [taskStatus, setTaskStatus] = React.useState<"loading" | "ready" | "error">(() => (id ? "loading" : "ready"));
+  const [taskError, setTaskError] = React.useState<unknown>(null);
+  const [taskRefreshError, setTaskRefreshError] = React.useState<unknown>(null);
+  const [taskRefreshing, setTaskRefreshing] = React.useState(false);
+  const [interceptRows, setInterceptRows] = React.useState<InterceptApprovalRow[]>([]);
+  const [interceptError, setInterceptError] = React.useState<unknown>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+
+  const mountedRef = React.useRef(true);
+  const hasTaskRef = React.useRef(false);
+  const taskReqIdRef = React.useRef(0);
+  const interceptReqIdRef = React.useRef(0);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleTabChange = React.useCallback(
     (next: string) => {
@@ -300,46 +320,129 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
+  // Reset shared task & intercept state whenever the route task ID changes.
   React.useEffect(() => {
-    if (!id) return;
-    let alive = true;
-    const loadIntercepts = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
-        })
-        .catch(() => {
-          // Badge count is auxiliary; the Intercept tab surfaces full fetch state.
-        });
-    void loadIntercepts();
-    const t = setInterval(loadIntercepts, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+    taskReqIdRef.current += 1;
+    interceptReqIdRef.current += 1;
+    hasTaskRef.current = false;
+    setTask(null);
+    setStats(null);
+    setTaskStatus(id ? "loading" : "ready");
+    setTaskError(null);
+    setTaskRefreshError(null);
+    setTaskRefreshing(false);
+    setInterceptRows([]);
+    setInterceptError(null);
   }, [id]);
 
-  const fetchTask = React.useCallback(async (): Promise<Task> => {
-    const [fetchedTask, s] = await Promise.all([api.task(id), api.stats(id).catch(() => null)]);
-    const base = { ...fetchedTask };
-    const at = s?.active_task;
-    if (at) {
-      base.in_flight = at.in_flight;
-      base.goals_total = at.goals_total;
-      base.goals_met = at.goals_met;
-      base.engine_mode = s?.engine_mode ?? at.engine_mode;
-      base.paused = at.paused;
-    }
-    return base;
-  }, [id]);
+  const isTerminal = isTerminalTaskStatus(task?.status);
 
-  const taskQuery = usePollingQuery(fetchTask, {
-    enabled: Boolean(id),
-    resetKey: id,
+  const loadIntercepts = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      if (!id) return;
+      const reqId = ++interceptReqIdRef.current;
+      try {
+        const rows = await api.interceptTask(id);
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== interceptReqIdRef.current) return;
+        setInterceptRows(rows);
+        setInterceptError(null);
+      } catch (err) {
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== interceptReqIdRef.current) return;
+        setInterceptError(err);
+      }
+    },
+    [id],
+  );
+
+  const { refresh: refreshIntercepts } = useVisibilityPoll(loadIntercepts, {
     intervalMs: 5000,
+    enabled: Boolean(id) && !isTerminal,
+    immediate: Boolean(id),
+    resetKey: id,
   });
-  const task = taskQuery.data;
+
+  const loadTask = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      if (!id) return;
+      const reqId = ++taskReqIdRef.current;
+      if (hasTaskRef.current) {
+        setTaskRefreshing(true);
+      } else {
+        setTaskStatus("loading");
+        setTaskError(null);
+      }
+      try {
+        const [fetchedTask, s] = await Promise.all([api.task(id), api.stats(id).catch(() => null)]);
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== taskReqIdRef.current) return;
+        const base = { ...fetchedTask };
+        const at = s?.active_task;
+        if (at) {
+          base.in_flight = at.in_flight;
+          base.goals_total = at.goals_total;
+          base.goals_met = at.goals_met;
+          base.engine_mode = s?.engine_mode ?? at.engine_mode;
+          base.paused = at.paused;
+        }
+        hasTaskRef.current = true;
+        setTask(base);
+        setStats(s);
+        setTaskStatus("ready");
+        setTaskError(null);
+        setTaskRefreshError(null);
+      } catch (err) {
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== taskReqIdRef.current) return;
+        if (hasTaskRef.current) {
+          setTaskStatus("ready");
+          setTaskRefreshError(err);
+        } else {
+          setTaskStatus("error");
+          setTaskError(err);
+        }
+      } finally {
+        if (mountedRef.current && ctx.isCurrent() && reqId === taskReqIdRef.current) {
+          setTaskRefreshing(false);
+        }
+      }
+    },
+    [id],
+  );
+
+  const { refresh: refreshTask } = useVisibilityPoll(loadTask, {
+    intervalMs: 5000,
+    enabled: Boolean(id) && !isTerminal,
+    immediate: Boolean(id),
+    resetKey: id,
+  });
+
+  const pendingIntercepts = React.useMemo(() => interceptRows.filter((r) => r.status === "pending"), [interceptRows]);
+  const interceptPendingCount = pendingIntercepts.length;
+
+  const taskDetailContextValue = React.useMemo(
+    () => ({
+      taskId: id,
+      task,
+      stats,
+      interceptRows,
+      pendingIntercepts,
+      interceptPendingCount,
+      interceptError,
+      isTerminal,
+      refreshTask,
+      refreshIntercepts,
+    }),
+    [
+      id,
+      task,
+      stats,
+      interceptRows,
+      pendingIntercepts,
+      interceptPendingCount,
+      interceptError,
+      isTerminal,
+      refreshTask,
+      refreshIntercepts,
+    ],
+  );
 
   React.useEffect(() => {
     if (task) {
@@ -348,12 +451,12 @@ function TaskDetailInner() {
   }, [task]);
 
   async function togglePause() {
-    if (task && ["done", "failed", "timeout"].includes(task.status)) return;
+    if (task && isTerminalTaskStatus(task.status)) return;
     const next = !paused;
     try {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
-      taskQuery.setData((cur) => (cur ? { ...cur, paused: next } : cur));
+      setTask((cur) => (cur ? { ...cur, paused: next } : cur));
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
@@ -395,12 +498,12 @@ function TaskDetailInner() {
     );
   }
 
-  if (taskQuery.status === "loading" && !task) {
+  if (taskStatus === "loading" && !task) {
     return <DetailSkeleton />;
   }
 
-  if (taskQuery.status === "error" && !task) {
-    if (isNotFoundError(taskQuery.error)) {
+  if (taskStatus === "error" && !task) {
+    if (isNotFoundError(taskError)) {
       return (
         <div className="flex flex-1 items-center justify-center p-6">
           <Empty className="max-w-md border py-12">
@@ -417,9 +520,9 @@ function TaskDetailInner() {
       <div className="flex flex-1 items-center justify-center p-6">
         <QueryErrorState
           title="任务详情加载失败"
-          error={taskQuery.error}
-          onRetry={taskQuery.retry}
-          retrying={taskQuery.isRefreshing}
+          error={taskError}
+          onRetry={() => void refreshTask()}
+          retrying={taskRefreshing}
           secondaryAction={backButton}
           className="max-w-lg"
         />
@@ -432,7 +535,7 @@ function TaskDetailInner() {
   }
 
   const completed = task.status === "done";
-  const terminal = ["done", "failed", "timeout"].includes(task.status);
+  const terminal = isTerminal;
   const archiveLifecycleEligible = terminal || paused || task.status === "paused";
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
@@ -464,123 +567,125 @@ function TaskDetailInner() {
   );
 
   return (
-    <Tabs
-      value={tab}
-      onValueChange={handleTabChange}
-      data-content-padding="false"
-      className="flex flex-1 flex-col gap-0"
-    >
-      {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
-        <div className="flex items-center gap-2">
-          <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/tasks">
-              <ArrowLeftIcon />
-            </Link>
-          </Button>
-          <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
-            {task.name || task.description}
-          </h1>
-          <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
-            {task.id}
-          </code>
-          <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskLLMControl task={task} profiles={profiles} onUpdated={taskQuery.retry} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
-          {canArchive ? (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    任务图谱、关联记录、独占资产与流量、工作文件和 LLM
-                    历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex">{archiveTrigger}</span>
-              </TooltipTrigger>
-              <TooltipContent>{archiveDisabledReason}</TooltipContent>
-            </Tooltip>
-          )}
-          <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
-            {controlIcon}
-            {controlLabel}
-          </Button>
-        </div>
-        <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
-        {/* Tabs */}
-        <div className="flex flex-wrap items-center gap-2">
-          <TabsList variant="default">
-            {visibleTabs.map((t) => (
-              <TabsTrigger key={t.value} value={t.value}>
-                {t.label}
-                {t.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">
-                    {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
-                  </span>
-                )}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                data-active={activeOverflowTab ? "true" : undefined}
-                aria-label={activeOverflowTab ? `更多视图，当前：${activeOverflowTab.label}` : "更多视图"}
-                className={cn(
-                  "h-8 gap-1.5 px-2.5 font-medium text-sm",
-                  activeOverflowTab ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <span>更多</span>
-                <ChevronDownIcon className="size-3.5 opacity-70" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-44">
-              <DropdownMenuLabel>更多视图</DropdownMenuLabel>
-              <DropdownMenuRadioGroup value={activeOverflowTab?.value ?? ""} onValueChange={handleTabChange}>
-                {OVERFLOW_TABS.map((t) => (
-                  <DropdownMenuRadioItem key={t.value} value={t.value}>
-                    {t.label}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </header>
+    <TaskDetailContext.Provider value={taskDetailContextValue}>
+      <Tabs
+        value={tab}
+        onValueChange={handleTabChange}
+        data-content-padding="false"
+        className="flex flex-1 flex-col gap-0"
+      >
+        {/* Top fixed area */}
+        <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
+          <div className="flex items-center gap-2">
+            <Button asChild variant="ghost" size="icon" className="size-7">
+              <Link href="/function/tasks">
+                <ArrowLeftIcon />
+              </Link>
+            </Button>
+            <h1 className="min-w-0 flex-1 truncate font-semibold text-sm" title={task.name || task.description}>
+              {task.name || task.description}
+            </h1>
+            <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs sm:inline">
+              {task.id}
+            </code>
+            <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
+            <TaskLLMControl task={task} profiles={profiles} onUpdated={() => void refreshTask()} />
+            <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+            {canArchive ? (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      任务图谱、关联记录、独占资产与流量、工作文件和 LLM
+                      历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">{archiveTrigger}</span>
+                </TooltipTrigger>
+                <TooltipContent>{archiveDisabledReason}</TooltipContent>
+              </Tooltip>
+            )}
+            <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
+              {controlIcon}
+              {controlLabel}
+            </Button>
+          </div>
+          <p className="truncate text-muted-foreground text-xs">{task.goal}</p>
+          {/* Tabs */}
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList variant="default">
+              {visibleTabs.map((t) => (
+                <TabsTrigger key={t.value} value={t.value}>
+                  {t.label}
+                  {t.value === "intercept" && interceptPendingCount > 0 && (
+                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">
+                      {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
+                    </span>
+                  )}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-active={activeOverflowTab ? "true" : undefined}
+                  aria-label={activeOverflowTab ? `更多视图，当前：${activeOverflowTab.label}` : "更多视图"}
+                  className={cn(
+                    "h-8 gap-1.5 px-2.5 font-medium text-sm",
+                    activeOverflowTab ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span>更多</span>
+                  <ChevronDownIcon className="size-3.5 opacity-70" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-44">
+                <DropdownMenuLabel>更多视图</DropdownMenuLabel>
+                <DropdownMenuRadioGroup value={activeOverflowTab?.value ?? ""} onValueChange={handleTabChange}>
+                  {OVERFLOW_TABS.map((t) => (
+                    <DropdownMenuRadioItem key={t.value} value={t.value}>
+                      {t.label}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </header>
 
-      {/* Tab content */}
-      <div className="flex-1 p-4 lg:p-6">
-        {Boolean(taskQuery.refreshError) && (
-          <StaleDataBanner
-            title="任务状态刷新失败，当前显示的是上次获取的数据"
-            error={taskQuery.refreshError}
-            onRetry={taskQuery.retry}
-            retrying={taskQuery.isRefreshing}
-            className="mb-4"
-          />
-        )}
-        {visibleTabs.map((t) => (
-          <TabsContent key={t.value} value={t.value} className="mt-0">
-            {renderTaskTabPanel(t.value, id, task, tab)}
-          </TabsContent>
-        ))}
-      </div>
-    </Tabs>
+        {/* Tab content */}
+        <div className="flex-1 p-4 lg:p-6">
+          {Boolean(taskRefreshError) && (
+            <StaleDataBanner
+              title="任务状态刷新失败，当前显示的是上次获取的数据"
+              error={taskRefreshError}
+              onRetry={() => void refreshTask()}
+              retrying={taskRefreshing}
+              className="mb-4"
+            />
+          )}
+          {visibleTabs.map((t) => (
+            <TabsContent key={t.value} value={t.value} className="mt-0">
+              {renderTaskTabPanel(t.value, id, task, tab)}
+            </TabsContent>
+          ))}
+        </div>
+      </Tabs>
+    </TaskDetailContext.Provider>
   );
 }
 
