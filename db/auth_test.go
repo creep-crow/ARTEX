@@ -83,98 +83,147 @@ func sha256Hex(v string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
+func TestUserSessionLifecycleAndMultiUserIsolation(t *testing.T) {
 	d, _ := openIsolatedSessionTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
-	sessID1 := "test-ses-1-" + suffix
-	sessID2 := "test-ses-2-" + suffix
-	expiredID := "test-ses-exp-" + suffix
-	hash1 := sha256Hex("raw-token-1-" + suffix)
-	hash2 := sha256Hex("raw-token-2-" + suffix)
-	hashExp := sha256Hex("raw-token-exp-" + suffix)
-
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM auth_sessions WHERE session_id IN ($1, $2, $3)`, sessID1, sessID2, expiredID)
-	})
-
-	s1, err := d.CreateAuthSession(sessID1, hash1, "ARTEX", "198.51.100.10", time.Now().Add(time.Hour))
+	alice, err := d.CreateUser("usr-alice-"+suffix, "alice_"+suffix, "alice."+suffix+"@example.invalid", "Alice", RoleOperator, "$2a$10$oldhashalice00000000000000000000000000000000000000000", true)
 	if err != nil {
-		t.Fatalf("CreateAuthSession(1): %v", err)
+		t.Fatalf("CreateUser(alice): %v", err)
 	}
-	if s1.SessionID != sessID1 || s1.Subject != "ARTEX" || s1.SourceIP != "198.51.100.10" {
+	bob, err := d.CreateUser("usr-bob-"+suffix, "bob_"+suffix, "bob."+suffix+"@example.invalid", "Bob", RoleReviewer, "$2a$10$oldhashbob0000000000000000000000000000000000000000000", true)
+	if err != nil {
+		t.Fatalf("CreateUser(bob): %v", err)
+	}
+
+	aliceSes1 := "ses-alice-1-" + suffix
+	aliceSes2 := "ses-alice-2-" + suffix
+	aliceExp := "ses-alice-exp-" + suffix
+	bobSes1 := "ses-bob-1-" + suffix
+	bobSes2 := "ses-bob-2-" + suffix
+
+	aliceHash1 := sha256Hex("raw-alice-1-" + suffix)
+	aliceHash2 := sha256Hex("raw-alice-2-" + suffix)
+	aliceHashExp := sha256Hex("raw-alice-exp-" + suffix)
+	bobHash1 := sha256Hex("raw-bob-1-" + suffix)
+	bobHash2 := sha256Hex("raw-bob-2-" + suffix)
+
+	s1, err := d.CreateUserSessionWithTokenHash(aliceSes1, alice.ID, aliceHash1, time.Now().Add(time.Hour), "ua-1", "198.51.100.10")
+	if err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(alice1): %v", err)
+	}
+	if s1.ID != aliceSes1 || s1.UserID != alice.ID || s1.IPAddress != "198.51.100.10" {
 		t.Fatalf("unexpected created session: %+v", s1)
 	}
-
-	if _, err := d.CreateAuthSession(sessID2, hash2, "ARTEX", "198.51.100.11", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("CreateAuthSession(2): %v", err)
+	if _, err := d.CreateUserSessionWithTokenHash(aliceSes2, alice.ID, aliceHash2, time.Now().Add(time.Hour), "ua-2", "198.51.100.11"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(alice2): %v", err)
 	}
-	if _, err := d.CreateAuthSession(expiredID, hashExp, "ARTEX", "198.51.100.12", time.Now().Add(-time.Minute)); err != nil {
-		t.Fatalf("CreateAuthSession(expired): %v", err)
+	if _, err := d.CreateUserSessionWithTokenHash(aliceExp, alice.ID, aliceHashExp, time.Now().Add(-time.Minute), "ua-exp", "198.51.100.12"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(aliceExp): %v", err)
+	}
+	if _, err := d.CreateUserSessionWithTokenHash(bobSes1, bob.ID, bobHash1, time.Now().Add(time.Hour), "ua-b1", "198.51.100.20"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(bob1): %v", err)
+	}
+	if _, err := d.CreateUserSessionWithTokenHash(bobSes2, bob.ID, bobHash2, time.Now().Add(time.Hour), "ua-b2", "198.51.100.21"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(bob2): %v", err)
 	}
 
-	got, err := d.ValidateAuthSession(hash1)
+	gotSess, gotUser, err := d.ValidateUserSessionByTokenHash(aliceHash1)
 	if err != nil {
-		t.Fatalf("ValidateAuthSession(1): %v", err)
+		t.Fatalf("ValidateUserSessionByTokenHash(alice1): %v", err)
 	}
-	if got == nil || got.SessionID != sessID1 {
-		t.Fatalf("expected active session %q, got %+v", sessID1, got)
+	if gotSess == nil || gotSess.ID != aliceSes1 || gotUser == nil || gotUser.ID != alice.ID {
+		t.Fatalf("expected active alice1 session, got sess=%+v user=%+v", gotSess, gotUser)
 	}
 
 	// Expired session must not validate.
-	expGot, err := d.ValidateAuthSession(hashExp)
+	expSess, expUser, err := d.ValidateUserSessionByTokenHash(aliceHashExp)
 	if err != nil {
-		t.Fatalf("ValidateAuthSession(expired): %v", err)
+		t.Fatalf("ValidateUserSessionByTokenHash(expired): %v", err)
 	}
-	if expGot != nil {
-		t.Fatalf("expected nil for expired session, got %+v", expGot)
+	if expSess != nil || expUser != nil {
+		t.Fatalf("expected nil for expired session, got sess=%+v user=%+v", expSess, expUser)
 	}
 
-	// Single-session revocation.
-	revoked, err := d.RevokeAuthSessionByHash(hash1, "user_logout")
+	// Single-session revocation (logout) revokes ONLY aliceSes1; aliceSes2 and bob's sessions remain active.
+	revoked, err := d.RevokeUserSessionByTokenHash(aliceHash1, "user_logout")
 	if err != nil {
-		t.Fatalf("RevokeAuthSessionByHash: %v", err)
+		t.Fatalf("RevokeUserSessionByTokenHash: %v", err)
 	}
 	if revoked == nil || revoked.RevokedAt == nil || revoked.RevokedReason != "user_logout" {
 		t.Fatalf("unexpected revoked session: %+v", revoked)
 	}
+	if s, _, err := d.ValidateUserSessionByTokenHash(aliceHash1); err != nil || s != nil {
+		t.Fatalf("expected alice1 invalid after logout, got %+v err=%v", s, err)
+	}
+	for name, h := range map[string]string{"alice2": aliceHash2, "bob1": bobHash1, "bob2": bobHash2} {
+		if s, _, err := d.ValidateUserSessionByTokenHash(h); err != nil || s == nil {
+			t.Fatalf("expected %s to remain active after alice1 logout, got %+v err=%v", name, s, err)
+		}
+	}
 
-	// Revoked session must immediately fail validation.
-	afterLogout, err := d.ValidateAuthSession(hash1)
+	// Password change revokes ONLY alice's remaining active session(s); bob's sessions stay active.
+	revokedAlice, err := d.ChangeUserPasswordAuditedReturningSessions(alice.ID, "$2a$10$newhashalice000000000000000000000000000000000000000000", "password_changed", GovernanceAuditLogInput{
+		ActorID:      alice.ID,
+		ActorEmail:   alice.Email,
+		ActorRole:    alice.Role,
+		Action:       "user.change_password",
+		ResourceType: "user",
+		ResourceID:   alice.ID,
+	})
 	if err != nil {
-		t.Fatalf("ValidateAuthSession(after logout): %v", err)
+		t.Fatalf("ChangeUserPasswordAuditedReturningSessions(alice): %v", err)
 	}
-	if afterLogout != nil {
-		t.Fatalf("expected nil after logout revocation, got %+v", afterLogout)
-	}
-
-	// Session 2 is still active until bulk revocation.
-	stillActive, err := d.ValidateAuthSession(hash2)
-	if err != nil || stillActive == nil {
-		t.Fatalf("expected session 2 to remain active, got %+v err=%v", stillActive, err)
-	}
-
-	// Bulk revocation revokes remaining active sessions.
-	revokedAll, err := d.RevokeAllAuthSessions("password_changed")
-	if err != nil {
-		t.Fatalf("RevokeAllAuthSessions: %v", err)
-	}
-	found2 := false
-	for _, r := range revokedAll {
-		if r.SessionID == sessID2 {
-			found2 = true
+	foundAlice2 := false
+	for _, r := range revokedAlice {
+		if r.UserID != alice.ID {
+			t.Fatalf("password change for alice unexpectedly revoked session of user %q: %+v", r.UserID, r)
+		}
+		if r.ID == aliceSes1 {
+			t.Fatalf("already-revoked aliceSes1 should not be re-revoked: %+v", r)
+		}
+		if r.ID == aliceSes2 {
+			foundAlice2 = true
 			if r.RevokedAt == nil || r.RevokedReason != "password_changed" {
-				t.Fatalf("unexpected bulk revoked row: %+v", r)
+				t.Fatalf("unexpected revoked aliceSes2 row: %+v", r)
 			}
 		}
 	}
-	if !found2 {
-		t.Fatalf("expected session %q in bulk revoked list, got %+v", sessID2, revokedAll)
+	if !foundAlice2 {
+		t.Fatalf("expected aliceSes2 in revoked list, got %+v", revokedAlice)
+	}
+	if s, _, err := d.ValidateUserSessionByTokenHash(aliceHash2); err != nil || s != nil {
+		t.Fatalf("expected alice2 invalid after password change, got %+v err=%v", s, err)
+	}
+	for name, h := range map[string]string{"bob1": bobHash1, "bob2": bobHash2} {
+		if s, _, err := d.ValidateUserSessionByTokenHash(h); err != nil || s == nil {
+			t.Fatalf("expected %s to remain active after alice password change, got %+v err=%v", name, s, err)
+		}
 	}
 
-	afterBulk, err := d.ValidateAuthSession(hash2)
-	if err != nil || afterBulk != nil {
-		t.Fatalf("expected session 2 invalid after bulk revoke, got %+v err=%v", afterBulk, err)
+	// Create a fresh session for alice, then admin-revoke bob's sessions: alice's fresh session must remain active.
+	aliceSes3 := "ses-alice-3-" + suffix
+	aliceHash3 := sha256Hex("raw-alice-3-" + suffix)
+	if _, err := d.CreateUserSessionWithTokenHash(aliceSes3, alice.ID, aliceHash3, time.Now().Add(time.Hour), "ua-3", "198.51.100.13"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(alice3): %v", err)
+	}
+	if err := d.RevokeAllUserSessionsAudited(bob.ID, GovernanceAuditLogInput{
+		ActorID:      "usr-admin-test",
+		ActorEmail:   "admin@example.invalid",
+		ActorRole:    RoleAdmin,
+		Action:       "user.revoke_sessions",
+		ResourceType: "user",
+		ResourceID:   bob.ID,
+	}); err != nil {
+		t.Fatalf("RevokeAllUserSessionsAudited(bob): %v", err)
+	}
+	for name, h := range map[string]string{"bob1": bobHash1, "bob2": bobHash2} {
+		if s, _, err := d.ValidateUserSessionByTokenHash(h); err != nil || s != nil {
+			t.Fatalf("expected %s invalid after admin revoke, got %+v err=%v", name, s, err)
+		}
+	}
+	if s, _, err := d.ValidateUserSessionByTokenHash(aliceHash3); err != nil || s == nil {
+		t.Fatalf("expected alice3 to remain active after bob session revocation, got %+v err=%v", s, err)
 	}
 }
 
@@ -245,71 +294,76 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	}
 }
 
-func TestUpdatePasswordAndRevokeAllSessionsRollbackOnRevokeFailure(t *testing.T) {
+func TestChangeUserPasswordAuditedRollbackOnRevokeFailure(t *testing.T) {
 	d, _ := openIsolatedSessionTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
-	settingKey := "test.auth.password_hash." + suffix
-	oldHash := "old-hash-" + suffix
-	newHash := "new-hash-" + suffix
+	oldHash := "$2a$10$oldhashrollback000000000000000000000000000000000000000"
+	newHash := "$2a$10$newhashrollback000000000000000000000000000000000000000"
+	user, err := d.CreateUser("usr-tx-"+suffix, "txuser_"+suffix, "tx."+suffix+"@example.invalid", "TX User", RoleAdmin, oldHash, true)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
 	sessID1 := "test-tx-ses-1-" + suffix
 	sessID2 := "test-tx-ses-2-" + suffix
 	hash1 := sha256Hex("raw-tx-token-1-" + suffix)
 	hash2 := sha256Hex("raw-tx-token-2-" + suffix)
-	fnName := "fail_auth_sessions_update_" + suffix
-	trgName := "trg_fail_auth_sessions_update_" + suffix
+	fnName := "fail_user_sessions_update_" + suffix
+	trgName := "trg_fail_user_sessions_update_" + suffix
 
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+		_, _ = d.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON user_sessions`)
 		_, _ = d.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
-		_, _ = d.Exec(`DELETE FROM auth_sessions WHERE session_id IN ($1, $2)`, sessID1, sessID2)
-		_, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, settingKey)
 	})
 
-	if err := d.SetSetting(settingKey, oldHash); err != nil {
-		t.Fatalf("SetSetting(old): %v", err)
+	if _, err := d.CreateUserSessionWithTokenHash(sessID1, user.ID, hash1, time.Now().Add(time.Hour), "ua-1", "198.51.100.10"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(1): %v", err)
 	}
-	if _, err := d.CreateAuthSession(sessID1, hash1, "ARTEX", "198.51.100.10", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("CreateAuthSession(1): %v", err)
-	}
-	if _, err := d.CreateAuthSession(sessID2, hash2, "ARTEX", "198.51.100.11", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("CreateAuthSession(2): %v", err)
+	if _, err := d.CreateUserSessionWithTokenHash(sessID2, user.ID, hash2, time.Now().Add(time.Hour), "ua-2", "198.51.100.11"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash(2): %v", err)
 	}
 
-	// Inject a failure during the UPDATE auth_sessions statement (on the 2nd
-	// session row) to verify both the settings write and any partial session
-	// update roll back together.
+	// Inject a failure during the UPDATE user_sessions statement (on the 2nd
+	// session row) to verify the password update, token_version bump, session
+	// revocations, and governance audit log all roll back together.
 	if _, err := d.Exec(fmt.Sprintf(`
 CREATE FUNCTION %s() RETURNS trigger AS $$
 BEGIN
-	IF NEW.session_id = '%s' AND NEW.revoked_reason = 'password_changed' THEN
+	IF NEW.id = '%s' AND NEW.revoked_reason = 'password_changed' THEN
 		RAISE EXCEPTION 'simulated session revoke failure';
 	END IF;
 	RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
-CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
+CREATE TRIGGER %s BEFORE UPDATE ON user_sessions
 	FOR EACH ROW EXECUTE FUNCTION %s();`, fnName, sessID2, trgName, fnName)); err != nil {
 		t.Fatalf("install failure trigger: %v", err)
 	}
 
-	revoked, err := d.UpdatePasswordAndRevokeAllSessions(settingKey, newHash, "password_changed")
+	revoked, err := d.ChangeUserPasswordAuditedReturningSessions(user.ID, newHash, "password_changed", GovernanceAuditLogInput{
+		ActorID:      user.ID,
+		ActorEmail:   user.Email,
+		ActorRole:    user.Role,
+		Action:       "user.change_password",
+		ResourceType: "user",
+		ResourceID:   user.ID,
+	})
 	if err == nil {
-		t.Fatalf("expected UpdatePasswordAndRevokeAllSessions to fail, got revoked=%+v", revoked)
+		t.Fatalf("expected ChangeUserPasswordAuditedReturningSessions to fail, got revoked=%+v", revoked)
 	}
 
-	// Both the password hash update and all session revocations must be rolled back.
-	gotHash, ok, err := d.GetSetting(settingKey)
-	if err != nil || !ok {
-		t.Fatalf("GetSetting after rollback: ok=%v err=%v", ok, err)
+	// Password hash, token_version, and all session revocations must be rolled back.
+	gotUser, err := d.GetUserByID(user.ID)
+	if err != nil || gotUser == nil {
+		t.Fatalf("GetUserByID after rollback: user=%+v err=%v", gotUser, err)
 	}
-	if gotHash != oldHash {
-		t.Fatalf("password setting was not rolled back: got %q, want %q", gotHash, oldHash)
+	if gotUser.PasswordHash != oldHash || gotUser.TokenVersion != user.TokenVersion {
+		t.Fatalf("user password/token_version not rolled back: got hash=%q ver=%d, want hash=%q ver=%d", gotUser.PasswordHash, gotUser.TokenVersion, oldHash, user.TokenVersion)
 	}
 	for name, tokenHash := range map[string]string{"session1": hash1, "session2": hash2} {
-		sess, err := d.ValidateAuthSession(tokenHash)
+		sess, _, err := d.ValidateUserSessionByTokenHash(tokenHash)
 		if err != nil {
-			t.Fatalf("ValidateAuthSession(%s): %v", name, err)
+			t.Fatalf("ValidateUserSessionByTokenHash(%s): %v", name, err)
 		}
 		if sess == nil {
 			t.Fatalf("expected %s to remain active after transaction rollback", name)
@@ -333,7 +387,9 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 		"traffic_filter_presets",
 		"proxy_rewrite_rules",
 		"governance_audit_events",
-		"auth_sessions",
+		"users",
+		"user_sessions",
+		"governance_audit_logs",
 		"auth_audit_events",
 	} {
 		var reg sql.NullString
@@ -345,6 +401,15 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 		}
 	}
 
+	// Verify no duplicate legacy auth_sessions table is created.
+	var dupReg sql.NullString
+	if err := d2.QueryRow(`SELECT to_regclass('auth_sessions')::text`).Scan(&dupReg); err != nil {
+		t.Fatalf("check auth_sessions absence: %v", err)
+	}
+	if dupReg.Valid && dupReg.String != "" {
+		t.Fatalf("unexpected duplicate session table auth_sessions exists: %q", dupReg.String)
+	}
+
 	for _, idx := range []string{
 		"idx_guard_audit_entries_task_id",
 		"idx_traffic_filter_presets_order",
@@ -354,9 +419,10 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 		"idx_governance_audit_resource",
 		"idx_governance_audit_action",
 		"idx_governance_audit_actor",
-		"idx_auth_sessions_active",
-		"idx_auth_sessions_subject_active",
-		"idx_auth_sessions_expires_at",
+		"idx_user_sessions_user",
+		"idx_user_sessions_expires",
+		"uq_user_sessions_token_hash",
+		"idx_user_sessions_token_hash_active",
 		"idx_auth_audit_events_created_at",
 		"idx_auth_audit_events_event",
 	} {

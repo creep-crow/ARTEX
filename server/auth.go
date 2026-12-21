@@ -56,15 +56,13 @@ const (
 // 覆盖掉已有的管理员密码。
 const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
 
-// authSessionStore abstracts in-memory session and audit persistence for
-// DB-less unit tests (such as filesystem-only workspace tests or router-only
-// RBAC tests) while production always uses PostgreSQL (*db.DB).
+// authSessionStore abstracts in-memory multi-user session and audit persistence
+// for DB-less unit tests (such as filesystem-only workspace tests or router-only
+// RBAC tests) while production always uses PostgreSQL (*db.DB user_sessions).
 type authSessionStore interface {
-	CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
-	CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
-	ValidateAuthSession(tokenHash string) (*db.AuthSession, error)
-	RevokeAuthSessionByHash(tokenHash, reason string) (*db.AuthSession, error)
-	RevokeAllAuthSessions(reason string) ([]db.AuthSession, error)
+	CreateUserSessionForActor(sessionID, tokenHash string, actor Actor, expiresAt time.Time) error
+	ValidateUserSessionByTokenHash(tokenHash string) (*Actor, error)
+	RevokeUserSessionByTokenHash(tokenHash, reason string) (*db.UserSession, error)
 	RecordAuthAuditEvent(ev db.AuthAuditEvent) (*db.AuthAuditEvent, error)
 }
 
@@ -521,22 +519,6 @@ func (s *Server) recordAuthAudit(ev db.AuthAuditEvent) {
 	}
 }
 
-func actorFromAuthSession(sess *db.AuthSession) Actor {
-	sub := strings.TrimSpace(sess.Subject)
-	role := strings.TrimSpace(sess.Role)
-	if role == "" {
-		role = db.RoleAdmin
-	}
-	return Actor{
-		ID:          sub,
-		Username:    sub,
-		Email:       sub,
-		DisplayName: sub,
-		Role:        role,
-		SessionID:   sess.SessionID,
-	}
-}
-
 // lookupActorByToken validates an opaque session token against PostgreSQL
 // user_sessions (or the injected in-memory store for DB-less unit tests).
 // Returns (nil, nil) if the token is unknown, expired, revoked, or belongs to
@@ -547,15 +529,7 @@ func (s *Server) lookupActorByToken(rawToken string) (*Actor, error) {
 	}
 	tokenHash := hashSessionToken(rawToken)
 	if s.authStore != nil {
-		sess, err := s.authStore.ValidateAuthSession(tokenHash)
-		if err != nil {
-			return nil, err
-		}
-		if sess == nil {
-			return nil, nil
-		}
-		actor := actorFromAuthSession(sess)
-		return &actor, nil
+		return s.authStore.ValidateUserSessionByTokenHash(tokenHash)
 	}
 	if s.m == nil || s.m.pg == nil {
 		return nil, errors.New("session store unavailable")
@@ -1045,7 +1019,7 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	tok, transport, _ := s.extractToken(r)
 	if s.authStore != nil {
 		if tok != "" {
-			revoked, err := s.authStore.RevokeAuthSessionByHash(hashSessionToken(tok), "user_logout")
+			revoked, err := s.authStore.RevokeUserSessionByTokenHash(hashSessionToken(tok), "user_logout")
 			if err != nil {
 				writeErr(w, 503, errDataSourceUnavailable)
 				return
@@ -1055,7 +1029,7 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 					Event:     "session.revoked",
 					Actor:     actor.Label(),
 					Subject:   actor.Label(),
-					SessionID: revoked.SessionID,
+					SessionID: revoked.ID,
 					Reason:    "user_logout",
 					RevokedAt: revoked.RevokedAt,
 					SourceIP:  s.clientIP(r),

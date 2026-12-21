@@ -45,8 +45,16 @@ func testAuthToken(t *testing.T, s *Server, role string) (string, *db.User) {
 			IsActive:     true,
 			TokenVersion: 1,
 		}
-		if _, err := store.CreateAuthSessionWithRole(sessID, tokenHash, u.ID, role, "127.0.0.1", time.Now().UTC().Add(time.Hour)); err != nil {
-			t.Fatalf("CreateAuthSessionWithRole: %v", err)
+		actor := Actor{
+			ID:          u.ID,
+			Username:    u.Username,
+			Email:       u.Email,
+			DisplayName: u.DisplayName,
+			Role:        u.Role,
+			SessionID:   sessID,
+		}
+		if err := store.CreateUserSessionForActor(sessID, tokenHash, actor, time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatalf("CreateUserSessionForActor: %v", err)
 		}
 		return rawToken, u
 	}
@@ -74,82 +82,66 @@ func testAdminToken(t *testing.T, s *Server) string {
 	return tok
 }
 
+type memorySessionEntry struct {
+	session db.UserSession
+	actor   Actor
+}
+
 type memoryAuthStore struct {
 	mu       sync.Mutex
-	sessions map[string]*db.AuthSession
+	sessions map[string]*memorySessionEntry
 	audits   []db.AuthAuditEvent
 }
 
 func newMemoryAuthStore() *memoryAuthStore {
 	return &memoryAuthStore{
-		sessions: make(map[string]*db.AuthSession),
+		sessions: make(map[string]*memorySessionEntry),
 	}
 }
 
-func (m *memoryAuthStore) CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*db.AuthSession, error) {
-	return m.CreateAuthSessionWithRole(sessionID, tokenHash, subject, defaultAuthRole, sourceIP, expiresAt)
-}
-
-func (m *memoryAuthStore) CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*db.AuthSession, error) {
+func (m *memoryAuthStore) CreateUserSessionForActor(sessionID, tokenHash string, actor Actor, expiresAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if role == "" {
-		role = defaultAuthRole
+	if actor.Role == "" {
+		actor.Role = defaultAuthRole
 	}
-	s := &db.AuthSession{
-		ID:        int64(len(m.sessions) + 1),
-		SessionID: sessionID,
-		TokenHash: tokenHash,
-		Subject:   subject,
-		Role:      role,
-		SourceIP:  sourceIP,
-		CreatedAt: time.Now().UTC(),
-		ExpiresAt: expiresAt.UTC(),
+	actor.SessionID = sessionID
+	m.sessions[tokenHash] = &memorySessionEntry{
+		session: db.UserSession{
+			ID:        sessionID,
+			UserID:    actor.ID,
+			CreatedAt: time.Now().UTC(),
+			ExpiresAt: expiresAt.UTC(),
+			IPAddress: "127.0.0.1",
+		},
+		actor: actor,
 	}
-	m.sessions[tokenHash] = s
-	cp := *s
-	return &cp, nil
+	return nil
 }
 
-func (m *memoryAuthStore) ValidateAuthSession(tokenHash string) (*db.AuthSession, error) {
+func (m *memoryAuthStore) ValidateUserSessionByTokenHash(tokenHash string) (*Actor, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.sessions[tokenHash]
-	if s == nil || s.RevokedAt != nil || !s.ExpiresAt.After(time.Now()) {
+	entry := m.sessions[tokenHash]
+	if entry == nil || entry.session.RevokedAt != nil || !entry.session.ExpiresAt.After(time.Now()) {
 		return nil, nil
 	}
-	cp := *s
+	cp := entry.actor
 	return &cp, nil
 }
 
-func (m *memoryAuthStore) RevokeAuthSessionByHash(tokenHash, reason string) (*db.AuthSession, error) {
+func (m *memoryAuthStore) RevokeUserSessionByTokenHash(tokenHash, reason string) (*db.UserSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	s := m.sessions[tokenHash]
-	if s == nil || s.RevokedAt != nil {
+	entry := m.sessions[tokenHash]
+	if entry == nil || entry.session.RevokedAt != nil {
 		return nil, nil
 	}
 	now := time.Now().UTC()
-	s.RevokedAt = &now
-	s.RevokedReason = reason
-	cp := *s
+	entry.session.RevokedAt = &now
+	entry.session.RevokedReason = reason
+	cp := entry.session
 	return &cp, nil
-}
-
-func (m *memoryAuthStore) RevokeAllAuthSessions(reason string) ([]db.AuthSession, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now().UTC()
-	var revoked []db.AuthSession
-	for _, s := range m.sessions {
-		if s.RevokedAt == nil {
-			t := now
-			s.RevokedAt = &t
-			s.RevokedReason = reason
-			revoked = append(revoked, *s)
-		}
-	}
-	return revoked, nil
 }
 
 func (m *memoryAuthStore) RecordAuthAuditEvent(ev db.AuthAuditEvent) (*db.AuthAuditEvent, error) {

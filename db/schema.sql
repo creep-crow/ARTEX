@@ -1690,28 +1690,8 @@ CREATE TRIGGER trg_governance_audit_logs_no_delete
     FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
 
 -- =====================================================================
--- S. Auth: server-side opaque sessions & structured auth audit events
+-- S. Auth: structured authentication & session audit events
 -- =====================================================================
-CREATE TABLE IF NOT EXISTS auth_sessions (
-    id              BIGSERIAL PRIMARY KEY,
-    session_id      TEXT NOT NULL UNIQUE,
-    token_hash      TEXT NOT NULL UNIQUE,
-    subject         TEXT NOT NULL,
-    role            TEXT NOT NULL DEFAULT 'admin',
-    source_ip       TEXT NOT NULL DEFAULT '',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at      TIMESTAMPTZ NOT NULL,
-    revoked_at      TIMESTAMPTZ,
-    revoked_reason  TEXT NOT NULL DEFAULT ''
-);
-ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin';
-CREATE INDEX IF NOT EXISTS idx_auth_sessions_active
-    ON auth_sessions(token_hash) WHERE revoked_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_auth_sessions_subject_active
-    ON auth_sessions(subject) WHERE revoked_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at
-    ON auth_sessions(expires_at);
-
 CREATE TABLE IF NOT EXISTS auth_audit_events (
     id          BIGSERIAL PRIMARY KEY,
     event       TEXT NOT NULL,

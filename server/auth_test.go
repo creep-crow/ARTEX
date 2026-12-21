@@ -963,6 +963,7 @@ func TestSetupAuthTestServerSkipsWithoutExplicitIsolatedEnv(t *testing.T) {
 }
 
 type preExistingAuthFixtures struct {
+	sentinelUserID         string
 	sentinelSessionID      string
 	sentinelTokenHash      string
 	sentinelAuditSessionID string
@@ -978,6 +979,7 @@ type preExistingAuthFixtures struct {
 // registered before any write occurs.
 func seedPreExistingAuthFixtures(store *db.DB, suffix string) (*preExistingAuthFixtures, error) {
 	f := &preExistingAuthFixtures{
+		sentinelUserID:         "preexisting-usr-" + suffix,
 		sentinelSessionID:      "preexisting-ses-" + suffix,
 		sentinelTokenHash:      hashSessionToken("preexisting-raw-token-" + suffix),
 		sentinelAuditSessionID: "preexisting-audit-" + suffix,
@@ -991,13 +993,16 @@ func seedPreExistingAuthFixtures(store *db.DB, suffix string) (*preExistingAuthF
 	if err := store.SetSetting(f.sentinelSettingKey, f.sentinelSettingVal); err != nil {
 		return f, fmt.Errorf("seed sentinel setting: %w", err)
 	}
-	if _, err := store.CreateAuthSession(f.sentinelSessionID, f.sentinelTokenHash, "ARTEX", "198.51.100.77", time.Now().Add(time.Hour)); err != nil {
-		return f, fmt.Errorf("seed sentinel auth_session: %w", err)
+	if _, err := store.CreateUser(f.sentinelUserID, "sentinel_"+suffix, "sentinel."+suffix+"@example.invalid", "Sentinel", db.RoleAdmin, f.origPassHash, true); err != nil {
+		return f, fmt.Errorf("seed sentinel user: %w", err)
+	}
+	if _, err := store.CreateUserSessionWithTokenHash(f.sentinelSessionID, f.sentinelUserID, f.sentinelTokenHash, time.Now().Add(time.Hour), "sentinel-ua", "198.51.100.77"); err != nil {
+		return f, fmt.Errorf("seed sentinel user_session: %w", err)
 	}
 	savedAudit, err := store.RecordAuthAuditEvent(db.AuthAuditEvent{
 		Event:     "session.created",
-		Actor:     "ARTEX",
-		Subject:   "ARTEX",
+		Actor:     "sentinel." + suffix + "@example.invalid",
+		Subject:   "sentinel." + suffix + "@example.invalid",
 		SessionID: f.sentinelAuditSessionID,
 		Reason:    "preexisting_sentinel",
 		SourceIP:  "198.51.100.77",
@@ -1032,7 +1037,8 @@ func assertNoSentinelRowsInPublicSchema(t *testing.T, adminDB *sql.DB, f *preExi
 		}
 	}
 	checkTable("settings", `SELECT count(*) FROM public.settings WHERE key = $1`, f.sentinelSettingKey)
-	checkTable("auth_sessions", `SELECT count(*) FROM public.auth_sessions WHERE session_id = $1`, f.sentinelSessionID)
+	checkTable("users", `SELECT count(*) FROM public.users WHERE id = $1`, f.sentinelUserID)
+	checkTable("user_sessions", `SELECT count(*) FROM public.user_sessions WHERE id = $1`, f.sentinelSessionID)
 	checkTable("auth_audit_events", `SELECT count(*) FROM public.auth_audit_events WHERE session_id = $1`, f.sentinelAuditSessionID)
 }
 
@@ -1124,12 +1130,12 @@ func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
 	})
 
 	// Pre-existing session in the outer disposable schema MUST remain intact and unrevoked.
-	sess, err := outerDB.ValidateAuthSession(fixtures.sentinelTokenHash)
+	sess, outerUser, err := outerDB.ValidateUserSessionByTokenHash(fixtures.sentinelTokenHash)
 	if err != nil {
-		t.Fatalf("ValidateAuthSession on outer schema: %v", err)
+		t.Fatalf("ValidateUserSessionByTokenHash on outer schema: %v", err)
 	}
-	if sess == nil || sess.SessionID != fixtures.sentinelSessionID || sess.RevokedAt != nil {
-		t.Fatalf("pre-existing outer session was altered or deleted: %+v", sess)
+	if sess == nil || sess.ID != fixtures.sentinelSessionID || sess.RevokedAt != nil || outerUser == nil || outerUser.ID != fixtures.sentinelUserID {
+		t.Fatalf("pre-existing outer session was altered or deleted: sess=%+v user=%+v", sess, outerUser)
 	}
 
 	// Pre-existing audit event in the outer disposable schema MUST remain intact.
@@ -1193,8 +1199,8 @@ func TestIsolatedAuthFixtureSchemaCleansUpOnMidwayError(t *testing.T) {
 		outerDB, _, schema := openIsolatedAuthTestDB(t)
 		outerSchema = schema
 
-		// Force the 3rd fixture write (auth_audit_events INSERT) to fail midway
-		// after settings and auth_sessions have already been written.
+		// Force the last fixture write (auth_audit_events INSERT) to fail midway
+		// after settings, users, and user_sessions have already been written.
 		if _, err := outerDB.Exec(`
 CREATE FUNCTION fail_midway_audit_insert() RETURNS trigger AS $$
 BEGIN
@@ -1220,8 +1226,8 @@ CREATE TRIGGER trg_fail_midway_audit_insert BEFORE INSERT ON auth_audit_events
 		if err != nil || !gotOK || gotVal != fixtures.sentinelSettingVal {
 			t.Fatalf("expected partial sentinel setting in disposable schema before cleanup, got ok=%v val=%q err=%v", gotOK, gotVal, err)
 		}
-		sess, err := outerDB.ValidateAuthSession(fixtures.sentinelTokenHash)
-		if err != nil || sess == nil || sess.SessionID != fixtures.sentinelSessionID {
+		sess, _, err := outerDB.ValidateUserSessionByTokenHash(fixtures.sentinelTokenHash)
+		if err != nil || sess == nil || sess.ID != fixtures.sentinelSessionID {
 			t.Fatalf("expected partial sentinel session in disposable schema before cleanup, got sess=%+v err=%v", sess, err)
 		}
 		// Exit early after the midway error; t.Cleanup must drop outerSchema
@@ -1371,5 +1377,187 @@ func TestSessionCookieLogoutAndPasswordChangeRevocation(t *testing.T) {
 	h.ServeHTTP(replayRec2, replayReq2)
 	if replayRec2.Code != 401 {
 		t.Fatalf("replaying session after password change returned %d, want 401", replayRec2.Code)
+	}
+}
+
+func TestMultiAccountLogoutAndSessionRevocationIsolation(t *testing.T) {
+	s, h := setupAuthTestServer(t, "AdminPass!2026")
+
+	loginWithCookie := func(username, password, remoteAddr string) *http.Cookie {
+		t.Helper()
+		body := fmt.Sprintf(`{"username":%q,"password":%q}`, username, password)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login(%s) status=%d want 200; body=%s", username, rec.Code, rec.Body.String())
+		}
+		c := findCookie(rec.Result().Cookies(), sessionCookieName)
+		if c == nil || !c.HttpOnly {
+			t.Fatalf("login(%s) missing HttpOnly %s cookie", username, sessionCookieName)
+		}
+		return c
+	}
+
+	assertMeStatus := func(label string, c *http.Cookie, wantCode int, wantUsername string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != wantCode {
+			t.Fatalf("GET /api/auth/me (%s) status=%d want %d; body=%s", label, rec.Code, wantCode, rec.Body.String())
+		}
+		if wantCode == http.StatusOK && wantUsername != "" {
+			var resp struct {
+				User struct {
+					Username string `json:"username"`
+				} `json:"user"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode /api/auth/me (%s): %v", label, err)
+			}
+			if resp.User.Username != wantUsername {
+				t.Fatalf("GET /api/auth/me (%s) username=%q want %q", label, resp.User.Username, wantUsername)
+			}
+		}
+	}
+
+	// Admin logs in and creates two additional named users: alice (operator) and bob (reviewer).
+	adminC := loginWithCookie("admin", "AdminPass!2026", "198.51.100.1:41001")
+
+	createUser := func(username, email, role, password string) string {
+		t.Helper()
+		body := fmt.Sprintf(`{"username":%q,"email":%q,"display_name":%q,"role":%q,"password":%q}`,
+			username, email, username, role, password)
+		req := httptest.NewRequest(http.MethodPost, "/api/users", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(adminC)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("createUser(%s) status=%d want 201; body=%s", username, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			User struct {
+				ID string `json:"id"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.User.ID == "" {
+			t.Fatalf("decode createUser(%s): err=%v body=%s", username, err, rec.Body.String())
+		}
+		return resp.User.ID
+	}
+
+	aliceID := createUser("alice_op", "alice.op@example.invalid", db.RoleOperator, "AlicePass!2026")
+	bobID := createUser("bob_rev", "bob.rev@example.invalid", db.RoleReviewer, "BobPass!2026")
+
+	// Both alice and bob log in on two devices each.
+	aliceC1 := loginWithCookie("alice_op", "AlicePass!2026", "198.51.100.2:41002")
+	aliceC2 := loginWithCookie("alice_op", "AlicePass!2026", "198.51.100.3:41003")
+	bobC1 := loginWithCookie("bob_rev", "BobPass!2026", "198.51.100.4:41004")
+	bobC2 := loginWithCookie("bob_rev", "BobPass!2026", "198.51.100.5:41005")
+
+	// 1. Individual logout: alice logs out device 1 -> ONLY aliceC1 is invalidated.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logoutReq.RemoteAddr = "198.51.100.2:41006"
+	logoutReq.AddCookie(aliceC1)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("alice logout status=%d want 200; body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	assertMeStatus("aliceC1 after logout", aliceC1, http.StatusUnauthorized, "")
+	assertMeStatus("aliceC2 after aliceC1 logout", aliceC2, http.StatusOK, "alice_op")
+	assertMeStatus("bobC1 after aliceC1 logout", bobC1, http.StatusOK, "bob_rev")
+	assertMeStatus("bobC2 after aliceC1 logout", bobC2, http.StatusOK, "bob_rev")
+	assertMeStatus("adminC after aliceC1 logout", adminC, http.StatusOK, "admin")
+
+	// 2. Non-admin role restriction: bob (reviewer) cannot revoke alice's sessions (403).
+	forbidReq := httptest.NewRequest(http.MethodPost, "/api/users/"+aliceID+"/revoke-sessions", nil)
+	forbidReq.AddCookie(bobC1)
+	forbidRec := httptest.NewRecorder()
+	h.ServeHTTP(forbidRec, forbidReq)
+	if forbidRec.Code != http.StatusForbidden {
+		t.Fatalf("reviewer revoke-sessions status=%d want 403; body=%s", forbidRec.Code, forbidRec.Body.String())
+	}
+	assertMeStatus("aliceC2 after forbidden revoke", aliceC2, http.StatusOK, "alice_op")
+
+	// 3. Self password-change revocation: alice changes her password -> revokes aliceC2,
+	//    while bobC1, bobC2, and adminC remain completely unaffected.
+	cpReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password",
+		strings.NewReader(`{"old_password":"AlicePass!2026","new_password":"AliceRotated!2026"}`))
+	cpReq.Header.Set("Content-Type", "application/json")
+	cpReq.RemoteAddr = "198.51.100.3:41007"
+	cpReq.AddCookie(aliceC2)
+	cpRec := httptest.NewRecorder()
+	h.ServeHTTP(cpRec, cpReq)
+	if cpRec.Code != http.StatusOK {
+		t.Fatalf("alice change-password status=%d want 200; body=%s", cpRec.Code, cpRec.Body.String())
+	}
+	assertMeStatus("aliceC2 after alice password change", aliceC2, http.StatusUnauthorized, "")
+	assertMeStatus("bobC1 after alice password change", bobC1, http.StatusOK, "bob_rev")
+	assertMeStatus("bobC2 after alice password change", bobC2, http.StatusOK, "bob_rev")
+	assertMeStatus("adminC after alice password change", adminC, http.StatusOK, "admin")
+
+	// Alice logs in again with her new password.
+	aliceC3 := loginWithCookie("alice_op", "AliceRotated!2026", "198.51.100.6:41008")
+	assertMeStatus("aliceC3 fresh login", aliceC3, http.StatusOK, "alice_op")
+
+	// 4. Admin revoke-sessions: admin revokes bob's sessions -> both bobC1 & bobC2 are
+	//    invalidated, while aliceC3 and adminC remain completely unaffected.
+	revokeBobReq := httptest.NewRequest(http.MethodPost, "/api/users/"+bobID+"/revoke-sessions", nil)
+	revokeBobReq.AddCookie(adminC)
+	revokeBobRec := httptest.NewRecorder()
+	h.ServeHTTP(revokeBobRec, revokeBobReq)
+	if revokeBobRec.Code != http.StatusOK {
+		t.Fatalf("admin revoke bob sessions status=%d want 200; body=%s", revokeBobRec.Code, revokeBobRec.Body.String())
+	}
+	assertMeStatus("bobC1 after admin revoke", bobC1, http.StatusUnauthorized, "")
+	assertMeStatus("bobC2 after admin revoke", bobC2, http.StatusUnauthorized, "")
+	assertMeStatus("aliceC3 after admin revoked bob", aliceC3, http.StatusOK, "alice_op")
+	assertMeStatus("adminC after admin revoked bob", adminC, http.StatusOK, "admin")
+
+	// Verify governance audit log attributes user.revoke_sessions to admin targeting bobID.
+	logs, err := s.m.pg.ListGovernanceAuditLogs(20)
+	if err != nil {
+		t.Fatalf("ListGovernanceAuditLogs: %v", err)
+	}
+	foundRevokeAudit := false
+	for _, entry := range logs {
+		if entry.Action == "user.revoke_sessions" && entry.ResourceID == bobID && entry.ActorEmail == "admin@example.invalid" && entry.ActorRole == db.RoleAdmin {
+			foundRevokeAudit = true
+			break
+		}
+	}
+	if !foundRevokeAudit {
+		t.Fatalf("expected governance_audit_logs entry for user.revoke_sessions on %s by admin, got %+v", bobID, logs)
+	}
+
+	// 5. Disabled account invalidation: admin disables alice -> aliceC3 is immediately
+	//    rejected and alice cannot log in, while bob (re-logged in) and admin stay active.
+	bobC3 := loginWithCookie("bob_rev", "BobPass!2026", "198.51.100.7:41009")
+	disableReq := httptest.NewRequest(http.MethodPatch, "/api/users/"+aliceID, strings.NewReader(`{"is_active":false}`))
+	disableReq.Header.Set("Content-Type", "application/json")
+	disableReq.AddCookie(adminC)
+	disableRec := httptest.NewRecorder()
+	h.ServeHTTP(disableRec, disableReq)
+	if disableRec.Code != http.StatusOK {
+		t.Fatalf("disable alice status=%d want 200; body=%s", disableRec.Code, disableRec.Body.String())
+	}
+	assertMeStatus("aliceC3 after deactivate", aliceC3, http.StatusUnauthorized, "")
+	assertMeStatus("bobC3 after alice deactivate", bobC3, http.StatusOK, "bob_rev")
+	assertMeStatus("adminC after alice deactivate", adminC, http.StatusOK, "admin")
+
+	disabledLoginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login",
+		strings.NewReader(`{"username":"alice_op","password":"AliceRotated!2026"}`))
+	disabledLoginReq.Header.Set("Content-Type", "application/json")
+	disabledLoginReq.RemoteAddr = "198.51.100.8:41010"
+	disabledLoginRec := httptest.NewRecorder()
+	h.ServeHTTP(disabledLoginRec, disabledLoginReq)
+	if disabledLoginRec.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled alice login status=%d want 401; body=%s", disabledLoginRec.Code, disabledLoginRec.Body.String())
 	}
 }

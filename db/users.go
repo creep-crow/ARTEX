@@ -61,14 +61,15 @@ type User struct {
 
 // UserSession represents a row in the user_sessions table.
 type UserSession struct {
-	ID         string     `json:"id"`
-	UserID     string     `json:"user_id"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-	ExpiresAt  time.Time  `json:"expires_at"`
-	CreatedAt  time.Time  `json:"created_at"`
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
-	UserAgent  string     `json:"user_agent"`
-	IPAddress  string     `json:"ip_address"`
+	ID            string     `json:"id"`
+	UserID        string     `json:"user_id"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+	RevokedReason string     `json:"revoked_reason,omitempty"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	CreatedAt     time.Time  `json:"created_at"`
+	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	UserAgent     string     `json:"user_agent"`
+	IPAddress     string     `json:"ip_address"`
 }
 
 // GovernanceAuditLog represents a row in governance_audit_logs.
@@ -507,7 +508,16 @@ RETURNING `+userCols,
 	}
 
 	if revokeSessions {
-		if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=COALESCE(revoked_at, now()) WHERE user_id=$1`, id); err != nil {
+		revokeReason := "account_updated"
+		switch {
+		case !newActive && cur.IsActive:
+			revokeReason = "account_disabled"
+		case upd.PasswordHash != nil:
+			revokeReason = "password_changed"
+		case newRole != cur.Role:
+			revokeReason = "role_changed"
+		}
+		if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=now(), revoked_reason=$2 WHERE user_id=$1 AND revoked_at IS NULL`, id, revokeReason); err != nil {
 			return nil, err
 		}
 	}
@@ -667,7 +677,7 @@ func (d *DB) ChangeUserPasswordAuditedReturningSessions(userID, newPasswordHash,
 UPDATE user_sessions
 SET revoked_at=now(), revoked_reason=$2
 WHERE user_id=$1 AND revoked_at IS NULL
-RETURNING id, user_id, revoked_at, expires_at, created_at, last_seen_at, user_agent, ip_address`,
+RETURNING id, user_id, revoked_at, revoked_reason, expires_at, created_at, last_seen_at, user_agent, ip_address`,
 		userID, reason,
 	)
 	if err != nil {
@@ -676,7 +686,7 @@ RETURNING id, user_id, revoked_at, expires_at, created_at, last_seen_at, user_ag
 	var revoked []UserSession
 	for rows.Next() {
 		var s UserSession
-		if err := rows.Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress); err != nil {
+		if err := rows.Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.RevokedReason, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -776,9 +786,9 @@ func (d *DB) RevokeUserSessionByTokenHash(tokenHash, reason string) (*UserSessio
 UPDATE user_sessions
 SET revoked_at=now(), revoked_reason=$2
 WHERE token_hash=$1 AND revoked_at IS NULL
-RETURNING id, user_id, revoked_at, expires_at, created_at, last_seen_at, user_agent, ip_address`,
+RETURNING id, user_id, revoked_at, revoked_reason, expires_at, created_at, last_seen_at, user_agent, ip_address`,
 		tokenHash, reason,
-	).Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress)
+	).Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.RevokedReason, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -843,7 +853,7 @@ func (d *DB) revokeAllUserSessions(userID string, audit *GovernanceAuditLogInput
 	if n == 0 {
 		return ErrUserNotFound
 	}
-	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=COALESCE(revoked_at, now()) WHERE user_id=$1`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=now(), revoked_reason='admin_revoked' WHERE user_id=$1 AND revoked_at IS NULL`, userID); err != nil {
 		return err
 	}
 	if audit != nil {
