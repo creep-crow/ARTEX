@@ -16,10 +16,17 @@ import (
 // 发现页「导出」用的渲染:把一批 findings 表行渲染成汇总 Markdown、单条 Markdown、
 // 或 CSV。JSON 由 server 层直接用 DTO 序列化,不在此处。
 
+func severityRank(sev string) int {
+	if r, ok := sevRank[strings.ToLower(strings.TrimSpace(sev))]; ok {
+		return r
+	}
+	return 4
+}
+
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
+		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
 		if ri != rj {
 			return ri < rj // sevRank 越小越严重
 		}
