@@ -15,6 +15,7 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
+import { AppearanceCard } from "./_components/appearance-card";
 import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
@@ -709,6 +710,7 @@ export default function SystemSettingsPage() {
             </Select>
           </CardContent>
         </Card>
+        <AppearanceCard />
       </div>
     </div>
   );
