@@ -176,7 +176,6 @@ CREATE TABLE IF NOT EXISTS llm_records (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
-CREATE INDEX IF NOT EXISTS idx_llm_records_task_id ON llm_records(task_id, id DESC);
 `
 
 // llmRecordsMigrate adds new columns and indexes to existing tables and

@@ -12,20 +12,28 @@ func TestCommandsActivityJoinScopedToExploration(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	stamp := time.Now().UnixNano()
 	t1, err := d.CreateTask(fmt.Sprintf("cmd-join-1-%d", stamp), "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(t1.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(t1.ID); err != nil {
+			t.Errorf("cleanup DeleteTask(%d): %v", t1.ID, err)
+		}
+	})
 
 	t2, err := d.CreateTask(fmt.Sprintf("cmd-join-2-%d", stamp), "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(t2.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(t2.ID); err != nil {
+			t.Errorf("cleanup DeleteTask(%d): %v", t2.ID, err)
+		}
+	})
 
 	sharedToolUseID := fmt.Sprintf("call_shared_%d", stamp)
 	if _, err := d.Exec(`
@@ -73,7 +81,7 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 	if err := d.EnsureLLMRecordsTable(); err != nil {
 		t.Fatal(err)
 	}
@@ -89,8 +97,12 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	modelA2 := fmt.Sprintf("model-a2-%d", stamp)
 
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty)
-		_, _ = d.Exec(`DELETE FROM llm_usage WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty)
+		if _, err := d.Exec(`DELETE FROM llm_records WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty); err != nil {
+			t.Errorf("cleanup llm_records: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM llm_usage WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty); err != nil {
+			t.Errorf("cleanup llm_usage: %v", err)
+		}
 	})
 
 	// Insert usage for taskA, taskB, and empty task_id (normalized to NULL on write).

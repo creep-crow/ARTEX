@@ -1,7 +1,11 @@
 package db
 
 import (
+	"database/sql"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 // The raw-body columns were added after release, so existing installs only get
@@ -120,5 +124,113 @@ func TestLLMRecordsAndUsageMigrateIndexAndEmptyTaskID(t *testing.T) {
 	}
 	if !isNull {
 		t.Errorf("expected legacy empty llm_usage.task_id to be normalized to NULL")
+	}
+}
+
+func TestEnsureLLMRecordsTableUpgradesOldTableWithoutTaskID(t *testing.T) {
+	dsn := testDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	schema := fmt.Sprintf("test_llm_records_old_%d", time.Now().UnixNano())
+	if _, err := d.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatalf("create schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
+			t.Errorf("drop schema %s: %v", schema, err)
+		}
+	})
+
+	rawDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rawDB.Close() })
+	rawDB.SetMaxOpenConns(1)
+	rawDB.SetMaxIdleConns(1)
+	rawDB.SetConnMaxLifetime(0)
+
+	scoped := &DB{DB: rawDB}
+	if _, err := scoped.Exec(`SET search_path TO ` + schema); err != nil {
+		t.Fatalf("set search_path: %v", err)
+	}
+
+	var curSchema string
+	if err := scoped.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("current_schema: %v", err)
+	}
+	if curSchema != schema {
+		t.Fatalf("current_schema=%q, want %q", curSchema, schema)
+	}
+
+	// Create a pre-upgrade llm_records table that has neither task_id nor idx_llm_records_task_id.
+	if _, err := scoped.Exec(`
+CREATE TABLE llm_records (
+    id            BIGSERIAL PRIMARY KEY,
+    ts            TIMESTAMPTZ DEFAULT now(),
+    model         TEXT,
+    session_id    TEXT,
+    latency_ms    INTEGER,
+    input_tokens  INTEGER,
+    output_tokens INTEGER,
+    cache_read    INTEGER,
+    cache_write   INTEGER,
+    status        TEXT,
+    error         TEXT,
+    request_body  TEXT,
+    response_body TEXT
+);
+CREATE INDEX idx_llm_records_ts ON llm_records(ts);
+CREATE INDEX idx_llm_records_session ON llm_records(session_id);
+`); err != nil {
+		t.Fatalf("create old llm_records table: %v", err)
+	}
+	if _, err := scoped.Exec(`INSERT INTO llm_records(model, session_id, status) VALUES ('old-model', 's-old', 'ok')`); err != nil {
+		t.Fatalf("seed old llm_records row: %v", err)
+	}
+
+	// Call the full EnsureLLMRecordsTable twice: first to upgrade the old table,
+	// second to verify idempotency.
+	if err := scoped.EnsureLLMRecordsTable(); err != nil {
+		t.Fatalf("first EnsureLLMRecordsTable on old table failed: %v", err)
+	}
+	if err := scoped.EnsureLLMRecordsTable(); err != nil {
+		t.Fatalf("second EnsureLLMRecordsTable failed: %v", err)
+	}
+
+	var colCount int
+	if err := scoped.QueryRow(
+		`SELECT count(*) FROM information_schema.columns
+		 WHERE table_schema=$1 AND table_name='llm_records' AND column_name='task_id'`, schema).Scan(&colCount); err != nil {
+		t.Fatalf("inspect task_id column: %v", err)
+	}
+	if colCount != 1 {
+		t.Fatalf("task_id column missing after EnsureLLMRecordsTable (count=%d)", colCount)
+	}
+
+	var idxDef string
+	if err := scoped.QueryRow(
+		`SELECT indexdef FROM pg_indexes
+		 WHERE schemaname=$1 AND tablename='llm_records' AND indexname='idx_llm_records_task_id'`, schema).Scan(&idxDef); err != nil {
+		t.Fatalf("idx_llm_records_task_id missing after EnsureLLMRecordsTable: %v", err)
+	}
+	if !strings.Contains(idxDef, "task_id") || !strings.Contains(idxDef, "id DESC") {
+		t.Errorf("unexpected idx_llm_records_task_id definition: %s", idxDef)
+	}
+
+	// Verify both the preserved pre-upgrade row and a newly inserted task_id row work.
+	if err := scoped.InsertLLMRecord(&LLMRecord{Model: "new-model", SessionID: "s-new", TaskID: "task-upgraded", Status: "ok"}); err != nil {
+		t.Fatalf("InsertLLMRecord after upgrade: %v", err)
+	}
+	recs, total, err := scoped.ListLLMRecords("", "", "task-upgraded", 0, 10)
+	if err != nil {
+		t.Fatalf("ListLLMRecords after upgrade: %v", err)
+	}
+	if total != 1 || len(recs) != 1 || recs[0].TaskID != "task-upgraded" {
+		t.Fatalf("unexpected upgraded records: total=%d recs=%+v", total, recs)
 	}
 }
