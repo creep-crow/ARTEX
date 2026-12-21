@@ -900,6 +900,50 @@ func TestNormalizeURL(t *testing.T) {
 	}
 }
 
+func TestFormatTaskIDs(t *testing.T) {
+	tests := []struct {
+		taskID int64
+		want   string
+	}{
+		{0, "{}"},
+		{-1, "{}"},
+		{1, "{1}"},
+		{42, "{42}"},
+	}
+	for _, tc := range tests {
+		if got := formatTaskIDs(tc.taskID); got != tc.want {
+			t.Errorf("formatTaskIDs(%d): want %q, got %q", tc.taskID, tc.want, got)
+		}
+	}
+}
+
+func TestNullableString(t *testing.T) {
+	if got := nullableString(""); got != nil {
+		t.Errorf("nullableString(%q): want nil, got %v", "", got)
+	}
+	if got := nullableString("abc"); got != "abc" {
+		t.Errorf("nullableString(%q): want %q, got %v", "abc", "abc", got)
+	}
+}
+
+func TestResolveRootDomain(t *testing.T) {
+	tests := []struct {
+		domain string
+		want   string
+	}{
+		{"", ""},
+		{"sub.example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"localhost", "localhost"},
+		{"192.0.2.1", "192.0.2.1"},
+	}
+	for _, tc := range tests {
+		if got := resolveRootDomain(tc.domain); got != tc.want {
+			t.Errorf("resolveRootDomain(%q): want %q, got %q", tc.domain, tc.want, got)
+		}
+	}
+}
+
 func TestAssetPaginationUsesStableIDTieBreaker(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	defer d.Close()
