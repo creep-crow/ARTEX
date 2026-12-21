@@ -49,6 +49,34 @@ const (
 	FindingRiskAccepted  = "risk_accepted"  // 风险接受
 )
 
+// Batch triage guardrails shared by DB and HTTP handlers.
+const (
+	MaxFindingBatchSize       = 200
+	MaxFindingRetestBatchSize = 20
+)
+
+// uniqueSortedPositiveIDs deduplicates positive finding IDs and sorts them
+// ascending so multi-row transactions lock rows in a deterministic order.
+func uniqueSortedPositiveIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
 // ValidFindingStatus reports whether s is a known triage state.
 func ValidFindingStatus(s string) bool {
 	switch s {
@@ -676,6 +704,45 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 		return nil
 	})
 	return
+}
+
+// DeleteFindingsBatch removes multiple findings and their originating
+// exploration nodes (kind='finding') inside a single evidence-locked
+// transaction, matching DeleteFinding semantics. Returns the deleted IDs and
+// any requested IDs that did not exist.
+func (d *DB) DeleteFindingsBatch(ctx context.Context, ids []int64) (deletedIDs []int64, missingIDs []int64, err error) {
+	sorted := uniqueSortedPositiveIDs(ids)
+	deletedIDs = make([]int64, 0, len(sorted))
+	missingIDs = []int64{}
+	if len(sorted) == 0 {
+		return deletedIDs, missingIDs, nil
+	}
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range sorted {
+			if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
+				if errors.Is(err, ErrFindingNotFound) {
+					missingIDs = append(missingIDs, id)
+					continue
+				}
+				return err
+			}
+			var nodeID sql.NullInt64
+			if err := tx.QueryRowContext(ctx, `DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
+				return err
+			}
+			if nodeID.Valid {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_nodes WHERE id=$1 AND kind='finding'`, nodeID.Int64); err != nil {
+					return err
+				}
+			}
+			deletedIDs = append(deletedIDs, id)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return deletedIDs, missingIDs, nil
 }
 
 // DeleteFindingsByTask removes all findings rows of a task. The originating

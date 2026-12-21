@@ -58,6 +58,38 @@ func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"retests": items})
 }
 
+func (s *Server) validateRetestReady(w http.ResponseWriter, pg *db.DB) (*db.Agent, bool) {
+	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return nil, false
+	}
+	if a == nil || !a.Enabled {
+		writeErr(w, 409, "漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
+		return nil, false
+	}
+	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
+		t, err := pg.GetTool(key)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return nil, false
+		}
+		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
+			writeErr(w, 409, "请为复测 Agent 启用并绑定工具："+key)
+			return nil, false
+		}
+	}
+	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
+		writeErr(w, 503, s.chatUnavailableReason())
+		return nil, false
+	}
+	if s.ctx.Err() != nil {
+		writeErr(w, 503, "服务正在停止")
+		return nil, false
+	}
+	return a, true
+}
+
 func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -88,32 +120,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	a, err := pg.GetAgentByKey(db.FindingRetestAgentKey)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if a == nil || !a.Enabled {
-		writeErr(w, 409, "漏洞复测 Agent 不存在或未启用，请在 Agent 管理中配置 retester")
-		return
-	}
-	for _, key := range []string{"get_finding_retest_context", "record_finding_retest_result"} {
-		t, err := pg.GetTool(key)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if t == nil || !t.Enabled || !slices.Contains(t.Agents, a.Key) {
-			writeErr(w, 409, "请为复测 Agent 启用并绑定工具："+key)
-			return
-		}
-	}
-	if s.resolveChatAgent(&db.Conversation{AgentKey: a.Key}) == nil {
-		writeErr(w, 503, s.chatUnavailableReason())
-		return
-	}
-	if s.ctx.Err() != nil {
-		writeErr(w, 503, "服务正在停止")
+	if _, ok := s.validateRetestReady(w, pg); !ok {
 		return
 	}
 	retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
@@ -137,6 +144,74 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusAccepted
 	}
 	writeJSON(w, code, map[string]any{"retest": retest, "created": created})
+}
+
+func (s *Server) batchStartFindingRetests(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		IDs   []json.RawMessage `json:"ids"`
+		Notes string            `json:"notes"`
+	}
+	if !decodeConversationRequest(w, r, &req) {
+		return
+	}
+	ids, err := parseBatchFindingIDs(req.IDs, db.MaxFindingRetestBatchSize)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	req.Notes = strings.TrimSpace(req.Notes)
+	if utf8.RuneCountInString(req.Notes) > 4000 {
+		writeErr(w, 400, "复测补充说明最多 4000 个字符")
+		return
+	}
+	if _, ok := s.validateRetestReady(w, pg); !ok {
+		return
+	}
+	startedIDs := make([]int64, 0, len(ids))
+	skippedIDs := []int64{}
+	missingIDs := []int64{}
+	retests := make([]*db.FindingRetest, 0, len(ids))
+	for _, id := range ids {
+		retest, conv, created, err := pg.CreateFindingRetest(r.Context(), id, req.Notes)
+		if errors.Is(err, sql.ErrNoRows) {
+			missingIDs = append(missingIDs, id)
+			continue
+		}
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if retest != nil {
+			retests = append(retests, retest)
+		}
+		if created {
+			busyKey := s.convBusyKey(conv.ID)
+			s.chatMu.Lock()
+			s.chatBusy[busyKey] = true
+			s.chatMu.Unlock()
+			s.runConversation(conv, retest.InitialMessage(), busyKey)
+			startedIDs = append(startedIDs, id)
+		} else {
+			skippedIDs = append(skippedIDs, id)
+		}
+	}
+	code := http.StatusOK
+	if len(startedIDs) > 0 {
+		code = http.StatusAccepted
+	}
+	writeJSON(w, code, map[string]any{
+		"started":     len(startedIDs),
+		"skipped":     len(skippedIDs),
+		"missing":     len(missingIDs),
+		"started_ids": formatFindingIDs(startedIDs),
+		"skipped_ids": formatFindingIDs(skippedIDs),
+		"missing_ids": formatFindingIDs(missingIDs),
+		"retests":     retests,
+	})
 }
 
 // Both tools derive the finding from server-owned conversation context. Tool

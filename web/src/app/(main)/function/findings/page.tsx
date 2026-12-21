@@ -20,6 +20,16 @@ import { toast } from "sonner";
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -53,6 +63,8 @@ import type {
 import { cn } from "@/lib/utils";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
+import { BatchRetestDialog } from "./_components/batch-retest-dialog";
+import { BulkTriageBar, MAX_BULK_MUTATION_SIZE, MAX_BULK_RETEST_SIZE } from "./_components/bulk-triage-bar";
 import {
   FINDING_STATUSES,
   type FindingEdit,
@@ -246,8 +258,12 @@ export default function FindingsPage() {
     });
   }, []);
 
-  // 勾选导出:按 finding_id(独立表 id)记选中项,跨页保留。
+  // 勾选导出 / 批量处置:按 finding_id(独立表 id)记选中项,跨页保留。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [bulkUpdatingStatus, setBulkUpdatingStatus] = React.useState(false);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
+  const [bulkDeleting, setBulkDeleting] = React.useState(false);
+  const [bulkRetestOpen, setBulkRetestOpen] = React.useState(false);
   // 导出弹窗状态:范围(当前筛选/全部/选中) × 格式(md 单文件/md 分文件 zip/csv/json)。
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
@@ -498,6 +514,135 @@ export default function FindingsPage() {
     },
     [loadAssetTree, loadFlat, loadGroup, refreshGroups, view],
   );
+
+  const refreshActiveRetestsNow = React.useCallback(() => {
+    const version = ++retestRefreshVersion.current;
+    api
+      .activeFindingRetests()
+      .then((rows) => {
+        if (version !== retestRefreshVersion.current) return;
+        setActiveRetests(Object.fromEntries(rows.map((item) => [item.finding_id, item])));
+      })
+      .catch(() => {
+        // Keep current snapshot until the next poll.
+      });
+  }, []);
+
+  const refreshAfterBatchMutation = React.useCallback(() => {
+    api
+      .findingStats()
+      .then(setStats)
+      .catch(() => {
+        // Keep the previous aggregate snapshot until the next poll.
+      });
+    refreshActiveRetestsNow();
+    if (view === "asset") {
+      void loadFlat();
+      void loadAssetTree();
+      return;
+    }
+    if (view === "flat") {
+      void loadFlat();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded) {
+        void loadGroup(key, state.page, state.pageSize);
+      }
+    }
+  }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, view]);
+
+  const handleBatchStatus = React.useCallback(
+    async (nextStatus: FindingStatus) => {
+      const ids = [...selectedIds];
+      if (ids.length === 0 || bulkUpdatingStatus) return;
+      if (ids.length > MAX_BULK_MUTATION_SIZE) {
+        toast.error(`批量修改状态单次最多支持 ${MAX_BULK_MUTATION_SIZE} 条，当前已选 ${ids.length} 条`);
+        return;
+      }
+      setBulkUpdatingStatus(true);
+      try {
+        const result = await api.batchSetFindingStatus(ids, nextStatus);
+        const label = statusMeta("finding", nextStatus).label;
+        if (result.updated > 0 && result.unchanged > 0) {
+          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」（另有 ${result.unchanged} 条已为该状态）`);
+        } else if (result.updated > 0) {
+          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」`);
+        } else if (result.unchanged > 0) {
+          toast.info(`所选 ${result.unchanged} 条漏洞已为「${label}」`);
+        } else {
+          toast.info("未找到可更新的漏洞");
+        }
+        const dropFromSelection = new Set<string>(result.missing_ids);
+        if (status !== "all" && nextStatus !== status) {
+          for (const id of result.updated_ids) dropFromSelection.add(id);
+          for (const id of result.unchanged_ids) dropFromSelection.add(id);
+        }
+        if (dropFromSelection.size > 0) {
+          setSelectedIds((prev) => {
+            const next = new Set(prev);
+            for (const id of dropFromSelection) next.delete(id);
+            return next;
+          });
+        }
+        refreshAfterBatchMutation();
+      } catch (e) {
+        toast.error(`批量更新状态失败：${(e as Error).message}`);
+      } finally {
+        setBulkUpdatingStatus(false);
+      }
+    },
+    [bulkUpdatingStatus, refreshAfterBatchMutation, selectedIds, status],
+  );
+
+  const handleOpenBatchDelete = React.useCallback(() => {
+    if (selectedIds.size === 0) return;
+    if (selectedIds.size > MAX_BULK_MUTATION_SIZE) {
+      toast.error(`批量删除单次最多支持 ${MAX_BULK_MUTATION_SIZE} 条，当前已选 ${selectedIds.size} 条`);
+      return;
+    }
+    setBulkDeleteOpen(true);
+  }, [selectedIds.size]);
+
+  const handleConfirmBatchDelete = React.useCallback(async () => {
+    const ids = [...selectedIds];
+    if (ids.length === 0 || bulkDeleting) return;
+    setBulkDeleting(true);
+    try {
+      const result = await api.batchDeleteFindings(ids);
+      const removed = new Set<string>([...result.deleted_ids, ...result.missing_ids]);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of removed) next.delete(id);
+        return next;
+      });
+      setExpanded((cur) => {
+        if (cur?.startsWith("finding:") && removed.has(cur.slice("finding:".length))) {
+          setEdit(null);
+          return null;
+        }
+        return cur;
+      });
+      setBulkDeleteOpen(false);
+      toast.success(result.deleted > 0 ? `已删除 ${result.deleted} 条漏洞` : "所选漏洞已不存在");
+      refreshAfterBatchMutation();
+    } catch (e) {
+      toast.error(`批量删除失败：${(e as Error).message}`);
+    } finally {
+      setBulkDeleting(false);
+    }
+  }, [bulkDeleting, refreshAfterBatchMutation, selectedIds]);
+
+  const handleOpenBatchRetest = React.useCallback(() => {
+    if (selectedIds.size === 0) return;
+    if (selectedIds.size > MAX_BULK_RETEST_SIZE) {
+      toast.error(`批量复测单次最多支持 ${MAX_BULK_RETEST_SIZE} 条，当前已选 ${selectedIds.size} 条`);
+      return;
+    }
+    setBulkRetestOpen(true);
+  }, [selectedIds.size]);
 
   // Reset every view's pagination and expansion when a shared finding filter changes.
   React.useEffect(() => {
@@ -1127,6 +1272,56 @@ export default function FindingsPage() {
           </div>
         )}
       </div>
+
+      <BulkTriageBar
+        selectedCount={selectedIds.size}
+        updatingStatus={bulkUpdatingStatus}
+        deleting={bulkDeleting}
+        onStatusChange={(nextStatus) => void handleBatchStatus(nextStatus)}
+        onRetest={handleOpenBatchRetest}
+        onExport={openExport}
+        onDelete={handleOpenBatchDelete}
+        onClear={() => setSelectedIds(new Set())}
+      />
+
+      {bulkRetestOpen ? (
+        <BatchRetestDialog
+          findingIds={[...selectedIds]}
+          onCompleted={() => refreshAfterBatchMutation()}
+          onClose={() => setBulkRetestOpen(false)}
+        />
+      ) : null}
+
+      <AlertDialog
+        open={bulkDeleteOpen}
+        onOpenChange={(open) => {
+          if (!open && bulkDeleting) return;
+          setBulkDeleteOpen(open);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认批量删除 {selectedIds.size} 条漏洞？</AlertDialogTitle>
+            <AlertDialogDescription>
+              此操作将在单个事务中永久删除已选中的 {selectedIds.size} 条漏洞记录及其来源探索节点，删除后无法恢复。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={bulkDeleting}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              disabled={bulkDeleting}
+              onClick={(event) => {
+                event.preventDefault();
+                void handleConfirmBatchDelete();
+              }}
+            >
+              {bulkDeleting && <Spinner data-icon="inline-start" />}
+              {bulkDeleting ? "删除中…" : `删除 ${selectedIds.size} 条漏洞`}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {retestFinding?.finding_id ? (
         <FindingRetestDialog

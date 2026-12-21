@@ -517,3 +517,124 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 		t.Fatalf("missing source node: want ErrFindingOriginUnavailable, got %v", err)
 	}
 }
+
+func TestBatchSetFindingStatusWithNotify(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	f1, err := d.AddFinding(0, 0, "XSS", "batch-status-1", "high", "s1", "p1", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := d.AddFinding(0, 0, "SQLi", "batch-status-2", "critical", "s2", "p2", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2)`, f1, f2)
+		_, _ = d.DeleteFinding(f1)
+		_, _ = d.DeleteFinding(f2)
+	}()
+
+	// Pre-set f2 to false_positive so we verify unchanged rows do not emit duplicate events.
+	if _, err := d.SetFindingStatus(f2, FindingFalsePositive); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid status must be rejected before starting a transaction.
+	if _, err := d.BatchSetFindingStatusWithNotify(t.Context(), []int64{f1, f2}, "not_a_status"); err == nil {
+		t.Fatal("expected error for invalid finding status")
+	}
+
+	const missingID int64 = 999999998
+	res, err := d.BatchSetFindingStatusWithNotify(t.Context(), []int64{f2, f1, f1, missingID}, FindingFalsePositive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(res.UpdatedIDs, []int64{f1}) {
+		t.Fatalf("UpdatedIDs=%v, want [%d]", res.UpdatedIDs, f1)
+	}
+	if !slices.Equal(res.UnchangedIDs, []int64{f2}) {
+		t.Fatalf("UnchangedIDs=%v, want [%d]", res.UnchangedIDs, f2)
+	}
+	if !slices.Equal(res.MissingIDs, []int64{missingID}) {
+		t.Fatalf("MissingIDs=%v, want [%d]", res.MissingIDs, missingID)
+	}
+
+	got1, err := d.GetFinding(f1)
+	if err != nil || got1 == nil || got1.Status != FindingFalsePositive {
+		t.Fatalf("f1 status=%v err=%v, want %s", got1, err, FindingFalsePositive)
+	}
+
+	// Exactly one notification event for f1, zero for unchanged f2.
+	var ev1, ev2 int
+	if err := d.QueryRow(`SELECT count(*) FROM notification_events WHERE finding_id=$1 AND kind='finding_status_changed'`, f1).Scan(&ev1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM notification_events WHERE finding_id=$1 AND kind='finding_status_changed'`, f2).Scan(&ev2); err != nil {
+		t.Fatal(err)
+	}
+	if ev1 != 1 || ev2 != 0 {
+		t.Fatalf("notification events: f1=%d f2=%d, want 1 and 0", ev1, ev2)
+	}
+}
+
+func TestDeleteFindingsBatch(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	tk, err := d.CreateTask("批量删除漏洞测试", "目标", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+
+	es := d.Exploration(tk.ExplorationID)
+	node1, err := es.AddNode(KindFinding, map[string]any{"summary": "n1", "severity": "high"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node2, err := es.AddNode(KindFinding, map[string]any{"summary": "n2", "severity": "medium"}, 5, "confirmed", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := d.AddFinding(tk.ID, node1, "XSS", "batch-del-1", "high", "s1", "p1", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := d.AddFinding(tk.ID, node2, "CSRF", "batch-del-2", "medium", "s2", "p2", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const missingID int64 = 999999997
+	deleted, missing, err := d.DeleteFindingsBatch(t.Context(), []int64{f2, f1, f1, missingID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 2 || deleted[0] != f1 || deleted[1] != f2 {
+		t.Fatalf("deleted=%v, want [%d %d]", deleted, f1, f2)
+	}
+	if !slices.Equal(missing, []int64{missingID}) {
+		t.Fatalf("missing=%v, want [%d]", missing, missingID)
+	}
+	if f, _ := d.GetFinding(f1); f != nil {
+		t.Fatalf("f1 should be deleted")
+	}
+	if f, _ := d.GetFinding(f2); f != nil {
+		t.Fatalf("f2 should be deleted")
+	}
+	var remainingNodes int
+	if err := d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE id IN ($1,$2)`, node1, node2).Scan(&remainingNodes); err != nil {
+		t.Fatal(err)
+	}
+	if remainingNodes != 0 {
+		t.Fatalf("originating exploration_nodes should be deleted, remaining=%d", remainingNodes)
+	}
+}
