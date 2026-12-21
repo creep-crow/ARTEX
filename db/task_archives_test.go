@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -876,7 +877,7 @@ func TestTaskArchiveMigrationPreservesUnknownRedactionStatus(t *testing.T) {
 	if err := d.SetPaused(newOptOutTask.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	optOutArchive, err := d.QueueTaskArchiveWithOptions(newOptOutTask.ID, TaskArchiveQueueOptions{Unredacted: true})
+	optOutArchive, err := d.QueueTaskArchiveWithOptionsAudited(context.Background(), newOptOutTask.ID, TaskArchiveQueueOptions{Unredacted: true}, GovernanceAuditInput{})
 	if err != nil {
 		t.Fatal(err)
 	}
