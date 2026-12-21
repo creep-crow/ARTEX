@@ -842,12 +842,35 @@ export interface ProfileDayUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+}
+
+// Global per-(profile, model) token spend from the llm_usage ledger.
+export interface ProfileModelUsage {
+  profile_name: string;
+  model: string;
+  calls: number;
+  tasks: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+// Operator-configured per-model USD pricing rates (per 1M tokens).
+export interface ModelPricing {
+  model: string;
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
 }
 
 // Response of GET /api/tokens/usage — the dashboard's "new" (llm_usage) token view.
 export interface UsageStats {
   by_profile: ProfileUsage[];
   daily: ProfileDayUsage[];
+  by_model?: ProfileModelUsage[];
 }
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the
@@ -1025,7 +1048,7 @@ export interface NotificationDelivery {
   id: number;
   finding_id: string;
   event_kind: string; // finding_created | finding_status_changed
-  channel_id: number;
+  channel_id: number | null;
   channel_name: string;
   channel_kind: string;
   state: "pending" | "sending" | "sent" | "failed" | "skipped";
@@ -1323,8 +1346,19 @@ export interface AssetInterceptRule {
   updated_at: string;
 }
 
+export type InterceptResolutionType =
+  | "human_approved"
+  | "human_denied"
+  | "auto_allowed"
+  | "auto_denied"
+  | "timeout"
+  | "canceled";
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1369,6 +1403,11 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  resolution_type?: InterceptResolutionType;
+  tool_name?: string;
+  decided_by?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1516,6 +1555,9 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;
@@ -1612,6 +1654,8 @@ export interface UpdateCheck {
 
 /** /api/update/stream 推送的一条更新进度。 */
 export interface UpdateProgress {
+  /** 单调递增的更新运行 ID，用于过滤旧尝试遗留的失败快照。 */
+  run_id?: number;
   phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
   /** 仅下载阶段有意义（0-100）；其余阶段为 -1。 */
   percent: number;

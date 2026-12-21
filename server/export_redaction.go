@@ -81,7 +81,7 @@ func (s *Server) resolveExportRedaction(r *http.Request, mode, reason string) (e
 			return exportRedactionDecision{}, http.StatusForbidden, "unredacted export opt-out is disabled by server configuration"
 		}
 		actor, ok := verifyJWTSubject(extractToken(r), s.jwtKey)
-		if !ok {
+		if !ok || strings.TrimSpace(actor) == "" {
 			return exportRedactionDecision{}, http.StatusForbidden, "valid administrator session is required to disable redaction"
 		}
 		trimmedReason := strings.TrimSpace(reason)

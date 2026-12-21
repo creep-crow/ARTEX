@@ -12,6 +12,7 @@ import {
   isNotFoundError,
 } from "@/lib/api-error";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -74,6 +75,7 @@ import type {
   MCPServer,
   MCPTool,
   MissingSkill,
+  ModelPricing,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
@@ -264,10 +266,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
 }
 
 function interceptPageQuery(page: number, size: number, filter: InterceptApprovalFilter) {
-  const query = new URLSearchParams({ page: String(page), size: String(size) });
-  if (filter.status) query.set("status", filter.status);
-  if (filter.decision_source) query.set("decision_source", filter.decision_source);
-  return query.toString();
+  return buildInterceptFilterParams(filter, { page: String(page), size: String(size) }).toString();
 }
 
 export const api = {
@@ -1093,6 +1092,10 @@ export const api = {
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
+  // 可配置的模型单价表（USD / 1M tokens，用于仪表盘费用估算）。
+  llmPricing: () => get<{ pricing: ModelPricing[] }>("/llm/pricing").then((r) => arr(r?.pricing)),
+  saveLLMPricing: (pricing: ModelPricing[]) =>
+    put<{ pricing: ModelPricing[] }>("/llm/pricing", { pricing }).then((r) => arr(r?.pricing)),
   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
     post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
       provider,
@@ -1321,8 +1324,104 @@ export const api = {
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptDecide: (id: number, decision: "allowed" | "denied", rationale: string) =>
+    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision, rationale }),
+  interceptExport: async (
+    format: "csv" | "json",
+    filter: InterceptApprovalFilter = {},
+    taskId?: string,
+  ): Promise<Blob> => {
+    const query = buildInterceptFilterParams(filter, { format, task_id: taskId }).toString();
+    if (MOCK) {
+      const mockPath = taskId
+        ? `/intercept/task/${encodeURIComponent(taskId)}?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`
+        : `/intercept/history?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`;
+      const res = (await mockHandle("GET", mockPath)) as { items?: InterceptApprovalRow[] };
+      const rows = arr(res?.items);
+      if (format === "json") {
+        const records = rows.map((row) => ({
+          approval_id: row.id,
+          task_id: row.task_id ?? "",
+          conversation_id: row.conversation_id ?? null,
+          agent_name: row.agent_name,
+          tool_name: row.tool_name,
+          status: row.status,
+          decision_source:
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          resolution_type: row.resolution_type ?? "",
+          decided_by: row.decided_by ?? "",
+          decided_at: row.decided_at ?? null,
+          created_at: row.created_at,
+          reason: row.reason,
+          rationale: row.rationale ?? "",
+          rule_name: row.rule_name ?? "",
+        }));
+        return new Blob([JSON.stringify(records, null, 2)], { type: "application/json;charset=utf-8" });
+      }
+      const csvEscape = (v: string) => {
+        const safe = sanitizeCsvCell(v);
+        return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+      };
+      const header = [
+        "approval_id",
+        "task_id",
+        "conversation_id",
+        "agent_name",
+        "tool_name",
+        "status",
+        "decision_source",
+        "resolution_type",
+        "decided_by",
+        "decided_at",
+        "created_at",
+        "reason",
+        "rationale",
+        "rule_name",
+      ].join(",");
+      const lines = rows.map((row) =>
+        [
+          String(row.id),
+          csvEscape(row.task_id ?? ""),
+          row.conversation_id ? String(row.conversation_id) : "",
+          csvEscape(row.agent_name ?? ""),
+          csvEscape(row.tool_name ?? ""),
+          csvEscape(row.status),
+          csvEscape(
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          ),
+          csvEscape(row.resolution_type ?? ""),
+          csvEscape(row.decided_by ?? ""),
+          row.decided_at ?? "",
+          row.created_at ?? "",
+          csvEscape(row.reason ?? ""),
+          csvEscape(row.rationale ?? ""),
+          csvEscape(row.rule_name ?? ""),
+        ].join(","),
+      );
+      return new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    }
+    const token = getToken();
+    const r = await fetch(`/api/intercept/history/export?${query}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      let message = defaultMessageForStatus(r.status);
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) message = parsed.error;
+      } catch {
+        if (text.trim()) message = text.trim();
+      }
+      throw new ApiError({
+        message,
+        status: r.status,
+        path: `/intercept/history/export?${query}`,
+        method: "GET",
+      });
+    }
+    return r.blob();
+  },
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
@@ -1418,6 +1517,6 @@ export const api = {
   // 留给用户显式点「检查更新」时用。
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
-  applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
+  applyUpdate: () => post<{ ok: boolean; target: string; run_id?: number }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
 };

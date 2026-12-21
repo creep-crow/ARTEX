@@ -22,6 +22,7 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  ModelPricing,
   ScopeRow,
   Task,
   TaskArchive,
@@ -51,6 +52,15 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+let mockModelPricing: ModelPricing[] = [
+  {
+    model: "claude-opus-4-8",
+    input_per_million: 15,
+    output_per_million: 75,
+    cache_read_per_million: 1.5,
+    cache_write_per_million: 18.75,
+  },
+];
 
 // ── 关联流量证据(finding traffic) ─────────────────────────────────────────────
 // 后端把请求/响应快照独立存到 evidence 表,前端详情页用 FindingTrafficPanel 展示。
@@ -1549,44 +1559,141 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { ok: true };
   }
 
+  // ── 可配置的模型定价（demo）──
+  if (path === "/llm/pricing" && m === "GET") return { pricing: structuredClone(mockModelPricing) };
+  if (path === "/llm/pricing" && m === "PUT") {
+    const incoming = Array.isArray(b.pricing) ? (b.pricing as ModelPricing[]) : [];
+    mockModelPricing = incoming.map((item) => ({
+      model: String(item.model ?? "").trim(),
+      input_per_million: Number(item.input_per_million ?? 0),
+      output_per_million: Number(item.output_per_million ?? 0),
+      cache_read_per_million: Number(item.cache_read_per_million ?? 0),
+      cache_write_per_million: Number(item.cache_write_per_million ?? 0),
+    }));
+    return { pricing: structuredClone(mockModelPricing) };
+  }
+
   // ── 全局 llm_usage 聚合（仪表盘新版视图，demo）──
-  if (path === "/tokens/usage")
+  if (path === "/tokens/usage") {
+    const dayOffset = (delta: number) => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - delta);
+      return d.toISOString().slice(0, 10);
+    };
     return {
       by_profile: [
         {
-          profile_name: "default",
-          calls: 60,
-          tasks: 4,
-          input_tokens: 1570000,
-          output_tokens: 110000,
-          cache_read_tokens: 1120000,
-          cache_write_tokens: 140000,
+          profile_name: "Claude Opus 4.8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
       daily: [
         {
-          profile_name: "default",
-          date: "2026-08-18",
-          input_tokens: 520000,
-          output_tokens: 38000,
-          cache_read_tokens: 370000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(2),
+          input_tokens: 420000,
+          output_tokens: 30000,
+          cache_read_tokens: 310000,
+          cache_write_tokens: 45000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-19",
-          input_tokens: 640000,
-          output_tokens: 45000,
-          cache_read_tokens: 460000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(1),
+          input_tokens: 510000,
+          output_tokens: 36000,
+          cache_read_tokens: 390000,
+          cache_write_tokens: 48000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-20",
-          input_tokens: 410000,
-          output_tokens: 27000,
-          cache_read_tokens: 290000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(0),
+          input_tokens: 320000,
+          output_tokens: 20000,
+          cache_read_tokens: 240000,
+          cache_write_tokens: 27000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(1),
+          input_tokens: 190000,
+          output_tokens: 14000,
+          cache_read_tokens: 110000,
+          cache_write_tokens: 12000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(0),
+          input_tokens: 130000,
+          output_tokens: 10000,
+          cache_read_tokens: 70000,
+          cache_write_tokens: 8000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          date: dayOffset(2),
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
+        },
+      ],
+      by_model: [
+        {
+          profile_name: "Claude Opus 4.8",
+          model: "claude-opus-4-8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          model: "deepseek-v4-flash",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          model: "claude-sonnet-4-legacy",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
     };
+  }
 
   // ── 按模型 token 用量（demo：一条示例）──
   if (path === "/llm/records/by-model")
@@ -2526,12 +2633,22 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
     if (row?.status !== "pending") throw new Error("审批已处理或不存在，请刷新记录");
     if (b.decision !== "allowed" && b.decision !== "denied") throw new Error("无效审批动作");
+    const rationale = typeof b.rationale === "string" ? b.rationale.trim() : "";
+    if (!rationale) throw new Error("rationale 不能为空");
+    if (Array.from(rationale).length > 1000) throw new Error("rationale 长度不能超过 1000 个字符");
+    const resolutionType = b.decision === "allowed" ? "human_approved" : "human_denied";
     row.status = b.decision;
     row.decided_at = new Date().toISOString();
+    row.resolution_type = resolutionType;
+    row.decided_by = "ARTEX";
+    row.rationale = rationale;
     const detail = mockInterceptDetails[id];
     if (detail) {
       detail.effective_action = b.decision === "allowed" ? "allow" : "deny";
-      detail.decision_reason = b.decision === "allowed" ? "人工允许执行" : "人工拒绝执行";
+      detail.decision_reason = rationale;
+      detail.resolution_type = resolutionType;
+      detail.decided_by = "ARTEX";
+      detail.rationale = rationale;
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "演示模式未执行工具。" : "";
     }
@@ -2547,19 +2664,40 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";
+    const resolutionType = q.get("resolution_type") || "";
+    const toolName = (q.get("tool_name") || "").trim();
+    const decidedBy = (q.get("decided_by") || "").trim();
+    const from = (q.get("from") || "").trim();
+    const to = (q.get("to") || "").trim();
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("无效审批状态");
     if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("无效判定来源");
+    if (
+      resolutionType &&
+      !["human_approved", "human_denied", "auto_allowed", "auto_denied", "timeout", "canceled"].includes(resolutionType)
+    ) {
+      throw new Error("无效裁决类型");
+    }
+    const fromMs = from ? Date.parse(from) : Number.NaN;
+    const toMs = to ? Date.parse(to) : Number.NaN;
+    if (from && Number.isNaN(fromMs)) throw new Error("无效起始时间");
+    if (to && Number.isNaN(toMs)) throw new Error("无效结束时间");
     const filtered = mockInterceptHistory.filter((row) => {
       const source =
         row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown");
+      const createdMs = Date.parse(row.created_at);
       return (
         (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
         (!status || row.status === status) &&
-        (!decisionSource || source === decisionSource)
+        (!decisionSource || source === decisionSource) &&
+        (!resolutionType || row.resolution_type === resolutionType) &&
+        (!toolName || row.tool_name === toolName) &&
+        (!decidedBy || row.decided_by === decidedBy) &&
+        (!from || (!Number.isNaN(createdMs) && createdMs >= fromMs)) &&
+        (!to || (!Number.isNaN(createdMs) && createdMs <= toMs))
       );
     });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource)
-      return { items: filtered, total: filtered.length };
+    const hasFilter = Boolean(status || decisionSource || resolutionType || toolName || decidedBy || from || to);
+    if (!q.has("page") && !q.has("size") && !hasFilter) return { items: filtered, total: filtered.length };
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;

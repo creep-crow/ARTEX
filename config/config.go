@@ -8,8 +8,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+)
+
+var (
+	reDSNUserPass = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\r\n:@]+):([^/\r\n]+)@`)
+	reDSNUserOnly = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/\r\n@]+)@`)
+	reDSNPassKV   = regexp.MustCompile(`(?i)\b(password|passwd|pwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s&;]+)`)
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -231,16 +238,25 @@ func AuditRedactSecrets() bool {
 	return true
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+// Redact returns a redacted view of the resolved DSN (credentials masked) for logging.
 func Redact(dsn string) string {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return dsn
+	if err != nil || u.Scheme == "" {
+		return redactDSNFallback(dsn)
 	}
 	if u.User != nil {
 		if _, hasPw := u.User.Password(); hasPw {
 			u.User = url.UserPassword(u.User.Username(), "****")
 		}
 	}
-	return fmt.Sprintf("%s", u.String())
+	out := strings.Replace(u.String(), ":%2A%2A%2A%2A@", ":****@", 1)
+	return reDSNPassKV.ReplaceAllString(out, "${1}${2}****")
+}
+
+func redactDSNFallback(dsn string) string {
+	out := reDSNUserPass.ReplaceAllString(dsn, "${1}${2}:****@")
+	if out == dsn {
+		out = reDSNUserOnly.ReplaceAllString(out, "${1}****@")
+	}
+	return reDSNPassKV.ReplaceAllString(out, "${1}${2}****")
 }

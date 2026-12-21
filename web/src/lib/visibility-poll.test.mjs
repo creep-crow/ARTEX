@@ -382,3 +382,197 @@ test("switching tasks disposes the previous poller so late responses never cross
 
   pollerC.dispose();
 });
+
+test("reset-before-poller ordering commits all initial terminal-task metadata and discards stale responses on task switch", async () => {
+  const env = createFakeEnv(false);
+  let mounted = true;
+
+  // Mirrors SessionsTab's ref-guarded state for tokenStats, chatStatus, and llmResolution.
+  const refs = { tokenReqId: 0, chatStatusReqId: 0, llmResReqId: 0 };
+  const state = { taskTokens: null, mainChatRunning: null, llmResolutions: null };
+  const pending = { tokens: [], chatStatus: [], llmResolution: [] };
+
+  const runTaskResetEffect = () => {
+    refs.tokenReqId += 1;
+    refs.chatStatusReqId += 1;
+    refs.llmResReqId += 1;
+    state.taskTokens = null;
+    state.mainChatRunning = null;
+    state.llmResolutions = null;
+  };
+
+  const createSessionPollers = (taskId, llmConfigKey) => {
+    const tokenPoller = createVisibilityPoller(
+      async (ctx) => {
+        const reqId = ++refs.tokenReqId;
+        const d = deferred();
+        pending.tokens.push({ taskId, resolve: d.resolve });
+        const total = await d.promise;
+        if (!mounted || !ctx.isCurrent() || reqId !== refs.tokenReqId) return;
+        state.taskTokens = total;
+      },
+      {
+        intervalMs: 5000,
+        enabled: false,
+        immediate: true,
+        document: env.doc,
+        setIntervalFn: env.setIntervalFn,
+        clearIntervalFn: env.clearIntervalFn,
+      },
+    );
+
+    const chatStatusPoller = createVisibilityPoller(
+      async (ctx) => {
+        const reqId = ++refs.chatStatusReqId;
+        const d = deferred();
+        pending.chatStatus.push({ taskId, resolve: d.resolve });
+        const running = await d.promise;
+        if (mounted && ctx.isCurrent() && reqId === refs.chatStatusReqId) {
+          state.mainChatRunning = running;
+        }
+      },
+      {
+        intervalMs: 2000,
+        enabled: false,
+        immediate: true,
+        document: env.doc,
+        setIntervalFn: env.setIntervalFn,
+        clearIntervalFn: env.clearIntervalFn,
+      },
+    );
+
+    const llmResPoller = createVisibilityPoller(
+      async (ctx) => {
+        const reqId = ++refs.llmResReqId;
+        const d = deferred();
+        pending.llmResolution.push({ taskId, llmConfigKey, resolve: d.resolve });
+        const value = await d.promise;
+        if (mounted && ctx.isCurrent() && reqId === refs.llmResReqId) {
+          state.llmResolutions = value;
+        }
+      },
+      {
+        intervalMs: 10_000,
+        enabled: false,
+        immediate: true,
+        document: env.doc,
+        setIntervalFn: env.setIntervalFn,
+        clearIntervalFn: env.clearIntervalFn,
+      },
+    );
+
+    return {
+      startAll() {
+        tokenPoller.start();
+        chatStatusPoller.start();
+        llmResPoller.start();
+      },
+      disposeAll() {
+        tokenPoller.dispose();
+        chatStatusPoller.dispose();
+        llmResPoller.dispose();
+      },
+      llmResPoller,
+    };
+  };
+
+  // 1. Terminal task mount: reset effect runs BEFORE pollers start.
+  runTaskResetEffect();
+  const task1Pollers = createSessionPollers("task-1", "task-1:prof-1");
+  task1Pollers.startAll();
+
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(pending.tokens.length, 1);
+  assert.equal(pending.chatStatus.length, 1);
+  assert.equal(pending.llmResolution.length, 1);
+
+  // Resolve all three initial fetches without advancing any poll timers.
+  pending.tokens.shift().resolve({ total_tokens: 1200 });
+  pending.chatStatus.shift().resolve(false);
+  pending.llmResolution.shift().resolve({ main: { name: "GPT-5" } });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.deepEqual(state.taskTokens, { total_tokens: 1200 });
+  assert.equal(state.mainChatRunning, false);
+  assert.deepEqual(state.llmResolutions, { main: { name: "GPT-5" } });
+
+  // 2. Task switch while new requests for task-1 are still in flight (e.g. manual refresh).
+  void task1Pollers.llmResPoller.refresh();
+  const staleTask1Llm = pending.llmResolution.shift();
+
+  // Switch to task-2: dispose old pollers, run reset effect first, then start task-2 pollers.
+  task1Pollers.disposeAll();
+  runTaskResetEffect();
+  assert.equal(state.taskTokens, null);
+  assert.equal(state.mainChatRunning, null);
+  assert.equal(state.llmResolutions, null);
+
+  const task2Pollers = createSessionPollers("task-2", "task-2:prof-2");
+  task2Pollers.startAll();
+  assert.equal(env.activeTimerCount, 0);
+
+  // Stale task-1 response resolving before task-2 must be discarded.
+  staleTask1Llm.resolve({ main: { name: "Stale-Task-1" } });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(state.llmResolutions, null);
+
+  // Task-2 initial responses resolve and commit.
+  pending.tokens.shift().resolve({ total_tokens: 4500 });
+  pending.chatStatus.shift().resolve(true);
+  pending.llmResolution.shift().resolve({ main: { name: "Claude-4" } });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.deepEqual(state.taskTokens, { total_tokens: 4500 });
+  assert.equal(state.mainChatRunning, true);
+  assert.deepEqual(state.llmResolutions, { main: { name: "Claude-4" } });
+
+  // 3. Switching to task-3 while task-2 has in-flight fetches: resolve task-3 first, then late task-2.
+  const task2InFlightTokens = createVisibilityPoller(
+    async (ctx) => {
+      const reqId = ++refs.tokenReqId;
+      const d = deferred();
+      pending.tokens.push({ taskId: "task-2-late", resolve: d.resolve });
+      const total = await d.promise;
+      if (!mounted || !ctx.isCurrent() || reqId !== refs.tokenReqId) return;
+      state.taskTokens = total;
+    },
+    {
+      intervalMs: 5000,
+      enabled: false,
+      immediate: true,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+  task2InFlightTokens.start();
+  const lateTask2TokenReq = pending.tokens.shift();
+
+  task2Pollers.disposeAll();
+  task2InFlightTokens.dispose();
+  runTaskResetEffect();
+
+  const task3Pollers = createSessionPollers("task-3", "task-3:prof-3");
+  task3Pollers.startAll();
+
+  pending.tokens.shift().resolve({ total_tokens: 9999 });
+  pending.chatStatus.shift().resolve(false);
+  pending.llmResolution.shift().resolve({ main: { name: "Gemini-2.5" } });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Late task-2 response resolves after task-3 committed and must not overwrite task-3.
+  lateTask2TokenReq.resolve({ total_tokens: 4500 });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.deepEqual(state.taskTokens, { total_tokens: 9999 });
+  assert.equal(state.mainChatRunning, false);
+  assert.deepEqual(state.llmResolutions, { main: { name: "Gemini-2.5" } });
+
+  mounted = false;
+  task3Pollers.disposeAll();
+});
