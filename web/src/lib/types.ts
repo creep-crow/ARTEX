@@ -1025,7 +1025,7 @@ export interface NotificationDelivery {
   id: number;
   finding_id: string;
   event_kind: string; // finding_created | finding_status_changed
-  channel_id: number;
+  channel_id: number | null;
   channel_name: string;
   channel_kind: string;
   state: "pending" | "sending" | "sent" | "failed" | "skipped";
@@ -1657,6 +1657,8 @@ export interface UpdateCheck {
 
 /** /api/update/stream 推送的一条更新进度。 */
 export interface UpdateProgress {
+  /** 单调递增的更新运行 ID，用于过滤旧尝试遗留的失败快照。 */
+  run_id?: number;
   phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
   /** 仅下载阶段有意义（0-100）；其余阶段为 -1。 */
   percent: number;
