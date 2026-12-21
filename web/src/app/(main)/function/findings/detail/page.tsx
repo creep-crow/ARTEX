@@ -3,7 +3,7 @@
 import * as React from "react";
 
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -22,14 +22,18 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAsyncQuery } from "@/hooks/use-async-query";
 import { api, isNotFoundError } from "@/lib/api";
+import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
 import type { FindingStatus, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
+
+const FINDING_TAB_VALUES = ["overview", "lineage"] as const;
+type FindingTabValue = (typeof FINDING_TAB_VALUES)[number];
+const DEFAULT_FINDING_TAB: FindingTabValue = "overview";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 const FINDING_STATUSES: FindingStatus[] = [
@@ -59,10 +63,21 @@ function FieldRow({ label, children }: { label: string; children: React.ReactNod
 }
 
 function FindingDetailInner() {
+  const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const contextTaskId = searchParams.get("context_task") ?? "";
-  const [tab, setTab] = React.useState("overview");
+  const tab = resolveTabParam(searchParams.get("tab"), FINDING_TAB_VALUES, DEFAULT_FINDING_TAB);
+
+  const handleTabChange = React.useCallback(
+    (next: string) => {
+      const validTab = resolveTabParam(next, FINDING_TAB_VALUES, DEFAULT_FINDING_TAB);
+      if (validTab === tab && searchParams.get("tab") === validTab) return;
+      router.push(buildTabUrl(pathname, searchParams, validTab), { scroll: false });
+    },
+    [pathname, router, searchParams, tab],
+  );
 
   const fetchFinding = React.useCallback(() => api.getFinding(id, contextTaskId || undefined), [contextTaskId, id]);
   const findingQuery = useAsyncQuery(fetchFinding, {
@@ -168,11 +183,15 @@ function FindingDetailInner() {
   const title = finding.name || finding.vulnclass || "未分类";
 
   return (
-    <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
+    <Tabs
+      value={tab}
+      onValueChange={handleTabChange}
+      data-content-padding="false"
+      className="flex flex-1 flex-col gap-0"
+    >
       {/* Sticky header */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
         <div className="flex flex-wrap items-center gap-2">
-          <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/findings">
               <ArrowLeftIcon />
@@ -266,7 +285,7 @@ function FindingDetailInner() {
             </div>
 
             {/* 右栏：状态区 */}
-            <Card className="h-fit lg:sticky lg:top-24">
+            <Card className="h-fit lg:sticky lg:top-24 [html[data-navbar-style=sticky]_&]:lg:top-36">
               <CardHeader>
                 <CardTitle className="text-sm">状态</CardTitle>
               </CardHeader>
