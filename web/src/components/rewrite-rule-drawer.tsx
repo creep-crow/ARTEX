@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
   buildRewriteRuleUpdatePayload,
+  createRevealRequestGuard,
   inferScopeType,
   isSensitiveRewriteKey,
   isSensitiveRewriteRule,
@@ -77,8 +78,26 @@ export function RewriteRuleDrawer({
   const [dirty, setDirty] = React.useState({ matchPattern: false, replaceValue: false });
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
+  const [revealGuard] = React.useState(createRevealRequestGuard);
+  const dirtyRef = React.useRef(dirty);
+
+  const updateDirty = (
+    updater: (prev: { matchPattern: boolean; replaceValue: boolean }) => {
+      matchPattern: boolean;
+      replaceValue: boolean;
+    },
+  ) => {
+    setDirty((prev) => {
+      const next = updater(prev);
+      dirtyRef.current = next;
+      return next;
+    });
+  };
 
   React.useEffect(() => {
+    revealGuard.invalidate();
+    setRevealing(false);
+    dirtyRef.current = { matchPattern: false, replaceValue: false };
     if (!open) {
       // Clear form state immediately on close so sensitive drafts do not linger in memory.
       setForm(EMPTY_FORM);
@@ -86,7 +105,9 @@ export function RewriteRuleDrawer({
       setSecretLoaded(false);
       setDirty({ matchPattern: false, replaceValue: false });
       setError("");
-      return;
+      return () => {
+        revealGuard.invalidate();
+      };
     }
     setError("");
     setShowSecret(false);
@@ -110,7 +131,10 @@ export function RewriteRuleDrawer({
     } else {
       setForm({ ...EMPTY_FORM, priority: defaultPriority });
     }
-  }, [open, editing, defaultPriority]);
+    return () => {
+      revealGuard.invalidate();
+    };
+  }, [open, editing, defaultPriority, revealGuard]);
 
   const isHeader = form.section === "request_header" || form.section === "response_header";
   const isQuery = form.section === "request_query";
@@ -119,7 +143,12 @@ export function RewriteRuleDrawer({
   const showMatchPattern = form.action === "replace" || (isBody && form.action === "remove");
   const showValue = form.action !== "remove";
   const isSecret = isSensitiveRewriteKey(form.section, form.match_key);
-  const editingSensitive = Boolean(editing && isSensitiveRewriteRule(editing) && editing.section === form.section);
+  const editingSensitive = Boolean(
+    editing &&
+      isSensitiveRewriteRule(editing) &&
+      editing.section === form.section &&
+      isSensitiveRewriteKey(form.section, form.match_key),
+  );
   const hasStoredReplaceValue = Boolean(
     editingSensitive && editing?.has_replace_value && !dirty.replaceValue && !secretLoaded,
   );
@@ -129,6 +158,14 @@ export function RewriteRuleDrawer({
 
   const scopePlaceholder =
     REWRITE_SCOPE_OPTIONS.find((o) => o.value === form.scope_type)?.placeholder ?? "api.acme.com";
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      revealGuard.invalidate();
+      setRevealing(false);
+    }
+    onOpenChange(nextOpen);
+  };
 
   const toggleMethod = (m: string) => {
     setForm((prev) => {
@@ -140,25 +177,37 @@ export function RewriteRuleDrawer({
 
   const handleToggleReveal = async () => {
     if (showSecret) {
+      revealGuard.invalidate();
+      setRevealing(false);
       setShowSecret(false);
       return;
     }
     if (editing && editingSensitive && !secretLoaded && onReveal) {
+      const token = revealGuard.begin();
       setRevealing(true);
       setError("");
       try {
         const revealed = await onReveal(editing.id);
+        if (!revealGuard.isCurrent(token)) {
+          return;
+        }
+        const latestDirty = dirtyRef.current;
         setForm((prev) => ({
           ...prev,
-          match_pattern: dirty.matchPattern ? prev.match_pattern : revealed.match_pattern,
-          replace_value: dirty.replaceValue ? prev.replace_value : revealed.replace_value,
+          match_pattern: latestDirty.matchPattern ? prev.match_pattern : revealed.match_pattern,
+          replace_value: latestDirty.replaceValue ? prev.replace_value : revealed.replace_value,
         }));
         setSecretLoaded(true);
         setShowSecret(true);
       } catch (err) {
+        if (!revealGuard.isCurrent(token)) {
+          return;
+        }
         setError(`获取敏感值失败：${(err as Error).message}`);
       } finally {
-        setRevealing(false);
+        if (revealGuard.isCurrent(token)) {
+          setRevealing(false);
+        }
       }
       return;
     }
@@ -166,17 +215,21 @@ export function RewriteRuleDrawer({
   };
 
   const handleSectionChange = (section: ProxyRewriteSection) => {
+    revealGuard.invalidate();
+    setRevealing(false);
     setShowSecret(false);
     setForm((p) => sanitizeRewriteRuleFields({ ...p, section }));
   };
 
   const handleActionChange = (action: ProxyRewriteAction) => {
+    revealGuard.invalidate();
+    setRevealing(false);
     setShowSecret(false);
     setForm((p) => sanitizeRewriteRuleFields({ ...p, action }));
     if (action === "remove") {
-      setDirty((d) => ({ ...d, replaceValue: true, matchPattern: isBody ? d.matchPattern : true }));
+      updateDirty((d) => ({ ...d, replaceValue: true, matchPattern: isBody ? d.matchPattern : true }));
     } else if (action === "set" || action === "add") {
-      setDirty((d) => ({ ...d, matchPattern: true }));
+      updateDirty((d) => ({ ...d, matchPattern: true }));
     }
   };
 
@@ -202,7 +255,7 @@ export function RewriteRuleDrawer({
   };
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={handleOpenChange}>
       <SheetContent className="flex w-full! max-w-none! flex-col gap-0 p-0 sm:w-[440px]! sm:max-w-[440px]!">
         <SheetHeader className="border-b px-6 py-4">
           <SheetTitle className="text-base">
@@ -320,7 +373,15 @@ export function RewriteRuleDrawer({
                 className="font-mono text-xs"
                 placeholder={isHeader ? "Authorization / Cookie / X-Bug-Bounty" : "debug / token"}
                 value={form.match_key}
-                onChange={(e) => setForm((p) => ({ ...p, match_key: e.target.value }))}
+                onChange={(e) => {
+                  const nextKey = e.target.value;
+                  if (!isSensitiveRewriteKey(form.section, nextKey)) {
+                    revealGuard.invalidate();
+                    setRevealing(false);
+                    setShowSecret(false);
+                  }
+                  setForm((p) => ({ ...p, match_key: nextKey }));
+                }}
               />
             </div>
           ) : null}
@@ -362,7 +423,7 @@ export function RewriteRuleDrawer({
                   }
                   value={form.match_pattern}
                   onChange={(e) => {
-                    setDirty((d) => ({ ...d, matchPattern: true }));
+                    updateDirty((d) => ({ ...d, matchPattern: true }));
                     setForm((p) => ({ ...p, match_pattern: e.target.value }));
                   }}
                 />
@@ -384,7 +445,7 @@ export function RewriteRuleDrawer({
                   placeholder="替换后的正文内容"
                   value={form.replace_value}
                   onChange={(e) => {
-                    setDirty((d) => ({ ...d, replaceValue: true }));
+                    updateDirty((d) => ({ ...d, replaceValue: true }));
                     setForm((p) => ({ ...p, replace_value: e.target.value }));
                   }}
                 />
@@ -404,7 +465,7 @@ export function RewriteRuleDrawer({
                     }
                     value={form.replace_value}
                     onChange={(e) => {
-                      setDirty((d) => ({ ...d, replaceValue: true }));
+                      updateDirty((d) => ({ ...d, replaceValue: true }));
                       setForm((p) => ({ ...p, replace_value: e.target.value }));
                     }}
                   />
@@ -482,7 +543,7 @@ export function RewriteRuleDrawer({
         </form>
 
         <SheetFooter className="flex-row justify-end gap-2 border-t bg-muted/30 px-6 py-4">
-          <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+          <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={saving}>
             取消
           </Button>
           <Button type="submit" form="rewrite-rule-form" disabled={saving}>

@@ -2,6 +2,7 @@ import {
   addDraftVisibilityRow,
   buildRewriteRuleUpdatePayload,
   createDraftVisibilityState,
+  createRevealRequestGuard,
   formatRewriteMatchSummary,
   inferScopeType,
   isSensitiveRewriteKey,
@@ -207,6 +208,86 @@ test("buildRewriteRuleUpdatePayload omits untouched redacted secrets on non-secr
     { matchPattern: false, replaceValue: false },
   );
   assert.equal(removePayload.replace_value, "");
+
+  // Renaming a sensitive key to a non-sensitive key explicitly sends replace_value
+  // instead of omitting it, preventing backend carryover of the old secret.
+  const renameToPlainPayload = buildRewriteRuleUpdatePayload(
+    { ...editing, match_key: "X-Plain-Header", replace_value: "" },
+    editing,
+    { matchPattern: false, replaceValue: false },
+  );
+  assert.equal("replace_value" in renameToPlainPayload, true);
+  assert.equal(renameToPlainPayload.replace_value, "");
+});
+
+test("RevealRequestGuard invalidates stale reveal responses across close, switch, and reopen", async () => {
+  const guard = createRevealRequestGuard();
+  let form = { id: 1, replace_value: "" };
+  let showSecret = false;
+  let secretLoaded = false;
+
+  const startReveal = (expectedValue) => {
+    const token = guard.begin();
+    let resolveReq;
+    const promise = new Promise((resolve) => {
+      resolveReq = () => {
+        if (!guard.isCurrent(token)) {
+          resolve("ignored");
+          return;
+        }
+        form = { ...form, replace_value: expectedValue };
+        secretLoaded = true;
+        showSecret = true;
+        resolve("applied");
+      };
+    });
+    return { promise, resolveReq };
+  };
+
+  // 1. Start reveal on Rule A, then close drawer before response returns.
+  const delayedA = startReveal("Bearer dummy-secret-A");
+  guard.invalidate(); // Drawer closed
+  form = { id: 0, replace_value: "" };
+  showSecret = false;
+  secretLoaded = false;
+
+  assert.equal(await (delayedA.resolveReq(), delayedA.promise), "ignored");
+  assert.equal(form.replace_value, "");
+  assert.equal(showSecret, false);
+  assert.equal(secretLoaded, false);
+
+  // 2. Reopen Rule A, start reveal, switch to Rule B before Rule A resolves.
+  guard.invalidate(); // Open Rule A
+  form = { id: 1, replace_value: "" };
+  const delayedA2 = startReveal("Bearer dummy-secret-A");
+
+  guard.invalidate(); // Switch to Rule B
+  form = { id: 2, replace_value: "" };
+  showSecret = false;
+  secretLoaded = false;
+  const currentB = startReveal("Bearer dummy-secret-B");
+
+  assert.equal(await (delayedA2.resolveReq(), delayedA2.promise), "ignored");
+  assert.equal(form.id, 2);
+  assert.equal(form.replace_value, "");
+  assert.equal(showSecret, false);
+
+  assert.equal(await (currentB.resolveReq(), currentB.promise), "applied");
+  assert.equal(form.replace_value, "Bearer dummy-secret-B");
+  assert.equal(showSecret, true);
+  assert.equal(secretLoaded, true);
+
+  // 3. Close and reopen the SAME Rule B while an older reveal is in flight.
+  guard.invalidate(); // Close
+  guard.invalidate(); // Reopen Rule B
+  form = { id: 2, replace_value: "" };
+  showSecret = false;
+  secretLoaded = false;
+  const staleReopen = startReveal("Bearer dummy-secret-B-old");
+  guard.invalidate(); // Close & reopen again before staleReopen finishes
+  assert.equal(await (staleReopen.resolveReq(), staleReopen.promise), "ignored");
+  assert.equal(form.replace_value, "");
+  assert.equal(showSecret, false);
 });
 
 test("infers host scope types from pattern input", () => {

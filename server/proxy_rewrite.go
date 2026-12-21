@@ -77,7 +77,26 @@ func isSensitiveRewriteKey(section, key string) bool {
 	return sensitiveRewriteKeyRe.MatchString(trimmed) || sensitiveRewriteSubstrRe.MatchString(trimmed)
 }
 
+func sanitizeProxyRewriteRuleForRead(r db.ProxyRewriteRule) db.ProxyRewriteRule {
+	isBody := r.Section == traffic.SectionRequestBody || r.Section == traffic.SectionResponseBody
+	if isBody {
+		r.MatchKey = ""
+	}
+	if r.Action == traffic.ActionRemove {
+		r.ReplaceValue = ""
+		if !isBody {
+			r.MatchPattern = ""
+			r.MatchMode = traffic.MatchModeString
+		}
+	} else if r.Action == traffic.ActionSet || r.Action == traffic.ActionAdd {
+		r.MatchPattern = ""
+		r.MatchMode = traffic.MatchModeString
+	}
+	return r
+}
+
 func isSensitiveRewriteRule(r db.ProxyRewriteRule) bool {
+	r = sanitizeProxyRewriteRuleForRead(r)
 	if r.Action == traffic.ActionRemove {
 		return false
 	}
@@ -121,6 +140,7 @@ func formatMaskedRewriteSummary(r db.ProxyRewriteRule) string {
 }
 
 func redactProxyRewriteRule(r db.ProxyRewriteRule) proxyRewriteRuleResp {
+	r = sanitizeProxyRewriteRuleForRead(r)
 	methods := r.Methods
 	if methods == nil {
 		methods = []string{}
@@ -170,22 +190,33 @@ func validateProxyRewriteRuleReq(req *proxyRewriteRuleReq, existing *db.ProxyRew
 	}
 	section := strings.TrimSpace(req.Section)
 	action := strings.TrimSpace(req.Action)
+	matchKey := strings.TrimSpace(req.MatchKey)
 	isBody := section == traffic.SectionRequestBody || section == traffic.SectionResponseBody
 	usesMatchPattern := action == traffic.ActionReplace || (isBody && action == traffic.ActionRemove)
 	usesReplaceValue := action != traffic.ActionRemove
 
+	var sanitizedExisting db.ProxyRewriteRule
+	canPreserveExisting := false
+	if existing != nil {
+		sanitizedExisting = sanitizeProxyRewriteRuleForRead(*existing)
+		sameSection := section == existing.Section
+		downgradedFromSensitive := isSensitiveRewriteKey(existing.Section, existing.MatchKey) &&
+			!isSensitiveRewriteKey(section, matchKey)
+		canPreserveExisting = sameSection && !downgradedFromSensitive
+	}
+
 	var matchPattern string
 	if req.MatchPattern != nil {
 		matchPattern = *req.MatchPattern
-	} else if existing != nil && usesMatchPattern && section == existing.Section {
-		matchPattern = existing.MatchPattern
+	} else if canPreserveExisting && usesMatchPattern {
+		matchPattern = sanitizedExisting.MatchPattern
 	}
 
 	var replaceValue string
 	if req.ReplaceValue != nil {
 		replaceValue = *req.ReplaceValue
-	} else if existing != nil && usesReplaceValue && section == existing.Section {
-		replaceValue = existing.ReplaceValue
+	} else if canPreserveExisting && usesReplaceValue {
+		replaceValue = sanitizedExisting.ReplaceValue
 	}
 
 	r := traffic.RewriteRule{
@@ -318,6 +349,7 @@ func (s *Server) trafficRevealRewriteRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	rule = sanitizeProxyRewriteRuleForRead(rule)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{
 		"id":            rule.ID,
@@ -538,6 +570,7 @@ func (s *Server) taskRevealRewriteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	rule = sanitizeProxyRewriteRuleForRead(rule)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, map[string]any{
 		"id":            rule.ID,

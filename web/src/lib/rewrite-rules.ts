@@ -199,7 +199,12 @@ export function buildRewriteRuleUpdatePayload(
     priority: Number.isFinite(form.priority) && form.priority > 0 ? Math.floor(form.priority) : defaultPriority,
   });
 
-  if (!editing || !isSensitiveRewriteRule(editing) || editing.section !== sanitized.section) {
+  if (
+    !editing ||
+    !isSensitiveRewriteRule(editing) ||
+    editing.section !== sanitized.section ||
+    !isSensitiveRewriteKey(sanitized.section, sanitized.match_key)
+  ) {
     return sanitized;
   }
 
@@ -211,6 +216,31 @@ export function buildRewriteRuleUpdatePayload(
     delete payload.match_pattern;
   }
   return payload;
+}
+
+export interface RevealRequestGuard {
+  /** Starts a new reveal request and returns its unique token. */
+  begin(): number;
+  /** Returns true only while the token matches the active reveal session. */
+  isCurrent(token: number): boolean;
+  /** Invalidates any in-flight reveal request (on close, switch, reopen, or unmount). */
+  invalidate(): void;
+}
+
+export function createRevealRequestGuard(): RevealRequestGuard {
+  let activeToken = 0;
+  return {
+    begin() {
+      activeToken += 1;
+      return activeToken;
+    },
+    isCurrent(token: number) {
+      return token === activeToken;
+    },
+    invalidate() {
+      activeToken += 1;
+    },
+  };
 }
 
 export interface DraftVisibilityState<T> {
