@@ -842,12 +842,35 @@ export interface ProfileDayUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+}
+
+// Global per-(profile, model) token spend from the llm_usage ledger.
+export interface ProfileModelUsage {
+  profile_name: string;
+  model: string;
+  calls: number;
+  tasks: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+// Operator-configured per-model USD pricing rates (per 1M tokens).
+export interface ModelPricing {
+  model: string;
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
 }
 
 // Response of GET /api/tokens/usage — the dashboard's "new" (llm_usage) token view.
 export interface UsageStats {
   by_profile: ProfileUsage[];
   daily: ProfileDayUsage[];
+  by_model?: ProfileModelUsage[];
 }
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the

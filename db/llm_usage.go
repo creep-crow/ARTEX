@@ -201,11 +201,12 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 // chart. Unlike the activity-based chart, ts is the real call time, so this is
 // actual per-day consumption rather than tokens bucketed by task creation date.
 type ProfileDayUsage struct {
-	ProfileName     string `json:"profile_name"`
-	Date            string `json:"date"` // YYYY-MM-DD (UTC)
-	InputTokens     int    `json:"input_tokens"`
-	OutputTokens    int    `json:"output_tokens"`
-	CacheReadTokens int    `json:"cache_read_tokens"`
+	ProfileName      string `json:"profile_name"`
+	Date             string `json:"date"` // YYYY-MM-DD (UTC)
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
 }
 
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
@@ -217,7 +218,8 @@ func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name,
        to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
-       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read),0)
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
 WHERE ts >= now() - ($1 * interval '1 day')
 GROUP BY profile_name, day
@@ -229,7 +231,7 @@ ORDER BY day`, days)
 	out := []ProfileDayUsage{}
 	for rows.Next() {
 		var p ProfileDayUsage
-		if err := rows.Scan(&p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens); err != nil {
+		if err := rows.Scan(&p.ProfileName, &p.Date, &p.InputTokens, &p.OutputTokens, &p.CacheReadTokens, &p.CacheWriteTokens); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -258,6 +260,7 @@ ORDER BY day`, days)
 			current.InputTokens += cold.InputTokens
 			current.OutputTokens += cold.OutputTokens
 			current.CacheReadTokens += cold.CacheReadTokens
+			current.CacheWriteTokens += cold.CacheWriteTokens
 			byKey[key] = current
 		}
 	}
@@ -270,6 +273,93 @@ ORDER BY day`, days)
 			return out[i].Date < out[j].Date
 		}
 		return out[i].ProfileName < out[j].ProfileName
+	})
+	return out, nil
+}
+
+// ProfileModelUsage aggregates global token spend grouped by (profile_name, model).
+// Powers model-level cost estimation on the dashboard across active and unmapped profiles.
+type ProfileModelUsage struct {
+	ProfileName      string `json:"profile_name"`
+	Model            string `json:"model"`
+	Calls            int    `json:"calls"`
+	Tasks            int    `json:"tasks"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+}
+
+// UsageByProfileModel returns global token spend grouped by (profile_name, model),
+// most-used first, merging archived task aggregates when available.
+func (d *DB) UsageByProfileModel() ([]ProfileModelUsage, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(profile_name,'') AS profile_name,
+       COALESCE(NULLIF(model,''),'(unknown)') AS model,
+       COUNT(*) AS calls,
+       COUNT(DISTINCT task_id) AS tasks,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+GROUP BY profile_name, model
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, profile_name, model`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProfileModelUsage{}
+	for rows.Next() {
+		var m ProfileModelUsage
+		if err := rows.Scan(&m.ProfileName, &m.Model, &m.Calls, &m.Tasks,
+			&m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]ProfileModelUsage, len(out))
+	for _, current := range out {
+		byKey[current.ProfileName+"\x00"+current.Model] = current
+	}
+	for _, aggregate := range archived {
+		for _, cold := range aggregate.TokenModels {
+			model := cold.Model
+			if model == "" {
+				model = "(unknown)"
+			}
+			key := cold.ProfileName + "\x00" + model
+			current := byKey[key]
+			current.ProfileName = cold.ProfileName
+			current.Model = model
+			current.Calls += cold.Calls
+			current.Tasks += cold.Tasks
+			current.InputTokens += cold.InputTokens
+			current.OutputTokens += cold.OutputTokens
+			current.CacheReadTokens += cold.CacheReadTokens
+			current.CacheWriteTokens += cold.CacheWriteTokens
+			byKey[key] = current
+		}
+	}
+	out = out[:0]
+	for _, current := range byKey {
+		out = append(out, current)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		left := out[i].InputTokens + out[i].OutputTokens
+		right := out[j].InputTokens + out[j].OutputTokens
+		if left != right {
+			return left > right
+		}
+		if out[i].ProfileName != out[j].ProfileName {
+			return out[i].ProfileName < out[j].ProfileName
+		}
+		return out[i].Model < out[j].Model
 	})
 	return out, nil
 }

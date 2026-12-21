@@ -1855,6 +1855,36 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
+// pgGetLLMPricing returns the operator-configured per-model USD pricing table.
+func (s *Server) pgGetLLMPricing(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pricing": pg.ModelPricing()})
+}
+
+// pgSaveLLMPricing validates and persists the operator-configured per-model USD pricing table.
+func (s *Server) pgSaveLLMPricing(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		Pricing []db.ModelPricing `json:"pricing"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	saved, err := pg.SetModelPricing(body.Pricing)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"pricing": saved})
+}
+
 func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
