@@ -907,6 +907,31 @@ export interface TrafficHost {
   count: number;
 }
 
+export interface TrafficReplayRequest {
+  exchange_id?: string;
+  raw_request?: string;
+  scheme?: "http" | "https";
+  host?: string;
+  follow_redirects?: boolean;
+  timeout_ms?: number;
+  max_response_bytes?: number;
+  allow_local?: boolean;
+}
+
+export interface TrafficReplayResult {
+  status: number;
+  status_text: string;
+  proto: string;
+  elapsed_ms: number;
+  headers: Record<string, string[]>;
+  body: string;
+  body_size: number;
+  truncated: boolean;
+  binary: boolean;
+  raw_response: string;
+  final_url: string;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;

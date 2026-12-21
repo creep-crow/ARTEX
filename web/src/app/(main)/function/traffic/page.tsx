@@ -7,18 +7,23 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
   Loader2Icon,
+  PlayIcon,
   RadioTowerIcon,
+  RotateCcwIcon,
   SearchIcon,
+  SendIcon,
   Trash2Icon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -43,7 +48,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import { syncContentLength } from "@/lib/traffic-utils";
+import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficReplayResult, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
@@ -140,6 +146,19 @@ export default function TrafficPage() {
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [drawerTab, setDrawerTab] = React.useState<"request" | "response" | "replay">("request");
+  const [exportingHar, setExportingHar] = React.useState(false);
+
+  // Stateless Replay tab state inside the exchange drawer.
+  const [replayRaw, setReplayRaw] = React.useState("");
+  const [replayScheme, setReplayScheme] = React.useState<"http" | "https">("https");
+  const [replayFollowRedirects, setReplayFollowRedirects] = React.useState(false);
+  const [replayAllowLocal, setReplayAllowLocal] = React.useState(false);
+  const [replayTimeoutSec, setReplayTimeoutSec] = React.useState("15");
+  const [replaying, setReplaying] = React.useState(false);
+  const [replayResult, setReplayResult] = React.useState<TrafficReplayResult | null>(null);
+  const [replayError, setReplayError] = React.useState<string | null>(null);
+  const replayTextareaRef = React.useRef<HTMLTextAreaElement | null>(null);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
@@ -301,18 +320,30 @@ export default function TrafficPage() {
   React.useEffect(() => {
     if (!selected) {
       setDetail(null);
+      setReplayRaw("");
+      setReplayResult(null);
+      setReplayError(null);
       return;
     }
     let alive = true;
+    setDrawerTab("request");
     setDetailLoading(true);
     setDetail(null);
+    setReplayResult(null);
+    setReplayError(null);
+    setReplayScheme(selected.url.startsWith("http://") ? "http" : "https");
     api
       .trafficExchange(selected.id)
       .then((d) => {
-        if (alive) setDetail(d);
+        if (!alive) return;
+        setDetail(d);
+        setReplayRaw(requestWithHost(d.req ?? "", selected));
       })
       .catch(() => {
-        if (alive) setDetail({ req: "（无法加载报文）", resp: "" });
+        if (alive) {
+          setDetail({ req: "（无法加载报文）", resp: "" });
+          setReplayRaw("");
+        }
       })
       .finally(() => {
         if (alive) setDetailLoading(false);
@@ -321,6 +352,64 @@ export default function TrafficPage() {
       alive = false;
     };
   }, [selected]);
+
+  const handleExportHar = async (ids: string[]) => {
+    if (ids.length === 0 || exportingHar) return;
+    setExportingHar(true);
+    try {
+      await api.trafficExportHar(ids);
+      toast.success(`已导出 ${ids.length} 条流量为 HAR`);
+    } catch (e) {
+      toast.error((e as Error).message || "导出 HAR 失败");
+    } finally {
+      setExportingHar(false);
+    }
+  };
+
+  const handleReplayEditorChange = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const nextValue = event.target.value;
+    const selStart = event.target.selectionStart;
+    const selEnd = event.target.selectionEnd;
+    const { text, delta } = syncContentLength(nextValue);
+    setReplayRaw(text);
+    if (delta !== 0 && replayTextareaRef.current) {
+      const target = replayTextareaRef.current;
+      requestAnimationFrame(() => {
+        const nextStart = Math.max(0, selStart + delta);
+        const nextEnd = Math.max(0, selEnd + delta);
+        target.setSelectionRange(nextStart, nextEnd);
+      });
+    }
+  };
+
+  const handleSendReplay = async () => {
+    if (!selected || replaying) return;
+    const { text: syncedRaw } = syncContentLength(replayRaw);
+    if (syncedRaw !== replayRaw) {
+      setReplayRaw(syncedRaw);
+    }
+    const timeoutSeconds = Number(replayTimeoutSec);
+    const timeoutMs = Number.isFinite(timeoutSeconds) && timeoutSeconds > 0 ? Math.round(timeoutSeconds * 1000) : 15000;
+    setReplaying(true);
+    setReplayError(null);
+    try {
+      const res = await api.trafficReplay({
+        exchange_id: selected.id,
+        raw_request: syncedRaw,
+        scheme: replayScheme,
+        host: selected.host,
+        follow_redirects: replayFollowRedirects,
+        allow_local: replayAllowLocal,
+        timeout_ms: timeoutMs,
+      });
+      setReplayResult(res);
+    } catch (e) {
+      setReplayResult(null);
+      setReplayError((e as Error).message || "重放请求失败");
+    } finally {
+      setReplaying(false);
+    }
+  };
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
@@ -607,6 +696,15 @@ export default function TrafficPage() {
         <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
           关联到漏洞
         </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={selectedFlows.size === 0 || exportingHar}
+          onClick={() => void handleExportHar([...selectedFlows])}
+        >
+          {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+          导出 HAR
+        </Button>
         {selectedFlows.size > 0 ? (
           <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
             清空选择
@@ -731,20 +829,44 @@ export default function TrafficPage() {
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
+                <div className="flex flex-wrap items-center gap-2 pr-8">
                   <MethodBadge method={selected.method} />
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
-                  <span className="ml-auto text-xs text-muted-foreground tabular-nums">{fmtTime(selected.ts)}</span>
+                  <span className="text-xs text-muted-foreground tabular-nums">{fmtTime(selected.ts)}</span>
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <Button variant="outline" size="xs" disabled={detailLoading} onClick={() => setDrawerTab("replay")}>
+                      <PlayIcon className="size-3" />
+                      重放
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={exportingHar}
+                      onClick={() => void handleExportHar([selected.id])}
+                    >
+                      {exportingHar ? (
+                        <Loader2Icon className="size-3 animate-spin" />
+                      ) : (
+                        <DownloadIcon className="size-3" />
+                      )}
+                      导出 HAR
+                    </Button>
+                  </div>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
-              <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
+              <Tabs
+                value={drawerTab}
+                onValueChange={(v) => setDrawerTab(v as "request" | "response" | "replay")}
+                className="min-h-0 flex-1 gap-0"
+              >
+                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-3">
                   <TabsTrigger value="request">请求 Request</TabsTrigger>
                   <TabsTrigger value="response">响应 Response</TabsTrigger>
+                  <TabsTrigger value="replay">重放 Replay</TabsTrigger>
                 </TabsList>
                 <TabsContent value="request" className="min-h-0 overflow-auto">
                   {detailLoading ? (
@@ -753,7 +875,13 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={requestWithHost(detail?.req ?? "", selected)} />
+                    <HttpCodeBlock
+                      raw={requestWithHost(detail?.req ?? "", selected)}
+                      kind="request"
+                      requestUrl={selected.url}
+                      host={selected.host}
+                      fetchBlob={api.trafficBlob}
+                    />
                   )}
                 </TabsContent>
                 <TabsContent value="response" className="min-h-0 overflow-auto">
@@ -763,7 +891,131 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={detail?.resp ?? ""} />
+                    <HttpCodeBlock raw={detail?.resp ?? ""} kind="response" />
+                  )}
+                </TabsContent>
+                <TabsContent value="replay" className="min-h-0 flex-1 overflow-auto">
+                  {detailLoading ? (
+                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
+                      <Loader2Icon className="size-3.5 animate-spin" />
+                      加载报文…
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3 px-4 py-4">
+                      <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-2.5 py-2">
+                        <Select value={replayScheme} onValueChange={(v) => setReplayScheme(v as "http" | "https")}>
+                          <SelectTrigger size="sm" className="w-24 font-mono text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="https">https</SelectItem>
+                            <SelectItem value="http">http</SelectItem>
+                          </SelectContent>
+                        </Select>
+                        <label
+                          htmlFor="replay-follow-redirects"
+                          className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            id="replay-follow-redirects"
+                            checked={replayFollowRedirects}
+                            onCheckedChange={(checked) => setReplayFollowRedirects(checked === true)}
+                          />
+                          跟随重定向
+                        </label>
+                        <label
+                          htmlFor="replay-allow-local"
+                          className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            id="replay-allow-local"
+                            checked={replayAllowLocal}
+                            onCheckedChange={(checked) => setReplayAllowLocal(checked === true)}
+                          />
+                          允许本地目标
+                        </label>
+                        <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                          <span>超时</span>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={60}
+                            aria-label="重放超时秒数"
+                            value={replayTimeoutSec}
+                            onChange={(e) => setReplayTimeoutSec(e.target.value)}
+                            className="h-7 w-16 text-xs tabular-nums"
+                          />
+                          <span>s</span>
+                        </div>
+                        <div className="ml-auto flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 px-2 text-xs"
+                            disabled={replaying}
+                            onClick={() => setReplayRaw(requestWithHost(detail?.req ?? "", selected))}
+                          >
+                            <RotateCcwIcon className="size-3.5" />
+                            重置
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-7 px-3 text-xs"
+                            disabled={replaying || !replayRaw.trim()}
+                            onClick={() => void handleSendReplay()}
+                          >
+                            {replaying ? (
+                              <Loader2Icon className="size-3.5 animate-spin" />
+                            ) : (
+                              <SendIcon className="size-3.5" />
+                            )}
+                            发送
+                          </Button>
+                        </div>
+                      </div>
+                      <textarea
+                        ref={replayTextareaRef}
+                        aria-label="重放请求报文编辑器"
+                        value={replayRaw}
+                        onChange={handleReplayEditorChange}
+                        spellCheck={false}
+                        rows={12}
+                        className="w-full resize-y rounded-md border bg-background p-3 font-mono text-xs leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      />
+                      {replayError ? (
+                        <Alert variant="destructive">
+                          <AlertDescription className="text-xs break-all">{replayError}</AlertDescription>
+                        </Alert>
+                      ) : null}
+                      {replayResult ? (
+                        <div className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-2 px-1 text-xs">
+                            <span className="font-medium">实时响应</span>
+                            <Badge
+                              variant="secondary"
+                              className={cn("font-mono tabular-nums", statusTone(replayResult.status))}
+                            >
+                              {replayResult.status_text || replayResult.status}
+                            </Badge>
+                            <span className="text-muted-foreground tabular-nums">{replayResult.elapsed_ms} ms</span>
+                            <span className="text-muted-foreground tabular-nums">
+                              {fmtBytes(replayResult.body_size)}
+                            </span>
+                            {replayResult.truncated ? (
+                              <Badge variant="outline" className="text-[11px]">
+                                已截断
+                              </Badge>
+                            ) : null}
+                            {replayResult.final_url ? (
+                              <span className="truncate font-mono text-muted-foreground">{replayResult.final_url}</span>
+                            ) : null}
+                          </div>
+                          <HttpCodeBlock raw={replayResult.raw_response} kind="response" />
+                        </div>
+                      ) : null}
+                    </div>
                   )}
                 </TabsContent>
               </Tabs>

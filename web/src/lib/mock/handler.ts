@@ -2218,6 +2218,65 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
+  if (path === "/traffic/replay" && m === "POST") {
+    const rawReq = typeof b.raw_request === "string" ? b.raw_request : D.trafficDetail.req;
+    const firstLine = rawReq.split(/\r?\n/, 1)[0] ?? "GET / HTTP/1.1";
+    const respBody = JSON.stringify({ replayed: true, request: firstLine, mock: true }, null, 2);
+    return {
+      status: 200,
+      status_text: "200 OK",
+      proto: "HTTP/1.1",
+      elapsed_ms: 42,
+      headers: {
+        "Content-Type": ["application/json; charset=utf-8"],
+        "X-Artex-Replay": ["mock"],
+      },
+      body: respBody,
+      body_size: respBody.length,
+      truncated: false,
+      binary: false,
+      raw_response: `HTTP/1.1 200 OK\nContent-Type: application/json; charset=utf-8\nX-Artex-Replay: mock\n\n${respBody}`,
+      final_url: "https://example.com/",
+    };
+  }
+  if (path === "/traffic/export/har" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? (b.ids as string[]) : [];
+    const entries = ids
+      .map((id) => mockExchangeById.get(id))
+      .filter((e): e is NonNullable<typeof e> => Boolean(e))
+      .map((e) => ({
+        startedDateTime: new Date(e.ts).toISOString(),
+        time: 0,
+        request: {
+          method: e.method,
+          url: e.url,
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Host", value: e.host }],
+          queryString: [],
+          headersSize: -1,
+          bodySize: 0,
+        },
+        response: {
+          status: e.status,
+          statusText: "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Content-Type", value: e.content_type || "application/octet-stream" }],
+          content: {
+            size: e.resp_len,
+            mimeType: e.content_type || "application/octet-stream",
+            text: D.trafficDetail.resp,
+          },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: e.resp_len,
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+      }));
+    return { log: { version: "1.2", creator: { name: "ARTEX", version: "1.0" }, entries } };
+  }
   if (path === "/settings" && m === "GET") return D.settings;
   if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
