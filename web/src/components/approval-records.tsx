@@ -9,12 +9,14 @@ import {
   ChevronRightIcon,
   ClipboardListIcon,
   CopyIcon,
+  DownloadIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -22,18 +24,21 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
+import { localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
   InterceptAudit,
   InterceptDetail,
   InterceptPending,
+  InterceptResolutionType,
   InterceptReviewInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -99,6 +104,18 @@ function StatusBadge({ status }: { status: string }) {
   return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
 }
 
+function ResolutionBadge({ type }: { type?: string }) {
+  const label = resolutionTypeLabel(type);
+  if (!label) return null;
+  const variant: "default" | "destructive" | "secondary" | "outline" =
+    type === "human_approved" || type === "human_denied" ? "secondary" : "outline";
+  return (
+    <Badge variant={variant} className="text-[11px]">
+      {label}
+    </Badge>
+  );
+}
+
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
   const reason = row.reason?.replace(/^\[模型\]\s*/, "");
   return (
@@ -112,8 +129,8 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
         <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>
       )}
       {showReason ? (
-        <p className="truncate text-muted-foreground text-xs" title={reason}>
-          {reason || "未记录理由"}
+        <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
+          {row.rationale ? `人工理由：${row.rationale}` : reason || "未记录理由"}
         </p>
       ) : null}
     </div>
@@ -253,21 +270,42 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
   );
 }
 
-type Decide = (id: number, decision: "allowed" | "denied") => Promise<void>;
+type Decide = (id: number, decision: "allowed" | "denied", rationale: string) => Promise<void>;
 
 function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
+  const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
   if (row.status !== "pending") return null;
   return (
-    <div className="flex flex-wrap gap-2">
-      <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed")}>
-        <CheckIcon data-icon="inline-start" />
-        允许
-      </Button>
-      <Button size="sm" variant="destructive" disabled={busy} onClick={() => void decide(row.id, "denied")}>
-        <XIcon data-icon="inline-start" />
-        拒绝
-      </Button>
-    </div>
+    <>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={busy} onClick={() => setConfirmDecision("allowed")}>
+          <CheckIcon data-icon="inline-start" />
+          允许
+        </Button>
+        <Button size="sm" variant="destructive" disabled={busy} onClick={() => setConfirmDecision("denied")}>
+          <XIcon data-icon="inline-start" />
+          拒绝
+        </Button>
+      </div>
+      {confirmDecision ? (
+        <ApprovalDecisionDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setConfirmDecision(null);
+          }}
+          decision={confirmDecision}
+          approvalId={row.id}
+          toolName={row.tool_name}
+          toolInput={row.tool_input}
+          reason={row.reason}
+          busy={busy}
+          onConfirm={async (rationale) => {
+            await decide(row.id, confirmDecision, rationale);
+            setConfirmDecision(null);
+          }}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -358,18 +396,40 @@ export function ApprovalDetail({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
+            <ResolutionBadge type={current.resolution_type || audit?.resolution_type} />
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
             {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
           </p>
-          {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
+          {current.rationale || audit?.rationale ? (
+            <div className="rounded-lg border bg-background/60 p-3 text-xs">
+              <div className="font-medium text-muted-foreground">人工审批理由</div>
+              <p className="mt-1 whitespace-pre-wrap break-words text-foreground text-sm [overflow-wrap:anywhere]">
+                {current.rationale || audit?.rationale}
+              </p>
+            </div>
+          ) : audit?.decision_reason ? (
+            <p className="text-sm">{audit.decision_reason}</p>
+          ) : null}
           {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
             <dt className="text-muted-foreground">来源</dt>
             <dd className="break-words">
               <ApprovalOrigin row={current} detail />
             </dd>
+            {current.resolution_type || audit?.resolution_type ? (
+              <>
+                <dt className="text-muted-foreground">裁决方式</dt>
+                <dd>{resolutionTypeLabel(current.resolution_type || audit?.resolution_type)}</dd>
+              </>
+            ) : null}
+            {current.decided_by || audit?.decided_by ? (
+              <>
+                <dt className="text-muted-foreground">审批人</dt>
+                <dd className="font-mono">{current.decided_by || audit?.decided_by}</dd>
+              </>
+            ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
             <dd>{formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
             <dt className="text-muted-foreground">决定时间</dt>
@@ -566,7 +626,7 @@ function ApprovalTable({
           <TableHead className="hidden md:table-cell">来源</TableHead>
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
-          <TableHead className="w-24">状态</TableHead>
+          <TableHead className="w-36">状态 / 裁决</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
         </TableRow>
@@ -618,7 +678,20 @@ function ApprovalTable({
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
                 </TableCell>
                 <TableCell>
-                  <StatusBadge status={row.status} />
+                  <div className="flex flex-col items-start gap-1">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <StatusBadge status={row.status} />
+                      <ResolutionBadge type={row.resolution_type} />
+                    </div>
+                    {row.decided_by ? (
+                      <span
+                        className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
+                        title={row.decided_by}
+                      >
+                        {row.decided_by}
+                      </span>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
                   {formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}
@@ -659,6 +732,10 @@ export function ApprovalRecords({
   const [pageSize, setPageSize] = React.useState(20);
   const [total, setTotal] = React.useState(0);
   const [filter, setFilter] = React.useState<InterceptApprovalFilter>({});
+  const [toolDraft, setToolDraft] = React.useState("");
+  const [fromDraft, setFromDraft] = React.useState("");
+  const [toDraft, setToDraft] = React.useState("");
+  const [exporting, setExporting] = React.useState<"csv" | "json" | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [refreshing, setRefreshing] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -668,7 +745,15 @@ export function ApprovalRecords({
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
-  const filtered = Boolean(filter.status || filter.decision_source);
+  const filtered = Boolean(
+    filter.status ||
+      filter.decision_source ||
+      filter.resolution_type ||
+      filter.tool_name ||
+      filter.decided_by ||
+      filter.from ||
+      filter.to,
+  );
 
   // A task can stay mounted while the user switches between task details.
   // Reset the cursor so the new scope always starts at its newest records.
@@ -727,7 +812,18 @@ export function ApprovalRecords({
   }, []);
 
   const pollLoad = React.useCallback(() => load(false), [load]);
-  const resetKey = `${taskId ?? ""}:${page}:${pageSize}:${filter.status ?? ""}:${filter.decision_source ?? ""}`;
+  const resetKey = [
+    taskId ?? "",
+    page,
+    pageSize,
+    filter.status ?? "",
+    filter.decision_source ?? "",
+    filter.resolution_type ?? "",
+    filter.tool_name ?? "",
+    filter.decided_by ?? "",
+    filter.from ?? "",
+    filter.to ?? "",
+  ].join(":");
 
   useVisibilityPoll(pollLoad, {
     intervalMs: 5000,
@@ -741,7 +837,7 @@ export function ApprovalRecords({
     setPage(1);
   };
 
-  const changeFilter = (next: InterceptApprovalFilter) => {
+  const changeFilter = React.useCallback((next: InterceptApprovalFilter) => {
     // An in-flight response for the old filter must not repopulate the table.
     request.current++;
     setFilter(next);
@@ -750,20 +846,68 @@ export function ApprovalRecords({
     setTotal(0);
     setError("");
     setLoading(true);
+  }, []);
+
+  React.useEffect(() => {
+    const trimmed = toolDraft.trim() || undefined;
+    if (trimmed === filter.tool_name) return;
+    const timer = setTimeout(() => {
+      changeFilter({ ...filter, tool_name: trimmed });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [toolDraft, filter, changeFilter]);
+
+  const clearFilters = () => {
+    setToolDraft("");
+    setFromDraft("");
+    setToDraft("");
+    changeFilter({});
   };
 
-  const decide: Decide = async (id, decision) => {
+  const handleExport = async (format: "csv" | "json") => {
+    if (exporting) return;
+    setExporting(format);
+    try {
+      const blob = await api.interceptExport(format, filter, taskId);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `approval-audit-export.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast.success(`已导出 ${format.toUpperCase()} 审计记录`);
+    } catch (e) {
+      toast.error((e as Error).message || "导出失败");
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const decide: Decide = async (id, decision, rationale) => {
     if (decisionLock.current) return;
     decisionLock.current = true;
     setDeciding(true);
     try {
-      await api.interceptDecide(id, decision);
+      await api.interceptDecide(id, decision, rationale);
       // Invalidate a list request started before this decision.
       request.current++;
       // Optimistically drop the decided item from the independent pending queue
       // for instant feedback; the re-fetch below reconciles with server truth.
+      const resolutionType: InterceptResolutionType = decision === "allowed" ? "human_approved" : "human_denied";
       setRows((prev) =>
-        prev.map((row) => (row.id === id ? { ...row, status: decision, decided_at: new Date().toISOString() } : row)),
+        prev.map((row) =>
+          row.id === id
+            ? {
+                ...row,
+                status: decision,
+                resolution_type: resolutionType,
+                rationale,
+                decided_at: new Date().toISOString(),
+              }
+            : row,
+        ),
       );
       setPendingRows((prev) => prev.filter((row) => row.id !== id));
       setRevision((v) => v + 1);
@@ -856,11 +1000,83 @@ export function ApprovalRecords({
             </SelectContent>
           </Select>
         </Field>
+        <Field className="w-full sm:w-40">
+          <FieldLabel htmlFor={`${filterID}-resolution`}>裁决类型</FieldLabel>
+          <Select
+            value={filter.resolution_type ?? "all"}
+            onValueChange={(value) =>
+              changeFilter({
+                ...filter,
+                resolution_type: value === "all" ? undefined : (value as InterceptResolutionType),
+              })
+            }
+          >
+            <SelectTrigger id={`${filterID}-resolution`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="all">全部类型</SelectItem>
+                <SelectItem value="human_approved">人工允许</SelectItem>
+                <SelectItem value="human_denied">人工拒绝</SelectItem>
+                <SelectItem value="auto_allowed">自动允许</SelectItem>
+                <SelectItem value="auto_denied">自动拒绝</SelectItem>
+                <SelectItem value="timeout">审批超时</SelectItem>
+                <SelectItem value="canceled">已取消</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
+        <Field className="w-full sm:w-40">
+          <FieldLabel htmlFor={`${filterID}-tool`}>工具名称</FieldLabel>
+          <Input
+            id={`${filterID}-tool`}
+            value={toolDraft}
+            placeholder="例如 Bash"
+            onChange={(e) => setToolDraft(e.target.value)}
+          />
+        </Field>
+        <Field className="w-full sm:w-48">
+          <FieldLabel htmlFor={`${filterID}-from`}>开始时间</FieldLabel>
+          <Input
+            id={`${filterID}-from`}
+            type="datetime-local"
+            value={fromDraft}
+            onChange={(e) => {
+              const next = e.target.value;
+              setFromDraft(next);
+              changeFilter({ ...filter, from: localDateTimeToRfc3339(next) });
+            }}
+          />
+        </Field>
+        <Field className="w-full sm:w-48">
+          <FieldLabel htmlFor={`${filterID}-to`}>结束时间</FieldLabel>
+          <Input
+            id={`${filterID}-to`}
+            type="datetime-local"
+            value={toDraft}
+            onChange={(e) => {
+              const next = e.target.value;
+              setToDraft(next);
+              changeFilter({ ...filter, to: localDateTimeToRfc3339(next) });
+            }}
+          />
+        </Field>
         {filtered ? (
-          <Button variant="ghost" size="sm" onClick={() => changeFilter({})}>
+          <Button variant="ghost" size="sm" onClick={clearFilters}>
             清除筛选
           </Button>
         ) : null}
+        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
+            <DownloadIcon data-icon="inline-start" />
+            {exporting === "csv" ? "导出中…" : "导出 CSV"}
+          </Button>
+          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
+            <DownloadIcon data-icon="inline-start" />
+            {exporting === "json" ? "导出中…" : "导出 JSON"}
+          </Button>
+        </div>
       </FieldGroup>
       {error ? (
         <Alert variant="destructive">

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"log"
@@ -115,15 +116,36 @@ func signJWT(key []byte) (string, error) {
 	}).SignedString(key)
 }
 
+type authSubjectKey struct{}
+
+// authSubjectFromContext returns the verified JWT subject attached by requireAuth.
+func authSubjectFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sub, _ := ctx.Value(authSubjectKey{}).(string)
+	return sub
+}
+
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+	_, ok := verifyJWTSubject(tokenStr, key)
+	return ok
+}
+
+// verifyJWTSubject validates tokenStr and returns its subject claim when valid.
+func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
+	claims := &jwt.RegisteredClaims{}
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return "", false
+	}
+	return claims.Subject, true
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -152,11 +174,13 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
+		subject, ok := verifyJWTSubject(tok, s.jwtKey)
+		if !ok {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
-		h.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), authSubjectKey{}, subject)
+		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
