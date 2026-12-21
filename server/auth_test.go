@@ -3,6 +3,9 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -80,5 +83,148 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadOrCreateJWTKeyFailsClosedWhenLegacyKeyUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0000 permission enforcement requires non-root POSIX environment")
+	}
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+	origKey := "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(legacyPath, []byte(origKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(legacyPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(legacyPath, 0o600) })
+
+	if _, err := loadOrCreateJWTKey(keyDir, dataDir); err == nil {
+		t.Fatalf("expected error when legacy %s is unreadable, got nil", legacyPath)
+	}
+	if _, err := os.Stat(filepath.Join(keyDir, jwtKeyFilename)); !os.IsNotExist(err) {
+		t.Fatalf("must not generate a replacement key when legacy key is unreadable")
+	}
+}
+
+func TestLoadOrCreateJWTKeyMigratesReadableLegacyKeyPreservingMode(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+	origKey := "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(legacyPath, []byte(origKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		t.Fatalf("loadOrCreateJWTKey() error = %v", err)
+	}
+	if string(got) != origKey {
+		t.Fatalf("migrated key = %q, want %q", string(got), origKey)
+	}
+	newPath := filepath.Join(keyDir, jwtKeyFilename)
+	info, err := os.Stat(newPath)
+	if err != nil {
+		t.Fatalf("stat migrated key: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("migrated key mode = %04o, want 0600", info.Mode().Perm())
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy key %s to be removed after migration", legacyPath)
+	}
+}
+
+func TestLoadOrCreateJWTKeyFailsClosedWhenLegacyKeyCorrupted(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"whitespace_only", "   \n\t  "},
+		{"truncated", "short-corrupted-key"},
+		{"padded_short", "   short-key   \n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keyDir := t.TempDir()
+			dataDir := t.TempDir()
+			legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+			if err := os.WriteFile(legacyPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := loadOrCreateJWTKey(keyDir, dataDir); err == nil {
+				t.Fatalf("expected error for corrupted legacy key %q, got nil", tc.content)
+			}
+
+			gotLegacy, err := os.ReadFile(legacyPath)
+			if err != nil {
+				t.Fatalf("corrupted legacy key must be preserved on failure, read err: %v", err)
+			}
+			if string(gotLegacy) != tc.content {
+				t.Fatalf("legacy key content modified: got %q, want %q", string(gotLegacy), tc.content)
+			}
+			if _, err := os.Stat(filepath.Join(keyDir, jwtKeyFilename)); !os.IsNotExist(err) {
+				t.Fatalf("must not create or silently replace key at %s when legacy key is invalid", filepath.Join(keyDir, jwtKeyFilename))
+			}
+		})
+	}
+}
+
+func TestLoadOrCreateJWTKeyFailsClosedWhenExistingKeyCorrupted(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"empty", ""},
+		{"whitespace_only", "   \n"},
+		{"truncated", "truncated-key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keyDir := t.TempDir()
+			dataDir := t.TempDir()
+			keyPath := filepath.Join(keyDir, jwtKeyFilename)
+			if err := os.WriteFile(keyPath, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := loadOrCreateJWTKey(keyDir, dataDir); err == nil {
+				t.Fatalf("expected error for corrupted existing key %q, got nil", tc.content)
+			}
+
+			got, err := os.ReadFile(keyPath)
+			if err != nil {
+				t.Fatalf("corrupted existing key must be preserved on failure, read err: %v", err)
+			}
+			if string(got) != tc.content {
+				t.Fatalf("existing key was silently overwritten: got %q, want %q", string(got), tc.content)
+			}
+		})
+	}
+}
+
+func TestLoadOrCreateJWTKeyGeneratesNewKeyWhenMissing(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	first, err := loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		t.Fatalf("loadOrCreateJWTKey() error = %v", err)
+	}
+	if len(first) != minJWTKeyLen {
+		t.Fatalf("generated key len = %d, want %d", len(first), minJWTKeyLen)
+	}
+	second, err := loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		t.Fatalf("second loadOrCreateJWTKey() error = %v", err)
+	}
+	if string(second) != string(first) {
+		t.Fatalf("subsequent load returned different key")
 	}
 }
