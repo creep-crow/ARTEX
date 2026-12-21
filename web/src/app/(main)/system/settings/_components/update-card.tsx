@@ -19,12 +19,7 @@ import { Progress } from "@/components/ui/progress";
 import { api, sseUrl } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import type { UpdateCheck, UpdateProgress } from "@/lib/types";
-
-/** 等待新版本上线的最长时间。一次升级要经过三次进程启动（暂存 → 换装 → 新版），
- *  每次都是秒级，三分钟足够覆盖慢磁盘和 Docker 容器重建。 */
-const RESTART_TIMEOUT_MS = 180_000;
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+import { createUpdateLifecycle, type UpdateStreamLike } from "@/lib/update-lifecycle";
 
 export function UpdateCard() {
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
@@ -34,90 +29,73 @@ export function UpdateCard() {
   const [restarting, setRestarting] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
+  const streamRef = React.useRef<UpdateStreamLike | null>(null);
+  const abortControllerRef = React.useRef<AbortController | null>(null);
+  const activeRunIdRef = React.useRef(0);
+  const mountedRef = React.useRef(true);
+
+  const lifecycle = React.useMemo(
+    () =>
+      createUpdateLifecycle({
+        streamRef,
+        abortRef: abortControllerRef,
+        activeRunIdRef,
+        mountedRef,
+        streamUrl: () => sseUrl("/api/update/stream"),
+        applyUpdate: () => api.applyUpdate(),
+        rollbackUpdate: () => api.rollbackUpdate(),
+        createEventSource: (url) => new EventSource(url),
+        setBusy,
+        setRestarting,
+        setProgress,
+        onSuccess: (msg) => toast.success(msg),
+        onError: (msg) => toast.error(msg),
+        reloadFn: () => window.location.reload(),
+      }),
+    [],
+  );
+
+  // 组件卸载时立刻关闭 SSE 流并中止 /api/health 轮询，防止连接泄漏和跨页强制刷新。
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      lifecycle.dispose();
+    };
+  }, [lifecycle]);
+
   // quiet 同时决定要不要绕过后端缓存：进页面时的自动检查用缓存（顶栏刚查过），
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
-  const check = React.useCallback((quiet = false) => {
-    setChecking(true);
-    api
-      .checkUpdate(!quiet)
-      .then((r) => {
-        setInfo(r);
-        if (!quiet) {
-          if (r.error) toast.error("检查更新失败：" + r.error);
-          else if (r.has_update) toast.success(`发现新版本 ${r.latest}`);
-          else if (r.comparable) toast.success("当前已是最新版本");
-        }
-      })
-      .catch((e) => {
-        if (!quiet) toast.error("检查更新失败：" + (e as Error).message);
-      })
-      .finally(() => setChecking(false));
-  }, []);
+  const check = React.useCallback(
+    (quiet = false) => {
+      setChecking(true);
+      api
+        .checkUpdate(!quiet)
+        .then((r) => {
+          if (!mountedRef.current) return;
+          setInfo(r);
+          if (quiet && r.current && typeof EventSource !== "undefined") {
+            lifecycle.attachIfActive(r.current);
+          }
+          if (!quiet) {
+            if (r.error) toast.error("检查更新失败：" + r.error);
+            else if (r.has_update) toast.success(`发现新版本 ${r.latest}`);
+            else if (r.comparable) toast.success("当前已是最新版本");
+          }
+        })
+        .catch((e) => {
+          if (!mountedRef.current) return;
+          if (!quiet) toast.error("检查更新失败：" + (e as Error).message);
+        })
+        .finally(() => {
+          if (mountedRef.current) setChecking(false);
+        });
+    },
+    [lifecycle],
+  );
 
   React.useEffect(() => {
     check(true);
   }, [check]);
-
-  // 轮询 /api/health 直到版本号变化。
-  //
-  // 判据必须是"版本变了"而不是"能连上了"：换装过程中旧版本会短暂地重新起来一次
-  // （那一次只负责把 artex.new 换上去然后立刻退出），只看连通性会误判成功。
-  const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
-    setRestarting(true);
-    const deadline = Date.now() + RESTART_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await sleep(2000);
-      try {
-        const r = await fetch("/api/health", { cache: "no-store" });
-        if (r.ok) {
-          const j = (await r.json()) as { version?: string };
-          if (j.version && j.version !== fromVersion) {
-            toast.success(`已更新到 ${j.version}，正在重新加载页面`);
-            await sleep(800);
-            window.location.reload();
-            return;
-          }
-        }
-      } catch {
-        // 重启窗口内连不上是预期的，继续轮询。
-      }
-    }
-    setRestarting(false);
-    toast.error("等待服务重启超时。请检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。");
-  }, []);
-
-  // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
-  const openStream = React.useCallback(
-    (fromVersion: string) => {
-      const es = new EventSource(sseUrl("/api/update/stream"));
-      es.onmessage = (ev) => {
-        let p: UpdateProgress;
-        try {
-          p = JSON.parse(ev.data) as UpdateProgress;
-        } catch {
-          return;
-        }
-        setProgress(p);
-        if (p.phase === "failed") {
-          es.close();
-          setBusy(false);
-          toast.error("更新失败：" + (p.error || p.message));
-          return;
-        }
-        if (p.phase === "staged") {
-          es.close();
-          void waitForNewVersion(fromVersion);
-        }
-      };
-      es.onerror = () => {
-        // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
-        // 交给 /api/health 轮询继续判定即可。
-        es.close();
-      };
-      return es;
-    },
-    [waitForNewVersion],
-  );
 
   const doUpdate = () => {
     if (!info) return;
@@ -132,15 +110,7 @@ export function UpdateCard() {
     );
     if (!ok) return;
 
-    setBusy(true);
-    setProgress({ phase: "downloading", percent: 0, message: "准备中…" });
-    const es = openStream(from);
-    api.applyUpdate().catch((e) => {
-      es.close();
-      setBusy(false);
-      setProgress(null);
-      toast.error("启动更新失败：" + (e as Error).message);
-    });
+    void lifecycle.startUpdate(from);
   };
 
   const doRollback = () => {
@@ -151,18 +121,7 @@ export function UpdateCard() {
       )
     )
       return;
-    const from = info.current;
-    setBusy(true);
-    api
-      .rollbackUpdate()
-      .then(() => {
-        toast.success("已切换到上一版本，正在重启…");
-        void waitForNewVersion(from);
-      })
-      .catch((e) => {
-        setBusy(false);
-        toast.error("回滚失败：" + (e as Error).message);
-      });
+    void lifecycle.startRollback(info.current);
   };
 
   const phase = progress?.phase;

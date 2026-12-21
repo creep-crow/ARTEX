@@ -352,6 +352,126 @@ func TestInterceptExportOmitsRawToolInputSecrets(t *testing.T) {
 	}
 }
 
+func TestInterceptExportRetainsSnapshotAfterDelete(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	h := s.Handler()
+
+	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-auditor-03")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scope := "approval-export-delete-retain-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	conv, err := d.CreateConversation("pentest", "Deleted Snapshot Conv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
+
+	rule, err := d.CreateInterceptRule("Deleted Snapshot Rule", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	pendingID, err := d.CreateInterceptPending(rule.ID, conv.ID, scope, "worker", "Bash", []byte(`{"command":"echo synth_secret_after_delete"}`), "rule ask", &db.InterceptAudit{
+		RunID: "run-del", ToolUseID: "call-del", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decideBody, _ := json.Marshal(map[string]any{
+		"decision":  "allowed",
+		"rationale": "Approved prior to conversation and rule deletion",
+	})
+	decideReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), bytes.NewReader(decideBody))
+	decideReq.Header.Set("Content-Type", "application/json")
+	decideReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	decideRec := httptest.NewRecorder()
+	h.ServeHTTP(decideRec, decideReq)
+	if decideRec.Code != 200 {
+		t.Fatalf("decide failed: %d (%s)", decideRec.Code, decideRec.Body.String())
+	}
+
+	if err := d.DeleteConversation(conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteInterceptRule(rule.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// JSON export must still contain the retained approval row with preserved rule_name and audit fields.
+	jsonReq := httptest.NewRequest(http.MethodGet, "/api/intercept/history/export?format=json&task_id="+scope, nil)
+	jsonReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	jsonRec := httptest.NewRecorder()
+	h.ServeHTTP(jsonRec, jsonReq)
+	if jsonRec.Code != 200 {
+		t.Fatalf("json export after delete: %d (%s)", jsonRec.Code, jsonRec.Body.String())
+	}
+	if strings.Contains(jsonRec.Body.String(), "synth_secret_after_delete") {
+		t.Fatalf("json export leaked raw tool_input after delete")
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("decode json export: %v", err)
+	}
+	if len(exported) != 1 {
+		t.Fatalf("json export len=%d want 1", len(exported))
+	}
+	got := exported[0]
+	if int64(got["approval_id"].(float64)) != pendingID ||
+		got["rule_name"] != "Deleted Snapshot Rule" ||
+		got["decided_by"] != "synthetic-auditor-03" ||
+		got["resolution_type"] != db.ResolutionHumanApproved ||
+		got["rationale"] != "Approved prior to conversation and rule deletion" {
+		t.Fatalf("json export retained snapshot mismatch: %+v", got)
+	}
+
+	// CSV export must likewise retain the row with preserved rule_name and audit fields.
+	csvReq := httptest.NewRequest(http.MethodGet, "/api/intercept/history/export?format=csv&task_id="+scope, nil)
+	csvReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	csvRec := httptest.NewRecorder()
+	h.ServeHTTP(csvRec, csvReq)
+	if csvRec.Code != 200 {
+		t.Fatalf("csv export after delete: %d (%s)", csvRec.Code, csvRec.Body.String())
+	}
+	if strings.Contains(csvRec.Body.String(), "synth_secret_after_delete") {
+		t.Fatalf("csv export leaked raw tool_input after delete")
+	}
+	records, err := csv.NewReader(bytes.NewReader(csvRec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv export: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("csv export row count=%d want 2", len(records))
+	}
+	idx := map[string]int{}
+	for i, col := range records[0] {
+		idx[col] = i
+	}
+	row := records[1]
+	if row[idx["rule_name"]] != "Deleted Snapshot Rule" ||
+		row[idx["decided_by"]] != "synthetic-auditor-03" ||
+		row[idx["resolution_type"]] != db.ResolutionHumanApproved ||
+		row[idx["rationale"]] != "Approved prior to conversation and rule deletion" {
+		t.Fatalf("csv export retained snapshot mismatch: %v", row)
+	}
+}
+
 func TestSanitizeCSVCell(t *testing.T) {
 	cases := []struct {
 		in, want string

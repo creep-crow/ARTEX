@@ -1065,6 +1065,36 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     decided_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- Retain approval audit rows when a linked conversation is deleted (migrates existing ON DELETE CASCADE FKs).
+DO $$
+DECLARE
+    con RECORD;
+BEGIN
+    FOR con IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'intercept_pending'::regclass
+          AND confrelid = 'conversations'::regclass
+          AND contype = 'f'
+          AND confdeltype <> 'n'
+    LOOP
+        EXECUTE format('ALTER TABLE intercept_pending DROP CONSTRAINT %I', con.conname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'intercept_pending'::regclass
+          AND confrelid = 'conversations'::regclass
+          AND contype = 'f'
+          AND confdeltype = 'n'
+    ) THEN
+        ALTER TABLE intercept_pending
+            ADD CONSTRAINT intercept_pending_conversation_id_fkey
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL NOT VALID;
+        ALTER TABLE intercept_pending
+            VALIDATE CONSTRAINT intercept_pending_conversation_id_fkey;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
 -- 补旧库:reason 列(已发版,加列要带 IF NOT EXISTS)。
@@ -1080,28 +1110,6 @@ ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS rationale TEXT NOT NULL D
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_resolution_type ON intercept_pending(resolution_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_tool_name       ON intercept_pending(tool_name, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_created_at      ON intercept_pending(created_at DESC);
--- Preserve approval audit history when a conversation is deleted.
-DO $$
-DECLARE
-    cname text;
-    replaced boolean := false;
-BEGIN
-    FOR cname IN
-        SELECT conname FROM pg_constraint
-        WHERE conrelid = 'intercept_pending'::regclass
-          AND contype = 'f'
-          AND confrelid = 'conversations'::regclass
-          AND confdeltype <> 'n'
-    LOOP
-        EXECUTE 'ALTER TABLE intercept_pending DROP CONSTRAINT ' || quote_ident(cname);
-        replaced := true;
-    END LOOP;
-    IF replaced THEN
-        ALTER TABLE intercept_pending
-            ADD CONSTRAINT intercept_pending_conversation_id_fkey
-            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL;
-    END IF;
-END $$;
 
 -- =====================================================================
 -- L. 漏洞发现持久化

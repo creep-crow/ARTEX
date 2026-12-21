@@ -3,10 +3,13 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -625,7 +628,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		Name:             p.Name,
 		Format:           p.Format,
 		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
+		Proxy:            maskProxyURL(p.Proxy),
 		Model:            p.Model,
 		APIKeyHint:       p.APIKeyHint,
 		RatePerSecond:    p.RatePerSecond,
@@ -650,6 +653,124 @@ func llmProfileDTOs(in []*db.LLMProfile) []LLMProfileDTO {
 		out = append(out, llmProfileDTO(p))
 	}
 	return out
+}
+
+// ---- MCPServer (frontend "MCPServer") — masked env ----
+
+type MCPServerDTO struct {
+	ID        int64             `json:"id"`
+	Name      string            `json:"name"`
+	Transport string            `json:"transport"`
+	Command   string            `json:"command,omitempty"`
+	Args      json.RawMessage   `json:"args"`
+	Env       map[string]string `json:"env"`
+	URL       string            `json:"url,omitempty"`
+	Enabled   bool              `json:"enabled"`
+	Insecure  bool              `json:"insecure"`
+	Tools     []string          `json:"tools,omitempty"`
+}
+
+// maskMCPEnv redacts every non-empty value in an MCPServer's raw JSON env map.
+// Malformed or non-object JSON returns an empty map rather than echoing raw bytes.
+func maskMCPEnv(raw json.RawMessage) map[string]string {
+	out := map[string]string{}
+	if len(raw) == 0 {
+		return out
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed == nil {
+		return out
+	}
+	for k, v := range parsed {
+		switch s := v.(type) {
+		case string:
+			if s == "" {
+				out[k] = ""
+			} else {
+				out[k] = notify.MaskedValue(s)
+			}
+		case nil:
+			out[k] = ""
+		default:
+			out[k] = notify.MaskedPrefix
+		}
+	}
+	return out
+}
+
+func mcpServerDTO(m *db.MCPServer) MCPServerDTO {
+	args := m.Args
+	if len(args) == 0 {
+		args = json.RawMessage("[]")
+	}
+	return MCPServerDTO{
+		ID:        m.ID,
+		Name:      m.Name,
+		Transport: m.Transport,
+		Command:   m.Command,
+		Args:      args,
+		Env:       maskMCPEnv(m.Env),
+		URL:       m.URL,
+		Enabled:   m.Enabled,
+		Insecure:  m.Insecure,
+		Tools:     m.Tools,
+	}
+}
+
+func mcpServerDTOs(in []*db.MCPServer) []MCPServerDTO {
+	out := make([]MCPServerDTO, 0, len(in))
+	for _, m := range in {
+		out = append(out, mcpServerDTO(m))
+	}
+	return out
+}
+
+// maskProxyURL redacts embedded userinfo credentials from a proxy URL while keeping
+// scheme, host, port, and path intact. Malformed URLs or schemeless userinfo strings
+// return notify.MaskedPrefix so credentials are never echoed.
+func maskProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return notify.MaskedPrefix
+	}
+	if u.User != nil {
+		// Reconstruct without url.UserPassword encoding '*' as '%2A', preserving literal "***:***".
+		clean := *u
+		clean.User = nil
+		rest := clean.String()
+		if clean.Scheme != "" {
+			prefix := clean.Scheme + "://"
+			if strings.HasPrefix(rest, prefix) {
+				return prefix + "***:***@" + strings.TrimPrefix(rest, prefix)
+			}
+		} else if strings.HasPrefix(rest, "//") {
+			return "//***:***@" + strings.TrimPrefix(rest, "//")
+		}
+		return notify.MaskedPrefix
+	}
+	if u.Host == "" && strings.Contains(trimmed, "@") {
+		return notify.MaskedPrefix
+	}
+	return trimmed
+}
+
+// resolveProxyURL restores stored when incoming matches the redacted form of stored.
+// Empty incoming clears the proxy; any other value (including a changed host with
+// redacted credentials) is returned as-is so stored credentials cannot be redirected.
+func resolveProxyURL(incoming, stored string) string {
+	trimmed := strings.TrimSpace(incoming)
+	if trimmed == "" || stored == "" {
+		return trimmed
+	}
+	masked := maskProxyURL(stored)
+	if masked != stored && trimmed == masked {
+		return stored
+	}
+	return trimmed
 }
 
 // idStrings formats a slice of int64 ids as strings (for visibility agent ids).

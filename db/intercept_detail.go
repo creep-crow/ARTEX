@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"time"
@@ -38,6 +39,9 @@ type InterceptAudit struct {
 	DecidedBy              string                  `json:"decided_by,omitempty"`
 	ResolutionType         string                  `json:"resolution_type,omitempty"`
 	Rationale              string                  `json:"rationale,omitempty"`
+	ConversationID         *int64                  `json:"conversation_id,omitempty"`
+	ConvTitle              string                  `json:"conv_title,omitempty"`
+	ConvAgentKey           string                  `json:"conv_agent_key,omitempty"`
 	RuleName               string                  `json:"rule_name,omitempty"`
 	ConfigDigest           string                  `json:"config_digest,omitempty"`
 	ProfileID              int64                   `json:"profile_id,omitempty"`
@@ -80,6 +84,11 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
+	return d.ResolveInterceptContext(context.Background(), id, status, action, reason)
+}
+
+// ResolveInterceptContext atomically settles a pending request using ctx.
+func (d *DB) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error) {
 	resolutionType := ""
 	switch status {
 	case "timeout":
@@ -89,12 +98,18 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 	case "denied":
 		resolutionType = ResolutionHumanDenied
 	}
-	return d.ResolveInterceptAudit(id, status, action, reason, resolutionType, "", "")
+	return d.ResolveInterceptAuditContext(ctx, id, status, action, reason, resolutionType, "", "")
 }
 
 // ResolveInterceptAudit atomically settles a pending request with explicit
 // resolution_type, decided_by, and rationale fields mirrored into audit JSONB.
 func (d *DB) ResolveInterceptAudit(id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
+	return d.ResolveInterceptAuditContext(context.Background(), id, status, action, reason, resolutionType, decidedBy, rationale)
+}
+
+// ResolveInterceptAuditContext atomically settles a pending request using ctx
+// with explicit resolution_type, decided_by, and rationale fields mirrored into audit JSONB.
+func (d *DB) ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
@@ -117,7 +132,7 @@ func (d *DB) ResolveInterceptAudit(id int64, status, action, reason, resolutionT
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending
+	r, err := d.ExecContext(ctx, `UPDATE intercept_pending
 		SET status=$2, decided_at=NOW(), resolution_type=$5, decided_by=$6, rationale=$7,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
@@ -133,6 +148,11 @@ func (d *DB) ResolveInterceptAudit(id int64, status, action, reason, resolutionT
 // CompleteIntercept only updates the exact recorded call after it was allowed.
 // A blocked tool_result must never be presented as a failed execution.
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
+	return d.CompleteInterceptContext(context.Background(), id, runID, toolUseID, status, output, truncated)
+}
+
+// CompleteInterceptContext updates the recorded execution result using ctx.
+func (d *DB) CompleteInterceptContext(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error {
 	patch, err := json.Marshal(map[string]any{
 		"execution_status": status, "output": output, "output_truncated": truncated,
 		"execution_ended_at": time.Now().UTC(),
@@ -140,7 +160,7 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
+	_, err = d.ExecContext(ctx, `UPDATE intercept_pending SET audit=audit || $4::jsonb
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)

@@ -147,4 +147,19 @@ func TestInterceptExecutionNavigation(t *testing.T) {
 	if got, err := d.GetInterceptExecution(-1); err != nil || got != nil {
 		t.Fatal("missing approval")
 	}
+	t.Run("deleted conversation retains approval and reports gone", func(t *testing.T) {
+		c := conv()
+		addConv(c, "tool_use", "retained-call")
+		id := approval(c, "", "retained-call", true)
+		if err := d.DeleteConversation(c); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := d.GetInterceptDetail(id)
+		if err != nil || detail == nil || detail.ConversationID != nil || detail.Audit == nil {
+			t.Fatalf("expected retained approval detail with nil conversation_id: %+v %v", detail, err)
+		}
+		if _, err := d.GetInterceptExecution(id); !errors.Is(err, ErrInterceptConversationDeleted) {
+			t.Fatalf("expected ErrInterceptConversationDeleted, got %v", err)
+		}
+	})
 }
