@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,144 +17,22 @@ import (
 
 var governanceTestDBSeq atomic.Uint64
 
-type governanceAuditRowSnapshot struct {
-	ID             int64
-	EventID        string
-	ResourceType   string
-	ResourceID     string
-	Action         string
-	Actor          string
-	ActorRole      string
-	DecidedAt      time.Time
-	Reason         string
-	BeforeSnapshot string
-	AfterSnapshot  string
-}
-
-type governanceAuditTableSnapshot struct {
-	DatabaseExists bool
-	TableExists    bool
-	Rows           []governanceAuditRowSnapshot
-}
-
-func snapshotGovernanceAuditTable(t *testing.T, adminConn *sql.DB, origDBName, baseDSN string) governanceAuditTableSnapshot {
-	t.Helper()
-
-	var dbExists bool
-	if err := adminConn.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, origDBName).Scan(&dbExists); err != nil {
-		t.Fatalf("check original database %q: %v", origDBName, err)
-	}
-	if !dbExists {
-		return governanceAuditTableSnapshot{DatabaseExists: false}
-	}
-
-	origConn, err := sql.Open("pgx", baseDSN)
+func parseGovernanceTestDSN(rawDSN string) (*url.URL, error) {
+	u, err := url.Parse(rawDSN)
 	if err != nil {
-		t.Fatalf("open original database %q: %v", origDBName, err)
+		return nil, errors.New("governance audit tests require a valid postgres:// or postgresql:// DSN: failed to parse URL")
 	}
-	defer func() {
-		if err := origConn.Close(); err != nil {
-			t.Errorf("close original database snapshot conn: %v", err)
-		}
-	}()
-
-	var regclass sql.NullString
-	if err := origConn.QueryRow(`SELECT to_regclass('governance_audit_events')::text`).Scan(&regclass); err != nil {
-		t.Fatalf("check governance_audit_events in original database %q: %v", origDBName, err)
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return nil, fmt.Errorf("governance audit tests require a postgres:// or postgresql:// DSN, got scheme %q", u.Scheme)
 	}
-	if !regclass.Valid {
-		return governanceAuditTableSnapshot{DatabaseExists: true, TableExists: false}
-	}
-
-	rows, err := origConn.Query(`
-		SELECT id, event_id, resource_type, resource_id, action, actor, actor_role,
-		       decided_at, reason,
-		       COALESCE(before_snapshot::text, ''),
-		       COALESCE(after_snapshot::text, '')
-		FROM governance_audit_events
-		ORDER BY id ASC`)
-	if err != nil {
-		t.Fatalf("query governance_audit_events snapshot in original database %q: %v", origDBName, err)
-	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			t.Errorf("close governance_audit_events snapshot rows: %v", err)
-		}
-	}()
-
-	var snap []governanceAuditRowSnapshot
-	for rows.Next() {
-		var r governanceAuditRowSnapshot
-		if err := rows.Scan(
-			&r.ID, &r.EventID, &r.ResourceType, &r.ResourceID, &r.Action,
-			&r.Actor, &r.ActorRole, &r.DecidedAt, &r.Reason,
-			&r.BeforeSnapshot, &r.AfterSnapshot,
-		); err != nil {
-			t.Fatalf("scan governance_audit_events snapshot: %v", err)
-		}
-		r.DecidedAt = r.DecidedAt.UTC()
-		snap = append(snap, r)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate governance_audit_events snapshot: %v", err)
-	}
-	return governanceAuditTableSnapshot{
-		DatabaseExists: true,
-		TableExists:    true,
-		Rows:           snap,
-	}
+	return u, nil
 }
 
-func assertGovernanceAuditTableUnchanged(t *testing.T, before, after governanceAuditTableSnapshot) {
+func openGovernanceTestDBForDSN(t *testing.T, baseDSN string) (*DB, string) {
 	t.Helper()
-	if before.DatabaseExists != after.DatabaseExists {
-		t.Errorf("original database existence changed: before=%v after=%v", before.DatabaseExists, after.DatabaseExists)
-		return
-	}
-	if before.TableExists != after.TableExists {
-		t.Errorf("original database governance_audit_events table existence changed: before=%v after=%v", before.TableExists, after.TableExists)
-		return
-	}
-	if len(before.Rows) != len(after.Rows) {
-		t.Errorf("original database governance_audit_events row count changed: before=%d after=%d", len(before.Rows), len(after.Rows))
-		return
-	}
-	for i := range before.Rows {
-		b, a := before.Rows[i], after.Rows[i]
-		if b.ID != a.ID ||
-			b.EventID != a.EventID ||
-			b.ResourceType != a.ResourceType ||
-			b.ResourceID != a.ResourceID ||
-			b.Action != a.Action ||
-			b.Actor != a.Actor ||
-			b.ActorRole != a.ActorRole ||
-			!b.DecidedAt.Equal(a.DecidedAt) ||
-			b.Reason != a.Reason ||
-			b.BeforeSnapshot != a.BeforeSnapshot ||
-			b.AfterSnapshot != a.AfterSnapshot {
-			t.Errorf("original database governance_audit_events row %d changed:\nbefore=%+v\nafter =%+v", i, b, a)
-		}
-	}
-}
-
-// openGovernanceTestDB creates a disposable PostgreSQL database for governance
-// audit tests so append-only audit rows written during tests never pollute the
-// configured database. It also snapshots governance_audit_events in the
-// original database before the test and verifies in cleanup that both row count
-// and contents remain unchanged.
-func openGovernanceTestDB(t *testing.T) *DB {
-	t.Helper()
-	baseDSN, _, err := DSN()
+	u, err := parseGovernanceTestDSN(baseDSN)
 	if err != nil {
-		t.Skip("no test database configured")
-	}
-	u, err := url.Parse(baseDSN)
-	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
-		t.Fatalf("governance audit tests require a postgres:// DSN for disposable database isolation, got parse err=%v scheme=%q", err, u.Scheme)
-	}
-	origDBName := strings.TrimPrefix(u.Path, "/")
-	if origDBName == "" {
-		origDBName = "postgres"
+		t.Fatal(err)
 	}
 
 	adminURL := *u
@@ -166,8 +46,6 @@ func openGovernanceTestDB(t *testing.T) *DB {
 		t.Fatalf("ping postgres admin conn: %v", err)
 	}
 
-	beforeSnap := snapshotGovernanceAuditTable(t, adminConn, origDBName, baseDSN)
-
 	tempDBName := fmt.Sprintf("artex_gov_audit_%d_%d", time.Now().UnixNano(), governanceTestDBSeq.Add(1))
 	if _, err := adminConn.Exec(`CREATE DATABASE "` + tempDBName + `"`); err != nil {
 		_ = adminConn.Close()
@@ -178,15 +56,11 @@ func openGovernanceTestDB(t *testing.T) *DB {
 	// 1. Test-local cleanups run while d is still open.
 	// 2. d.Close() closes all connections to the disposable database.
 	// 3. DROP DATABASE drops the disposable database.
-	// 4. Verify the original database's governance_audit_events is untouched, then close adminConn.
+	// 4. adminConn.Close() closes the admin connection.
 	t.Cleanup(func() {
-		defer func() {
-			if err := adminConn.Close(); err != nil {
-				t.Errorf("close postgres admin conn: %v", err)
-			}
-		}()
-		afterSnap := snapshotGovernanceAuditTable(t, adminConn, origDBName, baseDSN)
-		assertGovernanceAuditTableUnchanged(t, beforeSnap, afterSnap)
+		if err := adminConn.Close(); err != nil {
+			t.Errorf("close postgres admin conn: %v", err)
+		}
 	})
 	t.Cleanup(func() {
 		if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + tempDBName + `" WITH (FORCE)`); err != nil {
@@ -213,7 +87,293 @@ func openGovernanceTestDB(t *testing.T) *DB {
 	if curDB != tempDBName {
 		t.Fatalf("expected disposable database %q, got %q", tempDBName, curDB)
 	}
+	return d, tempDBName
+}
+
+// openGovernanceTestDB creates a disposable PostgreSQL database for governance
+// audit tests so append-only audit rows written during tests never pollute the
+// configured database.
+func openGovernanceTestDB(t *testing.T) *DB {
+	t.Helper()
+	baseDSN, _, err := DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, _ := openGovernanceTestDBForDSN(t, baseDSN)
 	return d
+}
+
+// governanceAuditDigest computes row count and a SHA-256 digest over
+// governance_audit_events in a temporary synthetic database so assertions never
+// log sensitive audit fields.
+func governanceAuditDigest(t *testing.T, d *DB) (int, string) {
+	t.Helper()
+	rows, err := d.Query(`
+		SELECT id, event_id, resource_type, resource_id, action, actor, actor_role,
+		       decided_at, reason,
+		       COALESCE(before_snapshot::text, ''),
+		       COALESCE(after_snapshot::text, '')
+		FROM governance_audit_events
+		ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query synthetic governance_audit_events: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close synthetic governance_audit_events rows: %v", err)
+		}
+	}()
+
+	h := sha256.New()
+	count := 0
+	for rows.Next() {
+		var (
+			id             int64
+			eventID        string
+			resourceType   string
+			resourceID     string
+			action         string
+			actor          string
+			actorRole      string
+			decidedAt      time.Time
+			reason         string
+			beforeSnapshot string
+			afterSnapshot  string
+		)
+		if err := rows.Scan(
+			&id, &eventID, &resourceType, &resourceID, &action,
+			&actor, &actorRole, &decidedAt, &reason,
+			&beforeSnapshot, &afterSnapshot,
+		); err != nil {
+			t.Fatalf("scan synthetic governance_audit_events row %d: %v", count, err)
+		}
+		fmt.Fprintf(
+			h,
+			"%d|%s|%s|%s|%s|%s|%s|%d|%s|%s|%s\n",
+			id, eventID, resourceType, resourceID, action,
+			actor, actorRole, decidedAt.UTC().UnixNano(), reason,
+			beforeSnapshot, afterSnapshot,
+		)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate synthetic governance_audit_events: %v", err)
+	}
+	return count, hex.EncodeToString(h.Sum(nil))
+}
+
+func TestParseGovernanceTestDSN(t *testing.T) {
+	validCases := []struct {
+		name   string
+		dsn    string
+		scheme string
+	}{
+		{
+			name:   "postgres scheme",
+			dsn:    "postgres://fake_user:fake_pass_999@127.0.0.1:5432/fake_db?sslmode=disable",
+			scheme: "postgres",
+		},
+		{
+			name:   "postgresql scheme",
+			dsn:    "postgresql://fake_user:fake_pass_999@127.0.0.1:5432/fake_db?sslmode=disable",
+			scheme: "postgresql",
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := parseGovernanceTestDSN(tc.dsn)
+			if err != nil {
+				t.Fatalf("expected valid DSN, got error: %v", err)
+			}
+			if u == nil {
+				t.Fatalf("expected non-nil URL for valid DSN")
+			}
+			if u.Scheme != tc.scheme {
+				t.Fatalf("unexpected parsed scheme: got %q want %q", u.Scheme, tc.scheme)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name            string
+		dsn             string
+		forbiddenTokens []string
+		expectSubstr    string
+	}{
+		{
+			name:            "missing scheme parse failure",
+			dsn:             "://fake_user:fake_pass_999@127.0.0.1:5432/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass_999", "fake_db"},
+			expectSubstr:    "failed to parse URL",
+		},
+		{
+			name:            "malformed escape in credentials",
+			dsn:             "postgres://fake_user:fake_pass%zz@127.0.0.1:5432/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass", "%zz", "fake_db"},
+			expectSubstr:    "failed to parse URL",
+		},
+		{
+			name:            "unsupported scheme",
+			dsn:             "mysql://fake_user:fake_pass_999@127.0.0.1:3306/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass_999", "fake_db"},
+			expectSubstr:    `got scheme "mysql"`,
+		},
+		{
+			name:            "empty scheme",
+			dsn:             "/var/run/postgresql/fake_db",
+			forbiddenTokens: []string{"fake_db"},
+			expectSubstr:    `got scheme ""`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := parseGovernanceTestDSN(tc.dsn)
+			if err == nil {
+				t.Fatalf("expected error for invalid DSN case %q, got nil", tc.name)
+			}
+			if u != nil {
+				t.Fatalf("expected nil URL on error for case %q", tc.name)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.expectSubstr) {
+				t.Fatalf("error for case %q missing expected context %q", tc.name, tc.expectSubstr)
+			}
+			for _, tok := range tc.forbiddenTokens {
+				if strings.Contains(msg, tok) {
+					t.Fatalf("error for case %q leaked sensitive connection token", tc.name)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenGovernanceTestDBIsolatesBaseDatabase(t *testing.T) {
+	baseDSN, _, err := DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	u, err := parseGovernanceTestDSN(baseDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminURL := *u
+	adminURL.Path = "/postgres"
+	adminConn, err := sql.Open("pgx", adminURL.String())
+	if err != nil {
+		t.Fatalf("open postgres admin conn: %v", err)
+	}
+	if err := adminConn.Ping(); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("ping postgres admin conn: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := adminConn.Close(); err != nil {
+			t.Errorf("close postgres admin conn: %v", err)
+		}
+	})
+
+	syntheticBaseDBName := fmt.Sprintf("artex_gov_base_%d_%d", time.Now().UnixNano(), governanceTestDBSeq.Add(1))
+	if _, err := adminConn.Exec(`CREATE DATABASE "` + syntheticBaseDBName + `"`); err != nil {
+		t.Fatalf("create synthetic base database %s: %v", syntheticBaseDBName, err)
+	}
+	t.Cleanup(func() {
+		if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + syntheticBaseDBName + `" WITH (FORCE)`); err != nil {
+			t.Errorf("drop synthetic base database %s: %v", syntheticBaseDBName, err)
+		}
+	})
+
+	syntheticBaseURL := *u
+	syntheticBaseURL.Path = "/" + syntheticBaseDBName
+	syntheticBaseDB, err := Open(syntheticBaseURL.String())
+	if err != nil {
+		t.Fatalf("open synthetic base database %s: %v", syntheticBaseDBName, err)
+	}
+	t.Cleanup(func() {
+		if err := syntheticBaseDB.Close(); err != nil {
+			t.Errorf("close synthetic base database %s: %v", syntheticBaseDBName, err)
+		}
+	})
+
+	ctx := context.Background()
+	tag := fmt.Sprintf("iso-%d", time.Now().UnixNano())
+	tx, err := syntheticBaseDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedEv, err := syntheticBaseDB.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		Actor:         "synthetic-auditor-" + tag,
+		ActorRole:     "security_admin",
+		Action:        "rule.created",
+		ResourceType:  "intercept_rule",
+		ResourceID:    "synthetic-" + tag,
+		Reason:        "synthetic baseline record",
+		AfterSnapshot: json.RawMessage(`{"synthetic":true}`),
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeCount, beforeDigest := governanceAuditDigest(t, syntheticBaseDB)
+	if beforeCount != 1 {
+		t.Fatalf("expected 1 synthetic baseline audit row, got %d", beforeCount)
+	}
+
+	var disposableDBName string
+	t.Run("disposable_writes", func(t *testing.T) {
+		var disposableDB *DB
+		disposableDB, disposableDBName = openGovernanceTestDBForDSN(t, syntheticBaseURL.String())
+		if disposableDBName == syntheticBaseDBName {
+			t.Fatalf("expected disposable database distinct from synthetic base %q", syntheticBaseDBName)
+		}
+
+		dtx, err := disposableDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disposableEv, err := disposableDB.InsertGovernanceAuditEventTx(ctx, dtx, GovernanceAuditEvent{
+			Actor:        "disposable-auditor-" + tag,
+			ActorRole:    "admin",
+			Action:       "rule.created",
+			ResourceType: "intercept_rule",
+			ResourceID:   "disposable-" + tag,
+			Reason:       "disposable isolation write",
+		})
+		if err != nil {
+			_ = dtx.Rollback()
+			t.Fatal(err)
+		}
+		if err := dtx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := disposableDB.Exec(`UPDATE governance_audit_events SET reason = 'tampered' WHERE id = $1`, disposableEv.ID); err == nil {
+			t.Fatal("expected UPDATE on disposable governance_audit_events to fail via append-only trigger")
+		}
+		if _, err := disposableDB.Exec(`DELETE FROM governance_audit_events WHERE id = $1`, disposableEv.ID); err == nil {
+			t.Fatal("expected DELETE on disposable governance_audit_events to fail via append-only trigger")
+		}
+	})
+
+	var disposableExists bool
+	if err := adminConn.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, disposableDBName).Scan(&disposableExists); err != nil {
+		t.Fatalf("check disposable database %q cleanup: %v", disposableDBName, err)
+	}
+	if disposableExists {
+		t.Fatalf("expected disposable database %q to be dropped after subtest cleanup", disposableDBName)
+	}
+
+	afterCount, afterDigest := governanceAuditDigest(t, syntheticBaseDB)
+	if afterCount != beforeCount || afterDigest != beforeDigest {
+		t.Fatalf(
+			"synthetic base database governance_audit_events changed: count before=%d after=%d digest_match=%v seed_event_id=%s",
+			beforeCount, afterCount, beforeDigest == afterDigest, seedEv.EventID,
+		)
+	}
 }
 
 func TestGovernanceAuditTableIsAppendOnly(t *testing.T) {
