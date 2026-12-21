@@ -77,11 +77,32 @@ INSERT INTO activity(exploration_id, worker, kind, tool, tool_use_id, is_error, 
 }
 
 func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
-	d, err := Open(testDSN(t))
+	dsn := testDSN(t)
+	outer, err := Open(dsn)
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
+	t.Cleanup(func() { _ = outer.Close() })
+	if err := outer.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	stamp := time.Now().UnixNano()
+	outerModel := fmt.Sprintf("model-outer-unrelated-%d", stamp)
+	var outerRecordID int64
+	if err := outer.QueryRow(
+		`INSERT INTO llm_records(model, session_id, task_id, status) VALUES ($1, 's-outer', NULL, 'ok') RETURNING id`,
+		outerModel,
+	).Scan(&outerRecordID); err != nil {
+		t.Fatalf("seed outer llm_records row: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := outer.Exec(`DELETE FROM llm_records WHERE id = $1`, outerRecordID); err != nil {
+			t.Errorf("cleanup outer llm_records row %d: %v", outerRecordID, err)
+		}
+	})
+
+	d, _ := openIsolatedSchemaDB(t, outer, dsn, "test_llm_task_filters")
 	if err := d.EnsureLLMRecordsTable(); err != nil {
 		t.Fatal(err)
 	}
@@ -89,21 +110,11 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stamp := time.Now().UnixNano()
 	taskA := fmt.Sprintf("task-filter-a-%d", stamp)
 	taskB := fmt.Sprintf("task-filter-b-%d", stamp)
 	modelEmpty := fmt.Sprintf("model-empty-%d", stamp)
 	modelA1 := fmt.Sprintf("model-a1-%d", stamp)
 	modelA2 := fmt.Sprintf("model-a2-%d", stamp)
-
-	t.Cleanup(func() {
-		if _, err := d.Exec(`DELETE FROM llm_records WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty); err != nil {
-			t.Errorf("cleanup llm_records: %v", err)
-		}
-		if _, err := d.Exec(`DELETE FROM llm_usage WHERE task_id IN ($1, $2) OR model = $3`, taskA, taskB, modelEmpty); err != nil {
-			t.Errorf("cleanup llm_usage: %v", err)
-		}
-	})
 
 	// Insert usage for taskA, taskB, and empty task_id (normalized to NULL on write).
 	for _, u := range []*LLMUsage{
@@ -145,15 +156,9 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundEmpty *ModelTokenStat
-	for i := range modelsEmpty {
-		if modelsEmpty[i].Model == modelEmpty {
-			foundEmpty = &modelsEmpty[i]
-			break
-		}
-	}
-	if foundEmpty == nil || foundEmpty.Calls != 2 || foundEmpty.InputTokens != 50 || foundEmpty.OutputTokens != 10 {
-		t.Fatalf("TokenByModel(\"\") missing or wrong for %s: %+v", modelEmpty, foundEmpty)
+	if len(modelsEmpty) != 1 || modelsEmpty[0].Model != modelEmpty || modelsEmpty[0].Calls != 2 ||
+		modelsEmpty[0].InputTokens != 50 || modelsEmpty[0].OutputTokens != 10 {
+		t.Fatalf("TokenByModel(\"\")=%+v, want single %s calls=2 in=50 out=10", modelsEmpty, modelEmpty)
 	}
 
 	// Insert llm_records for taskA (2), taskB (1), and empty task_id (1 via InsertLLMRecord + 1 legacy '').
@@ -189,26 +194,8 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var posA, posB = -1, -1
-	for i, item := range tasks {
-		if item.TaskID == "" {
-			t.Fatalf("LLMTasks returned empty task_id: %+v", item)
-		}
-		if item.TaskID == taskA {
-			posA = i
-			if item.Count != 2 {
-				t.Fatalf("LLMTasks count for taskA=%d, want 2", item.Count)
-			}
-		}
-		if item.TaskID == taskB {
-			posB = i
-			if item.Count != 1 {
-				t.Fatalf("LLMTasks count for taskB=%d, want 1", item.Count)
-			}
-		}
-	}
-	if posA < 0 || posB < 0 || posB > posA {
-		t.Fatalf("LLMTasks ordering wrong: posB=%d posA=%d (want taskB before taskA)", posB, posA)
+	if len(tasks) != 2 || tasks[0].TaskID != taskB || tasks[0].Count != 1 || tasks[1].TaskID != taskA || tasks[1].Count != 2 {
+		t.Fatalf("LLMTasks=%+v, want [taskB(1), taskA(2)]", tasks)
 	}
 
 	deletedA, err := d.DeleteLLMRecords(taskA)
@@ -226,13 +213,21 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 		t.Fatalf("expected 0 records for taskA after delete, got total=%d", totalAfter)
 	}
 
-	// Verify DeleteLLMRecords("") deletes NULL rows without affecting taskB.
+	// Verify DeleteLLMRecords("") deletes exactly the two NULL rows in the isolated
+	// schema without affecting taskB or the unrelated NULL row in the outer schema.
 	deletedEmpty, err := d.DeleteLLMRecords("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deletedEmpty < 2 {
-		t.Fatalf("DeleteLLMRecords(\"\")=%d, want >= 2", deletedEmpty)
+	if deletedEmpty != 2 {
+		t.Fatalf("DeleteLLMRecords(\"\")=%d, want 2", deletedEmpty)
+	}
+	var remainingNull int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE task_id IS NULL`).Scan(&remainingNull); err != nil {
+		t.Fatal(err)
+	}
+	if remainingNull != 0 {
+		t.Fatalf("expected 0 NULL task_id records after DeleteLLMRecords(\"\"), got %d", remainingNull)
 	}
 	_, totalB, err := d.ListLLMRecords("", "", taskB, 0, 50)
 	if err != nil {
@@ -240,6 +235,14 @@ func TestTokenByModelAndLLMRecordsTaskFilters(t *testing.T) {
 	}
 	if totalB != 1 {
 		t.Fatalf("expected taskB record intact after DeleteLLMRecords(\"\"), got total=%d", totalB)
+	}
+
+	var outerStillExists int
+	if err := outer.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE id = $1`, outerRecordID).Scan(&outerStillExists); err != nil {
+		t.Fatalf("check outer llm_records row %d: %v", outerRecordID, err)
+	}
+	if outerStillExists != 1 {
+		t.Fatalf("outer unrelated llm_records row %d count=%d, want 1", outerRecordID, outerStillExists)
 	}
 }
 

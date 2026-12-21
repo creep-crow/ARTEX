@@ -127,20 +127,17 @@ func TestLLMRecordsAndUsageMigrateIndexAndEmptyTaskID(t *testing.T) {
 	}
 }
 
-func TestEnsureLLMRecordsTableUpgradesOldTableWithoutTaskID(t *testing.T) {
-	dsn := testDSN(t)
-	d, err := Open(dsn)
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
-
-	schema := fmt.Sprintf("test_llm_records_old_%d", time.Now().UnixNano())
-	if _, err := d.Exec(`CREATE SCHEMA ` + schema); err != nil {
+// openIsolatedSchemaDB creates a temporary PostgreSQL schema and returns a
+// single-connection *DB pinned to that schema via search_path. Cleanup closes
+// the scoped connection first, then drops the temporary schema via outer.
+func openIsolatedSchemaDB(t *testing.T, outer *DB, dsn, prefix string) (*DB, string) {
+	t.Helper()
+	schema := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	if _, err := outer.Exec(`CREATE SCHEMA ` + schema); err != nil {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		if _, err := d.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
+		if _, err := outer.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
 			t.Errorf("drop schema %s: %v", schema, err)
 		}
 	})
@@ -166,6 +163,18 @@ func TestEnsureLLMRecordsTableUpgradesOldTableWithoutTaskID(t *testing.T) {
 	if curSchema != schema {
 		t.Fatalf("current_schema=%q, want %q", curSchema, schema)
 	}
+	return scoped, schema
+}
+
+func TestEnsureLLMRecordsTableUpgradesOldTableWithoutTaskID(t *testing.T) {
+	dsn := testDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	scoped, schema := openIsolatedSchemaDB(t, d, dsn, "test_llm_records_old")
 
 	// Create a pre-upgrade llm_records table that has neither task_id nor idx_llm_records_task_id.
 	if _, err := scoped.Exec(`
