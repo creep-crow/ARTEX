@@ -276,7 +276,11 @@ export function UpdateCard() {
 
         {showProgress && (
           <div className="space-y-1.5">
-            <Progress value={pct} className={downloading ? undefined : "animate-pulse"} />
+            <Progress
+              value={pct}
+              aria-label={restarting ? "重启并应用更新进度" : "更新下载进度"}
+              className={downloading ? undefined : "animate-pulse"}
+            />
             <p className="text-xs text-muted-foreground">
               {restarting ? "正在重启并应用新版本，请稍候（页面会自动刷新）…" : progress?.message}
             </p>

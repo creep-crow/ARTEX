@@ -718,7 +718,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 已测 {coverage.tested} / 范围内 {coverage.denominator}
               </span>
             </div>
-            {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
+            {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} aria-label="资产测试覆盖度" />}
             {coverage.by_type.length > 0 && (
               <div className="flex flex-wrap gap-1.5 text-xs">
                 {coverage.by_type.map((b) => (
@@ -923,7 +923,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <div className="text-xs text-muted-foreground">
               目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
             </div>
-            <Progress value={goalsPct} className="mt-2" />
+            <Progress
+              value={goalsPct}
+              aria-label={`任务目标进度 ${task?.goals_met ?? 0}/${task?.goals_total ?? 0}`}
+              className="mt-2"
+            />
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
