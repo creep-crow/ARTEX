@@ -34,12 +34,31 @@ export function toCurrentUser(user: UserAccount | CurrentUser): CurrentUser {
   };
 }
 
+const LEGACY_TOKEN_KEY = "artex_token";
+
+// 升级隐私清理：移除旧版写入 localStorage 的遗留 artex_token 键。
+// 仅执行单键删除，不读回、不重新保存令牌，也不影响其他站点偏好；
+// 在 SSR 或浏览器禁用/限制 localStorage 时静默忽略。
+export function clearLegacyStoredToken(): void {
+  try {
+    if (typeof window === "undefined") return;
+    window.localStorage?.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    // Ignore SecurityError / disabled storage environments.
+  }
+}
+
+// 升级后首次在浏览器加载认证模块时立即清理旧版遗留键。
+clearLegacyStoredToken();
+
 // In-memory UI display cache only; session credentials live exclusively in the
 // server-managed HttpOnly cookie and are never stored in browser-readable storage.
 let cachedUser: CurrentUser | null = null;
 let inflightMe: Promise<CurrentUser | null> | null = null;
 
 export const auth = {
+  clearLegacyStoredToken,
+
   getCachedUser(): CurrentUser | null {
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     return cachedUser;
@@ -56,6 +75,7 @@ export const auth = {
   },
 
   async fetchCurrentUser(force = false): Promise<CurrentUser | null> {
+    clearLegacyStoredToken();
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     if (!force && cachedUser) return cachedUser;
     if (!force && inflightMe !== null) return inflightMe;
@@ -97,6 +117,7 @@ export const auth = {
     if (process.env.NEXT_PUBLIC_MOCK === "1") {
       cachedUser = null;
       inflightMe = null;
+      clearLegacyStoredToken();
       return;
     }
     let res: Response;
@@ -122,5 +143,6 @@ export const auth = {
     }
     cachedUser = null;
     inflightMe = null;
+    clearLegacyStoredToken();
   },
 };
