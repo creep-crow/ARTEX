@@ -195,10 +195,12 @@ export function MentionTextarea({ value, onValueChange, onKeyDown, className, in
             <Control
               {...props}
               ref={textarea}
+              role="combobox"
               value={value}
               disabled={disabled}
               className={className}
               aria-label={props["aria-label"] ?? "消息，输入 @ 引用记录"}
+              aria-haspopup="listbox"
               aria-autocomplete="list"
               aria-controls={open ? listId : undefined}
               aria-expanded={open}
