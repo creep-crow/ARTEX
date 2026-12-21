@@ -1,0 +1,254 @@
+package server
+
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func signJWTWithSubject(key []byte, subject string) (string, error) {
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   subject,
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	}).SignedString(key)
+}
+
+func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	h := s.Handler()
+
+	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-reviewer-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scope := "approval-http-audit-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	rule, err := d.CreateInterceptRule("http audit fixture", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	pendingID, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo synthetic-governance-check"}`), "rule ask", &db.InterceptAudit{
+		RunID: "run-synth", ToolUseID: "call-synth", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postDecide := func(id int64, body any, token string) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", id), bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	get := func(path string, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Missing rationale -> 400.
+	if rec := postDecide(pendingID, map[string]any{"decision": "allowed"}, reviewerToken); rec.Code != 400 {
+		t.Fatalf("missing rationale: got %d want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	// Whitespace-only rationale -> 400.
+	if rec := postDecide(pendingID, map[string]any{"decision": "allowed", "rationale": "   \t\n "}, reviewerToken); rec.Code != 400 {
+		t.Fatalf("whitespace rationale: got %d want 400 (%s)", rec.Code, rec.Body.String())
+	}
+	// Too-long rationale (>1000 runes) -> 400.
+	if rec := postDecide(pendingID, map[string]any{"decision": "allowed", "rationale": strings.Repeat("a", 1001)}, reviewerToken); rec.Code != 400 {
+		t.Fatalf("oversized rationale: got %d want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Valid rationale -> 200 and stores decided_by, resolution_type, rationale.
+	validRationale := "  Verified read-only synthetic governance check  "
+	if rec := postDecide(pendingID, map[string]any{"decision": "allowed", "rationale": validRationale}, reviewerToken); rec.Code != 200 {
+		t.Fatalf("valid decide: got %d want 200 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Repeating decision -> 409 without altering stored fields.
+	if rec := postDecide(pendingID, map[string]any{"decision": "denied", "rationale": "second attempt"}, reviewerToken); rec.Code != 409 {
+		t.Fatalf("repeat decide: got %d want 409 (%s)", rec.Code, rec.Body.String())
+	}
+
+	detail, err := d.GetInterceptDetail(pendingID)
+	if err != nil || detail == nil {
+		t.Fatalf("get detail: %v", err)
+	}
+	wantRationale := "Verified read-only synthetic governance check"
+	if detail.Status != "allowed" || detail.ResolutionType != db.ResolutionHumanApproved || detail.DecidedBy != "synthetic-reviewer-01" || detail.Rationale != wantRationale {
+		t.Fatalf("stored row mismatch: %+v", detail.InterceptApprovalRow)
+	}
+	if detail.Audit == nil || detail.Audit.ResolutionType != db.ResolutionHumanApproved || detail.Audit.DecidedBy != "synthetic-reviewer-01" || detail.Audit.Rationale != wantRationale {
+		t.Fatalf("stored audit mismatch: %+v", detail.Audit)
+	}
+
+	// Add a second record with formula-injection prefix in rationale to verify CSV neutralization.
+	formulaID, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Write", []byte(`{"path":"=CMD|' /C calc'!A0"}`), "ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := postDecide(formulaID, map[string]any{"decision": "denied", "rationale": "=HYPERLINK(\"http://evil\",\"click\")"}, reviewerToken); rec.Code != 200 {
+		t.Fatalf("formula decide: got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Pin created_at for deterministic RFC 3339 date-range filtering.
+	pinTime := time.Date(2031, 6, 15, 10, 30, 0, 0, time.UTC)
+	if _, err := d.Exec(`UPDATE intercept_pending SET created_at=$2 WHERE id IN ($1,$3)`, pendingID, pinTime, formulaID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid filter params -> 400.
+	for _, bad := range []string{
+		"/api/intercept/history?resolution_type=bogus",
+		"/api/intercept/history?from=not-a-date",
+		"/api/intercept/history?to=not-a-date",
+		"/api/intercept/history?from=2031-06-16T00:00:00Z&to=2031-06-15T00:00:00Z",
+		"/api/intercept/history/export?format=xml",
+	} {
+		if rec := get(bad, reviewerToken); rec.Code != 400 {
+			t.Fatalf("bad query %s: got %d want 400", bad, rec.Code)
+		}
+	}
+
+	// Unauthenticated export -> 401.
+	if rec := get("/api/intercept/history/export?format=csv", ""); rec.Code != 401 {
+		t.Fatalf("unauthenticated export: got %d want 401", rec.Code)
+	}
+
+	// History query with resolution_type=human_approved, tool_name=Bash, RFC 3339 from & to.
+	fromStr := pinTime.Add(-time.Minute).Format(time.RFC3339)
+	toStr := pinTime.Add(time.Minute).Format(time.RFC3339)
+	query := fmt.Sprintf("resolution_type=human_approved&tool_name=Bash&decided_by=synthetic-reviewer-01&from=%s&to=%s", fromStr, toStr)
+	rec := get("/api/intercept/history?"+query, reviewerToken)
+	if rec.Code != 200 {
+		t.Fatalf("history filter: got %d (%s)", rec.Code, rec.Body.String())
+	}
+	var histResp struct {
+		Items []db.InterceptApprovalRow `json:"items"`
+		Total int                       `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &histResp); err != nil {
+		t.Fatal(err)
+	}
+	if histResp.Total != 1 || len(histResp.Items) != 1 || histResp.Items[0].ID != pendingID {
+		t.Fatalf("history filter mismatch: total=%d items=%+v", histResp.Total, histResp.Items)
+	}
+
+	// JSON export.
+	jsonRec := get("/api/intercept/history/export?format=json&"+query, reviewerToken)
+	if jsonRec.Code != 200 {
+		t.Fatalf("json export: got %d (%s)", jsonRec.Code, jsonRec.Body.String())
+	}
+	if ct := jsonRec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("unexpected json content-type: %q", ct)
+	}
+	var exportedJSON []map[string]any
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &exportedJSON); err != nil {
+		t.Fatalf("decode json export: %v", err)
+	}
+	if len(exportedJSON) != 1 {
+		t.Fatalf("json export len=%d want 1", len(exportedJSON))
+	}
+	item := exportedJSON[0]
+	for _, field := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "rationale"} {
+		if _, ok := item[field]; !ok {
+			t.Fatalf("json export missing field %q: %+v", field, item)
+		}
+	}
+	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != "synthetic-reviewer-01" || item["rationale"] != wantRationale {
+		t.Fatalf("json export record mismatch: %+v", item)
+	}
+
+	// CSV export (all rows in scope to also verify formula injection neutralization).
+	csvRec := get("/api/intercept/history/export?format=csv&task_id="+scope, reviewerToken)
+	if csvRec.Code != 200 {
+		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
+	}
+	if ct := csvRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Fatalf("unexpected csv content-type: %q", ct)
+	}
+	records, err := csv.NewReader(bytes.NewReader(csvRec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv export: %v", err)
+	}
+	if len(records) != 3 { // header + 2 rows
+		t.Fatalf("csv row count=%d want 3", len(records))
+	}
+	headerIdx := map[string]int{}
+	for i, col := range records[0] {
+		headerIdx[col] = i
+	}
+	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "rationale"} {
+		if _, ok := headerIdx[reqCol]; !ok {
+			t.Fatalf("csv header missing %q: %v", reqCol, records[0])
+		}
+	}
+	foundFormula := false
+	for _, row := range records[1:] {
+		if row[headerIdx["tool_name"]] == "Write" {
+			foundFormula = true
+			if !strings.HasPrefix(row[headerIdx["rationale"]], "'=") {
+				t.Fatalf("csv formula rationale not neutralized: %q", row[headerIdx["rationale"]])
+			}
+		}
+	}
+	if !foundFormula {
+		t.Fatal("formula test row missing from CSV export")
+	}
+}
+
+func TestSanitizeCSVCell(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"normal text", "normal text"},
+		{"=SUM(A1:A2)", "'=SUM(A1:A2)"},
+		{"+1+1", "'+1+1"},
+		{"-2+3", "'-2+3"},
+		{"@SUM(1,2)", "'@SUM(1,2)"},
+		{"\t=1+1", "'\t=1+1"},
+		{"  =cmd|'/C calc'!A0", "'  =cmd|'/C calc'!A0"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := sanitizeCSVCell(tc.in); got != tc.want {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

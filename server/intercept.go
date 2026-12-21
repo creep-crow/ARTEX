@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -261,7 +265,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListTaskIntercepts(taskID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -296,7 +300,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListAllIntercepts(200)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -320,8 +324,20 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
 
+const (
+	maxRationaleRunes      = 1000
+	maxFilterParamRunes    = 200
+	maxInterceptExportRows = 5000
+)
+
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
-	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source")}
+	filter := db.InterceptApprovalFilter{
+		Status:         q.Get("status"),
+		DecisionSource: q.Get("decision_source"),
+		ResolutionType: q.Get("resolution_type"),
+		ToolName:       strings.TrimSpace(q.Get("tool_name")),
+		DecidedBy:      strings.TrimSpace(q.Get("decided_by")),
+	}
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
@@ -331,6 +347,36 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	case "", "model", "rule", "unknown":
 	default:
 		return filter, fmt.Errorf("decision_source 必须是 model、rule 或 unknown")
+	}
+	switch filter.ResolutionType {
+	case "", db.ResolutionHumanApproved, db.ResolutionHumanDenied,
+		db.ResolutionAutoAllowed, db.ResolutionAutoDenied,
+		db.ResolutionTimeout, db.ResolutionCanceled:
+	default:
+		return filter, fmt.Errorf("resolution_type 必须是 human_approved、human_denied、auto_allowed、auto_denied、timeout 或 canceled")
+	}
+	if utf8.RuneCountInString(filter.ToolName) > maxFilterParamRunes {
+		return filter, fmt.Errorf("tool_name 长度不能超过 %d 个字符", maxFilterParamRunes)
+	}
+	if utf8.RuneCountInString(filter.DecidedBy) > maxFilterParamRunes {
+		return filter, fmt.Errorf("decided_by 长度不能超过 %d 个字符", maxFilterParamRunes)
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		t, err := time.Parse(time.RFC3339Nano, rawFrom)
+		if err != nil {
+			return filter, fmt.Errorf("from 必须是合法的 RFC3339 时间戳")
+		}
+		filter.From = &t
+	}
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		t, err := time.Parse(time.RFC3339Nano, rawTo)
+		if err != nil {
+			return filter, fmt.Errorf("to 必须是合法的 RFC3339 时间戳")
+		}
+		filter.To = &t
+	}
+	if filter.From != nil && filter.To != nil && filter.From.After(*filter.To) {
+		return filter, fmt.Errorf("from 不能晚于 to")
 	}
 	return filter, nil
 }
@@ -350,6 +396,16 @@ func interceptPageParams(q url.Values) (int, int) {
 	return page, size
 }
 
+func reviewerIdentity(r *http.Request) string {
+	if label := strings.TrimSpace(os.Getenv("ARTEX_REVIEWER_LABEL")); label != "" {
+		return label
+	}
+	if sub := strings.TrimSpace(authSubjectFromContext(r.Context())); sub != "" {
+		return sub
+	}
+	return "ARTEX"
+}
+
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
@@ -357,7 +413,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Decision string `json:"decision"` // "allowed" | "denied"
+		Decision  string `json:"decision"` // "allowed" | "denied"
+		Rationale string `json:"rationale"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -367,7 +424,17 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+	rationale := strings.TrimSpace(req.Rationale)
+	if rationale == "" {
+		writeErr(w, 400, "rationale 不能为空")
+		return
+	}
+	if utf8.RuneCountInString(rationale) > maxRationaleRunes {
+		writeErr(w, 400, fmt.Sprintf("rationale 长度不能超过 %d 个字符", maxRationaleRunes))
+		return
+	}
+	decidedBy := reviewerIdentity(r)
+	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", decidedBy, rationale); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -376,6 +443,151 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+type interceptExportRecord struct {
+	ApprovalID     int64           `json:"approval_id"`
+	TaskID         string          `json:"task_id,omitempty"`
+	ConversationID *int64          `json:"conversation_id,omitempty"`
+	AgentName      string          `json:"agent_name"`
+	ToolName       string          `json:"tool_name"`
+	ToolInput      json.RawMessage `json:"tool_input"`
+	Status         string          `json:"status"`
+	DecisionSource string          `json:"decision_source"`
+	ResolutionType string          `json:"resolution_type"`
+	DecidedBy      string          `json:"decided_by"`
+	DecidedAt      *time.Time      `json:"decided_at"`
+	CreatedAt      time.Time       `json:"created_at"`
+	Reason         string          `json:"reason"`
+	Rationale      string          `json:"rationale"`
+	RuleName       string          `json:"rule_name,omitempty"`
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection prefixes (=, +, -, @, tab, CR).
+func sanitizeCSVCell(value string) string {
+	if value == "" {
+		return value
+	}
+	first := value[0]
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+		return "'" + value
+	}
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if trimmed != "" {
+		tf := trimmed[0]
+		if tf == '=' || tf == '+' || tf == '-' || tf == '@' {
+			return "'" + value
+		}
+	}
+	return value
+}
+
+func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "csv"
+	}
+	if format != "csv" && format != "json" {
+		writeErr(w, 400, "format 必须是 csv 或 json")
+		return
+	}
+	filter, err := interceptFilterParams(q)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	limit := atoiDefault(q.Get("limit"), maxInterceptExportRows)
+	if limit < 1 || limit > maxInterceptExportRows {
+		limit = maxInterceptExportRows
+	}
+	taskID := strings.TrimSpace(q.Get("task_id"))
+	rows, err := pg.ListInterceptsForExport(taskID, filter, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if format == "json" {
+		records := make([]interceptExportRecord, 0, len(rows))
+		for _, row := range rows {
+			task := ""
+			if row.TaskID != nil {
+				task = *row.TaskID
+			}
+			records = append(records, interceptExportRecord{
+				ApprovalID:     row.ID,
+				TaskID:         task,
+				ConversationID: row.ConversationID,
+				AgentName:      row.AgentName,
+				ToolName:       row.ToolName,
+				ToolInput:      row.ToolInput,
+				Status:         row.Status,
+				DecisionSource: row.DecisionSource,
+				ResolutionType: row.ResolutionType,
+				DecidedBy:      row.DecidedBy,
+				DecidedAt:      row.DecidedAt,
+				CreatedAt:      row.CreatedAt,
+				Reason:         row.Reason,
+				Rationale:      row.Rationale,
+				RuleName:       row.RuleName,
+			})
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="approval-audit-export.json"`)
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(records)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="approval-audit-export.csv"`)
+	w.WriteHeader(http.StatusOK)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{
+		"approval_id", "task_id", "conversation_id", "agent_name", "tool_name",
+		"tool_input", "status", "decision_source", "resolution_type",
+		"decided_by", "decided_at", "created_at", "reason", "rationale", "rule_name",
+	})
+	for _, row := range rows {
+		task := ""
+		if row.TaskID != nil {
+			task = *row.TaskID
+		}
+		convID := ""
+		if row.ConversationID != nil {
+			convID = strconv.FormatInt(*row.ConversationID, 10)
+		}
+		decidedAt := ""
+		if row.DecidedAt != nil {
+			decidedAt = row.DecidedAt.UTC().Format(time.RFC3339)
+		}
+		_ = cw.Write([]string{
+			strconv.FormatInt(row.ID, 10),
+			sanitizeCSVCell(task),
+			convID,
+			sanitizeCSVCell(row.AgentName),
+			sanitizeCSVCell(row.ToolName),
+			sanitizeCSVCell(string(row.ToolInput)),
+			sanitizeCSVCell(row.Status),
+			sanitizeCSVCell(row.DecisionSource),
+			sanitizeCSVCell(row.ResolutionType),
+			sanitizeCSVCell(row.DecidedBy),
+			decidedAt,
+			row.CreatedAt.UTC().Format(time.RFC3339),
+			sanitizeCSVCell(row.Reason),
+			sanitizeCSVCell(row.Rationale),
+			sanitizeCSVCell(row.RuleName),
+		})
+	}
+	cw.Flush()
 }
 
 // --- tool-config (全局工具拦截范围) ---

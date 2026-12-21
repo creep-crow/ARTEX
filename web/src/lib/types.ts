@@ -1320,8 +1320,19 @@ export interface AssetInterceptRule {
   updated_at: string;
 }
 
+export type InterceptResolutionType =
+  | "human_approved"
+  | "human_denied"
+  | "auto_allowed"
+  | "auto_denied"
+  | "timeout"
+  | "canceled";
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1366,6 +1377,11 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  resolution_type?: InterceptResolutionType;
+  tool_name?: string;
+  decided_by?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1513,6 +1529,9 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;

@@ -627,7 +627,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
+			_, _ = i.db.ResolveInterceptAudit(pendingID, "denied", "deny", "工作已取消", db.ResolutionCanceled, "", "")
 			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
 			return false
 		}
@@ -648,7 +648,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		resolved, err := i.db.ResolveInterceptAudit(pendingID, "timeout", action, "审批超时，按超时策略处理", db.ResolutionTimeout, "", "")
 		if err != nil {
 			return false
 		}
@@ -658,7 +658,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
+		_, _ = i.db.ResolveInterceptAudit(pendingID, "denied", "deny", "工作已取消", db.ResolutionCanceled, "", "")
 		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
 		return false
 	}
@@ -666,17 +666,26 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
-func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+// Decide resolves a pending request with explicit reviewer attribution and rationale.
+// Called by the HTTP decide endpoint.
+func (i *Interceptor) Decide(pendingID int64, allowed bool, decidedBy, rationale string) error {
 	status := "denied"
+	action := "deny"
+	resolutionType := db.ResolutionHumanDenied
+	decisionReason := strings.TrimSpace(rationale)
 	if allowed {
 		status = "allowed"
+		action = "allow"
+		resolutionType = db.ResolutionHumanApproved
 	}
-	action, reason := "deny", "人工拒绝执行"
-	if allowed {
-		action, reason = "allow", "人工允许执行"
+	if decisionReason == "" {
+		if allowed {
+			decisionReason = "人工允许执行"
+		} else {
+			decisionReason = "人工拒绝执行"
+		}
 	}
-	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
+	resolved, err := i.db.ResolveInterceptAudit(pendingID, status, action, decisionReason, resolutionType, strings.TrimSpace(decidedBy), strings.TrimSpace(rationale))
 	if err != nil {
 		return err
 	}

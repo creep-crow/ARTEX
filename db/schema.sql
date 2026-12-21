@@ -1074,6 +1074,12 @@ ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
 UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 'rule'
  WHEN reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS resolution_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS rationale TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_resolution_type ON intercept_pending(resolution_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_tool_name       ON intercept_pending(tool_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_created_at      ON intercept_pending(created_at DESC);
 
 -- =====================================================================
 -- L. 漏洞发现持久化
