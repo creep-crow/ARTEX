@@ -250,3 +250,172 @@ func TestInterceptDetails(t *testing.T) {
 		}
 	})
 }
+
+func TestInterceptRetentionAndMigration(t *testing.T) {
+	dsn := testDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	t.Run("idempotent migration from cascade to set null", func(t *testing.T) {
+		conv, err := d.CreateConversation("test", "migration-conv", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
+		id, err := d.CreateInterceptPending(0, conv.ID, "", "test", "Bash", []byte(`{"command":"id"}`), "review", &InterceptAudit{InitialAction: "ask", ExecutionStatus: "not_started"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id) })
+
+		// Simulate a legacy database that still has ON DELETE CASCADE.
+		if _, err := d.Exec(`ALTER TABLE intercept_pending DROP CONSTRAINT IF EXISTS intercept_pending_conversation_id_fkey`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Exec(`ALTER TABLE intercept_pending ADD CONSTRAINT intercept_pending_conversation_id_fkey FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE`); err != nil {
+			t.Fatal(err)
+		}
+
+		// Re-opening runs schemaSQL idempotently and migrates the FK to ON DELETE SET NULL.
+		d2, err := Open(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = d2.Close()
+
+		var delType string
+		if err := d.QueryRow(`SELECT confdeltype::text FROM pg_constraint WHERE conrelid='intercept_pending'::regclass AND confrelid='conversations'::regclass AND contype='f'`).Scan(&delType); err != nil {
+			t.Fatal(err)
+		}
+		if delType != "n" {
+			t.Fatalf("expected ON DELETE SET NULL ('n'), got %q", delType)
+		}
+		// Existing row must remain intact after migration.
+		got, err := d.GetInterceptDetail(id)
+		if err != nil || got == nil || got.ConversationID == nil || *got.ConversationID != conv.ID {
+			t.Fatalf("existing row lost or altered during migration: %+v %v", got, err)
+		}
+	})
+
+	t.Run("retain approval on conversation and rule delete with snapshot fallback", func(t *testing.T) {
+		conv, err := d.CreateConversation("pentest", "Synthetic Governance Conversation", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
+
+		rule, err := d.CreateInterceptRule("Synthetic Ask Rule", "tool_name", "string", "Bash", "ask", "Synthetic approval required", 50, true, true, 60, "deny")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+		audit := &InterceptAudit{
+			RunID:           "run-synth",
+			ToolUseID:       "call-synth",
+			Correlation:     "exact",
+			InitialAction:   "ask",
+			InitialReason:   "Synthetic approval required",
+			ExecutionStatus: "not_started",
+		}
+		approvalID, err := d.CreateInterceptPending(rule.ID, conv.ID, "", "pentest", "Bash", []byte(`{"command":"whoami"}`), "Synthetic approval required", audit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, approvalID) })
+
+		// Delete the parent conversation; approval row must be retained with conversation_id = NULL.
+		if err := d.DeleteConversation(conv.ID); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := d.GetInterceptDetail(approvalID)
+		if err != nil || detail == nil {
+			t.Fatalf("approval row lost after conversation delete: %+v %v", detail, err)
+		}
+		if detail.ConversationID != nil {
+			t.Fatalf("expected conversation_id NULL after conversation delete, got %v", *detail.ConversationID)
+		}
+		if detail.ConvTitle != "Synthetic Governance Conversation" || detail.ConvAgentKey != "pentest" {
+			t.Fatalf("expected preserved conversation snapshot, got title=%q agent=%q", detail.ConvTitle, detail.ConvAgentKey)
+		}
+		if detail.Audit == nil || detail.Audit.ConversationID == nil || *detail.Audit.ConversationID != conv.ID {
+			t.Fatalf("expected audit conversation snapshot %d, got %+v", conv.ID, detail.Audit)
+		}
+
+		// Active pending query must still return unresolved asks when conversation_id is NULL.
+		pendingRows, err := d.ListPendingIntercepts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundPending := false
+		for _, p := range pendingRows {
+			if p.ID == approvalID {
+				foundPending = true
+				if p.ConversationID != nil {
+					t.Fatalf("expected nil ConversationID in pending list, got %v", *p.ConversationID)
+				}
+			}
+		}
+		if !foundPending {
+			t.Fatalf("pending approval %d missing from ListPendingIntercepts after conversation delete", approvalID)
+		}
+
+		// Soft-delete revocation via DeleteInterceptRule preserves rule_id and metadata.
+		if err := d.DeleteInterceptRule(rule.ID); err != nil {
+			t.Fatal(err)
+		}
+		detail, err = d.GetInterceptDetail(approvalID)
+		if err != nil || detail == nil {
+			t.Fatalf("approval detail failed after rule revocation: %+v %v", detail, err)
+		}
+		if detail.RuleID == nil || *detail.RuleID != rule.ID {
+			t.Fatalf("expected rule_id %d preserved after soft-delete revocation, got %v", rule.ID, detail.RuleID)
+		}
+		if detail.RuleName != "Synthetic Ask Rule" {
+			t.Fatalf("expected preserved rule_name 'Synthetic Ask Rule', got %q", detail.RuleName)
+		}
+		if detail.Audit == nil || detail.Audit.RuleName != "Synthetic Ask Rule" || detail.Audit.ConfigDigest == "" {
+			t.Fatalf("expected preserved audit rule snapshot and config_digest, got %+v", detail.Audit)
+		}
+
+		// Even if the rule row is hard-deleted directly in SQL, ON DELETE SET NULL
+		// clears rule_id while rule_name and config_digest remain visible via snapshot fallback.
+		if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id = $1`, rule.ID); err != nil {
+			t.Fatal(err)
+		}
+		detail, err = d.GetInterceptDetail(approvalID)
+		if err != nil || detail == nil {
+			t.Fatalf("approval detail failed after direct SQL rule delete: %+v %v", detail, err)
+		}
+		if detail.RuleID != nil {
+			t.Fatalf("expected rule_id NULL after direct SQL rule delete, got %v", *detail.RuleID)
+		}
+		if detail.RuleName != "Synthetic Ask Rule" {
+			t.Fatalf("expected preserved rule_name 'Synthetic Ask Rule' after SQL delete, got %q", detail.RuleName)
+		}
+		if detail.Audit == nil || detail.Audit.RuleName != "Synthetic Ask Rule" || detail.Audit.ConfigDigest == "" {
+			t.Fatalf("expected preserved audit rule snapshot and config_digest after SQL delete, got %+v", detail.Audit)
+		}
+
+		// List queries must also project the preserved snapshot fields.
+		listed, err := d.ListAllIntercepts(50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundList := false
+		for _, row := range listed {
+			if row.ID == approvalID {
+				foundList = true
+				if row.ConvTitle != "Synthetic Governance Conversation" || row.RuleName != "Synthetic Ask Rule" {
+					t.Fatalf("list projection lost snapshot fields: %+v", row)
+				}
+			}
+		}
+		if !foundList {
+			t.Fatalf("approval %d missing from ListAllIntercepts", approvalID)
+		}
+	})
+}
