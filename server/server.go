@@ -697,6 +697,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
 	mux.HandleFunc("PUT /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/revoke", s.taskInterceptRevokeRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
 	// 任务级代理 Match & Replace 规则
 	mux.HandleFunc("GET /api/tasks/{id}/rewrite-rules", s.taskListRewriteRules)
@@ -942,6 +943,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/intercept/rules", s.interceptCreateRule)
 	mux.HandleFunc("PUT /api/intercept/rules/{id}", s.interceptUpdateRule)
 	mux.HandleFunc("DELETE /api/intercept/rules/{id}", s.interceptDeleteRule)
+	mux.HandleFunc("POST /api/intercept/rules/{id}/revoke", s.interceptRevokeRule)
 	mux.HandleFunc("POST /api/intercept/rules/{id}/toggle", s.interceptToggleRule)
 
 	// 资产拦截规则管理（全局黑名单：域名/IP/URL/CIDR）
@@ -949,7 +951,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/asset-intercept/rules", s.assetInterceptCreateRule)
 	mux.HandleFunc("PUT /api/asset-intercept/rules/{id}", s.assetInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/asset-intercept/rules/{id}", s.assetInterceptDeleteRule)
+	mux.HandleFunc("POST /api/asset-intercept/rules/{id}/revoke", s.assetInterceptRevokeRule)
 	mux.HandleFunc("POST /api/asset-intercept/rules/{id}/toggle", s.assetInterceptToggleRule)
+
+	// 治理审计日志（只读，禁止任何写/删接口）
+	mux.HandleFunc("GET /api/governance/audit-events", s.governanceListAuditEvents)
 
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
@@ -3612,57 +3618,136 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		Reason           string  `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// Validate and collect all requested setting updates first so the entire
+	// settings change + redacted governance audit event commit atomically.
+	updates := map[string]string{}
 	if req.ConstraintsInjectPlanner != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingConstraintsInjectPlanner] = strconv.FormatBool(*req.ConstraintsInjectPlanner)
 	}
 	if req.ConstraintsInjectWorker != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingConstraintsInjectWorker] = strconv.FormatBool(*req.ConstraintsInjectWorker)
 	}
 	if req.NoaCompaction != nil {
-		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNoaCompaction] = strconv.FormatBool(*req.NoaCompaction)
 	}
-	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
 	if req.NotifyEnabled != nil {
-		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNotifyEnabled] = strconv.FormatBool(*req.NotifyEnabled)
 	}
 	if req.NotifyBaseURL != nil {
-		// 统一裁掉尾部斜杠:回链拼接用的是 fmt.Sprintf("%s/function/..."),
-		// 留着尾部斜杠会产出 "//function/..." 这种双斜杠路径。
 		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))
 		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 			writeErr(w, 400, "回链地址需以 http:// 或 https:// 开头")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyPublicBaseURL, base); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNotifyPublicBaseURL] = base
 	}
 	if req.NotifyDigestMins != nil {
-		// 下限 1 分钟:更短的周期等于实时推送,那样应该直接把渠道改成 realtime 模式。
 		if *req.NotifyDigestMins < 1 || *req.NotifyDigestMins > 24*60 {
 			writeErr(w, 400, "汇总周期需在 1 到 1440 分钟之间")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
+		updates[settingNotifyDigestMinutes] = strconv.Itoa(*req.NotifyDigestMins)
+	}
+	if req.Workers != nil {
+		if *req.Workers < 1 {
+			writeErr(w, 400, "并发数必须大于 0")
+			return
+		}
+		updates[settingWorkers] = strconv.Itoa(*req.Workers)
+	}
+	var concOn bool
+	var concLimit int
+	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
+		curOn, curLimit := s.m.ConcurrencyLimit()
+		if curLimit == 0 {
+			curLimit = defaultConcurrencyLimit
+		}
+		concOn, concLimit = curOn, curLimit
+		if req.ConcurrencyEnabled != nil {
+			concOn = *req.ConcurrencyEnabled
+		}
+		if req.ConcurrencyLimit != nil {
+			concLimit = *req.ConcurrencyLimit
+		}
+		if concLimit < 1 {
+			writeErr(w, 400, "任务并发上限必须大于 0")
+			return
+		}
+		updates[settingConcurrencyOn] = strconv.FormatBool(concOn)
+		updates[settingConcurrencyLimit] = strconv.Itoa(concLimit)
+	}
+	if req.PythonInterp != nil {
+		updates[settingPythonInterp] = strings.TrimSpace(*req.PythonInterp)
+	}
+	if req.LLMRecord != nil {
+		updates[settingLLMRecord] = strconv.FormatBool(*req.LLMRecord)
+	}
+	if req.LLMPoolEnabled != nil {
+		updates[settingLLMPoolOn] = strconv.FormatBool(*req.LLMPoolEnabled)
+	}
+	if req.LLMPoolBindFallback != nil {
+		updates[settingLLMPoolBindFallback] = strconv.FormatBool(*req.LLMPoolBindFallback)
+	}
+	if req.AgentTrafficBinding != nil {
+		updates[settingAgentTrafficBinding] = strconv.FormatBool(*req.AgentTrafficBinding)
+	}
+	if req.TrafficCapture != nil {
+		updates[settingTrafficCapture] = strconv.FormatBool(*req.TrafficCapture)
+	}
+	var resolvedGlobal string
+	if req.GlobalProxy != nil {
+		resolvedGlobal = strings.TrimSpace(resolveProxyURL(*req.GlobalProxy, s.m.GlobalProxy()))
+		if resolvedGlobal != "" {
+			if _, err := traffic.ValidateProxyURL(resolvedGlobal); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+		updates[settingGlobalProxy] = resolvedGlobal
+	}
+	var wsOn bool
+	var wsBackend string
+	var webSearchProxy *string
+	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
+		on, backend, _, _, storedProxy := s.m.WebSearch()
+		if req.WebSearchEnabled != nil {
+			on = *req.WebSearchEnabled
+		}
+		if req.WebSearchBackend != nil {
+			backend = *req.WebSearchBackend
+		}
+		wsOn, wsBackend = on, backend
+		updates[settingWebSearchOn] = strconv.FormatBool(wsOn)
+		updates[settingWebSearchBackend] = wsBackend
+		if req.BraveKey != nil {
+			updates[settingBraveKey] = *req.BraveKey
+		}
+		if req.TavilyKey != nil {
+			updates[settingTavilyKey] = *req.TavilyKey
+		}
+		if req.WebSearchProxy != nil {
+			resolved := strings.TrimSpace(resolveProxyURL(*req.WebSearchProxy, storedProxy))
+			webSearchProxy = &resolved
+			updates[settingWebSearchProxy] = resolved
+		}
+	}
+
+	if len(updates) > 0 {
+		if err := s.m.pg.SetSettingsAudited(r.Context(), updates, s.auditInput(r, req.Reason)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+
+	// Now apply in-memory runtime side effects after the audited DB transaction committed.
+	if req.NoaCompaction != nil {
+		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3674,33 +3759,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。
-		curOn, curLimit := s.m.ConcurrencyLimit()
-		if curLimit == 0 {
-			curLimit = defaultConcurrencyLimit
-		}
-		on, limit := curOn, curLimit
-		if req.ConcurrencyEnabled != nil {
-			on = *req.ConcurrencyEnabled
-		}
-		if req.ConcurrencyLimit != nil {
-			limit = *req.ConcurrencyLimit
-		}
-		if err := s.m.SetConcurrency(on, limit); err != nil {
+		if err := s.m.SetConcurrency(concOn, concLimit); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
 		go s.reconcileConcurrency()
 	}
-	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
 	if req.LLMRecord != nil {
-		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
 		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -3758,29 +3823,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	changed := false
 	if req.LLMPoolEnabled != nil {
-		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true // the provider chain itself changes shape → rebuild
+		changed = true
 	}
 	if req.LLMPoolBindFallback != nil {
-		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
 		changed = true
 	}
 	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
-		// Pinned tasks' planner/worker and per-profile chat agents hold providers
-		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
-	}
-	if req.AgentTrafficBinding != nil {
-		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
 	}
 	if req.TrafficCapture != nil {
 		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
@@ -3790,29 +3839,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if req.GlobalProxy != nil {
-		resolvedGlobal := resolveProxyURL(*req.GlobalProxy, s.m.GlobalProxy())
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		if err := s.m.SetGlobalProxy(resolvedGlobal); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
+		changed = true
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, storedProxy := s.m.WebSearch()
-		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
-		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		webSearchProxy := req.WebSearchProxy
-		if webSearchProxy != nil {
-			resolved := resolveProxyURL(*webSearchProxy, storedProxy)
-			webSearchProxy = &resolved
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, webSearchProxy); err != nil {
+		if err := s.m.SetWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

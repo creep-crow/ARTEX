@@ -107,12 +107,53 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
+// authActor represents the authenticated principal derived from the JWT.
+type authActor struct {
+	Actor string
+	Role  string
+}
+
+type authActorCtxKey struct{}
+
+func withAuthActor(ctx context.Context, actor authActor) context.Context {
+	return context.WithValue(ctx, authActorCtxKey{}, actor)
+}
+
+func authActorFromContext(ctx context.Context) (authActor, bool) {
+	if ctx == nil {
+		return authActor{}, false
+	}
+	a, ok := ctx.Value(authActorCtxKey{}).(authActor)
+	return a, ok
+}
+
+type authClaims struct {
+	Role string `json:"role,omitempty"`
+	jwt.RegisteredClaims
+}
+
 // signJWT issues a 7-day HS256 token for user ARTEX.
 func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	return signJWTWithActor(key, "ARTEX", "admin")
+}
+
+// signJWTWithActor issues a 7-day HS256 token for a specific subject and role.
+func signJWTWithActor(key []byte, subject, role string) (string, error) {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		subject = "ARTEX"
+	}
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = "admin"
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		Role: role,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   subject,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
 	}).SignedString(key)
 }
 
@@ -123,29 +164,51 @@ func authSubjectFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	sub, _ := ctx.Value(authSubjectKey{}).(string)
-	return sub
+	if sub, ok := ctx.Value(authSubjectKey{}).(string); ok && strings.TrimSpace(sub) != "" {
+		return sub
+	}
+	if actor, ok := authActorFromContext(ctx); ok {
+		return actor.Actor
+	}
+	return ""
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	_, ok := verifyJWTSubject(tokenStr, key)
-	return ok
-}
-
-// verifyJWTSubject validates tokenStr and returns its subject claim when valid.
-func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
-	claims := &jwt.RegisteredClaims{}
-	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
+// parseJWT validates tokenStr and extracts the authenticated actor identity.
+func parseJWT(tokenStr string, key []byte) (authActor, bool) {
+	var claims authClaims
+	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
 	if err != nil || !t.Valid {
+		return authActor{}, false
+	}
+	subject := strings.TrimSpace(claims.Subject)
+	if subject == "" {
+		subject = "ARTEX"
+	}
+	role := strings.TrimSpace(claims.Role)
+	if role == "" {
+		role = "admin"
+	}
+	return authActor{Actor: subject, Role: role}, true
+}
+
+// verifyJWTSubject validates tokenStr and returns its subject claim when valid.
+func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
+	actor, ok := parseJWT(tokenStr, key)
+	if !ok {
 		return "", false
 	}
-	return claims.Subject, true
+	return actor.Actor, true
+}
+
+// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
+func verifyJWT(tokenStr string, key []byte) bool {
+	_, ok := parseJWT(tokenStr, key)
+	return ok
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -160,7 +223,8 @@ func extractToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// requireAuth wraps h with JWT validation.
+// requireAuth wraps h with JWT validation and injects the authenticated actor
+// into the request context for downstream governance audit logging.
 // /api/auth/* and /api/health are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -174,12 +238,13 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		subject, ok := verifyJWTSubject(tok, s.jwtKey)
+		actor, ok := parseJWT(tok, s.jwtKey)
 		if !ok {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
-		ctx := context.WithValue(r.Context(), authSubjectKey{}, subject)
+		ctx := withAuthActor(r.Context(), actor)
+		ctx = context.WithValue(ctx, authSubjectKey{}, actor.Actor)
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

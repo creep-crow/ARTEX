@@ -227,13 +227,29 @@ type TaskArchiveQueueOptions struct {
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
-	return d.QueueTaskArchiveWithOptions(taskID, TaskArchiveQueueOptions{})
+	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, TaskArchiveQueueOptions{}, GovernanceAuditInput{})
 }
 
 // QueueTaskArchiveWithOptions queues a task archive with an explicit policy
 // snapshot persisted on the task_archives row.
 func (d *DB) QueueTaskArchiveWithOptions(taskID int64, opts TaskArchiveQueueOptions) (*TaskArchive, error) {
-	tx, err := d.Begin()
+	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, opts, GovernanceAuditInput{})
+}
+
+// QueueTaskArchiveAudited queues a task archive and records an archive.queued
+// audit event in the same SQL transaction.
+func (d *DB) QueueTaskArchiveAudited(ctx context.Context, taskID int64, audit GovernanceAuditInput) (*TaskArchive, error) {
+	return d.QueueTaskArchiveWithOptionsAudited(ctx, taskID, TaskArchiveQueueOptions{}, audit)
+}
+
+// QueueTaskArchiveWithOptionsAudited queues a task archive with an explicit
+// policy snapshot and records an archive.queued audit event in the same SQL
+// transaction.
+func (d *DB) QueueTaskArchiveWithOptionsAudited(ctx context.Context, taskID int64, opts TaskArchiveQueueOptions, audit GovernanceAuditInput) (*TaskArchive, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -321,21 +337,83 @@ VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
 	if item.State != ArchiveQueued && item.State != ArchiveFailed {
 		return nil, fmt.Errorf("%w: current state %s", ErrTaskArchiveState, item.State)
 	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"archive_id": item.ID,
+		"task_id":    item.TaskID,
+		"state":      item.State,
+		"phase":      item.Phase,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:  "task_archive",
+		ResourceID:    fmt.Sprintf("%d", item.ID),
+		Action:        "archive.queued",
+		Actor:         audit.Actor,
+		ActorRole:     audit.ActorRole,
+		Reason:        audit.Reason,
+		AfterSnapshot: afterSnap,
+	}); err != nil {
+		return nil, err
+	}
 	return item, tx.Commit()
 }
 
 func (d *DB) QueueTaskArchiveRestore(id int64) (*TaskArchive, error) {
-	item, err := scanTaskArchive(d.QueryRow(`UPDATE task_archives
+	return d.QueueTaskArchiveRestoreAudited(context.Background(), id, GovernanceAuditInput{})
+}
+
+func (d *DB) QueueTaskArchiveRestoreAudited(ctx context.Context, id int64, audit GovernanceAuditInput) (*TaskArchive, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	item, err := scanTaskArchive(tx.QueryRowContext(ctx, `UPDATE task_archives
 SET state=$2, phase='queued', progress=0, error='', requested_at=now()
 WHERE id=$1 AND state IN ('ready','restore_failed') RETURNING `+taskArchiveCols, id, RestoreQueued))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskArchiveState
 	}
-	return item, err
+	if err != nil {
+		return nil, err
+	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"archive_id": item.ID,
+		"task_id":    item.TaskID,
+		"state":      item.State,
+		"phase":      item.Phase,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:  "task_archive",
+		ResourceID:    fmt.Sprintf("%d", item.ID),
+		Action:        "archive.restore_queued",
+		Actor:         audit.Actor,
+		ActorRole:     audit.ActorRole,
+		Reason:        audit.Reason,
+		AfterSnapshot: afterSnap,
+	}); err != nil {
+		return nil, err
+	}
+	return item, tx.Commit()
 }
 
 func (d *DB) QueueTaskArchiveDelete(id int64) (*TaskArchive, error) {
-	tx, err := d.Begin()
+	return d.QueueTaskArchiveDeleteAudited(context.Background(), id, GovernanceAuditInput{})
+}
+
+func (d *DB) QueueTaskArchiveDeleteAudited(ctx context.Context, id int64, audit GovernanceAuditInput) (*TaskArchive, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -360,6 +438,26 @@ WHERE id<>$1 AND $2=ANY(source_task_ids) AND state NOT IN ('delete_queued','dele
 SET state=$2, phase='queued', progress=0, error='', requested_at=now()
 WHERE id=$1 RETURNING `+taskArchiveCols, id, DeleteQueued))
 	if err != nil {
+		return nil, err
+	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"archive_id": item.ID,
+		"task_id":    item.TaskID,
+		"state":      item.State,
+		"phase":      item.Phase,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:  "task_archive",
+		ResourceID:    fmt.Sprintf("%d", item.ID),
+		Action:        "archive.delete_queued",
+		Actor:         audit.Actor,
+		ActorRole:     audit.ActorRole,
+		Reason:        audit.Reason,
+		AfterSnapshot: afterSnap,
+	}); err != nil {
 		return nil, err
 	}
 	return item, tx.Commit()

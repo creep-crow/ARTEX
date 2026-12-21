@@ -192,23 +192,181 @@ WHERE channel_id=$1 AND state IN ($4,$5)`,
 	})
 }
 
-// DeleteNotificationChannel 删除渠道配置（含敏感凭据），并在同一事务内把该渠道
-// 尚未完成的投递标记为 skipped；历史投递记录通过外键 ON DELETE SET NULL 保留。
-func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
+// SaveNotificationChannelAudited creates or updates a notification channel and
+// appends a redacted governance audit event in the same SQL transaction.
+func (d *DB) SaveNotificationChannelAudited(ctx context.Context, c *NotificationChannel, secretKeys []string, audit GovernanceAuditInput) (int64, error) {
+	if c.Mode == "" {
+		c.Mode = NotifyModeRealtime
+	}
+	if c.RatePerMin < 0 {
+		return 0, errors.New("限流值不能为负")
+	}
+	if c.Config == nil {
+		c.Config = json.RawMessage(`{}`)
+	}
+	if c.Filter == nil {
+		c.Filter = json.RawMessage(`{}`)
+	}
+	enabled := c.IsEnabled()
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var beforeSnap json.RawMessage
+	action := "channel.created"
+	var id int64
+	if c.ID == 0 {
+		err = tx.QueryRowContext(ctx, `INSERT INTO notification_channels(name,kind,enabled,config,mode,filter,rate_per_min)
+VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+			c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		action = "channel.updated"
+		id = c.ID
+		var prev NotificationChannel
+		var prevEnabled bool
+		err = tx.QueryRowContext(ctx, `SELECT id,name,kind,enabled,config,mode,filter,rate_per_min,created_at,updated_at
+FROM notification_channels WHERE id=$1 FOR UPDATE`, c.ID).Scan(
+			&prev.ID, &prev.Name, &prev.Kind, &prevEnabled, &prev.Config, &prev.Mode, &prev.Filter, &prev.RatePerMin, &prev.CreatedAt, &prev.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrNotificationChannelNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+		prev.Enabled = &prevEnabled
+		beforeSnap, err = marshalSnapshot(RedactNotificationChannel(&prev, secretKeys))
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notification_channels
+SET name=$2, kind=$3, enabled=$4, config=$5, mode=$6, filter=$7, rate_per_min=$8
+WHERE id=$1`,
+			c.ID, c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin); err != nil {
+			return 0, err
+		}
+	}
+
+	afterCh := *c
+	afterCh.ID = id
+	afterCh.Enabled = &enabled
+	afterSnap, err := marshalSnapshot(RedactNotificationChannel(&afterCh, secretKeys))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "notify_channel",
+		ResourceID:     fmt.Sprintf("%d", id),
+		Action:         action,
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// UpdateNotificationChannelWithEnabledAudited updates channel config and
+// toggles enabled (marking pending deliveries skipped when disabled) plus
+// appends a redacted governance audit event in one SQL transaction.
+func (d *DB) UpdateNotificationChannelWithEnabledAudited(ctx context.Context, c *NotificationChannel, newEnabled bool, secretKeys []string, audit GovernanceAuditInput) error {
+	if c.Mode == "" {
+		c.Mode = NotifyModeRealtime
+	}
+	if c.RatePerMin < 0 {
+		return errors.New("限流值不能为负")
+	}
+	if c.Config == nil {
+		c.Config = json.RawMessage(`{}`)
+	}
+	if c.Filter == nil {
+		c.Filter = json.RawMessage(`{}`)
+	}
 	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var name, kind string
-		err := tx.QueryRowContext(ctx, `SELECT name, kind FROM notification_channels WHERE id=$1 FOR UPDATE`, id).Scan(&name, &kind)
-		if err == sql.ErrNoRows {
+		var prev NotificationChannel
+		var prevEnabled bool
+		err := tx.QueryRowContext(ctx, `SELECT id,name,kind,enabled,config,mode,filter,rate_per_min,created_at,updated_at
+FROM notification_channels WHERE id=$1 FOR UPDATE`, c.ID).Scan(
+			&prev.ID, &prev.Name, &prev.Kind, &prevEnabled, &prev.Config, &prev.Mode, &prev.Filter, &prev.RatePerMin, &prev.CreatedAt, &prev.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotificationChannelNotFound
 		}
 		if err != nil {
 			return err
 		}
+		prev.Enabled = &prevEnabled
+
+		if _, err := tx.ExecContext(ctx, `UPDATE notification_channels
+SET name=$2, kind=$3, enabled=$4, config=$5, mode=$6, filter=$7, rate_per_min=$8
+WHERE id=$1`,
+			c.ID, c.Name, c.Kind, newEnabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin); err != nil {
+			return err
+		}
+		if !newEnabled {
+			if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries SET state=$2, last_error=$3
+WHERE channel_id=$1 AND state IN ($4,$5)`,
+				c.ID, NotifyStateSkipped, "渠道已停用", NotifyStatePending, NotifyStateSending); err != nil {
+				return err
+			}
+		}
+		beforeSnap, err := marshalSnapshot(RedactNotificationChannel(&prev, secretKeys))
+		if err != nil {
+			return err
+		}
+		afterCh := *c
+		afterCh.Enabled = &newEnabled
+		afterSnap, err := marshalSnapshot(RedactNotificationChannel(&afterCh, secretKeys))
+		if err != nil {
+			return err
+		}
+		_, err = d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+			ResourceType:   "notify_channel",
+			ResourceID:     fmt.Sprintf("%d", c.ID),
+			Action:         "channel.updated",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		})
+		return err
+	})
+}
+
+// DeleteNotificationChannelAudited deletes a notification channel (preserving
+// delivery snapshots and marking pending/sending deliveries skipped) and
+// appends a redacted channel.deleted audit event in the same SQL transaction.
+func (d *DB) DeleteNotificationChannelAudited(ctx context.Context, id int64, secretKeys []string, audit GovernanceAuditInput) error {
+	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var prev NotificationChannel
+		var prevEnabled bool
+		err := tx.QueryRowContext(ctx, `SELECT id,name,kind,enabled,config,mode,filter,rate_per_min,created_at,updated_at
+FROM notification_channels WHERE id=$1 FOR UPDATE`, id).Scan(
+			&prev.ID, &prev.Name, &prev.Kind, &prevEnabled, &prev.Config, &prev.Mode, &prev.Filter, &prev.RatePerMin, &prev.CreatedAt, &prev.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotificationChannelNotFound
+		}
+		if err != nil {
+			return err
+		}
+		prev.Enabled = &prevEnabled
+
 		if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
 SET channel_name = CASE WHEN channel_name = '' THEN $2 ELSE channel_name END,
     channel_kind = CASE WHEN channel_kind = '' THEN $3 ELSE channel_kind END
 WHERE channel_id=$1 AND (channel_name='' OR channel_kind='')`,
-			id, name, kind); err != nil {
+			id, prev.Name, prev.Kind); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
@@ -224,8 +382,27 @@ WHERE channel_id=$1 AND state IN ($4,$5)`,
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotificationChannelNotFound
 		}
-		return nil
+		beforeSnap, err := marshalSnapshot(RedactNotificationChannel(&prev, secretKeys))
+		if err != nil {
+			return err
+		}
+		_, err = d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+			ResourceType:   "notify_channel",
+			ResourceID:     fmt.Sprintf("%d", id),
+			Action:         "channel.deleted",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+		})
+		return err
 	})
+}
+
+// DeleteNotificationChannel 删除渠道配置（含敏感凭据），并在同一事务内把该渠道
+// 尚未完成的投递标记为 skipped；历史投递记录通过外键 ON DELETE SET NULL 保留。
+func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
+	return d.DeleteNotificationChannelAudited(ctx, id, nil, GovernanceAuditInput{})
 }
 
 // RecordNotificationEventTx 在调用方的事务里**尽力**写入一条推送事件。

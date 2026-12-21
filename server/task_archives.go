@@ -22,13 +22,15 @@ import (
 const taskArchivePollInterval = 2 * time.Second
 
 type archiveQueueRequest struct {
-	IncludeLLMRecords *bool `json:"include_llm_records,omitempty"`
+	IncludeLLMRecords *bool  `json:"include_llm_records,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 type archiveBatchRequest struct {
 	TaskIDs           []string `json:"task_ids"`
 	ArchiveIDs        []int64  `json:"archive_ids"`
 	IncludeLLMRecords *bool    `json:"include_llm_records,omitempty"`
+	Reason            string   `json:"reason,omitempty"`
 }
 
 type archiveBatchItem struct {
@@ -503,9 +505,9 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		includeLLMRecords = *request.IncludeLLMRecords
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, pgdb.TaskArchiveQueueOptions{
+	item, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{
 		IncludeLLMRecords: includeLLMRecords,
-	})
+	}, s.auditInput(r, request.Reason))
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -520,7 +522,8 @@ func (s *Server) queueTaskArchiveRestore(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "归档 id 无效")
 		return
 	}
-	item, err := s.m.pg.QueueTaskArchiveRestore(id)
+	reason, _ := decodeOptionalReason(r)
+	item, err := s.m.pg.QueueTaskArchiveRestoreAudited(r.Context(), id, s.auditInput(r, reason))
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -535,7 +538,8 @@ func (s *Server) queueTaskArchiveDelete(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, "归档 id 无效")
 		return
 	}
-	item, err := s.m.pg.QueueTaskArchiveDelete(id)
+	reason, _ := decodeOptionalReason(r)
+	item, err := s.m.pg.QueueTaskArchiveDeleteAudited(r.Context(), id, s.auditInput(r, reason))
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -573,11 +577,12 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		includeLLMRecords = *request.IncludeLLMRecords
 	}
 	ids = s.orderLiveTaskArchiveBatch(ids)
+	audit := s.auditInput(r, request.Reason)
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, pgdb.TaskArchiveQueueOptions{
+		archive, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{
 			IncludeLLMRecords: includeLLMRecords,
-		})
+		}, audit)
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()
@@ -602,13 +607,14 @@ func (s *Server) queueTaskArchiveActionBatch(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ids = s.orderColdTaskArchiveBatch(ids, action == "restore")
+	audit := s.auditInput(r, "")
 	items := make([]archiveBatchItem, 0, len(ids))
 	for _, id := range ids {
 		var archive *pgdb.TaskArchive
 		if action == "restore" {
-			archive, err = s.m.pg.QueueTaskArchiveRestore(id)
+			archive, err = s.m.pg.QueueTaskArchiveRestoreAudited(r.Context(), id, audit)
 		} else {
-			archive, err = s.m.pg.QueueTaskArchiveDelete(id)
+			archive, err = s.m.pg.QueueTaskArchiveDeleteAudited(r.Context(), id, audit)
 		}
 		item := archiveBatchItem{ID: strconv.FormatInt(id, 10), Archive: id, OK: err == nil, Queued: err == nil}
 		if err != nil {

@@ -121,7 +121,7 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	if err != nil || total != 0 || len(rows) != 0 {
 		t.Fatalf("invalid value escaped filter: %d %v", total, err)
 	}
-	// A rule's persisted source survives deletion of its associated rule.
+	// Soft-delete revocation preserves rule_id and decision_source on historical approvals.
 	_, err = d.Exec(`UPDATE intercept_pending SET decision_source='rule' WHERE task_id=$1 AND rule_id=$2`, scope, rule.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -131,11 +131,24 @@ func TestInterceptApprovalFilters(t *testing.T) {
 	}
 	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 100, InterceptApprovalFilter{DecisionSource: "rule"})
 	if err != nil || total != 12 {
-		t.Fatalf("deleted-rule source count=%d err=%v", total, err)
+		t.Fatalf("revoked-rule source count=%d err=%v", total, err)
+	}
+	for _, r := range rows {
+		if r.RuleID == nil || *r.RuleID != rule.ID || r.DecisionSource != "rule" {
+			t.Fatalf("revoked rule lost its rule_id or source: rule_id=%v source=%q", r.RuleID, r.DecisionSource)
+		}
+	}
+	// Even if a rule row is hard-deleted directly in SQL, ON DELETE SET NULL still preserves decision_source.
+	if _, err = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows, total, err = d.ListTaskInterceptsPage(scope, 1, 100, InterceptApprovalFilter{DecisionSource: "rule"})
+	if err != nil || total != 12 {
+		t.Fatalf("hard-deleted-rule source count=%d err=%v", total, err)
 	}
 	for _, r := range rows {
 		if r.RuleID != nil || r.DecisionSource != "rule" {
-			t.Fatal("deleted rule lost its source")
+			t.Fatal("hard-deleted rule lost its source")
 		}
 	}
 }
