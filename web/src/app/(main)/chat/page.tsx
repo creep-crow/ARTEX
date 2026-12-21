@@ -2,7 +2,11 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
+  AlertTriangleIcon,
+  ArrowRightIcon,
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
@@ -269,9 +273,14 @@ function LLMProfileRow({
   rightSlot?: React.ReactNode;
 }) {
   const [open, setOpen] = React.useState(false);
+  const noProfiles = profiles.length === 0;
   const activeDefault = profiles.find((p) => p.is_default);
   const current = selected != null ? profiles.find((p) => Number(p.id) === selected) : null;
-  const label = current ? current.name : `默认${activeDefault ? `（${activeDefault.name}）` : ""}`;
+  const label = noProfiles
+    ? "未配置 LLM"
+    : current
+      ? current.name
+      : `默认${activeDefault ? `（${activeDefault.name}）` : ""}`;
 
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-1 pt-0.5 pb-1">
@@ -279,59 +288,65 @@ function LLMProfileRow({
       <span className="truncate text-muted-foreground text-xs" title={label}>
         {label}
       </span>
-      <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            disabled={disabled}
-            className="flex shrink-0 items-center gap-0.5 text-primary text-xs hover:underline disabled:pointer-events-none disabled:opacity-40"
-          >
-            更换
-            <ChevronDownIcon className="size-3" />
-          </button>
-        </PopoverTrigger>
-        <PopoverContent align="start" className="w-64 p-1">
-          <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">选择 LLM 配置</p>
-          {/* default option */}
-          <button
-            type="button"
-            onClick={() => {
-              onChange(null);
-              setOpen(false);
-            }}
-            className={cn(
-              "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
-              selected == null && "bg-accent",
-            )}
-          >
-            <span className="text-sm">默认{activeDefault ? `（${activeDefault.name}）` : ""}</span>
-            {activeDefault && (
-              <span className="text-muted-foreground text-[11px]">
-                {activeDefault.format} · {activeDefault.model}
-              </span>
-            )}
-          </button>
-          {profiles.map((p) => (
+      {noProfiles ? (
+        <Link href="/system/llm" className="shrink-0 text-primary text-xs hover:underline">
+          前往配置
+        </Link>
+      ) : (
+        <Popover open={open} onOpenChange={disabled ? undefined : setOpen}>
+          <PopoverTrigger asChild>
             <button
-              key={p.id}
+              type="button"
+              disabled={disabled}
+              className="flex shrink-0 items-center gap-0.5 text-primary text-xs hover:underline disabled:pointer-events-none disabled:opacity-40"
+            >
+              更换
+              <ChevronDownIcon className="size-3" />
+            </button>
+          </PopoverTrigger>
+          <PopoverContent align="start" className="w-64 p-1">
+            <p className="text-muted-foreground px-2 py-1 text-[11px] font-medium">选择 LLM 配置</p>
+            {/* default option */}
+            <button
               type="button"
               onClick={() => {
-                onChange(Number(p.id));
+                onChange(null);
                 setOpen(false);
               }}
               className={cn(
                 "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
-                selected === Number(p.id) && "bg-accent",
+                selected == null && "bg-accent",
               )}
             >
-              <span className="text-sm">{p.name}</span>
-              <span className="text-muted-foreground text-[11px]">
-                {p.format} · {p.model}
-              </span>
+              <span className="text-sm">默认{activeDefault ? `（${activeDefault.name}）` : ""}</span>
+              {activeDefault && (
+                <span className="text-muted-foreground text-[11px]">
+                  {activeDefault.format} · {activeDefault.model}
+                </span>
+              )}
             </button>
-          ))}
-        </PopoverContent>
-      </Popover>
+            {profiles.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => {
+                  onChange(Number(p.id));
+                  setOpen(false);
+                }}
+                className={cn(
+                  "flex w-full flex-col rounded px-2 py-1.5 text-left hover:bg-accent",
+                  selected === Number(p.id) && "bg-accent",
+                )}
+              >
+                <span className="text-sm">{p.name}</span>
+                <span className="text-muted-foreground text-[11px]">
+                  {p.format} · {p.model}
+                </span>
+              </button>
+            ))}
+          </PopoverContent>
+        </Popover>
+      )}
       {rightSlot}
     </div>
   );
@@ -344,10 +359,12 @@ function LLMProfileRow({
 function DraftChat({
   agents,
   profiles,
+  profilesLoaded = true,
   onStarted,
 }: {
   agents: Agent[];
   profiles: LLMProfile[];
+  profilesLoaded?: boolean;
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
@@ -362,10 +379,11 @@ function DraftChat({
   }, [agentKey, agents]);
 
   const agent = agents.find((a) => a.key === agentKey);
+  const noLLMProfiles = profiles.length === 0;
 
   async function send() {
     const msg = input.trim();
-    if (!msg || !agentKey || sending) return;
+    if (!msg || !agentKey || sending || noLLMProfiles) return;
     setSending(true);
     try {
       const c = await api.createConversation(agentKey, "", llmProfileId);
@@ -383,7 +401,7 @@ function DraftChat({
   // user sends from there). Mirrors the task main-agent console's upload, adapted to
   // the ChatGPT-style lazy-create flow.
   async function pickFiles(files: File[]) {
-    if (files.length === 0 || !agentKey || uploading || sending) return;
+    if (files.length === 0 || !agentKey || uploading || sending || noLLMProfiles) return;
     setUploading(true);
     try {
       const c = await api.createConversation(agentKey, "", llmProfileId);
@@ -431,12 +449,30 @@ function DraftChat({
         {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
       </div>
 
+      {profilesLoaded && noLLMProfiles && (
+        <div className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-800 text-xs dark:text-amber-300">
+          <span className="flex items-center gap-1.5">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            尚未配置可用的 LLM 提供商，请先添加并激活后再开始对话。
+          </span>
+          <Link
+            href="/system/llm"
+            className="inline-flex shrink-0 items-center gap-1 font-medium underline underline-offset-4 hover:opacity-80"
+          >
+            前往配置 LLM
+            <ArrowRightIcon className="size-3" />
+          </Link>
+        </div>
+      )}
+
       <Composer
         value={input}
         onChange={setInput}
         onSend={send}
-        disabled={sending || uploading || !agentKey}
-        placeholder="输入消息，@ 引用记录，Enter 发送"
+        disabled={sending || uploading || !agentKey || noLLMProfiles}
+        placeholder={
+          noLLMProfiles ? "请先配置至少一个可用的 LLM 提供商后再开始对话" : "输入消息，@ 引用记录，Enter 发送"
+        }
         leftSlot={agentPicker}
         onPickFiles={pickFiles}
         uploading={uploading}
@@ -445,7 +481,7 @@ function DraftChat({
         profiles={profiles}
         selected={llmProfileId}
         onChange={setLlmProfileId}
-        disabled={sending || uploading}
+        disabled={sending || uploading || noLLMProfiles}
       />
     </>
   );
@@ -1038,6 +1074,7 @@ function AgentGroupHeader({
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -1098,8 +1135,12 @@ export default function ChatPage() {
       });
     api
       .llmProfiles()
-      .then(setProfiles)
+      .then((list) => {
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
       .catch(() => {
+        setProfilesLoaded(true);
         /* The conversation remains usable without profile labels. */
       });
   }, []);
@@ -1522,6 +1563,7 @@ export default function ChatPage() {
             <DraftChat
               agents={chatAgents}
               profiles={profiles}
+              profilesLoaded={profilesLoaded}
               onStarted={(c, pending) => {
                 if (agentFilter !== null && agentFilter !== c.agent_key) changeAgentFilter(null);
                 // Insert the new conversation immediately so `selected` resolves to

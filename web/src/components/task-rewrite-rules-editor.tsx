@@ -8,12 +8,21 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import {
+  addDraftVisibilityRow,
+  createDraftVisibilityState,
   inferScopeType,
   isSensitiveRewriteKey,
   REWRITE_ACTION_OPTIONS,
   REWRITE_SECTION_OPTIONS,
+  removeDraftVisibilityRow,
+  sanitizeRewriteRuleFields,
+  syncDraftVisibilityState,
+  toggleDraftVisibilityRow,
+  updateDraftVisibilityValue,
 } from "@/lib/rewrite-rules";
 import type { ProxyRewriteAction, ProxyRewriteRuleInput, ProxyRewriteSection } from "@/lib/types";
+
+const EMPTY_REVEALED_KEYS = new Set<string>();
 
 export function TaskRewriteRulesEditor({
   value,
@@ -22,18 +31,32 @@ export function TaskRewriteRulesEditor({
   value: ProxyRewriteRuleInput[];
   onChange: (v: ProxyRewriteRuleInput[]) => void;
 }) {
-  const [revealed, setRevealed] = React.useState<Set<number>>(() => new Set());
+  const [visState, setVisState] = React.useState(() => createDraftVisibilityState(value));
+
+  const isSynced = visState.trackedValue === value && visState.keys.length === value.length;
+  React.useEffect(() => {
+    if (!isSynced) {
+      setVisState((prev) => syncDraftVisibilityState(prev, value));
+    }
+  }, [isSynced, value]);
+
+  const activeKeys = isSynced ? visState.keys : value.map((_, idx) => `sync-row-${idx}`);
+  const activeRevealed = isSynced ? visState.revealed : EMPTY_REVEALED_KEYS;
 
   function update(i: number, patch: Partial<ProxyRewriteRuleInput>) {
-    onChange(value.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
+    const nextValue = value.map((r, idx) => (idx === i ? sanitizeRewriteRuleFields({ ...r, ...patch }) : r));
+    setVisState((prev) => updateDraftVisibilityValue(syncDraftVisibilityState(prev, value), nextValue));
+    onChange(nextValue);
   }
 
   function remove(i: number) {
-    onChange(value.filter((_, idx) => idx !== i));
+    const nextValue = value.filter((_, idx) => idx !== i);
+    setVisState((prev) => removeDraftVisibilityRow(syncDraftVisibilityState(prev, value), i, nextValue));
+    onChange(nextValue);
   }
 
   function add() {
-    onChange([
+    const nextValue: ProxyRewriteRuleInput[] = [
       ...value,
       {
         name: "",
@@ -49,18 +72,20 @@ export function TaskRewriteRulesEditor({
         match_pattern: "",
         replace_value: "",
       },
-    ]);
+    ];
+    setVisState((prev) => addDraftVisibilityRow(syncDraftVisibilityState(prev, value), nextValue));
+    onChange(nextValue);
   }
 
   return (
     <div className="grid gap-2">
       {value.map((r, i) => {
+        const rowKey = activeKeys[i] ?? `sync-row-${i}`;
         const isSecret = isSensitiveRewriteKey(r.section, r.match_key);
-        const isRevealed = revealed.has(i);
+        const isRevealed = activeRevealed.has(rowKey);
         const isBody = r.section === "request_body" || r.section === "response_body";
         return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: unsaved draft rows are controlled by index
-          <div key={i} className="grid gap-2 rounded-md border bg-muted/20 p-2.5">
+          <div key={rowKey} className="grid gap-2 rounded-md border bg-muted/20 p-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <Input
                 className="min-w-36 flex-1 font-mono text-xs"
@@ -138,12 +163,7 @@ export function TaskRewriteRulesEditor({
                       aria-label={isRevealed ? "隐藏值" : "显示值"}
                       className="absolute inset-y-0 right-0 flex items-center px-2 text-muted-foreground hover:text-foreground"
                       onClick={() =>
-                        setRevealed((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(i)) next.delete(i);
-                          else next.add(i);
-                          return next;
-                        })
+                        setVisState((prev) => toggleDraftVisibilityRow(syncDraftVisibilityState(prev, value), rowKey))
                       }
                     >
                       {isRevealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}

@@ -216,8 +216,8 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 		}
 		if strings.HasSuffix(entry.Name, "/response.bin") {
 			binaries++
-			if !bytes.Equal(raw, body) {
-				t.Fatal("export changed binary")
+			if bytes.Equal(raw, body) || !strings.Contains(string(raw), traffic.BinaryOmitReason) {
+				t.Fatalf("default redacted export should omit binary response with reason, got %q", raw)
 			}
 		}
 		if strings.HasSuffix(entry.Name, ".md") && bytes.Contains(raw, fmt.Appendf(nil, "evidence/%d/%d/", f.FindingID, third)) {
@@ -226,6 +226,39 @@ func TestFindingTrafficAPIAndExport(t *testing.T) {
 	}
 	if binaries != 3 || !linked {
 		t.Fatalf("missing attachments/links: %d %v", binaries, linked)
+	}
+	// Audited admin opt-out preserves the exact binary payload losslessly.
+	s.allowUnredactedExports = true
+	w = req("GET", exportURL+"&redaction=off&reason=verify+lossless+binary", "")
+	s.allowUnredactedExports = false
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	rawArchive, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBinaries := 0
+	for _, entry := range rawArchive.File {
+		if !strings.HasSuffix(entry.Name, "/response.bin") {
+			continue
+		}
+		r, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawBinaries++
+		if !bytes.Equal(raw, body) {
+			t.Fatal("unredacted opt-out export changed binary")
+		}
+	}
+	if rawBinaries != 3 {
+		t.Fatalf("missing unredacted binary attachments: %d", rawBinaries)
 	}
 	// Reports can use snapshots with capture stopped and original rows gone.
 	result, err := s.toolGetFindingTraffic().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"finding_id":"%d"}`, f.FindingID)), nil)

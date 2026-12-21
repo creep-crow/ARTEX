@@ -170,12 +170,14 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 		"PUT /api/traffic/rewrite-rules/{id}":               {db.RoleAdmin},
 		"DELETE /api/traffic/rewrite-rules/{id}":            {db.RoleAdmin},
 		"POST /api/traffic/rewrite-rules/{id}/toggle":       {db.RoleAdmin},
+		"POST /api/traffic/rewrite-rules/{id}/reveal":       {db.RoleAdmin},
 		"POST /api/traffic/rewrite-rules/reorder":           {db.RoleAdmin},
 		"GET /api/tasks/{id}/rewrite-rules":                 {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
 		"POST /api/tasks/{id}/rewrite-rules":                {db.RoleAdmin, db.RoleOperator},
 		"PUT /api/tasks/{id}/rewrite-rules/{rid}":           {db.RoleAdmin, db.RoleOperator},
 		"DELETE /api/tasks/{id}/rewrite-rules/{rid}":        {db.RoleAdmin, db.RoleOperator},
 		"POST /api/tasks/{id}/rewrite-rules/{rid}/toggle":   {db.RoleAdmin, db.RoleOperator},
+		"POST /api/tasks/{id}/rewrite-rules/{rid}/reveal":   {db.RoleAdmin, db.RoleOperator},
 		"POST /api/tasks/{id}/rewrite-rules/reorder":        {db.RoleAdmin, db.RoleOperator},
 	}
 	for pattern, want := range wantExplicitPolicies {
@@ -362,6 +364,7 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 		{"PUT", "/api/llm/pricing", map[string]any{"pricing": []any{}}},
 		{"POST", "/api/traffic/rewrite-rules", map[string]any{"name": "global-rw"}},
 		{"DELETE", "/api/traffic/rewrite-rules/999999", nil},
+		{"POST", "/api/traffic/rewrite-rules/999999/reveal", nil},
 		{"POST", "/api/traffic/rewrite-rules/reorder", map[string]any{"ids": []int64{}}},
 	}
 
@@ -386,6 +389,9 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/tasks/1/rewrite-rules", map[string]any{"name": "rev"}); rec.Code != 403 {
 		t.Errorf("reviewer POST /api/tasks/1/rewrite-rules = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/tasks/1/rewrite-rules/999999/reveal", nil); rec.Code != 403 {
+		t.Errorf("reviewer POST /api/tasks/1/rewrite-rules/999999/reveal = %d, want 403", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/traffic/presets", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/traffic/presets = %d, want 200", rec.Code)

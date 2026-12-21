@@ -207,6 +207,73 @@ func isSecureRequest(r *http.Request) bool {
 	return false
 }
 
+// verifyAdminJWT validates tokenStr as an HS256 session JWT and requires both a
+// non-empty non-legacy subject and an explicit "admin" role claim. Tokens with
+// missing or non-admin roles fail closed so privileged opt-outs cannot bypass
+// role checks.
+func verifyAdminJWT(tokenStr string, key []byte) (*authClaims, bool) {
+	if strings.TrimSpace(tokenStr) == "" || len(key) == 0 {
+		return nil, false
+	}
+	claims, err := verifyJWT(tokenStr, key)
+	if err != nil {
+		return nil, false
+	}
+	if strings.TrimSpace(claims.Subject) == "" || !strings.EqualFold(strings.TrimSpace(claims.Role), db.RoleAdmin) {
+		return nil, false
+	}
+	return claims, true
+}
+
+// verifyAdminActor enforces that r carries an authenticated administrator
+// identity. When requireAuth has attached a live Actor to the request context,
+// its role must explicitly be "admin". For direct handler calls outside
+// requireAuth, the bearer/cookie JWT is validated via verifyAdminJWT and, when
+// backed by PostgreSQL, checked against live user and session state.
+func (s *Server) verifyAdminActor(r *http.Request) (*Actor, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if actor, ok := actorFromContext(r.Context()); ok {
+		if strings.TrimSpace(actor.ID) == "" || !strings.EqualFold(strings.TrimSpace(actor.Role), db.RoleAdmin) {
+			return nil, false
+		}
+		return &actor, true
+	}
+	claims, ok := verifyAdminJWT(extractToken(r), s.jwtKey)
+	if !ok {
+		return nil, false
+	}
+	if s != nil && s.m != nil && s.m.pg != nil && !s.allowStatelessTestAuth {
+		user, err := s.m.pg.GetUserByID(claims.Subject)
+		if err != nil || user == nil || !user.IsActive || user.TokenVersion != claims.TokenVersion {
+			return nil, false
+		}
+		if !strings.EqualFold(strings.TrimSpace(user.Role), db.RoleAdmin) {
+			return nil, false
+		}
+		sess, err := s.m.pg.GetActiveSession(claims.ID, user.ID)
+		if err != nil || sess == nil || sess.UserID != user.ID {
+			return nil, false
+		}
+		return &Actor{
+			ID:          user.ID,
+			Username:    user.Username,
+			Email:       user.Email,
+			DisplayName: user.DisplayName,
+			Role:        user.Role,
+			SessionID:   sess.ID,
+		}, true
+	}
+	return &Actor{
+		ID:        claims.Subject,
+		Username:  claims.Username,
+		Email:     claims.Email,
+		Role:      claims.Role,
+		SessionID: claims.ID,
+	}, true
+}
+
 func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,

@@ -145,11 +145,6 @@ RETURNING `+interceptRuleCols,
 	return rule, nil
 }
 
-// UpdateInterceptRule replaces all editable fields of an existing rule.
-func (d *DB) UpdateInterceptRule(id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
-	return d.UpdateInterceptRuleAudited(context.Background(), id, name, matchTarget, matchType, pattern, action, message, priority, enabled, timeoutEnabled, timeoutSeconds, timeoutAction, GovernanceAuditInput{})
-}
-
 // UpdateInterceptRuleAudited updates an active rule and records an audit event
 // atomically in one transaction.
 func (d *DB) UpdateInterceptRuleAudited(ctx context.Context, id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string, audit GovernanceAuditInput) (InterceptRule, error) {
@@ -276,12 +271,6 @@ RETURNING `+interceptRuleCols, id, in.Actor, in.Reason))
 	return afterRule, nil
 }
 
-// ToggleInterceptRule flips the enabled state of a rule.
-func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
-	_, err := d.ToggleInterceptRuleAudited(context.Background(), id, enabled, GovernanceAuditInput{})
-	return err
-}
-
 // ToggleInterceptRuleAudited flips enabled on an active rule and records an
 // audit event in the same SQL transaction.
 func (d *DB) ToggleInterceptRuleAudited(ctx context.Context, id int64, enabled bool, audit GovernanceAuditInput) (InterceptRule, error) {
@@ -364,12 +353,6 @@ INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, too
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
 		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), d.marshalInterceptAudit(ruleID, convID, audits)).Scan(&id)
 	return id, err
-}
-
-// DecideInterceptPending updates a pending record's status (allowed/denied/timeout).
-func (d *DB) DecideInterceptPending(id int64, status string) error {
-	_, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW() WHERE id=$1`, id, status)
-	return err
 }
 
 // CreateDecidedIntercept inserts an intercept_pending row ALREADY in a final state

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,6 +28,10 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := New(ctx, m, td, td, td)
+	s.cfgMu.Lock()
+	s.llmOn = true
+	s.llmProv = &scriptedLLMProvider{err: errors.New("test stub")}
+	s.cfgMu.Unlock()
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 

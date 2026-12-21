@@ -546,6 +546,221 @@ func TestStageFindingsExportConcurrency(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
+
+	// 3. Field-version consistency under concurrent atomic multi-field transitions.
+	// A writer atomically advances a synthetic finding's metadata, report, versions,
+	// and binding note together in one transaction; concurrent StageFindingsExport
+	// and StageFindingsExportQuery readers must never observe fields from two
+	// different versions mixed in the same exported finding.
+	statuses := []string{db.FindingPending, db.FindingInProgress, db.FindingConfirmed, db.FindingResolved}
+	severities := []string{db.SeverityLow, db.SeverityMedium, db.SeverityHigh, db.SeverityCritical}
+
+	seedExchange(t, s, "conc-ver", []byte("versioned-evidence-body"), false)
+	verRec, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "conc-ver", Role: "proof", Note: "binding-v0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verBindingID := verRec.Traffic.Bindings[0].ID
+
+	applyVersion := func(k int64) error {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		st := statuses[k%int64(len(statuses))]
+		sev := severities[k%int64(len(severities))]
+		if _, err := tx.ExecContext(ctx, `UPDATE findings
+SET name=$2, status=$3, severity=$4, summary=$5, report=$6, evidence_version=$7, report_evidence_version=$7
+WHERE id=$1`, verRec.FindingID, fmt.Sprintf("finding-v%d", k), st, sev, fmt.Sprintf("summary-v%d", k), fmt.Sprintf("report-v%d", k), k); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE finding_traffic_bindings SET note=$2 WHERE id=$1`, verBindingID, fmt.Sprintf("binding-v%d", k)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err := applyVersion(0); err != nil {
+		t.Fatalf("seed version 0: %v", err)
+	}
+
+	assertConsistent := func(source string, f *db.DBFinding) error {
+		k := f.EvidenceVersion
+		if f.ReportEvidenceVersion != k {
+			return fmt.Errorf("%s: ReportEvidenceVersion=%d != EvidenceVersion=%d", source, f.ReportEvidenceVersion, k)
+		}
+		wantName := fmt.Sprintf("finding-v%d", k)
+		wantStatus := statuses[k%int64(len(statuses))]
+		wantSeverity := severities[k%int64(len(severities))]
+		wantSummary := fmt.Sprintf("summary-v%d", k)
+		wantReport := fmt.Sprintf("report-v%d", k)
+		wantNote := fmt.Sprintf("binding-v%d", k)
+		if f.Name != wantName || f.Status != wantStatus || f.Severity != wantSeverity || f.Summary != wantSummary || f.Report != wantReport {
+			return fmt.Errorf("%s: mixed snapshot at version %d: got name=%q status=%q severity=%q summary=%q report=%q; want name=%q status=%q severity=%q summary=%q report=%q",
+				source, k, f.Name, f.Status, f.Severity, f.Summary, f.Report, wantName, wantStatus, wantSeverity, wantSummary, wantReport)
+		}
+		if f.TrafficCount != 1 || len(f.TrafficBindings) != 1 || f.TrafficBindings[0].Note != wantNote {
+			return fmt.Errorf("%s: binding mismatch at version %d: count=%d len=%d bindings=%+v want note=%q",
+				source, k, f.TrafficCount, len(f.TrafficBindings), f.TrafficBindings, wantNote)
+		}
+		return nil
+	}
+
+	const transitions = 40
+	var verWG sync.WaitGroup
+	verErrs := make(chan error, 64)
+	writerDone := make(chan struct{})
+
+	verWG.Go(func() {
+		defer close(writerDone)
+		for k := int64(1); k <= transitions; k++ {
+			if err := applyVersion(k); err != nil {
+				verErrs <- fmt.Errorf("applyVersion(%d): %w", k, err)
+				return
+			}
+		}
+	})
+	for range 2 {
+		verWG.Go(func() {
+			for {
+				stale := []*db.DBFinding{{
+					ID:       verRec.FindingID,
+					Name:     "stale-name",
+					Status:   "stale-status",
+					Severity: "stale-severity",
+					Summary:  "stale-summary",
+					Report:   "stale-report",
+				}}
+				callCtx, c := context.WithTimeout(ctx, 10*time.Second)
+				err := s.StageFindingsExport(callCtx, stale, t.TempDir(), false)
+				c()
+				if err != nil {
+					verErrs <- fmt.Errorf("StageFindingsExport consistency: %w", err)
+					return
+				}
+				if err := assertConsistent("StageFindingsExport", stale[0]); err != nil {
+					verErrs <- err
+					return
+				}
+				select {
+				case <-writerDone:
+					return
+				default:
+				}
+			}
+		})
+		verWG.Go(func() {
+			for {
+				callCtx, c := context.WithTimeout(ctx, 10*time.Second)
+				list, err := s.StageFindingsExportQuery(callCtx, db.FindingFilter{}, []int64{verRec.FindingID}, t.TempDir(), false)
+				c()
+				if err != nil {
+					verErrs <- fmt.Errorf("StageFindingsExportQuery consistency: %w", err)
+					return
+				}
+				if len(list) != 1 {
+					verErrs <- fmt.Errorf("StageFindingsExportQuery returned %d findings, want 1", len(list))
+					return
+				}
+				if err := assertConsistent("StageFindingsExportQuery", list[0]); err != nil {
+					verErrs <- err
+					return
+				}
+				select {
+				case <-writerDone:
+					return
+				default:
+				}
+			}
+		})
+	}
+
+	verWG.Wait()
+	close(verErrs)
+	for err := range verErrs {
+		t.Fatal(err)
+	}
+}
+
+func TestStageFindingsExportSnapshotConsistency(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := context.Background()
+
+	seedExchange(t, s, "snap-1", []byte("snap-body-1"), false)
+	seedExchange(t, s, "snap-2", []byte("snap-body-2"), false)
+
+	rec, err := s.Record(ctx, in, []db.TrafficRef{{TrafficID: "snap-1", Role: "proof", Note: "note-v1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := rec.Traffic.Version
+	if _, err := s.DB.SetFindingReportVersionByNodeID(ctx, rec.NodeID, "report-v1", &v1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a caller that fetched findings before a concurrent update.
+	staleList, err := s.DB.ListFindingsForExport(db.FindingFilter{}, []int64{rec.FindingID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(staleList) != 1 || staleList[0].Status != db.FindingPending {
+		t.Fatalf("unexpected initial export list: %+v", staleList)
+	}
+
+	// Mutate metadata, status, severity, report, and traffic bindings after the list read.
+	if _, err := s.DB.SetFindingName(rec.FindingID, "Updated Finding V2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.SetFindingSeverity(rec.FindingID, db.SeverityCritical); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.SetFindingStatus(rec.FindingID, db.FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := s.Bind(ctx, rec.FindingID, []db.TrafficRef{{TrafficID: "snap-2", Role: "verification", Note: "note-v2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := bound.Version
+	if _, err := s.DB.SetFindingReportVersionByNodeID(ctx, rec.NodeID, "report-v2", &v2); err != nil {
+		t.Fatal(err)
+	}
+
+	// StageFindingsExport must refresh every field from the same REPEATABLE READ
+	// snapshot so stale pre-fetched status/name/severity are never paired with v2 report.
+	if err := s.StageFindingsExport(ctx, staleList, t.TempDir(), false); err != nil {
+		t.Fatalf("StageFindingsExport failed: %v", err)
+	}
+	got := staleList[0]
+	if got.Name != "Updated Finding V2" || got.Severity != db.SeverityCritical || got.Status != db.FindingConfirmed ||
+		got.Report != "report-v2" || got.EvidenceVersion != v2 || got.ReportEvidenceVersion != v2 ||
+		got.TrafficCount != 2 || len(got.TrafficBindings) != 2 {
+		t.Fatalf("StageFindingsExport left stale fields: %+v", got)
+	}
+
+	// StageFindingsExportQuery must evaluate filter predicates and load bindings in one snapshot.
+	pendingList, err := s.StageFindingsExportQuery(ctx, db.FindingFilter{
+		TaskID: fmt.Sprintf("%d", in.TaskID),
+		Status: db.FindingPending,
+	}, nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("StageFindingsExportQuery(pending) failed: %v", err)
+	}
+	if len(pendingList) != 0 {
+		t.Fatalf("expected 0 pending findings, got %d", len(pendingList))
+	}
+
+	confirmedList, err := s.StageFindingsExportQuery(ctx, db.FindingFilter{
+		TaskID: fmt.Sprintf("%d", in.TaskID),
+		Status: db.FindingConfirmed,
+	}, nil, t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("StageFindingsExportQuery(confirmed) failed: %v", err)
+	}
+	if len(confirmedList) != 1 || confirmedList[0].Name != "Updated Finding V2" ||
+		confirmedList[0].Report != "report-v2" || confirmedList[0].TrafficCount != 2 || len(confirmedList[0].TrafficBindings) != 2 {
+		t.Fatalf("StageFindingsExportQuery(confirmed) mismatch: %+v", confirmedList)
+	}
 }
 
 type sqlQueryTracer struct {
@@ -704,5 +919,33 @@ VALUES($1, $2, 'proof', 'batch', 0)`, fid, snapID); err != nil {
 			}
 		}
 		t.Logf("n=%d findings: batched=%d SELECTs (%v) vs legacy=%d SELECTs (%v)", n, selectCount, batchedDur, legacySelects, legacyDur)
+	}
+
+	// Verify StageFindingsExportQuery also executes exactly 2 SELECTs in a
+	// REPEATABLE READ READ ONLY transaction without acquiring the advisory lock.
+	tracer.reset()
+	queried, err := tracedStore.StageFindingsExportQuery(ctx, db.FindingFilter{}, allIDs[:100], t.TempDir(), false)
+	if err != nil {
+		t.Fatalf("StageFindingsExportQuery(100) failed: %v", err)
+	}
+	if len(queried) != 100 {
+		t.Fatalf("StageFindingsExportQuery(100) returned %d findings, want 100", len(queried))
+	}
+	var querySelects int
+	var queryRepeatableReadOnly bool
+	for _, q := range tracer.snapshot() {
+		lower := strings.ToLower(strings.TrimSpace(q))
+		if strings.Contains(lower, "pg_advisory_xact_lock") {
+			t.Fatalf("StageFindingsExportQuery acquired advisory lock: %s", q)
+		}
+		if strings.HasPrefix(lower, "begin") && strings.Contains(lower, "repeatable read") && strings.Contains(lower, "read only") {
+			queryRepeatableReadOnly = true
+		}
+		if strings.HasPrefix(lower, "select") {
+			querySelects++
+		}
+	}
+	if !queryRepeatableReadOnly || querySelects != 2 {
+		t.Fatalf("StageFindingsExportQuery(100): repeatableReadOnly=%v selects=%d (want true, 2)", queryRepeatableReadOnly, querySelects)
 	}
 }
