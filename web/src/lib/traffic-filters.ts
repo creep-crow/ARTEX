@@ -1,0 +1,251 @@
+import type { TrafficFilterConfig } from "./types";
+
+export interface TrafficFilterState {
+  host: string;
+  method: string;
+  query: string;
+  body: string;
+  path: string;
+  status: string;
+  respMin: string;
+  respMax: string;
+  mimeTypes: string[];
+  hideStatic: boolean;
+  inScope: boolean;
+  scopeTaskId: string; // "" = all live tasks, else numeric task id
+  excludeHosts: string[];
+  excludePaths: string[];
+  excludeStatus: string[];
+  excludeMimes: string[];
+}
+
+export const DEFAULT_TRAFFIC_FILTER_STATE: TrafficFilterState = {
+  host: "",
+  method: "all",
+  query: "",
+  body: "",
+  path: "",
+  status: "all",
+  respMin: "",
+  respMax: "",
+  mimeTypes: [],
+  hideStatic: false,
+  inScope: false,
+  scopeTaskId: "",
+  excludeHosts: [],
+  excludePaths: [],
+  excludeStatus: [],
+  excludeMimes: [],
+};
+
+export interface MimeOption {
+  value: string;
+  label: string;
+}
+
+export const MIME_OPTIONS: MimeOption[] = [
+  { value: "json", label: "JSON" },
+  { value: "html", label: "HTML" },
+  { value: "xml", label: "XML" },
+  { value: "script", label: "JavaScript" },
+  { value: "css", label: "CSS" },
+  { value: "text", label: "纯文本" },
+  { value: "image", label: "图片" },
+  { value: "font", label: "字体" },
+  { value: "media", label: "音视频" },
+  { value: "binary", label: "二进制" },
+];
+
+const MIME_LABEL_MAP = new Map<string, string>(MIME_OPTIONS.map((o) => [o.value, o.label]));
+
+export function mimeLabel(token: string): string {
+  return MIME_LABEL_MAP.get(token.toLowerCase()) ?? token;
+}
+
+export function normalizeTokenList(values: string[] | undefined | null): string[] {
+  if (!values || values.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const v = raw.trim();
+    if (!v) continue;
+    const key = v.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v);
+  }
+  return out;
+}
+
+function parseBoolParam(val: string | null): boolean {
+  if (!val) return false;
+  const s = val.trim().toLowerCase();
+  return s === "1" || s === "true" || s === "yes" || s === "on";
+}
+
+function parseListParam(params: URLSearchParams, key: string): string[] {
+  const raw = params.getAll(key);
+  if (raw.length === 0) return [];
+  const items: string[] = [];
+  for (const entry of raw) {
+    for (const part of entry.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) items.push(trimmed);
+    }
+  }
+  return normalizeTokenList(items);
+}
+
+export function parseTrafficFiltersFromSearch(search: string): {
+  filters: TrafficFilterState;
+  presetId: number | null;
+} {
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const rawMethod = (params.get("method") ?? "").trim().toUpperCase();
+  const rawStatus = (params.get("status") ?? "").trim().toLowerCase();
+  const rawScopeTask = (params.get("scope_task_id") ?? "").trim();
+  const rawPreset = (params.get("preset") ?? "").trim();
+  const parsedPreset = rawPreset && /^\d+$/.test(rawPreset) ? Number(rawPreset) : null;
+
+  return {
+    filters: {
+      host: (params.get("host") ?? "").trim(),
+      method: rawMethod && rawMethod !== "ALL" ? rawMethod : "all",
+      query: (params.get("q") ?? "").trim(),
+      body: (params.get("body") ?? "").trim(),
+      path: (params.get("path") ?? "").trim(),
+      status: rawStatus && rawStatus !== "all" ? rawStatus : "all",
+      respMin: (params.get("resp_min") ?? "").trim(),
+      respMax: (params.get("resp_max") ?? "").trim(),
+      mimeTypes: parseListParam(params, "mime"),
+      hideStatic: parseBoolParam(params.get("hide_static")),
+      inScope: parseBoolParam(params.get("in_scope")),
+      scopeTaskId: /^\d+$/.test(rawScopeTask) ? rawScopeTask : "",
+      excludeHosts: parseListParam(params, "exclude_host"),
+      excludePaths: parseListParam(params, "exclude_path"),
+      excludeStatus: parseListParam(params, "exclude_status"),
+      excludeMimes: parseListParam(params, "exclude_mime"),
+    },
+    presetId: parsedPreset && parsedPreset > 0 ? parsedPreset : null,
+  };
+}
+
+export function serializeTrafficFiltersToSearch(filters: TrafficFilterState, presetId: number | null): string {
+  const params = new URLSearchParams();
+  if (presetId && presetId > 0) params.set("preset", String(presetId));
+  if (filters.host.trim()) params.set("host", filters.host.trim());
+  if (filters.method && filters.method !== "all") params.set("method", filters.method);
+  if (filters.query.trim()) params.set("q", filters.query.trim());
+  if (filters.body.trim()) params.set("body", filters.body.trim());
+  if (filters.path.trim()) params.set("path", filters.path.trim());
+  if (filters.status && filters.status !== "all") params.set("status", filters.status);
+  if (filters.respMin.trim()) params.set("resp_min", filters.respMin.trim());
+  if (filters.respMax.trim()) params.set("resp_max", filters.respMax.trim());
+  for (const m of normalizeTokenList(filters.mimeTypes)) params.append("mime", m);
+  if (filters.hideStatic) params.set("hide_static", "1");
+  if (filters.inScope) params.set("in_scope", "1");
+  if (filters.inScope && filters.scopeTaskId.trim()) params.set("scope_task_id", filters.scopeTaskId.trim());
+  for (const h of normalizeTokenList(filters.excludeHosts)) params.append("exclude_host", h);
+  for (const p of normalizeTokenList(filters.excludePaths)) params.append("exclude_path", p);
+  for (const s of normalizeTokenList(filters.excludeStatus)) params.append("exclude_status", s);
+  for (const m of normalizeTokenList(filters.excludeMimes)) params.append("exclude_mime", m);
+  return params.toString();
+}
+
+export function filterConfigToState(cfg?: TrafficFilterConfig | null): TrafficFilterState {
+  if (!cfg) return { ...DEFAULT_TRAFFIC_FILTER_STATE };
+  const method = (cfg.method ?? "").trim().toUpperCase();
+  const status = (cfg.status ?? "").trim().toLowerCase();
+  return {
+    host: (cfg.host ?? "").trim(),
+    method: method && method !== "ALL" ? method : "all",
+    query: (cfg.q ?? "").trim(),
+    body: (cfg.body ?? "").trim(),
+    path: (cfg.path ?? "").trim(),
+    status: status && status !== "all" ? status : "all",
+    respMin: (cfg.resp_min ?? "").trim(),
+    respMax: (cfg.resp_max ?? "").trim(),
+    mimeTypes: normalizeTokenList(cfg.mime_types),
+    hideStatic: Boolean(cfg.hide_static),
+    inScope: Boolean(cfg.in_scope),
+    scopeTaskId: cfg.scope_task_id && cfg.scope_task_id > 0 ? String(cfg.scope_task_id) : "",
+    excludeHosts: normalizeTokenList(cfg.exclude_hosts),
+    excludePaths: normalizeTokenList(cfg.exclude_paths),
+    excludeStatus: normalizeTokenList(cfg.exclude_status),
+    excludeMimes: normalizeTokenList(cfg.exclude_mimes),
+  };
+}
+
+export function stateToFilterConfig(state: TrafficFilterState): TrafficFilterConfig {
+  const cfg: TrafficFilterConfig = {};
+  if (state.host.trim()) cfg.host = state.host.trim();
+  if (state.method && state.method !== "all") cfg.method = state.method;
+  if (state.query.trim()) cfg.q = state.query.trim();
+  if (state.body.trim()) cfg.body = state.body.trim();
+  if (state.path.trim()) cfg.path = state.path.trim();
+  if (state.status && state.status !== "all") cfg.status = state.status;
+  if (state.respMin.trim()) cfg.resp_min = state.respMin.trim();
+  if (state.respMax.trim()) cfg.resp_max = state.respMax.trim();
+  const mimes = normalizeTokenList(state.mimeTypes);
+  if (mimes.length > 0) cfg.mime_types = mimes;
+  if (state.hideStatic) cfg.hide_static = true;
+  if (state.inScope) cfg.in_scope = true;
+  if (state.inScope && state.scopeTaskId.trim() && /^\d+$/.test(state.scopeTaskId.trim())) {
+    cfg.scope_task_id = Number(state.scopeTaskId.trim());
+  }
+  const exHosts = normalizeTokenList(state.excludeHosts);
+  if (exHosts.length > 0) cfg.exclude_hosts = exHosts;
+  const exPaths = normalizeTokenList(state.excludePaths);
+  if (exPaths.length > 0) cfg.exclude_paths = exPaths;
+  const exStatus = normalizeTokenList(state.excludeStatus);
+  if (exStatus.length > 0) cfg.exclude_status = exStatus;
+  const exMimes = normalizeTokenList(state.excludeMimes);
+  if (exMimes.length > 0) cfg.exclude_mimes = exMimes;
+  return cfg;
+}
+
+export function countExclusions(state: TrafficFilterState): number {
+  return state.excludeHosts.length + state.excludePaths.length + state.excludeStatus.length + state.excludeMimes.length;
+}
+
+export function hasAnyTrafficFilter(state: TrafficFilterState): boolean {
+  return (
+    Boolean(
+      state.host.trim() ||
+        state.query.trim() ||
+        state.body.trim() ||
+        state.path.trim() ||
+        state.respMin.trim() ||
+        state.respMax.trim(),
+    ) ||
+    state.method !== "all" ||
+    state.status !== "all" ||
+    state.mimeTypes.length > 0 ||
+    state.hideStatic ||
+    state.inScope ||
+    countExclusions(state) > 0
+  );
+}
+
+export interface ExclusionChip {
+  kind: "host" | "path" | "status" | "mime";
+  value: string;
+  label: string;
+}
+
+export function buildExclusionChips(state: TrafficFilterState): ExclusionChip[] {
+  const chips: ExclusionChip[] = [];
+  for (const h of state.excludeHosts) {
+    chips.push({ kind: "host", value: h, label: `排除 host: ${h}` });
+  }
+  for (const p of state.excludePaths) {
+    chips.push({ kind: "path", value: p, label: `排除路径: ${p}` });
+  }
+  for (const s of state.excludeStatus) {
+    chips.push({ kind: "status", value: s, label: `排除状态码: ${s}` });
+  }
+  for (const m of state.excludeMimes) {
+    chips.push({ kind: "mime", value: m, label: `排除 MIME: ${mimeLabel(m)}` });
+  }
+  return chips;
+}

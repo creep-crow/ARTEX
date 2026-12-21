@@ -108,6 +108,8 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficFilterConfig,
+  TrafficFilterPreset,
   TrafficHost,
   TrafficResp,
   UpdateCheck,
@@ -829,23 +831,48 @@ export const api = {
       status?: string;
       respMin?: string;
       respMax?: string;
+      mimeTypes?: string[];
+      hideStatic?: boolean;
+      inScope?: boolean;
+      scopeTaskId?: string;
+      excludeHosts?: string[];
+      excludePaths?: string[];
+      excludeStatus?: string[];
+      excludeMimes?: string[];
       sort?: string;
       order?: string;
     } = {},
-  ) =>
-    get<TrafficResp>(
-      `/traffic?page=${page}&size=${size}` +
-        (host ? `&host=${encodeURIComponent(host)}` : "") +
-        (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
-        (q ? `&q=${encodeURIComponent(q)}` : "") +
-        (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
-        (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
-        (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
-        (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
-        (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
-        (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
-    ),
+  ) => {
+    const params = new URLSearchParams();
+    params.set("page", String(page));
+    params.set("size", String(size));
+    if (host) params.set("host", host);
+    if (method && method !== "all") params.set("method", method);
+    if (q) params.set("q", q);
+    if (opts.body) params.set("body", opts.body);
+    if (opts.path) params.set("path", opts.path);
+    if (opts.status && opts.status !== "all") params.set("status", opts.status);
+    if (opts.respMin) params.set("resp_min", opts.respMin);
+    if (opts.respMax) params.set("resp_max", opts.respMax);
+    for (const m of opts.mimeTypes ?? []) if (m.trim()) params.append("mime", m.trim());
+    if (opts.hideStatic) params.set("hide_static", "1");
+    if (opts.inScope) params.set("in_scope", "1");
+    if (opts.inScope && opts.scopeTaskId) params.set("scope_task_id", opts.scopeTaskId);
+    for (const eh of opts.excludeHosts ?? []) if (eh.trim()) params.append("exclude_host", eh.trim());
+    for (const ep of opts.excludePaths ?? []) if (ep.trim()) params.append("exclude_path", ep.trim());
+    for (const es of opts.excludeStatus ?? []) if (es.trim()) params.append("exclude_status", es.trim());
+    for (const em of opts.excludeMimes ?? []) if (em.trim()) params.append("exclude_mime", em.trim());
+    if (opts.sort) params.set("sort", opts.sort);
+    if (opts.order) params.set("order", opts.order);
+    return get<TrafficResp>(`/traffic?${params.toString()}`);
+  },
+  trafficPresets: () =>
+    get<{ presets: TrafficFilterPreset[] }>(`/traffic/presets`).then((r) => ({ presets: arr(r.presets) })),
+  createTrafficPreset: (body: { name: string; description?: string; filters: TrafficFilterConfig }) =>
+    post<TrafficFilterPreset>(`/traffic/presets`, body),
+  updateTrafficPreset: (id: number, body: { name?: string; description?: string; filters?: TrafficFilterConfig }) =>
+    patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
+  deleteTrafficPreset: (id: number) => del<{ deleted: number }>(`/traffic/presets/${id}`),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),

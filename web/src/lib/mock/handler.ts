@@ -33,6 +33,8 @@ import type {
   TaskTemplate,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
+  TrafficFilterConfig,
+  TrafficFilterPreset,
 } from "../types";
 import * as D from "./data";
 
@@ -43,6 +45,98 @@ const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
+
+const nowISO = new Date().toISOString();
+const mockTrafficPresets: TrafficFilterPreset[] = [
+  {
+    id: 1,
+    key: "hide_static",
+    name: "隐藏静态资源",
+    description: "隐藏图片、样式表、字体和音视频等静态资源",
+    builtin: true,
+    filters: { hide_static: true },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+  {
+    id: 2,
+    key: "json_api",
+    name: "JSON API 流量",
+    description: "聚焦 JSON 接口响应并隐藏静态资源",
+    builtin: true,
+    filters: { hide_static: true, mime_types: ["json"] },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+  {
+    id: 3,
+    name: "目标 API 排查",
+    description: "范围内接口排查视图",
+    builtin: false,
+    filters: {
+      in_scope: true,
+      hide_static: true,
+      mime_types: ["json", "html"],
+      exclude_hosts: ["cdn.acme.com"],
+      exclude_status: ["304"],
+    },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
+];
+let nextMockTrafficPresetId = 4;
+
+function mockMatchesMime(contentType: string, token: string): boolean {
+  const ct = (contentType || "").toLowerCase();
+  const tok = token.trim().toLowerCase();
+  switch (tok) {
+    case "json":
+      return ct.includes("json");
+    case "html":
+      return ct.startsWith("text/html") || ct.startsWith("application/xhtml");
+    case "xml":
+      return ct.includes("xml");
+    case "script":
+    case "js":
+    case "javascript":
+      return ct.includes("javascript") || ct.includes("ecmascript");
+    case "css":
+    case "stylesheet":
+      return ct.startsWith("text/css");
+    case "image":
+    case "images":
+      return ct.startsWith("image/");
+    case "font":
+    case "fonts":
+      return ct.startsWith("font/") || ct.includes("font");
+    case "media":
+    case "audio":
+    case "video":
+      return ct.startsWith("audio/") || ct.startsWith("video/");
+    case "text":
+    case "plain":
+      return ct.startsWith("text/plain");
+    case "binary":
+      return (
+        ct.startsWith("application/octet-stream") ||
+        ct.startsWith("application/pdf") ||
+        ct.startsWith("application/zip") ||
+        ct.startsWith("application/wasm")
+      );
+    default:
+      return ct.includes(tok);
+  }
+}
+
+function mockMatchesStatus(status: number, token: string): boolean {
+  const s = token.trim().toLowerCase();
+  if (/^[1-5]xx$/.test(s)) {
+    const base = Number(s[0]) * 100;
+    return status >= base && status < base + 100;
+  }
+  const exact = Number(s);
+  return Number.isFinite(exact) && status === exact;
+}
 const mockTasks = structuredClone(D.tasks);
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
@@ -2264,7 +2358,125 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
-  if (path === "/traffic") return D.traffic;
+  if (path === "/traffic/presets" && m === "GET") {
+    return { presets: structuredClone(mockTrafficPresets) };
+  }
+  if (path === "/traffic/presets" && m === "POST") {
+    const name = String(b.name ?? "").trim();
+    if (!name) throw new Error("name is required");
+    if (mockTrafficPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error("预设名称已存在");
+    }
+    const ts = new Date().toISOString();
+    const created: TrafficFilterPreset = {
+      id: nextMockTrafficPresetId++,
+      name,
+      description: String(b.description ?? "").trim(),
+      builtin: false,
+      filters: (b.filters as TrafficFilterConfig) ?? {},
+      created_at: ts,
+      updated_at: ts,
+    };
+    mockTrafficPresets.push(created);
+    return structuredClone(created);
+  }
+  if (seg[0] === "traffic" && seg[1] === "presets" && seg.length === 3) {
+    const id = Number(seg[2]);
+    const idx = mockTrafficPresets.findIndex((p) => p.id === id);
+    if (idx < 0) throw new Error("traffic filter preset not found");
+    if (mockTrafficPresets[idx].builtin) throw new Error("内置预设不可修改或删除，可复制后自定义");
+    if (m === "PATCH") {
+      if (b.name !== undefined) {
+        const nextName = String(b.name).trim();
+        if (!nextName) throw new Error("name is required");
+        if (mockTrafficPresets.some((p) => p.id !== id && p.name.toLowerCase() === nextName.toLowerCase())) {
+          throw new Error("预设名称已存在");
+        }
+        mockTrafficPresets[idx].name = nextName;
+      }
+      if (b.description !== undefined) mockTrafficPresets[idx].description = String(b.description).trim();
+      if (b.filters !== undefined) mockTrafficPresets[idx].filters = b.filters as TrafficFilterConfig;
+      mockTrafficPresets[idx].updated_at = new Date().toISOString();
+      return structuredClone(mockTrafficPresets[idx]);
+    }
+    if (m === "DELETE") {
+      mockTrafficPresets.splice(idx, 1);
+      return { deleted: id };
+    }
+  }
+  if (path === "/traffic") {
+    const all = D.traffic.exchanges ?? [];
+    const hostNeedle = (q.get("host") ?? "").trim().toLowerCase();
+    const methodNeedle = (q.get("method") ?? "").trim().toUpperCase();
+    const pathNeedle = (q.get("path") ?? "").trim().toLowerCase();
+    const qNeedle = (q.get("q") ?? "").trim().toLowerCase();
+    const statusNeedle = (q.get("status") ?? "").trim().toLowerCase();
+    const mimes = q
+      .getAll("mime")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const hideStatic = ["1", "true"].includes((q.get("hide_static") ?? "").toLowerCase());
+    const inScope = ["1", "true"].includes((q.get("in_scope") ?? "").toLowerCase());
+    const excludeHosts = q
+      .getAll("exclude_host")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const excludePaths = q
+      .getAll("exclude_path")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    const excludeStatus = q
+      .getAll("exclude_status")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const excludeMimes = q
+      .getAll("exclude_mime")
+      .flatMap((x) => x.split(","))
+      .map((x) => x.trim())
+      .filter(Boolean);
+
+    const filtered = all.filter((item) => {
+      if (hostNeedle && !item.host.toLowerCase().includes(hostNeedle)) return false;
+      if (methodNeedle && item.method.toUpperCase() !== methodNeedle) return false;
+      if (pathNeedle && !item.url.toLowerCase().includes(pathNeedle)) return false;
+      if (statusNeedle && !mockMatchesStatus(item.status, statusNeedle)) return false;
+      if (
+        qNeedle &&
+        !`${item.host} ${item.method} ${item.url} ${item.content_type} ${item.status}`.toLowerCase().includes(qNeedle)
+      ) {
+        return false;
+      }
+      if (mimes.length > 0 && !mimes.some((tok) => mockMatchesMime(item.content_type, tok))) return false;
+      if (
+        hideStatic &&
+        (mockMatchesMime(item.content_type, "image") ||
+          mockMatchesMime(item.content_type, "css") ||
+          mockMatchesMime(item.content_type, "font") ||
+          mockMatchesMime(item.content_type, "media"))
+      ) {
+        return false;
+      }
+      if (inScope && !item.host.toLowerCase().endsWith("acme.com")) return false;
+      if (excludeHosts.some((eh) => item.host.toLowerCase().includes(eh))) return false;
+      if (excludePaths.some((ep) => item.url.toLowerCase().includes(ep))) return false;
+      if (excludeStatus.some((es) => mockMatchesStatus(item.status, es))) return false;
+      if (excludeMimes.some((em) => mockMatchesMime(item.content_type, em))) return false;
+      return true;
+    });
+    const page = Number(q.get("page") ?? "0") || 0;
+    const size = Number(q.get("size") ?? "50") || 50;
+    return {
+      ...D.traffic,
+      total: filtered.length,
+      page,
+      size,
+      exchanges: filtered.slice(page * size, page * size + size),
+    };
+  }
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/traffic/export/har" && m === "POST") {
     const ids = Array.isArray(b.ids) ? (b.ids as string[]) : [];

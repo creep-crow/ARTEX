@@ -1384,3 +1384,23 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- =====================================================================
+-- N. 流量筛选预设
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS traffic_filter_presets (
+    id          BIGSERIAL PRIMARY KEY,
+    key         TEXT UNIQUE,
+    name        TEXT NOT NULL,
+    nkey        TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    builtin     BOOLEAN NOT NULL DEFAULT false,
+    filters     JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_order
+    ON traffic_filter_presets(builtin DESC, updated_at DESC, id DESC);
+DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
+CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

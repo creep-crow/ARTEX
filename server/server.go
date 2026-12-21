@@ -793,6 +793,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
 	mux.HandleFunc("POST /api/traffic/export/har", s.exportTrafficHAR)
+	mux.HandleFunc("GET /api/traffic/presets", s.pgListTrafficPresets)
+	mux.HandleFunc("POST /api/traffic/presets", s.pgCreateTrafficPreset)
+	mux.HandleFunc("PATCH /api/traffic/presets/{id}", s.pgUpdateTrafficPreset)
+	mux.HandleFunc("DELETE /api/traffic/presets/{id}", s.pgDeleteTrafficPreset)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -3250,18 +3254,38 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
-	ex, matched, _ := tr.Page(traffic.PageQuery{
-		Host:    q.Get("host"),
-		Method:  q.Get("method"),
-		Query:   q.Get("q"),
-		Body:    q.Get("body"),
-		Path:    q.Get("path"),
-		Status:  q.Get("status"),
-		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:    q.Get("sort"),
-		Order:   q.Get("order"),
-	}, page, size)
+	inScope := parseQueryBool(q.Get("in_scope"))
+	pq := traffic.PageQuery{
+		Host:          q.Get("host"),
+		Method:        q.Get("method"),
+		Query:         q.Get("q"),
+		Body:          q.Get("body"),
+		Path:          q.Get("path"),
+		Status:        q.Get("status"),
+		RespMin:       int64(atoiDefault(q.Get("resp_min"), -1)),
+		RespMax:       int64(atoiDefault(q.Get("resp_max"), -1)),
+		MimeTypes:     parseQueryList(q["mime"]),
+		HideStatic:    parseQueryBool(q.Get("hide_static")),
+		ExcludeHosts:  parseQueryList(q["exclude_host"]),
+		ExcludePaths:  parseQueryList(q["exclude_path"]),
+		ExcludeStatus: parseQueryList(q["exclude_status"]),
+		ExcludeMimes:  parseQueryList(q["exclude_mime"]),
+		InScope:       inScope,
+		Sort:          q.Get("sort"),
+		Order:         q.Get("order"),
+	}
+	if inScope && s.m.pg != nil {
+		scopeTaskID := int64(atoiDefault(q.Get("scope_task_id"), 0))
+		rules, err := s.m.pg.ResolveTrafficScope(scopeTaskID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pq.ScopeHosts = rules.Hosts
+		pq.ScopeDomains = rules.Domains
+		pq.ScopeCIDRs = rules.CIDRs
+	}
+	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
