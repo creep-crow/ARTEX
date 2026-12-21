@@ -6,9 +6,77 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var dbAuthTestSchemaSeq atomic.Uint64
+
+func isolatedAuthTestDSN(t *testing.T) (isolatedDSN, schema string) {
+	t.Helper()
+	baseDSN := strings.TrimSpace(os.Getenv("ARTEX_TEST_PG_DSN"))
+	if baseDSN == "" {
+		baseDSN = strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
+	}
+	if baseDSN == "" {
+		t.Skipf("skipping auth DB test: set ARTEX_TEST_PG_DSN or ARTEX_PG_DSN to run in an isolated PostgreSQL schema")
+	}
+	admin, err := sql.Open("pgx", baseDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	if err := admin.Ping(); err != nil {
+		_ = admin.Close()
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+
+	seq := dbAuthTestSchemaSeq.Add(1)
+	schema = fmt.Sprintf("artex_db_auth_test_%d_%d", time.Now().UnixNano(), seq)
+	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		_ = admin.Close()
+		t.Skipf("cannot create isolated auth test schema %s (%v)", schema, err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
+			t.Errorf("drop isolated auth test schema %s: %v", schema, err)
+		}
+		_ = admin.Close()
+	})
+
+	if strings.Contains(baseDSN, "://") {
+		u, err := url.Parse(baseDSN)
+		if err != nil {
+			t.Fatalf("parse base DSN: %v", err)
+		}
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String(), schema
+	}
+	return baseDSN + " search_path=" + schema, schema
+}
+
+func openIsolatedAuthTestDB(t *testing.T) (*DB, string) {
+	t.Helper()
+	dsn, schema := isolatedAuthTestDSN(t)
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatalf("Open isolated auth schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	var curSchema string
+	if err := d.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("verify current_schema: %v", err)
+	}
+	if curSchema != schema {
+		t.Fatalf("expected isolated schema %q, got %q", schema, curSchema)
+	}
+	return d, dsn
+}
 
 func sha256Hex(v string) string {
 	sum := sha256.Sum256([]byte(v))
@@ -16,11 +84,7 @@ func sha256Hex(v string) string {
 }
 
 func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d, _ := openIsolatedAuthTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	sessID1 := "test-ses-1-" + suffix
@@ -115,11 +179,7 @@ func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
 }
 
 func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d, _ := openIsolatedAuthTestDB(t)
 
 	revokedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	ev := AuthAuditEvent{
@@ -186,11 +246,7 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 }
 
 func TestUpdatePasswordAndRevokeAllSessionsRollbackOnRevokeFailure(t *testing.T) {
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d, _ := openIsolatedAuthTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	settingKey := "test.auth.password_hash." + suffix
@@ -262,18 +318,14 @@ CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
 }
 
 func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing.T) {
-	d1, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	defer d1.Close()
+	_, dsn := openIsolatedAuthTestDB(t)
 
 	// Re-apply schema.sql via a second Open to verify repeated migration is idempotent.
-	d2, err := Open(testDSN(t))
+	d2, err := Open(dsn)
 	if err != nil {
 		t.Fatalf("second Open (repeated migration): %v", err)
 	}
-	defer d2.Close()
+	t.Cleanup(func() { _ = d2.Close() })
 
 	for _, table := range []string{
 		"guard_audit_entries",

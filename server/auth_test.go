@@ -2,14 +2,17 @@ package server
 
 import (
 	"crypto/tls"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -236,27 +239,97 @@ func TestLoadOrCreateJWTKeyGeneratesNewKeyWhenMissing(t *testing.T) {
 	}
 }
 
-func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Handler) {
+var authTestSchemaSeq atomic.Uint64
+
+const envAuthTestPGDSN = "ARTEX_TEST_PG_DSN"
+
+// resolveExplicitAuthTestPGDSN returns an explicitly configured PostgreSQL DSN
+// from the environment ONLY (ARTEX_TEST_PG_DSN > ARTEX_PG_DSN). It intentionally
+// never falls back to config.json so destructive auth tests cannot silently
+// connect to a user's application database.
+func resolveExplicitAuthTestPGDSN() (dsn, envName string, ok bool) {
+	if v := strings.TrimSpace(os.Getenv(envAuthTestPGDSN)); v != "" {
+		return v, envAuthTestPGDSN, true
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
+		return v, "ARTEX_PG_DSN", true
+	}
+	return "", "", false
+}
+
+// dsnWithSearchPath returns a copy of baseDSN pinned strictly to schema via
+// PostgreSQL's search_path connection parameter (excluding public).
+func dsnWithSearchPath(baseDSN, schema string) (string, error) {
+	if strings.Contains(baseDSN, "://") {
+		u, err := url.Parse(baseDSN)
+		if err != nil {
+			return "", err
+		}
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String(), nil
+	}
+	return baseDSN + " search_path=" + schema, nil
+}
+
+// createIsolatedAuthTestSchema creates a disposable PostgreSQL schema for a
+// single test and registers cleanup to drop it after the test finishes.
+// Tests skip if no explicit PostgreSQL test env var is set or if PostgreSQL /
+// schema creation is unavailable.
+func createIsolatedAuthTestSchema(t *testing.T) (isolatedDSN, schema string) {
 	t.Helper()
-	m, err := NewManager(t.TempDir(), "")
+	baseDSN, _, ok := resolveExplicitAuthTestPGDSN()
+	if !ok {
+		t.Skipf("skipping auth DB test: set %s or ARTEX_PG_DSN to run in an isolated PostgreSQL schema", envAuthTestPGDSN)
+	}
+	admin, err := sql.Open("pgx", baseDSN)
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	t.Cleanup(func() { _ = m.Close() })
+	if err := admin.Ping(); err != nil {
+		_ = admin.Close()
+		t.Skipf("postgres unavailable (%v)", err)
+	}
 
-	origHash, origOK, err := m.pg.GetSetting(authPassKey)
-	if err != nil {
-		t.Fatalf("read original password hash: %v", err)
+	seq := authTestSchemaSeq.Add(1)
+	schema = fmt.Sprintf("artex_auth_test_%d_%d", time.Now().UnixNano(), seq)
+	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		_ = admin.Close()
+		t.Skipf("cannot create isolated auth test schema %s (%v)", schema, err)
 	}
 	t.Cleanup(func() {
-		if origOK {
-			_ = m.pg.SetSetting(authPassKey, origHash)
-		} else {
-			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+		if _, err := admin.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
+			t.Errorf("drop isolated auth test schema %s: %v", schema, err)
 		}
-		_, _ = m.pg.Exec(`DELETE FROM auth_sessions`)
-		_, _ = m.pg.Exec(`DELETE FROM auth_audit_events`)
+		_ = admin.Close()
 	})
+
+	isolatedDSN, err = dsnWithSearchPath(baseDSN, schema)
+	if err != nil {
+		t.Fatalf("build isolated DSN for schema %s: %v", schema, err)
+	}
+	return isolatedDSN, schema
+}
+
+func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Handler) {
+	t.Helper()
+	isolatedDSN, schema := createIsolatedAuthTestSchema(t)
+	t.Setenv("ARTEX_PG_DSN", isolatedDSN)
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("NewManager in isolated schema %s: %v", schema, err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	var curSchema string
+	if err := m.pg.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("verify current_schema: %v", err)
+	}
+	if curSchema != schema {
+		t.Fatalf("auth test expected isolated schema %q, got %q", schema, curSchema)
+	}
 
 	if initialPassword != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(initialPassword), bcrypt.MinCost)
@@ -266,8 +339,6 @@ func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Ha
 		if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
 			t.Fatalf("SetSetting: %v", err)
 		}
-	} else {
-		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
 	}
 
 	s := &Server{
@@ -841,5 +912,172 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 	}
 	if !foundUntrustedCreated {
 		t.Fatalf("expected session.created audit event for 203.0.113.77 (cookie_httponly), got %+v", events)
+	}
+}
+
+func TestSetupAuthTestServerSkipsWithoutExplicitIsolatedEnv(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"database":{"dsn":"postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable"}}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	t.Setenv(envAuthTestPGDSN, "")
+	t.Setenv("ARTEX_PG_DSN", "")
+
+	if dsn, envName, ok := resolveExplicitAuthTestPGDSN(); ok {
+		t.Fatalf("expected no explicit auth test DSN when env vars are unset, got %s=%q", envName, dsn)
+	}
+
+	reachedAfterSetup := false
+	t.Run("skips_without_env", func(t *testing.T) {
+		setupAuthTestServer(t, "should-skip-password")
+		reachedAfterSetup = true
+	})
+	if reachedAfterSetup {
+		t.Fatalf("setupAuthTestServer must skip when explicit isolated PostgreSQL env vars are unset")
+	}
+}
+
+func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
+	baseDSN, _, ok := resolveExplicitAuthTestPGDSN()
+	if !ok {
+		t.Skipf("skipping isolation assertion: set %s or ARTEX_PG_DSN", envAuthTestPGDSN)
+	}
+	baseDB, err := db.Open(baseDSN)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = baseDB.Close() })
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	sentinelSessionID := "preexisting-ses-" + suffix
+	sentinelTokenHash := hashSessionToken("preexisting-raw-token-" + suffix)
+	sentinelAuditSessionID := "preexisting-audit-" + suffix
+	sentinelSettingKey := "test.auth.preexisting." + suffix
+	sentinelSettingVal := "keep-me-intact-" + suffix
+
+	if err := baseDB.SetSetting(sentinelSettingKey, sentinelSettingVal); err != nil {
+		t.Fatalf("seed sentinel setting: %v", err)
+	}
+	if _, err := baseDB.CreateAuthSession(sentinelSessionID, sentinelTokenHash, "ARTEX", "198.51.100.77", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("seed sentinel auth_session: %v", err)
+	}
+	savedAudit, err := baseDB.RecordAuthAuditEvent(db.AuthAuditEvent{
+		Event:     "session.created",
+		Actor:     "ARTEX",
+		Subject:   "ARTEX",
+		SessionID: sentinelAuditSessionID,
+		Reason:    "preexisting_sentinel",
+		SourceIP:  "198.51.100.77",
+		Transport: "cookie_httponly_secure",
+	})
+	if err != nil {
+		t.Fatalf("seed sentinel auth_audit_event: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = baseDB.Exec(`DELETE FROM auth_sessions WHERE session_id = $1`, sentinelSessionID)
+		_, _ = baseDB.Exec(`DELETE FROM auth_audit_events WHERE id = $1`, savedAudit.ID)
+		_, _ = baseDB.Exec(`DELETE FROM settings WHERE key = $1`, sentinelSettingKey)
+	})
+
+	origPassHash, origPassOK, err := baseDB.GetSetting(authPassKey)
+	if err != nil {
+		t.Fatalf("read base password setting: %v", err)
+	}
+
+	var isolatedSchema string
+	t.Run("isolated_auth_lifecycle", func(t *testing.T) {
+		s, h := setupAuthTestServer(t, "isolated-pass-123")
+		if err := s.m.pg.QueryRow(`SELECT current_schema()`).Scan(&isolatedSchema); err != nil {
+			t.Fatalf("read isolated schema: %v", err)
+		}
+
+		// Login, change password (bulk revokes sessions inside the isolated schema),
+		// re-login with new password, and logout.
+		loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"isolated-pass-123"}`))
+		loginReq.RemoteAddr = "198.51.100.10:56000"
+		loginRec := httptest.NewRecorder()
+		h.ServeHTTP(loginRec, loginReq)
+		if loginRec.Code != http.StatusOK {
+			t.Fatalf("isolated login status=%d want 200; body=%s", loginRec.Code, loginRec.Body.String())
+		}
+		c1 := findCookie(loginRec.Result().Cookies(), sessionCookieName)
+		if c1 == nil {
+			t.Fatalf("missing session cookie")
+		}
+
+		chReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"isolated-pass-123","new_password":"isolated-pass-456"}`))
+		chReq.RemoteAddr = "198.51.100.10:56001"
+		chReq.AddCookie(c1)
+		chRec := httptest.NewRecorder()
+		h.ServeHTTP(chRec, chReq)
+		if chRec.Code != http.StatusOK {
+			t.Fatalf("isolated change-password status=%d want 200; body=%s", chRec.Code, chRec.Body.String())
+		}
+
+		login2Req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"isolated-pass-456"}`))
+		login2Req.RemoteAddr = "198.51.100.10:56002"
+		login2Rec := httptest.NewRecorder()
+		h.ServeHTTP(login2Rec, login2Req)
+		if login2Rec.Code != http.StatusOK {
+			t.Fatalf("isolated re-login status=%d want 200; body=%s", login2Rec.Code, login2Rec.Body.String())
+		}
+		c2 := findCookie(login2Rec.Result().Cookies(), sessionCookieName)
+		if c2 == nil {
+			t.Fatalf("missing re-login session cookie")
+		}
+
+		logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+		logoutReq.RemoteAddr = "198.51.100.10:56003"
+		logoutReq.AddCookie(c2)
+		logoutRec := httptest.NewRecorder()
+		h.ServeHTTP(logoutRec, logoutReq)
+		if logoutRec.Code != http.StatusOK {
+			t.Fatalf("isolated logout status=%d want 200; body=%s", logoutRec.Code, logoutRec.Body.String())
+		}
+	})
+
+	// Pre-existing session in the base schema MUST remain intact and unrevoked.
+	sess, err := baseDB.ValidateAuthSession(sentinelTokenHash)
+	if err != nil {
+		t.Fatalf("ValidateAuthSession on base schema: %v", err)
+	}
+	if sess == nil || sess.SessionID != sentinelSessionID || sess.RevokedAt != nil {
+		t.Fatalf("pre-existing base session was altered or deleted: %+v", sess)
+	}
+
+	// Pre-existing audit event in the base schema MUST remain intact.
+	var auditCount int
+	if err := baseDB.QueryRow(`SELECT count(*) FROM auth_audit_events WHERE id = $1 AND session_id = $2`, savedAudit.ID, sentinelAuditSessionID).Scan(&auditCount); err != nil {
+		t.Fatalf("query sentinel audit event: %v", err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("pre-existing base audit event count = %d, want 1", auditCount)
+	}
+
+	// Pre-existing settings (sentinel key and auth.password_hash) MUST remain unchanged.
+	gotSentinelVal, sentinelOK, err := baseDB.GetSetting(sentinelSettingKey)
+	if err != nil || !sentinelOK || gotSentinelVal != sentinelSettingVal {
+		t.Fatalf("pre-existing sentinel setting altered: ok=%v val=%q err=%v", sentinelOK, gotSentinelVal, err)
+	}
+	afterPassHash, afterPassOK, err := baseDB.GetSetting(authPassKey)
+	if err != nil {
+		t.Fatalf("read base password setting after isolated test: %v", err)
+	}
+	if afterPassOK != origPassOK || afterPassHash != origPassHash {
+		t.Fatalf("base auth.password_hash was altered: before=(%v,%q) after=(%v,%q)", origPassOK, origPassHash, afterPassOK, afterPassHash)
+	}
+
+	// Disposable schema MUST have been dropped during subtest cleanup.
+	if isolatedSchema == "" || isolatedSchema == "public" {
+		t.Fatalf("expected non-public isolated schema name, got %q", isolatedSchema)
+	}
+	var schemaExists bool
+	if err := baseDB.QueryRow(`SELECT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)`, isolatedSchema).Scan(&schemaExists); err != nil {
+		t.Fatalf("check dropped schema %s: %v", isolatedSchema, err)
+	}
+	if schemaExists {
+		t.Fatalf("expected isolated test schema %q to be dropped after cleanup", isolatedSchema)
 	}
 }
