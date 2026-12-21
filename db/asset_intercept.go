@@ -57,11 +57,6 @@ func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 	return out, rows.Err()
 }
 
-// CreateAssetInterceptRule inserts a new user rule (builtin is always false here).
-func (d *DB) CreateAssetInterceptRule(kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	return d.CreateAssetInterceptRuleAudited(context.Background(), kind, pattern, note, enabled, GovernanceAuditInput{})
-}
-
 func lockAssetInterceptRule(id int64) func(context.Context, *sql.Tx) (AssetInterceptRule, error) {
 	return func(ctx context.Context, tx *sql.Tx) (AssetInterceptRule, error) {
 		return scanAssetInterceptRule(tx.QueryRowContext(ctx, `SELECT `+assetInterceptRuleCols+` FROM asset_intercept_rules WHERE id=$1 FOR UPDATE`, id))
@@ -95,11 +90,6 @@ RETURNING `+assetInterceptRuleCols,
 	)
 }
 
-// UpdateAssetInterceptRule replaces the editable fields of an existing rule.
-func (d *DB) UpdateAssetInterceptRule(id int64, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	return d.UpdateAssetInterceptRuleAudited(context.Background(), id, kind, pattern, note, enabled, GovernanceAuditInput{})
-}
-
 // UpdateAssetInterceptRuleAudited updates an active global asset rule and
 // records an audit event atomically. Disabling a built-in rule requires an
 // explicit non-empty reason.
@@ -118,13 +108,6 @@ RETURNING `+assetInterceptRuleCols,
 	)
 }
 
-// DeleteAssetInterceptRule soft-deletes (revokes) a rule instead of hard-deleting it.
-// Built-in rules are never permanently deleted.
-func (d *DB) DeleteAssetInterceptRule(id int64) error {
-	_, err := d.RevokeAssetInterceptRuleAudited(context.Background(), id, GovernanceAuditInput{Reason: "revoked"})
-	return err
-}
-
 // RevokeAssetInterceptRuleAudited transitions an active global asset rule to
 // revoked state (leaving the row intact) and writes a rule.revoked audit event
 // atomically. Built-in rules require an explicit non-empty reason.
@@ -140,12 +123,6 @@ WHERE id=$1
 RETURNING `+assetInterceptRuleCols, id, in.Actor, in.Reason))
 		},
 	)
-}
-
-// ToggleAssetInterceptRule flips the enabled state of a rule.
-func (d *DB) ToggleAssetInterceptRule(id int64, enabled bool) error {
-	_, err := d.ToggleAssetInterceptRuleAudited(context.Background(), id, enabled, GovernanceAuditInput{})
-	return err
 }
 
 // ToggleAssetInterceptRuleAudited flips enabled on an active global asset rule

@@ -1436,20 +1436,33 @@ export default function DashboardPage() {
           <SectionTitle icon={ShieldCheckIcon}>系统状态</SectionTitle>
 
           <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
-              <div className="text-[10px] text-muted-foreground">LLM 配置</div>
-              <Badge
-                variant="outline"
-                className={cn(
-                  "text-[10px]",
-                  stats?.llm_configured
-                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-                    : "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-400",
-                )}
+            {stats?.llm_configured ? (
+              <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
+                <div className="text-[10px] text-muted-foreground">LLM 配置</div>
+                <Badge
+                  variant="outline"
+                  className="border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-700 dark:text-emerald-400"
+                >
+                  已配置
+                </Badge>
+              </div>
+            ) : (
+              <Link
+                href="/system/llm"
+                className="group flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 transition-colors hover:border-amber-500/50 hover:bg-amber-500/10"
               >
-                {stats?.llm_configured ? "已配置" : "未配置"}
-              </Badge>
-            </div>
+                <div className="text-[10px] text-muted-foreground group-hover:text-foreground">LLM 配置</div>
+                <span className="inline-flex items-center gap-1">
+                  <Badge
+                    variant="outline"
+                    className="border-red-500/30 bg-red-500/10 text-[10px] text-red-700 dark:text-red-400"
+                  >
+                    未配置
+                  </Badge>
+                  <ArrowUpRightIcon className="size-3 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-foreground" />
+                </span>
+              </Link>
+            )}
 
             <div className="flex items-center justify-between rounded-lg border bg-muted/20 px-3 py-2">
               <div className="text-[10px] text-muted-foreground">流量捕获</div>

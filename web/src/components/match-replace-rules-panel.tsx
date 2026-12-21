@@ -39,7 +39,7 @@ import {
   REWRITE_SECTION_LABEL,
   rewriteActionBadgeClass,
 } from "@/lib/rewrite-rules";
-import type { ProxyRewriteRule, ProxyRewriteRuleInput } from "@/lib/types";
+import type { ProxyRewriteRule, ProxyRewriteRuleInput, ProxyRewriteRuleUpdateInput } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface MatchReplaceRulesPanelProps {
@@ -67,7 +67,10 @@ export function MatchReplaceRulesPanel({
   onEditRule,
   onReload,
 }: MatchReplaceRulesPanelProps) {
-  const [revealedIds, setRevealedIds] = React.useState<Set<number>>(() => new Set());
+  const [revealedSecrets, setRevealedSecrets] = React.useState<
+    Record<number, { match_pattern: string; replace_value: string }>
+  >({});
+  const [revealingId, setRevealingId] = React.useState<number | null>(null);
   const [pendingDelete, setPendingDelete] = React.useState<ProxyRewriteRule | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [reordering, setReordering] = React.useState(false);
@@ -79,13 +82,27 @@ export function MatchReplaceRulesPanel({
     return Math.ceil((maxP + 10) / 10) * 10;
   }, [rules]);
 
-  const toggleReveal = (id: number) => {
-    setRevealedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggleReveal = async (id: number) => {
+    if (revealedSecrets[id]) {
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    setRevealingId(id);
+    try {
+      const res = await api.revealTrafficRewriteRule(id);
+      setRevealedSecrets((prev) => ({
+        ...prev,
+        [id]: { match_pattern: res.match_pattern, replace_value: res.replace_value },
+      }));
+    } catch (e) {
+      toast.error(`获取敏感值失败：${(e as Error).message}`);
+    } finally {
+      setRevealingId((cur) => (cur === id ? null : cur));
+    }
   };
 
   const handleToggle = async (rule: ProxyRewriteRule, nextEnabled: boolean) => {
@@ -115,12 +132,18 @@ export function MatchReplaceRulesPanel({
     }
   };
 
-  const handleSubmit = async (input: ProxyRewriteRuleInput) => {
+  const handleSubmit = async (input: ProxyRewriteRuleUpdateInput) => {
     if (editingRule) {
       await api.updateTrafficRewriteRule(editingRule.id, input);
+      setRevealedSecrets((prev) => {
+        if (!(editingRule.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[editingRule.id];
+        return next;
+      });
       toast.success("已更新替换规则并热重载到代理");
     } else {
-      await api.createTrafficRewriteRule(input);
+      await api.createTrafficRewriteRule(input as ProxyRewriteRuleInput);
       toast.success("已新建替换规则并热重载到代理");
     }
     await onReload();
@@ -128,14 +151,33 @@ export function MatchReplaceRulesPanel({
 
   const confirmDelete = async () => {
     if (!pendingDelete) return;
+    const target = pendingDelete;
     setDeleting(true);
     try {
-      await api.deleteTrafficRewriteRule(pendingDelete.id);
-      toast.success(`已删除规则「${pendingDelete.name}」`);
+      let res: { deleted: boolean; reload_error?: string };
+      try {
+        res = await api.deleteTrafficRewriteRule(target.id);
+      } catch (e) {
+        toast.error(`删除失败：${(e as Error).message}`);
+        return;
+      }
       setPendingDelete(null);
-      await onReload();
-    } catch (e) {
-      toast.error(`删除失败：${(e as Error).message}`);
+      setRevealedSecrets((prev) => {
+        if (!(target.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[target.id];
+        return next;
+      });
+      if (res.reload_error) {
+        toast.warning(`规则「${target.name}」已从数据库删除，但代理热重载失败：${res.reload_error}`);
+      } else {
+        toast.success(`已删除规则「${target.name}」`);
+      }
+      try {
+        await onReload();
+      } catch (e) {
+        toast.warning(`规则「${target.name}」已删除，但刷新列表失败：${(e as Error).message}`);
+      }
     } finally {
       setDeleting(false);
     }
@@ -188,7 +230,9 @@ export function MatchReplaceRulesPanel({
             <TableBody>
               {rules.map((rule, index) => {
                 const sensitive = isSensitiveRewriteRule(rule);
-                const revealed = revealedIds.has(rule.id);
+                const revealedData = revealedSecrets[rule.id];
+                const revealed = Boolean(revealedData);
+                const displayRule = revealedData ? { ...rule, ...revealedData } : rule;
                 const isEditing = drawerOpen && editingRule?.id === rule.id;
                 return (
                   <TableRow key={rule.id} className={cn(isEditing && "bg-accent/60")}>
@@ -249,15 +293,22 @@ export function MatchReplaceRulesPanel({
                     </TableCell>
                     <TableCell className="max-w-xs">
                       <div className="inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-foreground/90">
-                        <span className="truncate">{formatRewriteMatchSummary(rule, revealed)}</span>
+                        <span className="truncate">{formatRewriteMatchSummary(displayRule, revealed)}</span>
                         {sensitive ? (
                           <button
                             type="button"
+                            disabled={revealingId === rule.id}
                             aria-label={revealed ? "隐藏敏感值" : "显示敏感值"}
-                            onClick={() => toggleReveal(rule.id)}
-                            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            onClick={() => void toggleReveal(rule.id)}
+                            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
                           >
-                            {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                            {revealingId === rule.id ? (
+                              <Loader2Icon className="size-3.5 animate-spin" />
+                            ) : revealed ? (
+                              <EyeOffIcon className="size-3.5" />
+                            ) : (
+                              <EyeIcon className="size-3.5" />
+                            )}
                           </button>
                         ) : null}
                       </div>
@@ -314,6 +365,7 @@ export function MatchReplaceRulesPanel({
         onOpenChange={onDrawerOpenChange}
         editing={editingRule}
         defaultPriority={nextPriority}
+        onReveal={(id) => api.revealTrafficRewriteRule(id)}
         onSubmit={handleSubmit}
       />
 

@@ -42,6 +42,43 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 	}
 }
 
+func TestAllowUnredactedExportsPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	t.Setenv("ARTEX_ALLOW_UNREDACTED_EXPORTS", "")
+
+	// Default when missing: fail-closed false.
+	if AllowUnredactedExports() {
+		t.Fatal("expected AllowUnredactedExports() == false by default")
+	}
+
+	// Config file true enables opt-out.
+	_ = os.WriteFile(cfgPath, []byte(`{"allow_unredacted_exports":true}`), 0o644)
+	if !AllowUnredactedExports() {
+		t.Fatal("expected AllowUnredactedExports() == true from config file")
+	}
+
+	// Env false overrides config file true.
+	t.Setenv("ARTEX_ALLOW_UNREDACTED_EXPORTS", "false")
+	if AllowUnredactedExports() {
+		t.Fatal("expected env false to override config true")
+	}
+
+	// Invalid env value fails closed to false.
+	t.Setenv("ARTEX_ALLOW_UNREDACTED_EXPORTS", "not-a-bool")
+	if AllowUnredactedExports() {
+		t.Fatal("expected invalid env value to fail closed to false")
+	}
+
+	// Env true overrides config file false.
+	_ = os.WriteFile(cfgPath, []byte(`{"allow_unredacted_exports":false}`), 0o644)
+	t.Setenv("ARTEX_ALLOW_UNREDACTED_EXPORTS", "true")
+	if !AllowUnredactedExports() {
+		t.Fatal("expected env true to override config false")
+	}
+}
+
 func TestAuditConfigPrecedence(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")

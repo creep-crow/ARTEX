@@ -110,6 +110,12 @@ func (d *DB) ListGlobalProxyRewriteRules() ([]ProxyRewriteRule, error) {
 	return out, rows.Err()
 }
 
+// GetGlobalProxyRewriteRule returns a single global rule by ID.
+func (d *DB) GetGlobalProxyRewriteRule(id int64) (ProxyRewriteRule, error) {
+	row := d.QueryRow(`SELECT `+proxyRewriteRuleCols+` FROM proxy_rewrite_rules WHERE id=$1 AND task_id IS NULL`, id)
+	return scanProxyRewriteRule(row)
+}
+
 // CreateGlobalProxyRewriteRule inserts a new global match-and-replace rule.
 func (d *DB) CreateGlobalProxyRewriteRule(in ProxyRewriteRuleInput) (ProxyRewriteRule, error) {
 	row := d.QueryRow(`
@@ -197,6 +203,12 @@ func (d *DB) ListTaskProxyRewriteRules(taskID int64) ([]ProxyRewriteRule, error)
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// GetTaskProxyRewriteRule returns a single task-scoped rule by task ID and rule ID.
+func (d *DB) GetTaskProxyRewriteRule(taskID, ruleID int64) (ProxyRewriteRule, error) {
+	row := d.QueryRow(`SELECT `+proxyRewriteRuleCols+` FROM proxy_rewrite_rules WHERE id=$1 AND task_id=$2`, ruleID, taskID)
+	return scanProxyRewriteRule(row)
 }
 
 // CreateTaskProxyRewriteRule inserts a rewrite rule scoped to a task.

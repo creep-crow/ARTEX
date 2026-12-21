@@ -19,5 +19,8 @@
   },
 
   "_comment_skill_dir": "skill 根目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
-  "skill_dir": "/opt/artex/skills"
+  "skill_dir": "/opt/artex/skills",
+
+  "_comment_allow_unredacted_exports": "是否允许管理员在提供审计原因的前提下申请未脱敏导出或无损归档（默认 false；环境变量 ARTEX_ALLOW_UNREDACTED_EXPORTS 优先）。",
+  "allow_unredacted_exports": false
 }

@@ -191,7 +191,7 @@ func RedactURL(rawURL string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return RedactTextPatterns(rawURL)
+		return redactMalformedURL(rawURL)
 	}
 	changed := false
 	if u.User != nil {
@@ -206,12 +206,24 @@ func RedactURL(rawURL string) string {
 		}
 	}
 	if u.Fragment != "" {
-		redactedFrag, fChanged := redactQueryString(u.Fragment)
+		var redactedFrag string
+		var fChanged bool
+		if prefix, q, ok := strings.Cut(u.Fragment, "?"); ok {
+			rq, qChanged := redactQueryString(q)
+			if qChanged {
+				redactedFrag = prefix + "?" + rq
+				fChanged = true
+			}
+		} else {
+			redactedFrag, fChanged = redactQueryString(u.Fragment)
+		}
 		if fChanged {
 			u.Fragment = redactedFrag
+			u.RawFragment = ""
 			changed = true
 		} else if looksLikeSecretValue(u.Fragment) {
 			u.Fragment = RedactedPlaceholder
+			u.RawFragment = ""
 			changed = true
 		}
 	}
@@ -387,12 +399,24 @@ func redactJSONBody(body []byte) ([]byte, bool) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
 }
 
+func isNumericTokenCounterKey(name string) bool {
+	norm := normalizeKey(name)
+	return strings.HasSuffix(norm, "tokens") ||
+		strings.HasSuffix(norm, "tokencount") ||
+		strings.HasSuffix(norm, "tokensused")
+}
+
 func redactJSONValue(v any) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
 		changed := false
 		for k, val := range x {
 			if isSensitiveKey(k) {
+				if isNumericTokenCounterKey(k) {
+					if _, isNum := val.(json.Number); isNum {
+						continue
+					}
+				}
 				if val != nil {
 					if s, ok := val.(string); !ok || s != "" {
 						x[k] = RedactedPlaceholder

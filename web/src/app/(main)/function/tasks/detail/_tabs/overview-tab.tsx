@@ -51,6 +51,7 @@ import type {
   ModelTokenStat,
   ProxyRewriteRule,
   ProxyRewriteRuleInput,
+  ProxyRewriteRuleUpdateInput,
   TaskConstraint,
   TaskGoal,
   TaskNode,
@@ -1392,40 +1393,63 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
   const [busy, setBusy] = React.useState(false);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [editingRule, setEditingRule] = React.useState<ProxyRewriteRule | null>(null);
-  const [revealedIds, setRevealedIds] = React.useState<Set<number>>(() => new Set());
+  const [revealedSecrets, setRevealedSecrets] = React.useState<
+    Record<number, { match_pattern: string; replace_value: string }>
+  >({});
+  const [revealingId, setRevealingId] = React.useState<number | null>(null);
 
   const load = React.useCallback(async () => {
-    try {
-      setRules(await api.taskRewriteRules(taskId));
-    } catch {
-      // 忽略瞬时错误
-    }
+    setRules(await api.taskRewriteRules(taskId));
   }, [taskId]);
 
   React.useEffect(() => {
-    void load();
+    void load().catch(() => {
+      // 忽略瞬时错误
+    });
   }, [load]);
 
-  function toggleReveal(id: number) {
-    setRevealedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  async function toggleReveal(id: number) {
+    if (revealedSecrets[id]) {
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    setRevealingId(id);
+    try {
+      const res = await api.revealTaskRewriteRule(taskId, id);
+      setRevealedSecrets((prev) => ({
+        ...prev,
+        [id]: { match_pattern: res.match_pattern, replace_value: res.replace_value },
+      }));
+    } catch (e) {
+      toast.error(`获取敏感值失败：${(e as Error).message}`);
+    } finally {
+      setRevealingId((cur) => (cur === id ? null : cur));
+    }
   }
 
-  async function handleSave(payload: ProxyRewriteRuleInput) {
+  async function handleSave(payload: ProxyRewriteRuleUpdateInput) {
     setBusy(true);
     try {
       if (editingRule != null) {
         await api.updateTaskRewriteRule(taskId, editingRule.id, payload);
+        setRevealedSecrets((prev) => {
+          if (!(editingRule.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[editingRule.id];
+          return next;
+        });
         toast.success("任务替换规则已更新");
       } else {
-        await api.createTaskRewriteRule(taskId, payload);
+        await api.createTaskRewriteRule(taskId, payload as ProxyRewriteRuleInput);
         toast.success("任务替换规则已创建并热加载");
       }
-      await load();
+      await load().catch(() => {
+        // 忽略瞬时刷新错误
+      });
     } catch (e) {
       toast.error((e as Error).message);
       throw e;
@@ -1438,21 +1462,38 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.map((r) => (r.id === rule.id ? { ...r, enabled } : r)));
     try {
       await api.toggleTaskRewriteRule(taskId, rule.id, enabled);
-      await load();
+      await load().catch(() => undefined);
     } catch (e) {
       toast.error("切换失败：" + (e as Error).message);
-      await load();
+      await load().catch(() => undefined);
     }
   }
 
   async function handleDelete(rule: ProxyRewriteRule) {
-    setRules((prev) => prev.filter((r) => r.id !== rule.id));
+    let res: { deleted: boolean; reload_error?: string };
     try {
-      await api.deleteTaskRewriteRule(taskId, rule.id);
-      toast.success("已删除任务替换规则");
+      res = await api.deleteTaskRewriteRule(taskId, rule.id);
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
+      await load().catch(() => undefined);
+      return;
+    }
+    setRules((prev) => prev.filter((r) => r.id !== rule.id));
+    setRevealedSecrets((prev) => {
+      if (!(rule.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[rule.id];
+      return next;
+    });
+    if (res.reload_error) {
+      toast.warning(`任务替换规则已从数据库删除，但代理热重载失败：${res.reload_error}`);
+    } else {
+      toast.success("已删除任务替换规则");
+    }
+    try {
       await load();
+    } catch (e) {
+      toast.warning(`任务替换规则已删除，但刷新列表失败：${(e as Error).message}`);
     }
   }
 
@@ -1485,8 +1526,10 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
           <div className="flex flex-col gap-2">
             {rules.map((r) => {
               const sensitive = isSensitiveRewriteRule(r);
-              const revealed = revealedIds.has(r.id);
-              const summary = formatRewriteMatchSummary(r, revealed);
+              const revealedData = revealedSecrets[r.id];
+              const revealed = Boolean(revealedData);
+              const displayRule = revealedData ? { ...r, ...revealedData } : r;
+              const summary = formatRewriteMatchSummary(displayRule, revealed);
               return (
                 <div
                   key={r.id}
@@ -1513,7 +1556,8 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
                       size="sm"
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
-                      onClick={() => toggleReveal(r.id)}
+                      disabled={revealingId === r.id}
+                      onClick={() => void toggleReveal(r.id)}
                       title={revealed ? "隐藏敏感值" : "显示敏感值"}
                     >
                       {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
@@ -1556,6 +1600,7 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
         editing={editingRule}
         defaultPriority={(rules.length + 1) * 10}
         titlePrefix="任务"
+        onReveal={(id) => api.revealTaskRewriteRule(taskId, id)}
         onSubmit={handleSave}
       />
     </Card>
