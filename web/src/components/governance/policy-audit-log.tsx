@@ -21,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { createLatestRequestRunner, localDateRangeToUtcBounds } from "@/lib/policy-audit-log";
 import type { GovernanceAuditEvent, GovernanceAuditFilter } from "@/lib/types";
 
 const RESOURCE_TYPE_LABELS: Record<string, string> = {
@@ -111,26 +112,43 @@ export function PolicyAuditLogPanel({ defaultResourceType = "" }: { defaultResou
   const [toDate, setToDate] = React.useState("");
 
   const [selected, setSelected] = React.useState<GovernanceAuditEvent | null>(null);
+  const runnerRef = React.useRef<ReturnType<typeof createLatestRequestRunner> | null>(null);
+
+  React.useEffect(() => {
+    const runner = createLatestRequestRunner();
+    runnerRef.current = runner;
+    return () => {
+      runner.dispose();
+      if (runnerRef.current === runner) {
+        runnerRef.current = null;
+      }
+    };
+  }, []);
 
   const load = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const filter: GovernanceAuditFilter = {};
-      if (resourceType && resourceType !== "all") filter.resource_type = resourceType;
-      if (action && action !== "all") filter.action = action;
-      if (actor.trim()) filter.actor = actor.trim();
-      if (resourceId.trim()) filter.resource_id = resourceId.trim();
-      if (fromDate) filter.from = fromDate;
-      if (toDate) filter.to = toDate;
+    const runner = runnerRef.current;
+    if (!runner) return;
 
-      const res = await api.governanceAuditEvents(page, pageSize, filter);
-      setEvents(res.events);
-      setTotal(res.total);
-    } catch (e) {
-      toast.error("加载策略审计日志失败: " + (e as Error).message);
-    } finally {
-      setLoading(false);
-    }
+    const filter: GovernanceAuditFilter = {};
+    if (resourceType && resourceType !== "all") filter.resource_type = resourceType;
+    if (action && action !== "all") filter.action = action;
+    if (actor.trim()) filter.actor = actor.trim();
+    if (resourceId.trim()) filter.resource_id = resourceId.trim();
+    const dateBounds = localDateRangeToUtcBounds(fromDate, toDate);
+    if (dateBounds.from) filter.from = dateBounds.from;
+    if (dateBounds.to_before) filter.to_before = dateBounds.to_before;
+
+    await runner.run(() => api.governanceAuditEvents(page, pageSize, filter), {
+      onStart: () => setLoading(true),
+      onSuccess: (res) => {
+        setEvents(res.events);
+        setTotal(res.total);
+      },
+      onError: (e) => {
+        toast.error("加载策略审计日志失败: " + (e as Error).message);
+      },
+      onFinish: () => setLoading(false),
+    });
   }, [page, resourceType, action, actor, resourceId, fromDate, toDate]);
 
   React.useEffect(() => {

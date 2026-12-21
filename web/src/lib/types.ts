@@ -1456,6 +1456,7 @@ export interface GovernanceAuditFilter {
   actor?: string;
   from?: string;
   to?: string;
+  to_before?: string;
 }
 
 export interface GovernanceAuditPage {

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -787,6 +788,7 @@ function ProfileSheet({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function LLMPage() {
+  const confirm = useConfirm();
   const [activeTab, setActiveTab] = React.useState<"profiles" | "retry" | "pricing">("profiles");
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
@@ -850,13 +852,21 @@ export default function LLMPage() {
       toast.error("无法删除当前激活的配置");
       return;
     }
-    try {
-      await api.deleteLLMProfile(p.id);
-      toast.success(`已删除：${p.name}`);
-      await load();
-    } catch (e) {
-      toast.error(`删除失败：${(e as Error).message}`);
-    }
+    await confirm({
+      title: `删除模型配置「${p.name}」？`,
+      description: `删除后将永久移除该配置的 API Key 与模型参数（${p.model}），且若参与轮询将一并移出轮询链。此操作不可撤销。`,
+      confirmLabel: "确认删除",
+      variant: "destructive",
+      onConfirm: async () => {
+        try {
+          await api.deleteLLMProfile(p.id);
+          toast.success(`已删除：${p.name}`);
+          await load();
+        } catch (e) {
+          toast.error(`删除失败：${(e as Error).message}`);
+        }
+      },
+    });
   }
 
   const poolOn = pool?.enabled ?? false;
@@ -965,6 +975,7 @@ export default function LLMPage() {
                           e.stopPropagation();
                           void activate(p.id, p.name);
                         }}
+                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         {p.is_default ? "已激活" : "设为激活"}
                       </Button>
@@ -976,6 +987,7 @@ export default function LLMPage() {
                           e.stopPropagation();
                           void remove(p);
                         }}
+                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         <Trash2Icon className="text-destructive" />
                       </Button>
