@@ -154,7 +154,9 @@ func TestProxiedRequestsDoNotBlockDuringHostDeleteStageOrExportLock(t *testing.T
 	tr.wmu.RUnlock()
 
 	// All 16 proxied requests + 8 sink requests must flush cleanly.
-	tr.Flush()
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 	u, _ := url.Parse(srv.URL)
 	rows, err := tr.Search(u.Hostname(), 0, 100)
 	if err != nil {
@@ -254,7 +256,9 @@ func TestQueueMemoryCapEnforcesBackpressureAndTracksCounters(t *testing.T) {
 
 	// Release writer so queued items drain cleanly.
 	tr.wmu.Unlock()
-	tr.Flush()
+	if err := tr.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
 
 	if queuedBytes > 512*1024 {
 		t.Fatalf("queueBytes = %d exceeded cap %d", queuedBytes, 512*1024)
@@ -449,4 +453,126 @@ VALUES('legacy-2', 'GET /blob HTTP/1.1', X'', NULL, 'HTTP 200', ?, ?)`, legacyBl
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("gcBlobs did not remove unreferenced orphan blob (err=%v)", err)
 	}
+}
+
+func installCommitFailureTrigger(t *testing.T, tr *Traffic) {
+	t.Helper()
+	// Pin to a single connection so PRAGMA foreign_keys=ON applies to writeBatch.
+	tr.DB().SetMaxOpenConns(1)
+	stmts := []string{
+		`PRAGMA foreign_keys = ON`,
+		`CREATE TABLE test_fk_parent (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE test_fk_child (parent_id INTEGER REFERENCES test_fk_parent(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TRIGGER test_fail_on_commit AFTER INSERT ON exchanges
+		 BEGIN
+		   INSERT INTO test_fk_child(parent_id) VALUES (999999);
+		 END`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tr.DB().Exec(stmt); err != nil {
+			t.Fatalf("setup commit failure trigger (%s): %v", stmt, err)
+		}
+	}
+}
+
+func TestCommitFailureReportsErrorOnFlushAndClose(t *testing.T) {
+	t.Run("flush_and_close_report_commit_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		tr, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		installCommitFailureTrigger(t, tr)
+
+		tr.qmu.Lock()
+		tr.flushInterval = 10 * time.Second
+		tr.batchSize = 100
+		tr.qmu.Unlock()
+
+		const total = 3
+		s := &sink{t: tr}
+		for i := 0; i < total; i++ {
+			s.Response(newFlow("fail-commit.example.com", "POST", fmt.Sprintf("/fake/%d", i), []byte("fake-req"), []byte("fake-resp")))
+		}
+
+		flushErr := tr.Flush()
+		if flushErr == nil {
+			t.Fatalf("Flush() = nil, want non-nil error when SQLite commit fails")
+		}
+		if !strings.Contains(flushErr.Error(), "commit batch") {
+			t.Fatalf("Flush() error = %q, want error from commit batch", flushErr)
+		}
+
+		stats := tr.Stats()
+		if stats.Queued != total || stats.Flushed != 0 || stats.Failed != total || stats.Dropped != 0 {
+			t.Fatalf("Stats after failed Flush = %+v, want Queued=%d Flushed=0 Failed=%d Dropped=0", stats, total, total)
+		}
+
+		closeErr := tr.Close()
+		if closeErr == nil {
+			t.Fatalf("Close() = nil, want non-nil error after SQLite commit failure")
+		}
+
+		// Reopen the temp database and confirm no rows were persisted.
+		tr2, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer tr2.Close()
+
+		cnt, err := tr2.Count()
+		if err != nil {
+			t.Fatalf("Count after reopen: %v", err)
+		}
+		if cnt != 0 {
+			t.Fatalf("Count after reopen = %d, want 0", cnt)
+		}
+	})
+
+	t.Run("close_without_flush_reports_commit_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		tr, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		installCommitFailureTrigger(t, tr)
+
+		tr.qmu.Lock()
+		tr.flushInterval = 10 * time.Second
+		tr.batchSize = 100
+		tr.qmu.Unlock()
+
+		const total = 2
+		s := &sink{t: tr}
+		for i := 0; i < total; i++ {
+			s.Response(newFlow("fail-close.example.com", "GET", fmt.Sprintf("/fake/%d", i), nil, []byte("fake-body")))
+		}
+
+		closeErr := tr.Close()
+		if closeErr == nil {
+			t.Fatalf("Close() = nil, want non-nil error when SQLite commit fails during drain")
+		}
+		if !strings.Contains(closeErr.Error(), "commit batch") {
+			t.Fatalf("Close() error = %q, want error from commit batch", closeErr)
+		}
+
+		stats := tr.Stats()
+		if stats.Queued != total || stats.Flushed != 0 || stats.Failed != total || stats.Dropped != 0 {
+			t.Fatalf("Stats after failed Close = %+v, want Queued=%d Flushed=0 Failed=%d Dropped=0", stats, total, total)
+		}
+
+		tr2, err := Open(dir, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer tr2.Close()
+
+		cnt, err := tr2.Count()
+		if err != nil {
+			t.Fatalf("Count after reopen: %v", err)
+		}
+		if cnt != 0 {
+			t.Fatalf("Count after reopen = %d, want 0", cnt)
+		}
+	})
 }

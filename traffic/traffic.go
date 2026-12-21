@@ -146,6 +146,7 @@ type RecorderStats struct {
 	Queued  int64
 	Flushed int64
 	Dropped int64
+	Failed  int64
 }
 
 // pendingRecord is an immutable snapshot of one proxied HTTP exchange ready for
@@ -207,7 +208,9 @@ type Traffic struct {
 	flushInterval  time.Duration
 	enqueueTimeout time.Duration
 	enqueuedSeq    uint64
+	processedSeq   uint64
 	committedSeq   uint64
+	lastWriteErr   error
 	flushRequested bool
 	queueClosed    bool
 	writerExited   bool
@@ -218,6 +221,7 @@ type Traffic struct {
 	statQueued     atomic.Int64
 	statFlushed    atomic.Int64
 	statDropped    atomic.Int64
+	statFailed     atomic.Int64
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -454,7 +458,10 @@ func (t *Traffic) Close() error {
 		<-t.writerDone
 	}
 	t.reaping.Wait()
-	return t.db.Close()
+	t.qmu.Lock()
+	writeErr := t.flushErrorLocked(t.enqueuedSeq)
+	t.qmu.Unlock()
+	return errors.Join(writeErr, t.db.Close())
 }
 
 // stopping reports whether Close has been called. A nil channel (the zero value)
@@ -525,6 +532,7 @@ func (t *Traffic) Stats() RecorderStats {
 		Queued:  t.statQueued.Load(),
 		Flushed: t.statFlushed.Load(),
 		Dropped: t.statDropped.Load(),
+		Failed:  t.statFailed.Load(),
 	}
 }
 
@@ -539,30 +547,46 @@ func (t *Traffic) wakeWriter() {
 }
 
 // Flush waits until all exchanges enqueued prior to this call have been
-// committed to SQLite. Callers must not hold t.wmu when calling Flush.
-func (t *Traffic) Flush() {
+// processed by the background writer. It returns a non-nil error if persistence
+// failed for any batch or if the writer exited before committing up to the
+// enqueued sequence. Callers must not hold t.wmu when calling Flush.
+func (t *Traffic) Flush() error {
 	if t == nil || t.writerDone == nil {
-		return
+		return nil
 	}
 	t.qmu.Lock()
 	target := t.enqueuedSeq
-	if t.committedSeq >= target {
+	if t.processedSeq >= target {
+		err := t.flushErrorLocked(target)
 		t.qmu.Unlock()
-		return
+		return err
 	}
 	t.flushRequested = true
 	t.wakeWriter()
-	for t.committedSeq < target {
+	for t.processedSeq < target {
 		if t.writerExited {
+			err := t.flushErrorLocked(target)
 			t.qmu.Unlock()
-			return
+			return err
 		}
 		ch := t.flushCh
 		t.qmu.Unlock()
 		<-ch
 		t.qmu.Lock()
 	}
+	err := t.flushErrorLocked(target)
 	t.qmu.Unlock()
+	return err
+}
+
+func (t *Traffic) flushErrorLocked(target uint64) error {
+	if t.lastWriteErr != nil {
+		return t.lastWriteErr
+	}
+	if t.committedSeq < target {
+		return fmt.Errorf("traffic writer stopped before committing sequence %d (committed %d)", target, t.committedSeq)
+	}
+	return nil
 }
 
 // snapshotFlow copies all metadata and body slices out of f so the background
@@ -717,11 +741,23 @@ func (t *Traffic) popBatchLocked(max int) ([]pendingRecord, uint64) {
 	return batch, lastSeq
 }
 
-func (t *Traffic) markCommitted(lastSeq uint64, count int64) {
-	t.statFlushed.Add(count)
+func (t *Traffic) markBatchResult(lastSeq uint64, batchLen, committed int64, err error) {
+	if committed > 0 {
+		t.statFlushed.Add(committed)
+	}
+	if err != nil {
+		t.statFailed.Add(batchLen)
+	}
 	t.qmu.Lock()
-	if lastSeq > t.committedSeq {
-		t.committedSeq = lastSeq
+	if lastSeq > t.processedSeq {
+		t.processedSeq = lastSeq
+	}
+	if err == nil {
+		if lastSeq > t.committedSeq {
+			t.committedSeq = lastSeq
+		}
+	} else {
+		t.lastWriteErr = err
 	}
 	close(t.flushCh)
 	t.flushCh = make(chan struct{})
@@ -783,8 +819,8 @@ func (t *Traffic) writerLoop() {
 			batch, lastSeq := t.popBatchLocked(batchSize)
 			t.qmu.Unlock()
 			stopTimer()
-			committed := t.writeBatch(batch)
-			t.markCommitted(lastSeq, committed)
+			committed, err := t.writeBatch(batch)
+			t.markBatchResult(lastSeq, int64(len(batch)), committed, err)
 			continue
 		}
 
@@ -802,8 +838,8 @@ func (t *Traffic) writerLoop() {
 			if len(t.queue) > 0 {
 				batch, lastSeq := t.popBatchLocked(batchSize)
 				t.qmu.Unlock()
-				committed := t.writeBatch(batch)
-				t.markCommitted(lastSeq, committed)
+				committed, err := t.writeBatch(batch)
+				t.markBatchResult(lastSeq, int64(len(batch)), committed, err)
 			} else {
 				t.qmu.Unlock()
 			}
@@ -818,7 +854,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	if f == nil || f.Request == nil || f.Response == nil || f.Request.URL == nil {
 		return
 	}
-	t.writeBatch([]pendingRecord{t.snapshotFlow(f)})
+	_, _ = t.writeBatch([]pendingRecord{t.snapshotFlow(f)})
 }
 
 type preparedRecord struct {
@@ -830,10 +866,10 @@ type preparedRecord struct {
 // writeBatch spills large bodies to _blobs outside the SQLite transaction and
 // commits the entire batch in a single SQLite transaction under t.wmu.Lock() so
 // gcBlobs cannot race active blob writes or blob_refs inserts. Returns the
-// number of records committed.
-func (t *Traffic) writeBatch(batch []pendingRecord) int64 {
+// number of records committed and any SQLite persistence error.
+func (t *Traffic) writeBatch(batch []pendingRecord) (int64, error) {
 	if len(batch) == 0 {
-		return 0
+		return 0, nil
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -852,7 +888,7 @@ func (t *Traffic) writeBatch(batch []pendingRecord) int64 {
 	tx, err := t.db.Begin()
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（开启事务，%d 条）：%v", len(batch), err)
-		return 0
+		return 0, fmt.Errorf("begin batch transaction (%d records): %w", len(batch), err)
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
@@ -860,7 +896,7 @@ func (t *Traffic) writeBatch(batch []pendingRecord) int64 {
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备写索引）：%v", err)
-		return 0
+		return 0, fmt.Errorf("prepare exchanges insert: %w", err)
 	}
 	defer stmtEx.Close()
 
@@ -868,14 +904,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备写正文）：%v", err)
-		return 0
+		return 0, fmt.Errorf("prepare exchange_bodies insert: %w", err)
 	}
 	defer stmtBody.Close()
 
 	stmtRef, err := tx.Prepare(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备登记 blob 引用）：%v", err)
-		return 0
+		return 0, fmt.Errorf("prepare blob_refs insert: %w", err)
 	}
 	defer stmtRef.Close()
 
@@ -884,7 +920,7 @@ VALUES(?,?,?,?,?,?,?)`)
 		stmtFTS, err = tx.Prepare(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`)
 		if err != nil {
 			log.Printf("[traffic] 记录批量流量失败（准备写全文索引）：%v", err)
-			return 0
+			return 0, fmt.Errorf("prepare ex_fts insert: %w", err)
 		}
 		defer stmtFTS.Close()
 	}
@@ -898,19 +934,19 @@ VALUES(?,?,?,?,?,?,?)`)
 			len(rec.reqBody), len(rec.respBody))
 		if err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写索引）：%v", rec.url, err)
-			return 0
+			return 0, fmt.Errorf("insert exchange %s: %w", rec.url, err)
 		}
 		rowid, err := res.LastInsertId()
 		if err != nil {
 			log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", rec.url, err)
-			return 0
+			return 0, fmt.Errorf("last insert id %s: %w", rec.url, err)
 		}
 
 		if _, err := stmtBody.Exec(
 			rec.id, rec.reqHead, item.reqB.inline, nullIfEmpty(item.reqB.hash),
 			rec.respHead, item.respB.inline, nullIfEmpty(item.respB.hash)); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写正文）：%v", rec.url, err)
-			return 0
+			return 0, fmt.Errorf("insert exchange_bodies %s: %w", rec.url, err)
 		}
 
 		for _, h := range []string{item.reqB.hash, item.respB.hash} {
@@ -919,7 +955,7 @@ VALUES(?,?,?,?,?,?,?)`)
 			}
 			if _, err := stmtRef.Exec(h, rec.id); err != nil {
 				log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", rec.url, err)
-				return 0
+				return 0, fmt.Errorf("insert blob_refs %s: %w", rec.url, err)
 			}
 		}
 
@@ -929,16 +965,16 @@ VALUES(?,?,?,?,?,?,?)`)
 			idx := strings.Join([]string{rec.url, rec.reqHead, item.reqB.index, rec.respHead, item.respB.index}, "\n")
 			if _, err := stmtFTS.Exec(rowid, idx); err != nil {
 				log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", rec.url, err)
-				return 0
+				return 0, fmt.Errorf("insert ex_fts %s: %w", rec.url, err)
 			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录批量流量失败（提交，%d 条）：%v", len(batch), err)
-		return 0
+		return 0, fmt.Errorf("commit batch (%d records): %w", len(batch), err)
 	}
-	return int64(len(batch))
+	return int64(len(batch)), nil
 }
 
 // writeBlobFile writes body to a temp file in blobDir and atomically renames it
@@ -1170,7 +1206,7 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
-	t.Flush()
+	_ = t.Flush()
 	return t.openBlob(hash)
 }
 
@@ -1197,7 +1233,7 @@ func (t *Traffic) openBlob(hash string) (*os.File, int64, error) {
 // blob's total size. Used by the agent tool to page through a large body without
 // pulling all of it into the model's context.
 func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, total int64, err error) {
-	t.Flush()
+	_ = t.Flush()
 	f, size, err := t.openBlob(hash)
 	if err != nil {
 		return nil, 0, err
@@ -1236,7 +1272,7 @@ type ExchangeMeta struct {
 
 // Search returns paged exchange metadata (never bodies).
 func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
-	t.Flush()
+	_ = t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -1330,7 +1366,7 @@ func statusFilter(s string) (cond string, args []any, ok bool) {
 // Also returns the total number of rows matching the filter (for the UI's
 // pagination). Bodies are never included in the rows.
 func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
-	t.Flush()
+	_ = t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -1422,7 +1458,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
-	t.Flush()
+	_ = t.Flush()
 	var reqHead, respHead string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
@@ -1472,7 +1508,7 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	t.Flush()
+	_ = t.Flush()
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
@@ -1492,7 +1528,7 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
-	t.Flush()
+	_ = t.Flush()
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err
@@ -1505,7 +1541,7 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
-	t.Flush()
+	_ = t.Flush()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -1559,7 +1595,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // Returns the number of exchanges deleted and how many bytes of index the
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
-	t.Flush()
+	_ = t.Flush()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	before := t.indexBytes()
@@ -1901,7 +1937,7 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
-	t.Flush()
+	_ = t.Flush()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -1961,7 +1997,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if t == nil {
 		return nil
 	}
-	t.Flush()
+	_ = t.Flush()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
@@ -2381,7 +2417,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
-	t.Flush()
+	_ = t.Flush()
 	if limit <= 0 {
 		limit = 3
 	}
