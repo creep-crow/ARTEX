@@ -112,6 +112,7 @@ func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool)
 
 // updateProgress 是推给前端的一条进度。
 type updateProgress struct {
+	RunID   uint64           `json:"run_id"`
 	Phase   selfupdate.Phase `json:"phase"`
 	Percent int              `json:"percent"` // 仅下载阶段有意义；其余为 -1
 	Message string           `json:"message"`
@@ -126,6 +127,7 @@ type updateProgress struct {
 type updateHub struct {
 	mu      sync.Mutex
 	running bool
+	nextRun uint64
 	cur     updateProgress
 	subs    map[chan updateProgress]struct{}
 }
@@ -135,17 +137,22 @@ var updHub = &updateHub{
 	subs: map[chan updateProgress]struct{}{},
 }
 
-// begin 抢占升级权限，已在进行中则返回 false。
-func (h *updateHub) begin(version string) bool {
+// stageUpdate 仅为测试留的注入点；默认走真正的 selfupdate.Stage。
+var stageUpdate = selfupdate.Stage
+
+// begin 抢占升级权限并分配单调递增的 run_id，已在进行中则返回 (0, false)。
+func (h *updateHub) begin(version string) (uint64, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.running {
-		return false
+		return 0, false
 	}
 	h.running = true
-	h.cur = updateProgress{Phase: selfupdate.PhaseDownload, Percent: 0, Message: "准备中…", Version: version}
+	h.nextRun++
+	runID := h.nextRun
+	h.cur = updateProgress{RunID: runID, Phase: selfupdate.PhaseDownload, Percent: 0, Message: "准备中…", Version: version}
 	h.fanout(h.cur)
-	return true
+	return runID, true
 }
 
 // finish 结束一次升级。err 为 nil 表示暂存成功，等待重启。
@@ -154,9 +161,9 @@ func (h *updateHub) finish(err error) {
 	defer h.mu.Unlock()
 	h.running = false
 	if err != nil {
-		h.cur = updateProgress{Phase: selfupdate.PhaseFailed, Percent: -1, Message: "更新失败", Error: err.Error(), Version: h.cur.Version}
+		h.cur = updateProgress{RunID: h.cur.RunID, Phase: selfupdate.PhaseFailed, Percent: -1, Message: "更新失败", Error: err.Error(), Version: h.cur.Version}
 	} else {
-		h.cur = updateProgress{Phase: selfupdate.PhaseStaged, Percent: 100, Message: "新版本已就绪，正在重启…", Version: h.cur.Version}
+		h.cur = updateProgress{RunID: h.cur.RunID, Phase: selfupdate.PhaseStaged, Percent: 100, Message: "新版本已就绪，正在重启…", Version: h.cur.Version}
 	}
 	h.fanout(h.cur)
 }
@@ -164,7 +171,7 @@ func (h *updateHub) finish(err error) {
 func (h *updateHub) publish(ph selfupdate.Phase, pct int, msg string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cur = updateProgress{Phase: ph, Percent: pct, Message: msg, Version: h.cur.Version}
+	h.cur = updateProgress{RunID: h.cur.RunID, Phase: ph, Percent: pct, Message: msg, Version: h.cur.Version}
 	h.fanout(h.cur)
 }
 
@@ -286,7 +293,8 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("当前已是最新版本 %s", current))
 		return
 	}
-	if !updHub.begin(rel.TagName) {
+	runID, ok := updHub.begin(rel.TagName)
+	if !ok {
 		writeErr(w, 409, "已有一个更新正在进行中")
 		return
 	}
@@ -294,7 +302,7 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		err := stageUpdate(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)
@@ -308,7 +316,7 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 		requestRestart()
 	}()
 
-	writeJSON(w, 202, map[string]any{"ok": true, "target": rel.TagName})
+	writeJSON(w, 202, map[string]any{"ok": true, "target": rel.TagName, "run_id": runID})
 }
 
 // updateRollback 主动退回上一版本（换装前备份的 artex.old）。

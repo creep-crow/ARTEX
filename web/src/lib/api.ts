@@ -1423,6 +1423,6 @@ export const api = {
   // 留给用户显式点「检查更新」时用。
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
-  applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
+  applyUpdate: () => post<{ ok: boolean; target: string; run_id?: number }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
 };

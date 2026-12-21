@@ -3,7 +3,16 @@ package db
 import (
 	"encoding/json"
 	"sort"
+	"sync/atomic"
 )
+
+var archivedTaskAggregatesLoadCount atomic.Int64
+
+// ArchivedTaskAggregatesLoadCount returns the number of times
+// archivedTaskAggregates has been invoked in the current process.
+func ArchivedTaskAggregatesLoadCount() int64 {
+	return archivedTaskAggregatesLoadCount.Load()
+}
 
 // taskArchiveAggregate is the compact, non-sensitive statistics section of a
 // cold archive manifest. Fields are additive so older archive formats remain
@@ -20,6 +29,7 @@ type taskArchiveAggregate struct {
 }
 
 func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
+	archivedTaskAggregatesLoadCount.Add(1)
 	rawItems, err := d.ArchivedAggregateStats()
 	if err != nil {
 		return nil, err

@@ -137,6 +137,14 @@ type ProfileUsage struct {
 // UsageByProfile returns global token spend grouped by profile name, most-used
 // first. profile_name may be empty for calls made on env/non-persisted configs.
 func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return d.usageByProfileWithArchived(archived)
+}
+
+func (d *DB) usageByProfileWithArchived(archived []taskArchiveAggregate) ([]ProfileUsage, error) {
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
@@ -159,10 +167,6 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
 		return nil, err
 	}
 	byName := make(map[string]ProfileUsage, len(out))
@@ -212,6 +216,14 @@ type ProfileDayUsage struct {
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
 // (default 365 when days<=0), so the dashboard can slice by profile + range.
 func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return d.usageDailyWithArchived(days, archived)
+}
+
+func (d *DB) usageDailyWithArchived(days int, archived []taskArchiveAggregate) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
@@ -237,10 +249,6 @@ ORDER BY day`, days)
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
 		return nil, err
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
@@ -293,6 +301,14 @@ type ProfileModelUsage struct {
 // UsageByProfileModel returns global token spend grouped by (profile_name, model),
 // most-used first, merging archived task aggregates when available.
 func (d *DB) UsageByProfileModel() ([]ProfileModelUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return d.usageByProfileModelWithArchived(archived)
+}
+
+func (d *DB) usageByProfileModelWithArchived(archived []taskArchiveAggregate) ([]ProfileModelUsage, error) {
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name,
        COALESCE(NULLIF(model,''),'(unknown)') AS model,
@@ -317,10 +333,6 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, profile_name, model`)
 		out = append(out, m)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
 		return nil, err
 	}
 	byKey := make(map[string]ProfileModelUsage, len(out))
@@ -362,6 +374,30 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, profile_name, model`)
 		return out[i].Model < out[j].Model
 	})
 	return out, nil
+}
+
+// UsageStats returns per-profile all-time totals, per-(profile, day) token
+// buckets for the past `days` days (default 365 when days<=0), and
+// per-(profile, model) all-time totals, loading archived task aggregates once
+// and sharing them across all three aggregations.
+func (d *DB) UsageStats(days int) ([]ProfileUsage, []ProfileDayUsage, []ProfileModelUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	byProfile, err := d.usageByProfileWithArchived(archived)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	daily, err := d.usageDailyWithArchived(days, archived)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	byModel, err := d.usageByProfileModelWithArchived(archived)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return byProfile, daily, byModel, nil
 }
 
 // JudgeDayUsage is one UTC-day token bucket for the intercept fallback judge,

@@ -141,6 +141,11 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer flushCancel()
+	if err := server.FlushLogs(flushCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "[logsink] flush on shutdown: %v\n", err)
+	}
 	return code
 }
 

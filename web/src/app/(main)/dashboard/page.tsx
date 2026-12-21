@@ -153,7 +153,6 @@ interface DashboardCoreData {
   settings: Settings;
   pending: InterceptPending[];
   activity: Activity[];
-  convTokens: ConvTokenSummary[];
 }
 
 interface DashboardSlowData {
@@ -185,14 +184,13 @@ export default function DashboardPage() {
 
   // The remaining fast sources stay batched so one poll causes a single render.
   const fetchCore = React.useCallback(async (): Promise<DashboardCoreData> => {
-    const [findingStats, findingsPage, stats, settings, pending, activity, convTokens] = await Promise.all([
+    const [findingStats, findingsPage, stats, settings, pending, activity] = await Promise.all([
       api.findingStats(),
       api.findingsPage({ page: 1, pageSize: DASHBOARD_RECENT_FINDINGS_LIMIT, sort: "time" }),
       api.stats(),
       api.settings(),
       api.interceptPending(),
       api.activity(undefined, { limit: 30 }),
-      api.conversationTokens(),
     ]);
     return {
       findingStats,
@@ -201,7 +199,6 @@ export default function DashboardPage() {
       settings,
       pending,
       activity: activity.items,
-      convTokens,
     };
   }, []);
   const coreQuery = usePollingQuery(fetchCore, { intervalMs: 5000 });
@@ -216,6 +213,13 @@ export default function DashboardPage() {
   }, []);
   const slowQuery = usePollingQuery(fetchSlow, { intervalMs: 15000 });
 
+  // Poll only the token source required by the active tokenVersion.
+  const fetchConvTokens = React.useCallback(() => api.conversationTokens(), []);
+  const convTokensQuery = usePollingQuery(fetchConvTokens, {
+    intervalMs: 5000,
+    enabled: tokenVersion === "old",
+  });
+
   // usageStats and modelPricing are only queried when the "new" (llm_usage) token view is active.
   const fetchUsageData = React.useCallback(async (): Promise<DashboardUsageData> => {
     const [usageStats, modelPricing] = await Promise.all([
@@ -229,47 +233,41 @@ export default function DashboardPage() {
     enabled: tokenVersion === "new",
   });
 
+  const activeTokenQuery = tokenVersion === "new" ? usageStatsQuery : convTokensQuery;
+
   const tasks = tasksQuery.data ?? EMPTY_TASKS;
   const recentFindings = coreQuery.data?.recentFindings ?? EMPTY_FINDINGS;
   const stats = coreQuery.data?.stats ?? null;
   const settings = coreQuery.data?.settings ?? null;
   const pending = coreQuery.data?.pending ?? EMPTY_PENDING;
   const activity = coreQuery.data?.activity ?? EMPTY_ACTIVITY;
-  const convTokens = coreQuery.data?.convTokens ?? EMPTY_CONV_TOKENS;
+  const convTokens = convTokensQuery.data ?? EMPTY_CONV_TOKENS;
   const traffic = slowQuery.data?.traffic ?? EMPTY_TRAFFIC;
   const assetCounts = stats?.asset_counts ?? EMPTY_ASSET_COUNTS;
   const llmProfiles = slowQuery.data?.llmProfiles ?? EMPTY_LLM_PROFILES;
   const usageStats = usageStatsQuery.data?.usageStats ?? null;
   const modelPricing = usageStatsQuery.data?.modelPricing ?? EMPTY_MODEL_PRICING;
 
-  const usageEnabled = tokenVersion === "new";
   const allInitialFailed =
     tasksQuery.status === "error" &&
     coreQuery.status === "error" &&
     slowQuery.status === "error" &&
-    (!usageEnabled || usageStatsQuery.status === "error");
-  const anyInitialError =
-    tasksQuery.error ?? coreQuery.error ?? slowQuery.error ?? (usageEnabled ? usageStatsQuery.error : null);
+    activeTokenQuery.status === "error";
+  const anyInitialError = tasksQuery.error ?? coreQuery.error ?? slowQuery.error ?? activeTokenQuery.error;
   const anyRefreshError =
-    tasksQuery.refreshError ??
-    coreQuery.refreshError ??
-    slowQuery.refreshError ??
-    (usageEnabled ? usageStatsQuery.refreshError : null);
+    tasksQuery.refreshError ?? coreQuery.refreshError ?? slowQuery.refreshError ?? activeTokenQuery.refreshError;
   const bannerError = anyRefreshError ?? (!allInitialFailed ? anyInitialError : null);
   const anyRefreshing =
-    tasksQuery.isRefreshing ||
-    coreQuery.isRefreshing ||
-    slowQuery.isRefreshing ||
-    (usageEnabled && usageStatsQuery.isRefreshing);
+    tasksQuery.isRefreshing || coreQuery.isRefreshing || slowQuery.isRefreshing || activeTokenQuery.isRefreshing;
 
   const retryAll = React.useCallback(() => {
     if (tasksQuery.status === "error" || tasksQuery.refreshError || allInitialFailed) tasksQuery.retry();
     if (coreQuery.status === "error" || coreQuery.refreshError || allInitialFailed) coreQuery.retry();
     if (slowQuery.status === "error" || slowQuery.refreshError || allInitialFailed) slowQuery.retry();
-    if (usageEnabled && (usageStatsQuery.status === "error" || usageStatsQuery.refreshError || allInitialFailed)) {
-      usageStatsQuery.retry();
+    if (activeTokenQuery.status === "error" || activeTokenQuery.refreshError || allInitialFailed) {
+      activeTokenQuery.retry();
     }
-  }, [allInitialFailed, coreQuery, slowQuery, tasksQuery, usageEnabled, usageStatsQuery]);
+  }, [activeTokenQuery, allInitialFailed, coreQuery, slowQuery, tasksQuery]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -491,10 +489,12 @@ export default function DashboardPage() {
   const coreFailed = coreQuery.status === "error" && coreQuery.data === null;
   const slowLoading = slowQuery.status === "loading" && slowQuery.data === null;
   const slowFailed = slowQuery.status === "error" && slowQuery.data === null;
-  const usageLoading = usageStatsQuery.status === "loading" && usageStatsQuery.data === null;
-  const usageFailed = usageStatsQuery.status === "error" && usageStatsQuery.data === null;
-  const tokenLoading = tokenVersion === "new" ? usageLoading : tasksLoading && coreLoading;
-  const tokenFailed = tokenVersion === "new" ? usageFailed : tasksFailed && coreFailed;
+  const convTokensLoading = convTokensQuery.status === "loading" && convTokensQuery.data === null;
+  const convTokensFailed = convTokensQuery.status === "error" && convTokensQuery.data === null;
+  const usageStatsLoading = usageStatsQuery.status === "loading" && usageStatsQuery.data === null;
+  const usageStatsFailed = usageStatsQuery.status === "error" && usageStatsQuery.data === null;
+  const tokenLoading = tokenVersion === "new" ? usageStatsLoading : tasksLoading && convTokensLoading;
+  const tokenFailed = tokenVersion === "new" ? usageStatsFailed : tasksFailed && convTokensFailed;
 
   if (allInitialFailed) {
     return (
