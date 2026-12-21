@@ -106,8 +106,11 @@ jobs:
 
   # ④ 多架构镜像 → 推 Docker Hub（复用 binaries 编好的 Linux 二进制，
   #    镜像里只装工具 + 放二进制；arm64 仅需模拟 apt 层，构建快很多）
+  #    仅在仓库显式授权（ENABLE_DOCKER_PUBLISH=true）且配置了目标镜像（DOCKER_IMAGE）时执行，
+  #    避免备份或 Fork 仓库在打 v* 标签时误向上游推送。
   docker:
     needs: binaries
+    if: vars.ENABLE_DOCKER_PUBLISH == 'true' && vars.DOCKER_IMAGE != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 - 取 Dockerfile 与 skills/
@@ -119,26 +122,39 @@ jobs:
         with:
           name: bin-linux-arm64
           path: dist/arm64
+      - name: Check Docker Hub credentials
+        id: publish_config
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::DOCKERHUB_USERNAME or DOCKERHUB_TOKEN is not configured; skipping Docker push."
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - if: steps.publish_config.outputs.push == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         id: meta
         with:
-          images: autumn27/artex
+          images: ${{ vars.DOCKER_IMAGE }}
           tags: |
             type=ref,event=tag
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: true
-          sbom: true
+          push: ${{ steps.publish_config.outputs.push == 'true' }}
+          provenance: ${{ steps.publish_config.outputs.push == 'true' }}
+          sbom: ${{ steps.publish_config.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
