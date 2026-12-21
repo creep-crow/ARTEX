@@ -53,7 +53,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
+import { buildTabUrl, resolveTabParam, resolveVisibleTabs } from "@/lib/navigation-utils";
 import type { LLMProfile, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -87,6 +87,31 @@ const OVERFLOW_TABS = [
 const TASK_TAB_VALUES = [...PRIMARY_TABS, ...OVERFLOW_TABS].map((t) => t.value);
 type TaskTabValue = (typeof TASK_TAB_VALUES)[number];
 const DEFAULT_TASK_TAB: TaskTabValue = "sessions";
+
+function renderTaskTabPanel(value: TaskTabValue, taskId: string, task: Task) {
+  switch (value) {
+    case "sessions":
+      return <SessionsTab taskId={taskId} />;
+    case "overview":
+      return <OverviewTab taskId={taskId} />;
+    case "findings":
+      return <FindingsTab taskId={taskId} />;
+    case "intercept":
+      return <InterceptTab taskId={taskId} />;
+    case "report":
+      return <ReportTab taskId={taskId} />;
+    case "graph":
+      return <GraphTab taskId={taskId} />;
+    case "broadcast":
+      return <BroadcastTab taskId={taskId} />;
+    case "retests":
+      return <RetestsTab key={taskId} taskId={taskId} />;
+    case "assets":
+      return <AssetsTab taskId={taskId} />;
+    case "coverage":
+      return <CoverageGraphTab taskId={taskId} coverageEnabled={task.coverage_enabled !== false} />;
+  }
+}
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -233,7 +258,7 @@ function TaskDetailInner() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const tab = resolveTabParam(searchParams.get("tab"), TASK_TAB_VALUES, DEFAULT_TASK_TAB);
-  const activeOverflowTab = OVERFLOW_TABS.find((t) => t.value === tab) ?? null;
+  const { visibleTabs, activeOverflowTab } = resolveVisibleTabs(PRIMARY_TABS, OVERFLOW_TABS, tab);
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
@@ -444,7 +469,7 @@ function TaskDetailInner() {
         {/* Tabs */}
         <div className="flex flex-wrap items-center gap-2">
           <TabsList variant="default">
-            {PRIMARY_TABS.map((t) => (
+            {visibleTabs.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
@@ -460,17 +485,15 @@ function TaskDetailInner() {
               <Button
                 type="button"
                 size="sm"
-                variant={activeOverflowTab ? "secondary" : "ghost"}
+                variant="ghost"
                 data-active={activeOverflowTab ? "true" : undefined}
                 aria-label={activeOverflowTab ? `更多视图，当前：${activeOverflowTab.label}` : "更多视图"}
                 className={cn(
                   "h-8 gap-1.5 px-2.5 font-medium text-sm",
-                  activeOverflowTab
-                    ? "border border-border bg-background text-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground",
+                  activeOverflowTab ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <span>{activeOverflowTab ? `更多 · ${activeOverflowTab.label}` : "更多"}</span>
+                <span>更多</span>
                 <ChevronDownIcon className="size-3.5 opacity-70" />
               </Button>
             </DropdownMenuTrigger>
@@ -490,36 +513,11 @@ function TaskDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
-        <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="broadcast" className="mt-0">
-          <BroadcastTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="retests" className="mt-0">
-          <RetestsTab key={id} taskId={id} />
-        </TabsContent>
-        <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="coverage" className="mt-0">
-          <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
-        </TabsContent>
-        <TabsContent value="intercept" className="mt-0">
-          <InterceptTab taskId={id} />
-        </TabsContent>
-        <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
-        </TabsContent>
+        {visibleTabs.map((t) => (
+          <TabsContent key={t.value} value={t.value} className="mt-0">
+            {renderTaskTabPanel(t.value, id, task)}
+          </TabsContent>
+        ))}
       </div>
     </Tabs>
   );

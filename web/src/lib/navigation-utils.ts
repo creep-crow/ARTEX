@@ -45,3 +45,18 @@ export function buildTabUrl(pathname: string, searchParams: { toString(): string
   const qs = params.toString();
   return qs ? `${pathname}?${qs}` : pathname;
 }
+
+export function resolveVisibleTabs<P extends { readonly value: string }, O extends { readonly value: string }>(
+  primaryTabs: readonly P[],
+  overflowTabs: readonly O[],
+  activeValue: string,
+): { visibleTabs: readonly (P | O)[]; activeOverflowTab: O | null } {
+  const activeOverflowTab = overflowTabs.find((tab) => tab.value === activeValue) ?? null;
+  if (!activeOverflowTab) {
+    return { visibleTabs: primaryTabs, activeOverflowTab: null };
+  }
+  return {
+    visibleTabs: [...primaryTabs, activeOverflowTab],
+    activeOverflowTab,
+  };
+}
