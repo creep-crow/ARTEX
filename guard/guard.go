@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"regexp"
 	"sync"
 	"time"
@@ -167,9 +168,7 @@ func (g *Guard) Attributions() map[string]int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
-	for k, v := range g.attrib {
-		out[k] = v
-	}
+	maps.Copy(out, g.attrib)
 	return out
 }
 

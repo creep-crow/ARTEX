@@ -7,7 +7,7 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
 🌐 **在线 Demo**： [https://artex-demo.vercel.app/](https://artex-demo.vercel.app/)
 
-📦 **该仓库为ARTEX最后一个版本纯源码备份，docker部署源失效自行让AI本地构建即可**
+**本仓库是 creep-crow 个人维护的 ARTEX 修改版。** 欢迎提交功能改进、性能优化和缺陷修复。涉及数据存储或运行行为变化的 PR，请说明兼容性影响和验证结果。
 
 </div>
 

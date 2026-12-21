@@ -32,7 +32,7 @@ func TestMarkdownBodyPacksWholeItemsWithinByteLimit(t *testing.T) {
 		t.Fatalf("头部应说明还有多少条未包含在本条里:\n%s", body[:minInt(400, len(body))])
 	}
 	// 只应包含前 kept 条。
-	for i := 0; i < kept; i++ {
+	for i := range kept {
 		if !strings.Contains(body, "漏洞"+itoa(i+1)) {
 			t.Fatalf("第 %d 条应在本条消息里:\n%s", i+1, body)
 		}

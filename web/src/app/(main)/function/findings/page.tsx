@@ -753,11 +753,11 @@ export default function FindingsPage() {
 
   const statCards = [
     { label: "发现总数", value: stats.total, icon: BugIcon },
-    { label: "待处理", value: stats.pending, tone: "text-amber-500", icon: ClockIcon },
-    { label: "严重", value: stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
-    { label: "高危", value: stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
-    { label: "中危", value: stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
-    { label: "低危", value: stats.low, tone: "text-slate-500", icon: InfoIcon },
+    { label: "待处理", value: stats.pending, tone: "text-amber-700 dark:text-amber-400", icon: ClockIcon },
+    { label: "严重", value: stats.critical, tone: "text-rose-700 dark:text-rose-400", icon: ShieldAlertIcon },
+    { label: "高危", value: stats.high, tone: "text-red-700 dark:text-red-400", icon: TriangleAlertIcon },
+    { label: "中危", value: stats.medium, tone: "text-amber-700 dark:text-amber-400", icon: TriangleAlertIcon },
+    { label: "低危", value: stats.low, tone: "text-slate-700 dark:text-slate-400", icon: InfoIcon },
   ];
 
   // 导出弹窗里「当前筛选」的条数:两个视图的筛选一致,只是统计口径来源不同。
