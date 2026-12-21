@@ -853,6 +853,70 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  trafficBlob: async (hash: string): Promise<Uint8Array | null> => {
+    if (MOCK) return null;
+    const token = getToken();
+    const response = await fetch(`/api/traffic/blob?hash=${encodeURIComponent(hash)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) return null;
+    return new Uint8Array(await response.arrayBuffer());
+  },
+  trafficExportHar: async (ids: string[]): Promise<void> => {
+    if (ids.length === 0) throw new Error("请选择至少一条流量记录");
+    if (MOCK) {
+      const payload = await mockHandle<Record<string, unknown>>("POST", "/traffic/export/har", JSON.stringify({ ids }));
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `artex-traffic-mock-${Date.now()}.har`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return;
+    }
+    const token = getToken();
+    const response = await fetch(`/api/traffic/export/har`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ ids }),
+    });
+    if (response.status === 401) {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("artex_token");
+        document.cookie = "artex_token=; path=/; max-age=0";
+        window.location.href = "/login";
+      }
+      throw new Error("未授权");
+    }
+    if (!response.ok) {
+      let message = `导出 HAR 失败 (${response.status})`;
+      try {
+        const err = (await response.json()) as { error?: unknown };
+        if (typeof err.error === "string" && err.error.trim()) message = err.error.trim();
+      } catch {
+        // Keep status-based fallback message.
+      }
+      throw new Error(message);
+    }
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(disposition);
+    const filename = match?.[1] || `artex-traffic-${Date.now()}.har`;
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),

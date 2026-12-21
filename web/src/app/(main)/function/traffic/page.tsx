@@ -7,6 +7,7 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
@@ -121,6 +122,7 @@ export default function TrafficPage() {
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [exportingHar, setExportingHar] = React.useState(false);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
   const [selectedHosts, setSelectedHosts] = React.useState<string[]>([]); // checked in picker
@@ -291,10 +293,13 @@ export default function TrafficPage() {
     api
       .trafficExchange(selected.id)
       .then((d) => {
-        if (alive) setDetail(d);
+        if (!alive) return;
+        setDetail(d);
       })
       .catch(() => {
-        if (alive) setDetail({ req: "（无法加载报文）", resp: "" });
+        if (alive) {
+          setDetail({ req: "（无法加载报文）", resp: "" });
+        }
       })
       .finally(() => {
         if (alive) setDetailLoading(false);
@@ -303,6 +308,19 @@ export default function TrafficPage() {
       alive = false;
     };
   }, [selected]);
+
+  const handleExportHar = async (ids: string[]) => {
+    if (ids.length === 0 || exportingHar) return;
+    setExportingHar(true);
+    try {
+      await api.trafficExportHar(ids);
+      toast.success(`已导出 ${ids.length} 条脱敏流量为 HAR`);
+    } catch (e) {
+      toast.error((e as Error).message || "导出 HAR 失败");
+    } finally {
+      setExportingHar(false);
+    }
+  };
 
   // Toggle direction when re-clicking the active column, else sort the new column
   // newest/largest-first.
@@ -589,6 +607,15 @@ export default function TrafficPage() {
         <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
           关联到漏洞
         </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={selectedFlows.size === 0 || exportingHar}
+          onClick={() => void handleExportHar([...selectedFlows])}
+        >
+          {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+          导出 HAR
+        </Button>
         {selectedFlows.size > 0 ? (
           <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
             清空选择
@@ -717,14 +744,29 @@ export default function TrafficPage() {
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
+                <div className="flex flex-wrap items-center gap-2 pr-8">
                   <MethodBadge method={selected.method} />
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
-                  <span className="ml-auto text-xs text-muted-foreground tabular-nums">
+                  <span className="text-xs text-muted-foreground tabular-nums">
                     {formatTimestamp(selected.ts, { style: "zh-short-sec" })}
                   </span>
+                  <div className="ml-auto flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={exportingHar}
+                      onClick={() => void handleExportHar([selected.id])}
+                    >
+                      {exportingHar ? (
+                        <Loader2Icon className="size-3 animate-spin" />
+                      ) : (
+                        <DownloadIcon className="size-3" />
+                      )}
+                      导出 HAR
+                    </Button>
+                  </div>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
@@ -741,7 +783,13 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={requestWithHost(detail?.req ?? "", selected)} />
+                    <HttpCodeBlock
+                      raw={requestWithHost(detail?.req ?? "", selected)}
+                      kind="request"
+                      requestUrl={selected.url}
+                      host={selected.host}
+                      fetchBlob={api.trafficBlob}
+                    />
                   )}
                 </TabsContent>
                 <TabsContent value="response" className="min-h-0 overflow-auto">
@@ -751,7 +799,7 @@ export default function TrafficPage() {
                       加载报文…
                     </div>
                   ) : (
-                    <HttpCodeBlock raw={detail?.resp ?? ""} />
+                    <HttpCodeBlock raw={detail?.resp ?? ""} kind="response" />
                   )}
                 </TabsContent>
               </Tabs>

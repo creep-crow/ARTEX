@@ -1,11 +1,26 @@
 "use client";
 import * as React from "react";
 
-import { CheckIcon, CopyIcon, WrapTextIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, TerminalIcon, WrapTextIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import {
+  buildCurlCommand,
+  type CurlShellMode,
+  isLikelyBinary,
+  isRequestPacket,
+  MAX_CURL_INLINE_BYTES,
+  parseRawHttpRequest,
+  redactRawHttpPacket,
+} from "@/lib/traffic-utils";
 import { cn, copyText } from "@/lib/utils";
 
 function statusTone(status: number) {
@@ -111,14 +126,25 @@ function HighlightedBody({ body, format }: { body: string; format: BodyFormat })
   return body;
 }
 
-export function HttpCodeBlock({ raw }: { raw: string }) {
+export interface HttpCodeBlockProps {
+  raw: string;
+  kind?: "request" | "response";
+  requestUrl?: string;
+  host?: string;
+  fetchBlob?: (hash: string) => Promise<Uint8Array | null>;
+}
+
+export function HttpCodeBlock({ raw, kind, requestUrl, host, fetchBlob }: HttpCodeBlockProps) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
+  const [curlCopied, setCurlCopied] = React.useState(false);
+  const [curlBusy, setCurlBusy] = React.useState(false);
   const value = raw || "（空）";
   const lines = value.replaceAll("\r\n", "\n").split("\n");
   const separator = lines.indexOf("");
   const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
   const bodyFormat = detectBodyFormat(body);
+  const showCurl = kind === "request" || (kind === undefined && isRequestPacket(value));
 
   React.useEffect(() => {
     if (!copied) return;
@@ -126,13 +152,93 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
     return () => window.clearTimeout(timer);
   }, [copied]);
 
+  React.useEffect(() => {
+    if (!curlCopied) return;
+    const timer = window.setTimeout(() => setCurlCopied(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [curlCopied]);
+
   const copyPacket = async () => {
-    const ok = await copyText(value);
+    const ok = await copyText(redactRawHttpPacket(value));
     if (ok) {
       setCopied(true);
+      toast.success("已复制脱敏报文");
       return;
     }
     toast.error("复制失败，请使用 Ctrl/Cmd+A 后复制");
+  };
+
+  const copyAsCurl = async (shell: CurlShellMode) => {
+    const parsed = parseRawHttpRequest(value, requestUrl, host);
+    if (!parsed) {
+      toast.error("无法解析当前 HTTP 请求报文");
+      return;
+    }
+
+    const contentType = parsed.headers.find((h) => h.name.toLowerCase() === "content-type")?.value ?? "";
+    let bodyOverride: string | undefined;
+    let binaryPlaceholder: string | undefined;
+    let warned = false;
+
+    if (parsed.blob) {
+      const previewBytes = new TextEncoder().encode(parsed.body);
+      if (parsed.blob.length > MAX_CURL_INLINE_BYTES || isLikelyBinary(previewBytes, contentType)) {
+        binaryPlaceholder = "request-body.bin";
+        warned = true;
+        toast.warning("请求体为溢出或二进制内容，超过剪贴板内联上限，已改用 --data-binary @request-body.bin 占位");
+      } else if (fetchBlob) {
+        setCurlBusy(true);
+        try {
+          const bytes = await fetchBlob(parsed.blob.hash);
+          if (!bytes) {
+            binaryPlaceholder = "request-body.bin";
+            warned = true;
+            toast.warning("无法拉取完整请求体 blob，已改用 --data-binary @request-body.bin 占位");
+          } else if (bytes.byteLength > MAX_CURL_INLINE_BYTES || isLikelyBinary(bytes, contentType)) {
+            binaryPlaceholder = "request-body.bin";
+            warned = true;
+            toast.warning("完整请求体为二进制或超过剪贴板内联上限，已改用 --data-binary @request-body.bin 占位");
+          } else {
+            bodyOverride = new TextDecoder().decode(bytes);
+          }
+        } finally {
+          setCurlBusy(false);
+        }
+      } else {
+        binaryPlaceholder = "request-body.bin";
+        warned = true;
+        toast.warning("请求体已溢出截断，已改用 --data-binary @request-body.bin 占位");
+      }
+    } else if (parsed.body.length > 0) {
+      const inlineBytes = new TextEncoder().encode(parsed.body);
+      if (inlineBytes.byteLength > MAX_CURL_INLINE_BYTES || isLikelyBinary(inlineBytes, contentType)) {
+        binaryPlaceholder = "request-body.bin";
+        warned = true;
+        toast.warning("请求体为二进制或超过剪贴板内联上限，已改用 --data-binary @request-body.bin 占位");
+      }
+    }
+
+    const cmd = buildCurlCommand(value, {
+      shell,
+      requestUrl,
+      host,
+      bodyOverride,
+      binaryPlaceholder,
+    });
+    if (!cmd) {
+      toast.error("生成 cURL 命令失败");
+      return;
+    }
+
+    const ok = await copyText(cmd);
+    if (ok) {
+      setCurlCopied(true);
+      if (!warned) {
+        toast.success(shell === "powershell" ? "已复制脱敏 PowerShell cURL" : "已复制脱敏 POSIX cURL");
+      }
+      return;
+    }
+    toast.error("复制 cURL 失败，请检查浏览器剪贴板权限");
   };
 
   const renderLine = (line: string, index: number) => {
@@ -145,6 +251,36 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   return (
     <div className="relative mx-3 my-4 overflow-hidden rounded-md border bg-background shadow-xs">
       <div className="absolute top-2 right-2 flex items-center gap-0.5 rounded-md border bg-background/95 p-0.5 shadow-xs">
+        {showCurl ? (
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    disabled={curlBusy}
+                    aria-label={curlCopied ? "已复制 cURL" : "复制为 cURL"}
+                  >
+                    {curlCopied ? <CheckIcon /> : <TerminalIcon />}
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {curlCopied ? "已复制脱敏 cURL" : "复制为 cURL（默认脱敏）"}
+              </TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent align="end" className="min-w-60">
+              <DropdownMenuItem onSelect={() => void copyAsCurl("posix")}>
+                复制为 cURL (POSIX sh / bash，默认脱敏)
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => void copyAsCurl("powershell")}>
+                复制为 cURL (PowerShell，默认脱敏)
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : null}
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -172,7 +308,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
               {copied ? <CheckIcon /> : <CopyIcon />}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="bottom">{copied ? "已复制" : "复制报文"}</TooltipContent>
+          <TooltipContent side="bottom">{copied ? "已复制脱敏报文" : "复制报文（默认脱敏）"}</TooltipContent>
         </Tooltip>
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: textarea cannot preserve line numbers and syntax-highlighting markup. */}
