@@ -3,6 +3,14 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import {
+  ApiError,
+  defaultMessageForStatus,
+  formatApiError,
+  isApiError,
+  isNetworkApiError,
+  isNotFoundError,
+} from "@/lib/api-error";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -111,37 +119,65 @@ function getToken(): string | null {
   return localStorage.getItem("artex_token");
 }
 
+export { ApiError, formatApiError, isApiError, isNetworkApiError, isNotFoundError };
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const method = init?.method ?? "GET";
   const token = getToken();
-  const r = await fetch(`/api${path}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
+  let r: Response;
+  try {
+    r = await fetch(`/api${path}`, {
+      ...init,
+      headers: {
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init?.headers as Record<string, string> | undefined),
+      },
+    });
+  } catch (cause) {
+    throw new ApiError({
+      message: "无法连接到服务，请检查网络或后端状态后重试",
+      status: null,
+      path,
+      method,
+      isNetworkError: true,
+      cause,
+    });
+  }
   if (r.status === 401) {
     if (typeof window !== "undefined") {
       localStorage.removeItem("artex_token");
       document.cookie = "artex_token=; path=/; max-age=0";
       window.location.href = "/login";
     }
-    throw new Error("未授权");
+    throw new ApiError({
+      message: "未授权",
+      status: 401,
+      path,
+      method,
+      isNetworkError: false,
+    });
   }
   if (!r.ok) {
-    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
-    let message = fallback;
+    let detail: string | undefined;
     try {
       const payload = (await r.json()) as { error?: unknown };
       if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
+        detail = payload.error.trim();
       }
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    const message = detail ?? defaultMessageForStatus(r.status);
+    throw new ApiError({
+      message,
+      status: r.status,
+      path,
+      method,
+      isNetworkError: false,
+      detail,
+    });
   }
   if (r.status === 204) return undefined as T;
   return r.json();

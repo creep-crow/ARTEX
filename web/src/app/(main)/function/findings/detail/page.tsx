@@ -12,18 +12,22 @@ import { CopyButton } from "@/components/copy-button";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { Markdown } from "@/components/markdown";
+import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
+import { SectionErrorBoundary } from "@/components/section-error-boundary";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
+import { useAsyncQuery } from "@/hooks/use-async-query";
+import { api, isNotFoundError } from "@/lib/api";
 import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { FindingStatus, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -65,8 +69,6 @@ function FindingDetailInner() {
   const id = searchParams.get("id") ?? "";
   const contextTaskId = searchParams.get("context_task") ?? "";
   const tab = resolveTabParam(searchParams.get("tab"), FINDING_TAB_VALUES, DEFAULT_FINDING_TAB);
-  const [finding, setFinding] = React.useState<Finding | null>(null);
-  const [loaded, setLoaded] = React.useState(false);
 
   const handleTabChange = React.useCallback(
     (next: string) => {
@@ -77,20 +79,14 @@ function FindingDetailInner() {
     [pathname, router, searchParams, tab],
   );
 
-  const load = React.useCallback(() => {
-    if (!id) {
-      setLoaded(true);
-      return;
-    }
-    api
-      .getFinding(id, contextTaskId || undefined)
-      .then((f) => setFinding(f))
-      .catch(() => setFinding(null))
-      .finally(() => setLoaded(true));
-  }, [contextTaskId, id]);
-  React.useEffect(() => {
-    load();
-  }, [load]);
+  const fetchFinding = React.useCallback(() => api.getFinding(id, contextTaskId || undefined), [contextTaskId, id]);
+  const findingQuery = useAsyncQuery(fetchFinding, {
+    enabled: Boolean(id),
+    resetKey: `${id}:${contextTaskId}`,
+  });
+  const finding = findingQuery.data;
+  const setFinding = findingQuery.setData;
+  const reload = findingQuery.retry;
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
@@ -106,7 +102,7 @@ function FindingDetailInner() {
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id],
+    [finding, id, setFinding],
   );
 
   const changeStatus = React.useCallback(
@@ -123,25 +119,65 @@ function FindingDetailInner() {
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id],
+    [finding, id, setFinding],
   );
 
-  if (!finding) {
+  const backButton = (
+    <Button asChild variant="outline" size="sm">
+      <Link href="/function/findings">
+        <ArrowLeftIcon data-icon="inline-start" /> 返回发现列表
+      </Link>
+    </Button>
+  );
+
+  if (!id) {
     return (
-      <div
-        data-content-padding="false"
-        className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center"
-      >
-        <p className="text-muted-foreground">{loaded ? `未找到发现 ${id}` : "加载中…"}</p>
-        {loaded && (
-          <Button asChild variant="outline">
-            <Link href="/function/findings">
-              <ArrowLeftIcon /> 返回发现列表
-            </Link>
-          </Button>
-        )}
+      <div className="flex flex-1 items-center justify-center p-6">
+        <Empty className="max-w-md border py-12">
+          <EmptyHeader>
+            <EmptyTitle>未指定发现</EmptyTitle>
+            <EmptyDescription>链接缺少有效的发现 ID，请返回发现列表重新选择。</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>{backButton}</EmptyContent>
+        </Empty>
       </div>
     );
+  }
+
+  if (findingQuery.status === "loading" && !finding) {
+    return <DetailSkeleton />;
+  }
+
+  if (findingQuery.status === "error" && !finding) {
+    if (isNotFoundError(findingQuery.error)) {
+      return (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Empty className="max-w-md border py-12">
+            <EmptyHeader>
+              <EmptyTitle>未找到发现 {id}</EmptyTitle>
+              <EmptyDescription>该漏洞记录可能已被删除或不存在。</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>{backButton}</EmptyContent>
+          </Empty>
+        </div>
+      );
+    }
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <QueryErrorState
+          title="漏洞详情加载失败"
+          error={findingQuery.error}
+          onRetry={reload}
+          retrying={findingQuery.isRefreshing}
+          secondaryAction={backButton}
+          className="max-w-lg"
+        />
+      </div>
+    );
+  }
+
+  if (!finding) {
+    return <DetailSkeleton />;
   }
 
   const title = finding.name || finding.vulnclass || "未分类";
@@ -181,6 +217,15 @@ function FindingDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+        {Boolean(findingQuery.refreshError) && (
+          <StaleDataBanner
+            title="漏洞详情刷新失败，当前显示的是上次获取的数据"
+            error={findingQuery.refreshError}
+            onRetry={reload}
+            retrying={findingQuery.isRefreshing}
+            className="mb-4"
+          />
+        )}
         {/* 概览：左（摘要 + 证据）/ 右（状态区） */}
         <TabsContent value="overview" className="mt-0">
           <div className="grid gap-4 lg:grid-cols-3">
@@ -194,7 +239,7 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
-              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
+              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={reload} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
@@ -214,7 +259,7 @@ function FindingDetailInner() {
                 findingId={id}
                 contextTask={contextTaskId || undefined}
                 readOnly={finding.inherited}
-                onChanged={load}
+                onChanged={reload}
               />
               {/* 证据下方：详细报告(Markdown 渲染) */}
               <Card>
@@ -229,7 +274,9 @@ function FindingDetailInner() {
                     </Alert>
                   ) : null}
                   {finding.report ? (
-                    <Markdown text={finding.report} />
+                    <SectionErrorBoundary resetKeys={[finding.id]} title="详细报告渲染失败">
+                      <Markdown text={finding.report} />
+                    </SectionErrorBoundary>
                   ) : (
                     <p className="text-sm text-muted-foreground">暂无详细报告。</p>
                   )}
@@ -256,7 +303,11 @@ function FindingDetailInner() {
                     <StatusBadge domain="severity" value={finding.severity} dot />
                   ) : (
                     <Select value={finding.severity} onValueChange={(v) => changeSeverity(v as Severity)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="严重等级"
+                        className="h-7 w-auto border-none px-1 shadow-none"
+                      >
                         <StatusBadge domain="severity" value={finding.severity} dot />
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
@@ -278,7 +329,11 @@ function FindingDetailInner() {
                     <StatusBadge domain="finding" value={finding.status} dot />
                   ) : (
                     <Select value={finding.status} onValueChange={(v) => changeStatus(v as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="处理状态"
+                        className="h-7 w-auto border-none px-1 shadow-none"
+                      >
                         <StatusBadge domain="finding" value={finding.status} dot />
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
@@ -349,7 +404,9 @@ function FindingDetailInner() {
 
         {/* 链路图：从任务初始节点回溯到本漏洞节点的攻击链路 */}
         <TabsContent value="lineage" className="mt-0">
-          <FindingLineageView findingId={finding.id} />
+          <SectionErrorBoundary resetKeys={[finding.id]} title="攻击链路图渲染失败">
+            <FindingLineageView findingId={finding.id} />
+          </SectionErrorBoundary>
         </TabsContent>
       </div>
     </Tabs>

@@ -15,6 +15,7 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
+import { AppearanceCard } from "./_components/appearance-card";
 import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
@@ -633,6 +634,7 @@ export default function SystemSettingsPage() {
             <div className="flex items-center gap-2">
               <Input
                 className="font-mono text-sm"
+                aria-label="Python 解释器路径"
                 placeholder="/usr/bin/python3（留空=自动检测）"
                 value={pyInterp}
                 disabled={!loaded || saving}
@@ -665,6 +667,7 @@ export default function SystemSettingsPage() {
                 type="number"
                 min={1}
                 className="w-32 font-mono text-sm"
+                aria-label="工作并发 Work Agent 数"
                 placeholder="3"
                 value={workers}
                 disabled={!loaded || savingWorkers}
@@ -707,6 +710,7 @@ export default function SystemSettingsPage() {
             </Select>
           </CardContent>
         </Card>
+        <AppearanceCard />
       </div>
     </div>
   );
