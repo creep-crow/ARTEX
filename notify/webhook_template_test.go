@@ -28,7 +28,7 @@ func TestTemplateContextHasNoMethods(t *testing.T) {
 		typ := reflect.TypeOf(v)
 		if n := typ.NumMethod(); n != 0 {
 			var names []string
-			for i := 0; i < n; i++ {
+			for i := range n {
 				names = append(names, typ.Method(i).Name)
 			}
 			t.Fatalf("%s 暴露了 %d 个方法（%s）：text/template 可以调用它们，"+

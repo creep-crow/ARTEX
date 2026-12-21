@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -231,9 +232,7 @@ func isBlankConfigValue(v any) bool {
 // （拖走字段可区分「未提供」与「提供空值」，但 UI 用不到这个区别）。
 func MergeConfig(stored, incoming map[string]any) map[string]any {
 	out := make(map[string]any, len(stored)+len(incoming))
-	for k, v := range stored {
-		out[k] = v
-	}
+	maps.Copy(out, stored)
 	for k, v := range incoming {
 		if s, ok := v.(string); ok {
 			if IsMasked(s) {
