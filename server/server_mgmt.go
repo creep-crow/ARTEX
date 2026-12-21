@@ -392,20 +392,14 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		profileChanged = true
 	}
 	if req.MaxTurns != nil {
-		mt := *req.MaxTurns
-		if mt < 0 {
-			mt = 0
-		}
+		mt := max(*req.MaxTurns, 0)
 		if err := pg.SetAgentMaxTurns(a.Key, mt); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
 	if req.RunSeconds != nil {
-		rs := *req.RunSeconds
-		if rs < 0 {
-			rs = 0
-		}
+		rs := max(*req.RunSeconds, 0)
 		if err := pg.SetAgentRunSeconds(a.Key, rs); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -573,10 +567,7 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.MaxTurns != nil {
-		n := *body.MaxTurns
-		if n < 0 {
-			n = 0
-		}
+		n := max(*body.MaxTurns, 0)
 		if err := pg.SetAgentWrapupMaxTurns(a.Key, n); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -624,10 +615,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 	}
 	turns := a.TaskTimeoutWrapupMaxTurns // 未传则保留原值
 	if body.MaxTurns != nil {
-		turns = *body.MaxTurns
-		if turns < 0 {
-			turns = 0
-		}
+		turns = max(*body.MaxTurns, 0)
 	}
 	if err := pg.SetAgentTaskTimeoutWrapup(a.Key, body.Prompt, turns); err != nil {
 		writeErr(w, 500, err.Error())
@@ -1198,8 +1186,8 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	type kv struct{ k, v string }
 	var pairs []kv
 	for _, l := range lines[1:fmEnd] {
-		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
+		if before, after, ok := strings.Cut(l, ":"); ok {
+			pairs = append(pairs, kv{strings.TrimSpace(before), strings.TrimSpace(after)})
 		} else if strings.TrimSpace(l) != "" {
 			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
 		}

@@ -405,7 +405,7 @@ func TestNotifyDigestBatchesMultipleFindingsIntoOneMessage(t *testing.T) {
 		"mode":   db.NotifyModeDigest,
 		"config": map[string]any{"webhook": hook.URL},
 	})
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		f.record(t, fmt.Sprintf("汇总漏洞%d", i+1), "high")
 	}
 	ctx := context.Background()
@@ -567,7 +567,7 @@ func TestNotifyDeliveriesHistoryAndRetry(t *testing.T) {
 	}
 	ch := f.channel(t, chID)
 	// 连投到耗尽重试预算。
-	for i := 0; i < db.MaxNotifyAttempts; i++ {
+	for range db.MaxNotifyAttempts {
 		f.n.stepRealtime(ctx, ch, 50, "")
 		if _, err := f.pg.Exec(`UPDATE notification_deliveries SET next_attempt_at = now() - interval '1 minute' WHERE channel_id=$1`, chID); err != nil {
 			t.Fatal(err)
@@ -743,7 +743,7 @@ func TestNotifyDigestSegmentsAndDefersRemainder(t *testing.T) {
 	const total = 60
 	// 标题取长一点，保证 60 条远超 4096 字节，必然分段。
 	longName := strings.Repeat("超长漏洞名称", 6)
-	for i := 0; i < total; i++ {
+	for i := range total {
 		f.record(t, longName+strconv.Itoa(i+1), "high")
 	}
 	ctx := context.Background()

@@ -63,7 +63,7 @@ func isGoRunDir(dir string) bool {
 			return true
 		}
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(dir), "/") {
+	for seg := range strings.SplitSeq(filepath.ToSlash(dir), "/") {
 		if seg == "go-build" {
 			return true
 		}

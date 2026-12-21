@@ -374,7 +374,7 @@ func isIPLiteral(host string) bool {
 	if host == "" {
 		return false
 	}
-	for _, part := range strings.Split(host, ".") {
+	for part := range strings.SplitSeq(host, ".") {
 		if part == "" {
 			return false
 		}
