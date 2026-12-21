@@ -18,6 +18,7 @@ import (
 
 const (
 	jwtKeyFilename = "jwt.key"
+	minJWTKeyLen   = 32
 	authPassKey    = "auth.password_hash"
 	jwtTTL         = 7 * 24 * time.Hour
 	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -62,24 +63,35 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 				if rerr != nil {
 					return nil, fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", legacy, rerr)
 				}
+				trimmed := strings.TrimSpace(string(data))
+				if len(trimmed) < minJWTKeyLen {
+					return nil, fmt.Errorf("invalid legacy jwt key %s: expected at least %d bytes, got %d (original file preserved)", legacy, minJWTKeyLen, len(trimmed))
+				}
 				if werr := os.WriteFile(path, data, 0o600); werr != nil {
 					return nil, fmt.Errorf("migrate legacy jwt key to %s: %w", path, werr)
 				}
 				_ = os.Remove(legacy)
 				log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
+				return []byte(trimmed), nil
 			} else if !os.IsNotExist(serr) {
 				return nil, fmt.Errorf("stat legacy jwt key %s: %w", legacy, serr)
 			}
+		} else if err != nil {
+			return nil, fmt.Errorf("stat jwt key %s: %w", path, err)
 		}
 	}
 	data, err := os.ReadFile(path)
-	if err == nil && len(strings.TrimSpace(string(data))) >= 32 {
-		return []byte(strings.TrimSpace(string(data))), nil
+	if err == nil {
+		trimmed := strings.TrimSpace(string(data))
+		if len(trimmed) < minJWTKeyLen {
+			return nil, fmt.Errorf("invalid jwt key %s: expected at least %d bytes, got %d (existing file preserved)", path, minJWTKeyLen, len(trimmed))
+		}
+		return []byte(trimmed), nil
 	}
-	if err != nil && !os.IsNotExist(err) {
+	if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read jwt key %s: %w", path, err)
 	}
-	buf := make([]byte, 32)
+	buf := make([]byte, minJWTKeyLen)
 	for i := range buf {
 		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(keyChars))))
 		if err != nil {
