@@ -70,6 +70,7 @@ type GovernanceAuditFilter struct {
 	Actor        string
 	From         *time.Time
 	To           *time.Time
+	ToBefore     *time.Time
 }
 
 // SetAuditWriteHook installs a test-only hook invoked inside
@@ -231,6 +232,10 @@ func (d *DB) ListGovernanceAuditEvents(ctx context.Context, page, size int, filt
 		args = append(args, filter.To.UTC())
 		conditions = append(conditions, fmt.Sprintf("decided_at <= $%d", len(args)))
 	}
+	if filter.ToBefore != nil {
+		args = append(args, filter.ToBefore.UTC())
+		conditions = append(conditions, fmt.Sprintf("decided_at < $%d", len(args)))
+	}
 
 	where := ""
 	if len(conditions) > 0 {
@@ -289,23 +294,60 @@ func isSensitiveKey(key string) bool {
 	return false
 }
 
-// RedactProxyURL masks embedded username/password credentials in proxy URLs
-// while keeping scheme, host, and port readable for audit review.
+// isURLKey reports whether a configuration key name likely holds a URL or endpoint.
+func isURLKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	for _, needle := range []string{"url", "endpoint", "webhook"} {
+		if strings.Contains(k, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactURL restricts an audited URL to its non-sensitive scheme, host, and path
+// components, stripping userinfo, query parameters, and fragments. When parsing
+// fails or the URL lacks scheme/host, it returns RedactedValue so raw text is
+// never retained in append-only audit logs.
+func RedactURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return RedactedValue
+	}
+	return (&url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+		Path:   u.Path,
+	}).String()
+}
+
+// RedactProxyURL restricts an audited proxy URL to its non-sensitive scheme and
+// host (including port), stripping credentials, path, query parameters, and
+// fragments. Unparseable or incomplete proxy values return RedactedValue.
 func RedactProxyURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	u, err := url.Parse(trimmed)
-	if err != nil || u.User == nil {
-		return trimmed
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return RedactedValue
 	}
-	u.User = url.UserPassword(RedactedValue, RedactedValue)
-	return u.String()
+	return (&url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+	}).String()
 }
 
-// RedactSettingsMap returns a copy of settings with secret values and proxy
-// credentials redacted.
+// RedactSettingsMap returns a copy of settings with secret values, URLs, and
+// proxy credentials redacted.
 func RedactSettingsMap(in map[string]string) map[string]string {
 	if in == nil {
 		return nil
@@ -321,6 +363,8 @@ func RedactSettingsMap(in map[string]string) map[string]string {
 			}
 		case strings.Contains(strings.ToLower(k), "proxy"):
 			out[k] = RedactProxyURL(v)
+		case isURLKey(k):
+			out[k] = RedactURL(v)
 		default:
 			out[k] = v
 		}
@@ -341,6 +385,21 @@ func RedactConfigMap(in map[string]any, extraSecretKeys []string) map[string]any
 	return redactMapRecursive(in, extra)
 }
 
+func redactValueRecursive(v any, extra map[string]bool) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return redactMapRecursive(typed, extra)
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactValueRecursive(item, extra)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func redactMapRecursive(in map[string]any, extra map[string]bool) map[string]any {
 	out := make(map[string]any, len(in))
 	for k, v := range in {
@@ -359,12 +418,13 @@ func redactMapRecursive(in map[string]any, extra map[string]bool) map[string]any
 				continue
 			}
 		}
-		switch typed := v.(type) {
-		case map[string]any:
-			out[k] = redactMapRecursive(typed, extra)
-		default:
-			out[k] = v
+		if isURLKey(k) {
+			if s, ok := v.(string); ok {
+				out[k] = RedactURL(s)
+				continue
+			}
 		}
+		out[k] = redactValueRecursive(v, extra)
 	}
 	return out
 }
@@ -378,7 +438,7 @@ func RedactLLMProfile(p *LLMProfile) map[string]any {
 		"id":                 p.ID,
 		"name":               p.Name,
 		"format":             p.Format,
-		"base_url":           p.BaseURL,
+		"base_url":           RedactURL(p.BaseURL),
 		"proxy":              RedactProxyURL(p.Proxy),
 		"model":              p.Model,
 		"has_api_key":        p.APIKey != "" || p.APIKeyHint != "",

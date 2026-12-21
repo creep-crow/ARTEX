@@ -3215,13 +3215,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const rid = q.get("resource_id") || "";
     const act = q.get("action") || "";
     const actor = (q.get("actor") || "").toLowerCase();
-    const filtered = mockGovernanceAuditEvents.filter(
-      (ev) =>
-        (!rt || ev.resource_type === rt) &&
-        (!rid || ev.resource_id === rid) &&
-        (!act || ev.action === act) &&
-        (!actor || ev.actor.toLowerCase().includes(actor)),
-    );
+    const fromMs = q.get("from") ? Date.parse(q.get("from")!) : Number.NaN;
+    const toMs = q.get("to") ? Date.parse(q.get("to")!) : Number.NaN;
+    const toBeforeMs = q.get("to_before") ? Date.parse(q.get("to_before")!) : Number.NaN;
+    const filtered = mockGovernanceAuditEvents.filter((ev) => {
+      if (rt && ev.resource_type !== rt) return false;
+      if (rid && ev.resource_id !== rid) return false;
+      if (act && ev.action !== act) return false;
+      if (actor && !ev.actor.toLowerCase().includes(actor)) return false;
+      const evMs = Date.parse(ev.decided_at);
+      if (!Number.isNaN(fromMs) && evMs < fromMs) return false;
+      if (!Number.isNaN(toMs) && evMs > toMs) return false;
+      if (!Number.isNaN(toBeforeMs) && evMs >= toBeforeMs) return false;
+      return true;
+    });
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;
