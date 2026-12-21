@@ -28,6 +28,17 @@ import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
 import { DASHBOARD_RECENT_FINDINGS_LIMIT, mapDashboardFindingStats, tasksEqual } from "@/lib/dashboard-utils";
 import { formatTokens } from "@/lib/format";
+import {
+  buildDailyTokenSeriesNew,
+  buildDailyTokenSeriesOld,
+  estimateUsageCost,
+  formatUsd,
+  groupLiveProfileUsage,
+  type ProfileBucketKey,
+  type TokenBucket,
+  type TokenTab,
+  UNMAPPED_PROFILE_TAB,
+} from "@/lib/token-usage";
 import type {
   Activity,
   ConvTokenSummary,
@@ -35,19 +46,22 @@ import type {
   FindingStats,
   InterceptPending,
   LLMProfile,
+  ModelPricing,
   Settings,
   Stats,
   Task,
   TrafficExchange,
+  UsageStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
 const dailyTrendConfig = {
-  input: { label: "输入", color: "hsl(217 91% 60%)" },
-  output: { label: "输出", color: "hsl(263 70% 60%)" },
+  uncachedInput: { label: "输入(未命中)", color: "hsl(217 91% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
+  cacheWrite: { label: "缓存写", color: "hsl(38 92% 50%)" },
+  output: { label: "输出", color: "hsl(263 70% 60%)" },
 } satisfies ChartConfig;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -130,6 +144,7 @@ const EMPTY_CONV_TOKENS: ConvTokenSummary[] = [];
 const EMPTY_ASSET_COUNTS: Record<string, number> = {};
 const EMPTY_TRAFFIC: TrafficExchange[] = [];
 const EMPTY_LLM_PROFILES: LLMProfile[] = [];
+const EMPTY_MODEL_PRICING: ModelPricing[] = [];
 
 interface DashboardCoreData {
   findingStats: FindingStats;
@@ -138,7 +153,6 @@ interface DashboardCoreData {
   settings: Settings;
   pending: InterceptPending[];
   activity: Activity[];
-  convTokens: ConvTokenSummary[];
 }
 
 interface DashboardSlowData {
@@ -146,11 +160,16 @@ interface DashboardSlowData {
   llmProfiles: LLMProfile[];
 }
 
+interface DashboardUsageData {
+  usageStats: UsageStats;
+  modelPricing: ModelPricing[];
+}
+
 // ── page ─────────────────────────────────────────────────────────────────────
 
 export default function DashboardPage() {
-  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+  // 数据源开关：默认新版 = llm_usage 计量账本；旧版 = activity（task.tokens + 会话，仅作历史对比）。
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("new");
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
@@ -165,14 +184,13 @@ export default function DashboardPage() {
 
   // The remaining fast sources stay batched so one poll causes a single render.
   const fetchCore = React.useCallback(async (): Promise<DashboardCoreData> => {
-    const [findingStats, findingsPage, stats, settings, pending, activity, convTokens] = await Promise.all([
+    const [findingStats, findingsPage, stats, settings, pending, activity] = await Promise.all([
       api.findingStats(),
       api.findingsPage({ page: 1, pageSize: DASHBOARD_RECENT_FINDINGS_LIMIT, sort: "time" }),
       api.stats(),
       api.settings(),
       api.interceptPending(),
       api.activity(undefined, { limit: 30 }),
-      api.conversationTokens(),
     ]);
     return {
       findingStats,
@@ -181,7 +199,6 @@ export default function DashboardPage() {
       settings,
       pending,
       activity: activity.items,
-      convTokens,
     };
   }, []);
   const coreQuery = usePollingQuery(fetchCore, { intervalMs: 5000 });
@@ -196,12 +213,27 @@ export default function DashboardPage() {
   }, []);
   const slowQuery = usePollingQuery(fetchSlow, { intervalMs: 15000 });
 
-  // usageStats is only queried when the operator enables the "new" (llm_usage) token view.
-  const fetchUsageStats = React.useCallback(() => api.usageStats(365), []);
-  const usageStatsQuery = usePollingQuery(fetchUsageStats, {
+  // Poll only the token source required by the active tokenVersion.
+  const fetchConvTokens = React.useCallback(() => api.conversationTokens(), []);
+  const convTokensQuery = usePollingQuery(fetchConvTokens, {
+    intervalMs: 5000,
+    enabled: tokenVersion === "old",
+  });
+
+  // usageStats and modelPricing are only queried when the "new" (llm_usage) token view is active.
+  const fetchUsageData = React.useCallback(async (): Promise<DashboardUsageData> => {
+    const [usageStats, modelPricing] = await Promise.all([
+      api.usageStats(365),
+      api.llmPricing().catch(() => EMPTY_MODEL_PRICING),
+    ]);
+    return { usageStats, modelPricing };
+  }, []);
+  const usageStatsQuery = usePollingQuery(fetchUsageData, {
     intervalMs: 15000,
     enabled: tokenVersion === "new",
   });
+
+  const activeTokenQuery = tokenVersion === "new" ? usageStatsQuery : convTokensQuery;
 
   const tasks = tasksQuery.data ?? EMPTY_TASKS;
   const recentFindings = coreQuery.data?.recentFindings ?? EMPTY_FINDINGS;
@@ -209,40 +241,33 @@ export default function DashboardPage() {
   const settings = coreQuery.data?.settings ?? null;
   const pending = coreQuery.data?.pending ?? EMPTY_PENDING;
   const activity = coreQuery.data?.activity ?? EMPTY_ACTIVITY;
-  const convTokens = coreQuery.data?.convTokens ?? EMPTY_CONV_TOKENS;
+  const convTokens = convTokensQuery.data ?? EMPTY_CONV_TOKENS;
   const traffic = slowQuery.data?.traffic ?? EMPTY_TRAFFIC;
   const assetCounts = stats?.asset_counts ?? EMPTY_ASSET_COUNTS;
   const llmProfiles = slowQuery.data?.llmProfiles ?? EMPTY_LLM_PROFILES;
-  const usageStats = usageStatsQuery.data ?? null;
+  const usageStats = usageStatsQuery.data?.usageStats ?? null;
+  const modelPricing = usageStatsQuery.data?.modelPricing ?? EMPTY_MODEL_PRICING;
 
-  const usageEnabled = tokenVersion === "new";
   const allInitialFailed =
     tasksQuery.status === "error" &&
     coreQuery.status === "error" &&
     slowQuery.status === "error" &&
-    (!usageEnabled || usageStatsQuery.status === "error");
-  const anyInitialError =
-    tasksQuery.error ?? coreQuery.error ?? slowQuery.error ?? (usageEnabled ? usageStatsQuery.error : null);
+    activeTokenQuery.status === "error";
+  const anyInitialError = tasksQuery.error ?? coreQuery.error ?? slowQuery.error ?? activeTokenQuery.error;
   const anyRefreshError =
-    tasksQuery.refreshError ??
-    coreQuery.refreshError ??
-    slowQuery.refreshError ??
-    (usageEnabled ? usageStatsQuery.refreshError : null);
+    tasksQuery.refreshError ?? coreQuery.refreshError ?? slowQuery.refreshError ?? activeTokenQuery.refreshError;
   const bannerError = anyRefreshError ?? (!allInitialFailed ? anyInitialError : null);
   const anyRefreshing =
-    tasksQuery.isRefreshing ||
-    coreQuery.isRefreshing ||
-    slowQuery.isRefreshing ||
-    (usageEnabled && usageStatsQuery.isRefreshing);
+    tasksQuery.isRefreshing || coreQuery.isRefreshing || slowQuery.isRefreshing || activeTokenQuery.isRefreshing;
 
   const retryAll = React.useCallback(() => {
     if (tasksQuery.status === "error" || tasksQuery.refreshError || allInitialFailed) tasksQuery.retry();
     if (coreQuery.status === "error" || coreQuery.refreshError || allInitialFailed) coreQuery.retry();
     if (slowQuery.status === "error" || slowQuery.refreshError || allInitialFailed) slowQuery.retry();
-    if (usageEnabled && (usageStatsQuery.status === "error" || usageStatsQuery.refreshError || allInitialFailed)) {
-      usageStatsQuery.retry();
+    if (activeTokenQuery.status === "error" || activeTokenQuery.refreshError || allInitialFailed) {
+      activeTokenQuery.retry();
     }
-  }, [allInitialFailed, coreQuery, slowQuery, tasksQuery, usageEnabled, usageStatsQuery]);
+  }, [activeTokenQuery, allInitialFailed, coreQuery, slowQuery, tasksQuery]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -313,10 +338,17 @@ export default function DashboardPage() {
   // tasks whose llm_profile_id is null/undefined used the active default profile
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
-  // selected profile tab: "all" = 全部; number = specific profile id
-  const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
+  // selected profile tab: "all" = 全部; number = specific profile id; UNMAPPED_PROFILE_TAB = 未映射 profile
+  const [tokenTab, setTokenTab] = React.useState<TokenTab>("all");
   // day range for the daily bar chart
   const [tokenDays, setTokenDays] = React.useState<7 | 30 | 90 | 180 | 365>(30);
+
+  const handleTokenVersionChange = React.useCallback((v: "old" | "new") => {
+    setTokenVersion(v);
+    if (v === "old") {
+      setTokenTab((cur) => (cur === UNMAPPED_PROFILE_TAB ? "all" : cur));
+    }
+  }, []);
 
   // profile 名 → id，用于把 llm_usage 的 profile_name 映射到现有 profile 分栏。
   const profileIdByName = React.useMemo(() => {
@@ -325,11 +357,9 @@ export default function DashboardPage() {
     return m;
   }, [llmProfiles]);
 
-  type Bucket = { input: number; output: number; cacheRead: number; cacheWrite: number; taskCount: number };
-
   // 旧版：按 profile 归桶（来自 activity 的 task.tokens + 会话用量）。
-  const tokenByProfileOld = React.useMemo<Map<number | null, Bucket>>(() => {
-    const m = new Map<number | null, Bucket>();
+  const tokenByProfileOld = React.useMemo<Map<ProfileBucketKey, TokenBucket>>(() => {
+    const m = new Map<ProfileBucketKey, TokenBucket>();
     const fold = (key: number | null, inp: number, out: number, cr: number, cw: number, addTask: boolean) => {
       const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
       m.set(key, {
@@ -363,23 +393,13 @@ export default function DashboardPage() {
     return m;
   }, [tasks, convTokens, defaultProfileId]);
 
-  // 新版：按 profile 归桶（来自 llm_usage 全局聚合，逐次调用精确）。
-  const tokenByProfileNew = React.useMemo<Map<number | null, Bucket>>(() => {
-    const m = new Map<number | null, Bucket>();
-    for (const p of usageStats?.by_profile ?? []) {
-      // 未匹配到现有 profile（改名/删除/空名）→ 落到默认桶，仍计入「全部」。
-      const key = profileIdByName.get(p.profile_name) ?? defaultProfileId;
-      const prev = m.get(key) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
-      m.set(key, {
-        input: prev.input + p.input_tokens,
-        output: prev.output + p.output_tokens,
-        cacheRead: prev.cacheRead + p.cache_read_tokens,
-        cacheWrite: prev.cacheWrite + p.cache_write_tokens,
-        taskCount: prev.taskCount + p.tasks,
-      });
-    }
-    return m;
-  }, [usageStats, profileIdByName, defaultProfileId]);
+  // 新版：按 profile 归桶（来自 llm_usage 全局聚合，逐次调用精确；未匹配 profile 独立归入 Unmapped 桶）。
+  const liveProfileUsage = React.useMemo(
+    () => groupLiveProfileUsage(usageStats?.by_profile ?? [], profileIdByName),
+    [usageStats, profileIdByName],
+  );
+  const tokenByProfileNew = liveProfileUsage.buckets;
+  const unmappedProfileDetails = liveProfileUsage.unmappedDetails;
 
   const tokenByProfile = tokenVersion === "new" ? tokenByProfileNew : tokenByProfileOld;
 
@@ -399,57 +419,46 @@ export default function DashboardPage() {
       }
       return { input, output, cacheRead, cacheWrite, taskCount };
     }
-    const v = tokenByProfile.get(tokenTab as number | null);
+    const v = tokenByProfile.get(tokenTab);
     return v
       ? { input: v.input, output: v.output, cacheRead: v.cacheRead, cacheWrite: v.cacheWrite, taskCount: v.taskCount }
       : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, taskCount: 0 };
   }, [tokenTab, tokenByProfile]);
 
-  // 旧版每日：把任务/会话的总量按其创建日期归桶（近似，非真实每日消耗）。
-  const dailyTokenDataOld = React.useMemo(() => {
-    const now = new Date();
-    now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
-    const m = new Map<string, { input: number; output: number; cacheRead: number }>();
-    const fold = (date: string, inp: number, out: number, cr: number) => {
-      if (date < cutoff) return;
-      const prev = m.get(date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(date, { input: prev.input + inp, output: prev.output + out, cacheRead: prev.cacheRead + cr });
-    };
-    for (const t of tasks) {
-      if (tokenTab !== "all" && (t.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
-      fold(
-        t.created_at.slice(0, 10),
-        t.tokens?.input_tokens ?? 0,
-        t.tokens?.output_tokens ?? 0,
-        t.tokens?.cache_read_tokens ?? 0,
-      );
+  const completedTasksForTab = React.useMemo(() => {
+    if (tokenTab === "all") {
+      return tasks.filter((t) => t.status === "done").length;
     }
-    for (const c of convTokens) {
-      if (tokenTab !== "all" && (c.llm_profile_id ?? defaultProfileId) !== tokenTab) continue;
-      fold(c.created_at.slice(0, 10), c.input_tokens, c.output_tokens, c.cache_read_tokens);
+    if (tokenTab === UNMAPPED_PROFILE_TAB) {
+      const activeIds = new Set(llmProfiles.map((p) => Number(p.id)));
+      return tasks.filter((t) => t.status === "done" && t.llm_profile_id != null && !activeIds.has(t.llm_profile_id))
+        .length;
     }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [tasks, convTokens, tokenDays, tokenTab, defaultProfileId]);
+    return tasks.filter((t) => t.status === "done" && (t.llm_profile_id ?? defaultProfileId) === tokenTab).length;
+  }, [tasks, tokenTab, llmProfiles, defaultProfileId]);
 
-  // 新版每日：来自 llm_usage 的真实每日消耗（ts 是实际调用时刻）。
-  const dailyTokenDataNew = React.useMemo(() => {
+  const costSummary = React.useMemo(
+    () => estimateUsageCost(usageStats?.by_model ?? [], modelPricing, profileIdByName, tokenTab, completedTasksForTab),
+    [usageStats, modelPricing, profileIdByName, tokenTab, completedTasksForTab],
+  );
+
+  const dailyCutoff = React.useMemo(() => {
     const now = new Date();
     now.setDate(now.getDate() - tokenDays);
-    const cutoff = now.toISOString().slice(0, 10);
-    const m = new Map<string, { input: number; output: number; cacheRead: number }>();
-    for (const d of usageStats?.daily ?? []) {
-      if (d.date < cutoff) continue;
-      if (tokenTab !== "all" && (profileIdByName.get(d.profile_name) ?? defaultProfileId) !== tokenTab) continue;
-      const prev = m.get(d.date) ?? { input: 0, output: 0, cacheRead: 0 };
-      m.set(d.date, {
-        input: prev.input + d.input_tokens,
-        output: prev.output + d.output_tokens,
-        cacheRead: prev.cacheRead + d.cache_read_tokens,
-      });
-    }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, v]) => ({ date: date.slice(5), ...v }));
-  }, [usageStats, tokenDays, tokenTab, profileIdByName, defaultProfileId]);
+    return now.toISOString().slice(0, 10);
+  }, [tokenDays]);
+
+  // 旧版每日：把任务/会话的总量按其创建日期归桶（近似，非真实每日消耗）。
+  const dailyTokenDataOld = React.useMemo(
+    () => buildDailyTokenSeriesOld(tasks, convTokens, defaultProfileId, tokenTab, dailyCutoff),
+    [tasks, convTokens, defaultProfileId, tokenTab, dailyCutoff],
+  );
+
+  // 新版每日：来自 llm_usage 的真实每日消耗（ts 是实际调用时刻，拆成不重叠四段）。
+  const dailyTokenDataNew = React.useMemo(
+    () => buildDailyTokenSeriesNew(usageStats?.daily ?? [], profileIdByName, tokenTab, dailyCutoff),
+    [usageStats, profileIdByName, tokenTab, dailyCutoff],
+  );
 
   const dailyTokenData = tokenVersion === "new" ? dailyTokenDataNew : dailyTokenDataOld;
 
@@ -480,10 +489,12 @@ export default function DashboardPage() {
   const coreFailed = coreQuery.status === "error" && coreQuery.data === null;
   const slowLoading = slowQuery.status === "loading" && slowQuery.data === null;
   const slowFailed = slowQuery.status === "error" && slowQuery.data === null;
-  const usageLoading = usageStatsQuery.status === "loading" && usageStatsQuery.data === null;
-  const usageFailed = usageStatsQuery.status === "error" && usageStatsQuery.data === null;
-  const tokenLoading = tokenVersion === "new" ? usageLoading : tasksLoading && coreLoading;
-  const tokenFailed = tokenVersion === "new" ? usageFailed : tasksFailed && coreFailed;
+  const convTokensLoading = convTokensQuery.status === "loading" && convTokensQuery.data === null;
+  const convTokensFailed = convTokensQuery.status === "error" && convTokensQuery.data === null;
+  const usageStatsLoading = usageStatsQuery.status === "loading" && usageStatsQuery.data === null;
+  const usageStatsFailed = usageStatsQuery.status === "error" && usageStatsQuery.data === null;
+  const tokenLoading = tokenVersion === "new" ? usageStatsLoading : tasksLoading && convTokensLoading;
+  const tokenFailed = tokenVersion === "new" ? usageStatsFailed : tasksFailed && convTokensFailed;
 
   if (allInitialFailed) {
     return (
@@ -654,7 +665,9 @@ export default function DashboardPage() {
               <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
             ) : (
               <div className="text-2xl font-semibold tabular-nums">
-                {formatTokens(displayedTokens.input + displayedTokens.output, { decimals: "fixed" }) || "—"}
+                {formatTokens(displayedTokens.input + displayedTokens.cacheWrite + displayedTokens.output, {
+                  decimals: "fixed",
+                }) || "—"}
               </div>
             )}
           </CardHeader>
@@ -665,9 +678,12 @@ export default function DashboardPage() {
               <span className="text-destructive">加载失败</span>
             ) : (
               <>
-                入 {formatTokens(displayedTokens.input, { decimals: "fixed" })}（含缓存{" "}
-                {formatTokens(displayedTokens.cacheRead, { decimals: "fixed" })}）· 出{" "}
-                {formatTokens(displayedTokens.output, { decimals: "fixed" })}
+                入 {formatTokens(displayedTokens.input, { decimals: "fixed" })}（含缓存读{" "}
+                {formatTokens(displayedTokens.cacheRead, { decimals: "fixed" })}）
+                {displayedTokens.cacheWrite > 0 && (
+                  <> · 缓存写 {formatTokens(displayedTokens.cacheWrite, { decimals: "fixed" })}</>
+                )}
+                · 出 {formatTokens(displayedTokens.output, { decimals: "fixed" })}
               </>
             )}
           </CardContent>
@@ -681,22 +697,22 @@ export default function DashboardPage() {
           <div className="flex items-center gap-1.5 text-xs font-semibold">
             <ZapIcon className="size-3.5 text-muted-foreground" />
             LLM Token 消耗
-            {/* 数据源开关：旧版=activity 统计（含历史任务），新版=llm_usage 计量账本（更准，仅覆盖启用后） */}
+            {/* 数据源开关：默认新版=llm_usage 计量账本，旧版=activity 统计（仅作历史对比） */}
             <div className="ml-1 flex gap-0.5 rounded-md border bg-muted/30 p-0.5">
               {(
                 [
-                  { v: "old", label: "旧版" },
                   { v: "new", label: "新版" },
+                  { v: "old", label: "旧版" },
                 ] as const
               ).map(({ v, label }) => (
                 <button
                   type="button"
                   key={v}
-                  onClick={() => setTokenVersion(v)}
+                  onClick={() => handleTokenVersionChange(v)}
                   title={
                     v === "new"
-                      ? "新版：来自 llm_usage 计量账本，逐次调用精确、含中断消耗；仅覆盖启用后的数据"
-                      : "旧版：来自 activity 统计（含历史任务），中断消耗不计、无法精确到模型"
+                      ? "新版：来自 llm_usage 计量账本，逐次调用精确、含中断消耗；默认视图"
+                      : "旧版：来自 activity 统计（仅作历史对比），中断消耗不计、无法精确到模型"
                   }
                   className={cn(
                     "rounded px-2 py-0.5 text-[9px] font-medium transition-colors",
@@ -729,8 +745,12 @@ export default function DashboardPage() {
             </button>
             {llmProfiles.map((p) => {
               const key = Number(p.id);
-              const hasData = tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
-              const resolvedKey = tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
+              const hasData =
+                tokenVersion === "new"
+                  ? tokenByProfile.has(key)
+                  : tokenByProfile.has(key) || (p.is_default && tokenByProfile.has(defaultProfileId));
+              const resolvedKey =
+                tokenVersion === "new" ? key : tokenByProfile.has(key) ? key : p.is_default ? defaultProfileId : key;
               return (
                 <button
                   type="button"
@@ -760,39 +780,149 @@ export default function DashboardPage() {
                 </button>
               );
             })}
+            {tokenVersion === "new" && unmappedProfileDetails.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setTokenTab(UNMAPPED_PROFILE_TAB)}
+                title={`未匹配到现有配置的原始记录：${unmappedProfileDetails.map((d) => d.displayLabel).join(", ")}`}
+                className={cn(
+                  "flex items-center gap-1 rounded-md px-2.5 py-1 text-[10px] font-medium transition-colors",
+                  tokenTab === UNMAPPED_PROFILE_TAB
+                    ? "bg-foreground text-background"
+                    : "bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-400",
+                )}
+              >
+                Unmapped
+                <span
+                  className={cn(
+                    "rounded px-1 py-0 text-[8px] tabular-nums",
+                    tokenTab === UNMAPPED_PROFILE_TAB
+                      ? "bg-background/20 text-background"
+                      : "bg-amber-500/20 text-amber-900 dark:text-amber-300",
+                  )}
+                >
+                  {unmappedProfileDetails.length}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
+        {/* Unmapped raw profile_name inspection strip */}
+        {tokenVersion === "new" && tokenTab === UNMAPPED_PROFILE_TAB && unmappedProfileDetails.length > 0 && (
+          <div className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[10px]">
+            <div className="mb-1.5 font-medium text-amber-800 dark:text-amber-300">
+              未映射配置（已重命名 / 已删除 / 空名称，不计入默认配置）
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {unmappedProfileDetails.map((item) => (
+                <div
+                  key={item.rawName || "__empty__"}
+                  className="flex items-center gap-1.5 rounded border bg-background/80 px-2 py-1"
+                >
+                  <code className="font-mono font-semibold text-foreground">{item.displayLabel}</code>
+                  <span className="text-muted-foreground tabular-nums">
+                    {formatTokens(item.input + item.cacheWrite + item.output, { decimals: "fixed" })} · {item.tasks}{" "}
+                    任务
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Body: metrics left + bar chart right */}
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[220px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[240px_1fr]">
           {/* Left: key metrics */}
           <div className="flex flex-col gap-4">
             {/* Total */}
             <div>
-              <div className="text-[10px] text-muted-foreground">合计 (输入+输出)</div>
+              <div className="text-[10px] text-muted-foreground">合计 (输入+缓存写+输出)</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {formatTokens(displayedTokens.input + displayedTokens.output, { decimals: "fixed" }) || "—"}
+                {formatTokens(displayedTokens.input + displayedTokens.cacheWrite + displayedTokens.output, {
+                  decimals: "fixed",
+                }) || "—"}
               </div>
               <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} 个任务</div>
             </div>
 
+            {/* Estimated USD spend (live ledger) */}
+            {tokenVersion === "new" && (
+              <div className="rounded-lg border bg-muted/20 p-2.5 text-[10px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">预估费用 (Est. USD)</span>
+                  <Link
+                    href="/system/llm?tab=pricing"
+                    className="text-[9px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                  >
+                    配置定价
+                  </Link>
+                </div>
+                <div className="mt-1 flex items-baseline justify-between gap-2">
+                  {costSummary.status === "empty" ? (
+                    <span className="text-base font-semibold tabular-nums text-muted-foreground">—</span>
+                  ) : costSummary.status === "unpriced" ? (
+                    <Badge
+                      variant="outline"
+                      className="border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[10px] text-amber-800 dark:text-amber-300"
+                    >
+                      Unpriced
+                    </Badge>
+                  ) : (
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-base font-semibold tabular-nums">
+                        ~{formatUsd(costSummary.totalEstimatedCostUsd ?? 0)}
+                        {costSummary.status === "partial" ? "+" : ""}
+                      </span>
+                      {costSummary.status === "partial" && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/40 bg-amber-500/10 px-1 py-0 text-[9px] text-amber-800 dark:text-amber-300"
+                        >
+                          含 Unpriced
+                        </Badge>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="mt-1 flex items-center justify-between text-[9px] text-muted-foreground">
+                  <span>单已完成任务预估</span>
+                  <span className="font-mono tabular-nums">
+                    {costSummary.status === "unpriced"
+                      ? "Unpriced"
+                      : costSummary.costPerCompletedTaskUsd !== null
+                        ? `~${formatUsd(costSummary.costPerCompletedTaskUsd)} / 任务 (${costSummary.completedTasks})`
+                        : "—"}
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Per-type bars */}
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {(() => {
-                // input 已含缓存；拆成不重叠三段：未命中输入 + 缓存命中 + 输出 = 总量。
-                const total = displayedTokens.input + displayedTokens.output;
+                // input 已含缓存读；拆成不重叠四段：未命中输入 + 缓存读 + 缓存写 + 输出。
+                const uncachedInput = Math.max(0, displayedTokens.input - displayedTokens.cacheRead);
+                const total =
+                  uncachedInput + displayedTokens.cacheRead + displayedTokens.cacheWrite + displayedTokens.output;
                 return [
                   {
                     label: "输入(未命中)",
-                    value: displayedTokens.input - displayedTokens.cacheRead,
-                    barColor: dailyTrendConfig.input.color!,
+                    value: uncachedInput,
+                    barColor: dailyTrendConfig.uncachedInput.color!,
                     text: "text-blue-700 dark:text-blue-400",
                   },
                   {
-                    label: "缓存命中",
+                    label: "缓存读",
                     value: displayedTokens.cacheRead,
                     barColor: dailyTrendConfig.cacheRead.color!,
                     text: "text-emerald-700 dark:text-emerald-400",
+                  },
+                  {
+                    label: "缓存写",
+                    value: displayedTokens.cacheWrite,
+                    barColor: dailyTrendConfig.cacheWrite.color!,
+                    text: "text-amber-700 dark:text-amber-400",
                   },
                   {
                     label: "输出",
@@ -824,7 +954,7 @@ export default function DashboardPage() {
 
             {/* Cache hit rate */}
             {(() => {
-              // input 已含缓存 → 命中率 = 缓存命中 / 总输入。
+              // input 已含缓存 → 命中率 = 缓存读 / 总输入。
               const denominator = displayedTokens.input;
               const hitPct = denominator > 0 ? Math.round((displayedTokens.cacheRead / denominator) * 100) : 0;
               return (
@@ -843,11 +973,11 @@ export default function DashboardPage() {
             })()}
           </div>
 
-          {/* Right: daily bar chart */}
+          {/* Right: daily bar chart + per-model cost breakdown */}
           <div className="flex min-h-0 flex-col">
             <div className="mb-2 flex items-center justify-between">
-              <div className="flex gap-3 text-[9px] text-muted-foreground">
-                {(["input", "output", "cacheRead"] as const).map((k) => (
+              <div className="flex flex-wrap gap-3 text-[9px] text-muted-foreground">
+                {(["uncachedInput", "cacheRead", "cacheWrite", "output"] as const).map((k) => (
                   <span key={k} className="flex items-center gap-1">
                     <span
                       className="inline-block size-2 rounded-sm"
@@ -938,13 +1068,48 @@ export default function DashboardPage() {
                         />
                       }
                     />
-                    <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
-                    <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
-                    <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="uncachedInput" stackId="1" fill="var(--color-uncachedInput)" radius={[0, 0, 0, 0]} />
+                    <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[0, 0, 0, 0]} />
+                    <Bar dataKey="cacheWrite" stackId="1" fill="var(--color-cacheWrite)" radius={[0, 0, 0, 0]} />
+                    <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ChartContainer>
               )}
             </SectionErrorBoundary>
+
+            {/* Per-model cost breakdown (live ledger) */}
+            {tokenVersion === "new" && costSummary.models.length > 0 && (
+              <div className="mt-3 rounded-lg border bg-muted/10 px-3 py-2">
+                <div className="mb-1.5 flex items-center justify-between text-[10px] text-muted-foreground">
+                  <span>按模型费用估算（Est.）</span>
+                  <span>{costSummary.models.length} 个模型</span>
+                </div>
+                <div className="divide-y">
+                  {costSummary.models.map((m) => (
+                    <div key={m.model} className="flex items-center justify-between gap-2 py-1 text-[10px]">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <code className="truncate font-mono text-foreground">{m.model}</code>
+                        <span className="shrink-0 text-[9px] text-muted-foreground tabular-nums">
+                          {formatTokens(m.totalTokens, { decimals: "fixed" })}
+                        </span>
+                      </div>
+                      {m.priced && m.estimatedCostUsd !== null ? (
+                        <span className="shrink-0 font-mono font-semibold tabular-nums">
+                          ~{formatUsd(m.estimatedCostUsd)}
+                        </span>
+                      ) : (
+                        <Badge
+                          variant="outline"
+                          className="shrink-0 border-amber-500/40 bg-amber-500/10 px-1.5 py-0 text-[9px] text-amber-800 dark:text-amber-300"
+                        >
+                          Unpriced
+                        </Badge>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </Card>

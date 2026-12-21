@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -121,15 +123,42 @@ func (p *pendingManager) remove(id int64) {
 // free of any llm dependency. profileID == 0 means "use the active/default profile".
 type Reviewer func(ctx context.Context, profileID int64, prompt string, input ReviewInput) (Decision, error)
 
+// interceptStore abstracts the subset of *db.DB used by Interceptor so unit
+// tests can inject transient and permanent persistence errors deterministically.
+type interceptStore interface {
+	ListInterceptRules() ([]db.InterceptRule, error)
+	GetSetting(key string) (string, bool, error)
+	SetSetting(key, value string) error
+	GetBool(key string, def bool) bool
+	SetBool(key string, val bool) error
+	CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*db.InterceptAudit) (int64, error)
+	CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*db.InterceptAudit) (int64, error)
+	GetInterceptDetail(id int64) (*db.InterceptDetail, error)
+	AppendConvActivity(convID int64, a db.Activity) (int64, error)
+	ResolveIntercept(id int64, status, action, reason string) (bool, error)
+	ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error)
+	CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error
+	CompleteInterceptContext(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error
+}
+
+var defaultLogRetryDelays = []time.Duration{
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+}
+
+const cancelAuditTimeout = 3 * time.Second
+
 // Interceptor loads intercept rules from the database and evaluates them on
 // tool calls. It is safe for concurrent use.
 type Interceptor struct {
-	db           *db.DB
-	mu           sync.RWMutex
-	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
-	enabledTools map[string]bool // nil means not loaded yet
-	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
+	store          interceptStore
+	logger         *slog.Logger
+	logRetryDelays []time.Duration
+	mu             sync.RWMutex
+	cached         []compiledRule  // sorted by priority DESC; nil means not loaded yet
+	enabledTools   map[string]bool // nil means not loaded yet
+	pending        *pendingManager
+	reviewer       Reviewer // nil = LLM fallback judge not wired
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -150,7 +179,23 @@ var defaultEnabledTools = []string{
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
 func New(d *db.DB) *Interceptor {
-	return &Interceptor{db: d, pending: newPendingManager()}
+	return newWithStore(d)
+}
+
+func newWithStore(s interceptStore) *Interceptor {
+	return &Interceptor{
+		store:          s,
+		logRetryDelays: defaultLogRetryDelays,
+		pending:        newPendingManager(),
+	}
+}
+
+func (i *Interceptor) logError(msg string, args ...any) {
+	l := i.logger
+	if l == nil {
+		l = slog.Default()
+	}
+	l.Error(msg, args...)
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
@@ -164,7 +209,7 @@ func (i *Interceptor) Invalidate() {
 }
 
 func (i *Interceptor) loadLocked() error {
-	rules, err := i.db.ListInterceptRules()
+	rules, err := i.store.ListInterceptRules()
 	if err != nil {
 		return err
 	}
@@ -186,7 +231,7 @@ func (i *Interceptor) loadLocked() error {
 	i.cached = out
 
 	// Load enabled-tools set from settings, falling back to hard-coded defaults.
-	val, ok, _ := i.db.GetSetting("intercept_enabled_tools")
+	val, ok, _ := i.store.GetSetting("intercept_enabled_tools")
 	if !ok {
 		m := make(map[string]bool, len(defaultEnabledTools))
 		for _, n := range defaultEnabledTools {
@@ -252,7 +297,7 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 // configured to enter the intercept rule system. When the setting has never been
 // saved the hard-coded default list is returned.
 func (i *Interceptor) GetEnabledTools() ([]string, error) {
-	val, ok, err := i.db.GetSetting("intercept_enabled_tools")
+	val, ok, err := i.store.GetSetting("intercept_enabled_tools")
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +320,7 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 	if err != nil {
 		return err
 	}
-	if err := i.db.SetSetting("intercept_enabled_tools", string(b)); err != nil {
+	if err := i.store.SetSetting("intercept_enabled_tools", string(b)); err != nil {
 		return err
 	}
 	i.Invalidate()
@@ -314,7 +359,7 @@ const (
 // Judge default values.
 const (
 	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	defaultJudgeFailAction       = "ask"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 )
@@ -336,7 +381,7 @@ type JudgeConfig struct {
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
+		Enabled:           i.store.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
 		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
 		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
@@ -344,7 +389,7 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	if v, ok, _ := i.store.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
 	} else {
 		c.Prompt = DefaultJudgePrompt
@@ -359,7 +404,7 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 }
 
 func (i *Interceptor) getSettingInt(key string, def int) int {
-	v, ok, err := i.db.GetSetting(key)
+	v, ok, err := i.store.GetSetting(key)
 	if err != nil || !ok {
 		return def
 	}
@@ -371,7 +416,7 @@ func (i *Interceptor) getSettingInt(key string, def int) int {
 }
 
 func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
-	v, ok, err := i.db.GetSetting(key)
+	v, ok, err := i.store.GetSetting(key)
 	if err != nil || !ok {
 		return def
 	}
@@ -389,10 +434,10 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
-	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
+	if err := i.store.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
+	if err := i.store.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
 		return err
 	}
 	// Store the prompt only when it differs from the built-in template, so version
@@ -401,19 +446,19 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
 		promptToStore = c.Prompt
 	}
-	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
+	if err := i.store.SetSetting(settingJudgePrompt, promptToStore); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
+	if err := i.store.SetSetting(settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
+	if err := i.store.SetSetting(settingJudgeFailAction, c.FailAction); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
+	if err := i.store.SetSetting(settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)); err != nil {
 		return err
 	}
-	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
+	if err := i.store.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
 		return err
 	}
 	return nil
@@ -449,18 +494,35 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	if contextErr != nil {
 		// Invalid current arguments cannot be reviewed faithfully, regardless of
 		// the configured model-failure strategy. A human must resolve the input.
+		i.logError("intercept fallback judge context error",
+			"tool", tool,
+			"fallback_action", "ask",
+			"err", contextErr,
+		)
 		out = Decision{Action: "ask", ModelFallback: true, Message: "审查上下文不完整，需要人工确认：" + contextErr.Error()}
 	} else {
 		modelInput, _ = json.Marshal(input)
 		out, err = rv(cctx, cfg.ProfileID, cfg.Prompt, input)
 	}
 	if err != nil {
+		i.logError("intercept fallback judge failed",
+			"tool", tool,
+			"profile_id", cfg.ProfileID,
+			"fallback_action", cfg.FailAction,
+			"err", err,
+		)
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型审批失败,按失败策略处理: " + err.Error()}
 	}
 	switch out.Action {
 	case "allow", "ask", "deny":
 		// valid verdict
 	default:
+		i.logError("intercept fallback judge returned invalid verdict",
+			"tool", tool,
+			"profile_id", cfg.ProfileID,
+			"raw_action", out.Action,
+			"fallback_action", cfg.FailAction,
+		)
 		out = Decision{ProfileID: out.ProfileID, ModelFallback: true, Action: cfg.FailAction, Message: "模型输出无法解析,按失败策略处理"}
 	}
 	// A model verdict never carries a rule; keep RuleID 0 (→ NULL) for history.
@@ -558,17 +620,94 @@ func defaultMessage(action, name string) string {
 }
 
 // Log records an allow/deny rule or model decision into intercept_pending as an ALREADY-decided
-// row (status = "allowed" | "denied"), for observability. Unlike HandleAsk it does NOT
-// block and needs no user action — it makes explicit review decisions visible on the history
-// page (GET /api/intercept/history) and the task's intercept list. Best-effort: a DB
-// error is swallowed so logging never changes the tool call's outcome. The pending list
-// (status='pending') is unaffected, so it still shows only asks awaiting a decision.
-func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+// row (status = "allowed" | "denied"), for observability and governance auditability.
+// Transient database write errors are retried with tightly bounded backoff; if persistence
+// still fails, a structured error is logged and the error is returned so callers can fail closed.
+// The pending list (status='pending') is unaffected, so it still shows only asks awaiting a decision.
+func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) error {
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
-	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
-	if err == nil {
-		i.bindResult(ctx, id, audit)
+	delays := i.logRetryDelays
+	if delays == nil {
+		delays = defaultLogRetryDelays
+	}
+	var err error
+	attempts := 0
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		attempts++
+		var id int64
+		id, err = i.store.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
+		if err == nil {
+			i.bindResult(ctx, id, audit)
+			return nil
+		}
+		if attempt == len(delays) || !isRetryableLogError(err) {
+			break
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			i.logError("intercept audit log persistence aborted by context",
+				"tool", toolName,
+				"status", status,
+				"action", dec.Action,
+				"rule_id", dec.RuleID,
+				"conv_id", convID,
+				"task_id", taskID,
+				"attempts", attempts,
+				"err", err,
+			)
+			return err
+		case <-timer.C:
+		}
+	}
+	i.logError("intercept audit log persistence failed",
+		"tool", toolName,
+		"status", status,
+		"action", dec.Action,
+		"rule_id", dec.RuleID,
+		"conv_id", convID,
+		"task_id", taskID,
+		"attempts", attempts,
+		"err", err,
+	)
+	return err
+}
+
+func isRetryableLogError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && len(pgErr.Code) >= 2 {
+		switch pgErr.Code[:2] {
+		case "22", "23", "42":
+			// Data exception, integrity constraint violation, syntax/schema error: non-transient.
+			return false
+		}
+	}
+	return true
+}
+
+func (i *Interceptor) cancelPending(ctx context.Context, pendingID int64, audit *db.InterceptAudit, toolName string) {
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelAuditTimeout)
+	defer cancel()
+	if _, err := i.store.ResolveInterceptContext(cancelCtx, pendingID, "denied", "deny", "工作已取消"); err != nil {
+		i.logError("intercept cancel resolve failed",
+			"pending_id", pendingID,
+			"tool", toolName,
+			"err", err,
+		)
+	}
+	if err := i.store.CompleteInterceptContext(cancelCtx, pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false); err != nil {
+		i.logError("intercept cancel complete failed",
+			"pending_id", pendingID,
+			"tool", toolName,
+			"run_id", audit.RunID,
+			"tool_use_id", audit.ToolUseID,
+			"err", err,
+		)
 	}
 }
 
@@ -586,8 +725,15 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	taskEmit := taskEmitFromCtx(ctx)
 
 	audit := auditFor(ctx, dec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
+	pendingID, err := i.store.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
 	if err != nil {
+		i.logError("intercept pending creation failed",
+			"tool", toolName,
+			"rule_id", ruleID,
+			"conv_id", convID,
+			"task_id", taskID,
+			"err", err,
+		)
 		return false
 	}
 
@@ -597,7 +743,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	// Polling clients can decide after INSERT commits but before the channel is
 	// registered. Re-read after registration so that decision cannot be lost;
 	// later decisions will be delivered through ch.
-	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
+	if saved, err := i.store.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
@@ -614,7 +760,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 	if convID != 0 {
 		// Chat session: write inline card to the conversation stream.
-		_, _ = i.db.AppendConvActivity(convID, activity)
+		_, _ = i.store.AppendConvActivity(convID, activity)
 	} else if taskEmit != nil {
 		// Task worker: emit to the exploration activity stream so it appears
 		// inline in the session transcript (the emit fn stamps NodeID + Worker).
@@ -627,8 +773,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		case allowed := <-ch:
 			return allowed
 		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+			i.cancelPending(ctx, pendingID, audit, toolName)
 			return false
 		}
 	}
@@ -648,18 +793,23 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		resolved, err := i.store.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
 		if err != nil {
+			i.logError("intercept timeout resolve failed",
+				"pending_id", pendingID,
+				"tool", toolName,
+				"action", action,
+				"err", err,
+			)
 			return false
 		}
 		if !resolved {
-			detail, err := i.db.GetInterceptDetail(pendingID)
+			detail, err := i.store.GetInterceptDetail(pendingID)
 			return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
 		}
 		return allowed
 	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
+		i.cancelPending(ctx, pendingID, audit, toolName)
 		return false
 	}
 }
@@ -676,7 +826,7 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if allowed {
 		action, reason = "allow", "人工允许执行"
 	}
-	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
+	resolved, err := i.store.ResolveIntercept(pendingID, status, action, reason)
 	if err != nil {
 		return err
 	}
