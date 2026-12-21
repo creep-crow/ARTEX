@@ -52,14 +52,31 @@ go build ./cmd/artex
 
 Notes:
 - Keep `ARTEX_REVIEW_LIVE_CONFIG` unset for standard local and CI runs so live external LLM tests (such as `server/intercept_live_test.go`) remain skipped.
-- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`. To verify the `-tags embedui` build path locally without a full frontend export (matching CI):
+- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`. To verify the `-tags embedui` build path locally without a full frontend export (preserving any existing `server/webui/dist` files and cleaning up only temporary files created by this command):
 
   ```bash
-  mkdir -p server/webui/dist
-  printf '<!doctype html>\n' > server/webui/dist/index.html
-  go vet -tags embedui ./...
-  go build -tags embedui -o /dev/null ./cmd/artex
-  rm -rf server/webui/dist
+  (
+    set -euo pipefail
+    created_dir=0
+    created_file=""
+    cleanup() {
+      if [ -n "$created_file" ]; then rm -f "$created_file"; fi
+      if [ "$created_dir" -eq 1 ]; then rmdir server/webui/dist 2>/dev/null || true; fi
+    }
+    trap cleanup EXIT
+
+    if [ ! -d server/webui/dist ]; then
+      mkdir -p server/webui/dist
+      created_dir=1
+    fi
+    if [ -z "$(find server/webui/dist -type f -print -quit)" ]; then
+      created_file="$(mktemp server/webui/dist/.embedui-placeholder.XXXXXX)"
+      printf '<!doctype html>\n' > "$created_file"
+    fi
+
+    go vet -tags embedui ./...
+    go build -tags embedui -o /dev/null ./cmd/artex
+  )
   ```
 
 - Stop and remove the temporary container when finished: `docker rm -f artex-ci-pg`.
@@ -69,7 +86,8 @@ Notes:
 Run the exact CI shell verification commands from the repository root:
 
 ```bash
-bash -n scripts/migrate-data-uid_test.sh scripts/update_test.sh
+bash -n scripts/migrate-data-uid_test.sh
+bash -n scripts/update_test.sh
 sudo ./scripts/migrate-data-uid_test.sh
 sudo ./scripts/update_test.sh
 ```

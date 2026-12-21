@@ -68,7 +68,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check shell test syntax
-        run: bash -n scripts/migrate-data-uid_test.sh scripts/update_test.sh
+        run: |
+          bash -n scripts/migrate-data-uid_test.sh
+          bash -n scripts/update_test.sh
 
       - name: Run data UID migration tests
         run: sudo ./scripts/migrate-data-uid_test.sh

@@ -16,6 +16,7 @@ MIGRATE_SCRIPT="${SCRIPT_DIR}/migrate-data-uid.sh"
 [ -x "$MIGRATE_SCRIPT" ] || { echo "[x] 未找到可执行脚本: $MIGRATE_SCRIPT" >&2; exit 1; }
 
 WORK_DIR="$(mktemp -d)"
+chmod 755 "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 fail() {
@@ -228,6 +229,7 @@ pass "用例 7：未被覆盖的原首次备份仍可正常完成 rollback --res
 # ── 用例 8：跨目录回滚保护（依次迁移两个独立目录后，误选备份时两边均不变） ──
 CROSS_WORK="${WORK_DIR}/cross-rollback"
 mkdir -p "$CROSS_WORK"
+chmod 755 "$CROSS_WORK"
 DATA_DIR_A="${CROSS_WORK}/data dir A"
 DATA_DIR_B="${CROSS_WORK}/data-dir-B"
 setup_fixture_data "$DATA_DIR_A"
