@@ -914,13 +914,15 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	// Skill 可见性
 	rr.Handle("GET /api/visibility/skill/{name}", rolesOperatorAdmin, s.pgSkillVisibility)
 	rr.Handle("POST /api/visibility/skill/toggle", rolesAdminOnly, s.pgToggleSkillVisibility)
-	// LLM 多 profile — 读取对运维/管理员可见，写入仅限管理员
+	// LLM 多 profile — 读取对运维/管理员可见，写入仅限管理员；模型单价表用于仪表盘费用展示（全角色可读，仅管理员可写）
 	rr.Handle("GET /api/llm/profiles", rolesOperatorAdmin, s.pgListProfiles)
 	rr.Handle("POST /api/llm/profiles", rolesAdminOnly, s.pgSaveProfile)
 	rr.Handle("DELETE /api/llm/profiles/{id}", rolesAdminOnly, s.pgDeleteProfile)
 	rr.Handle("POST /api/llm/profiles/active", rolesAdminOnly, s.pgActivateProfile)
 	rr.Handle("GET /api/llm/retry-policy", rolesOperatorAdmin, s.pgGetLLMRetryPolicy)
 	rr.Handle("POST /api/llm/retry-policy", rolesAdminOnly, s.pgSaveLLMRetryPolicy)
+	rr.Handle("GET /api/llm/pricing", rolesAll, s.pgGetLLMPricing)
+	rr.Handle("PUT /api/llm/pricing", rolesAdminOnly, s.pgSaveLLMPricing)
 	rr.Handle("GET /api/llm/pool", rolesOperatorAdmin, s.pgLLMPoolStatus)
 	rr.Handle("POST /api/llm/pool/reset", rolesAdminOnly, s.pgLLMPoolReset)
 	rr.Handle("POST /api/llm/models", rolesAdminOnly, s.pgListModels)

@@ -30,6 +30,7 @@ import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { ModelPricingPanel } from "./_components/pricing";
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
 // 思考开关(thinking.type)与思考强度(reasoning_effort)是两个【互相独立】的字段，
@@ -786,6 +787,7 @@ function ProfileSheet({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function LLMPage() {
+  const [activeTab, setActiveTab] = React.useState<"profiles" | "retry" | "pricing">("profiles");
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
@@ -793,6 +795,13 @@ export default function LLMPage() {
   // 「编辑 X」闪成「新建」。editing = null 表示新建。
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
+
+  React.useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (tab === "pricing" || tab === "retry" || tab === "profiles") {
+      setActiveTab(tab);
+    }
+  }, []);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
     setEditing(p);
     setEditOpen(true);
@@ -876,10 +885,15 @@ export default function LLMPage() {
         </div>
       </div>
 
-      <Tabs defaultValue="profiles" className="flex-1">
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as "profiles" | "retry" | "pricing")}
+        className="flex-1"
+      >
         <TabsList>
           <TabsTrigger value="profiles">模型配置</TabsTrigger>
           <TabsTrigger value="retry">重试与退避</TabsTrigger>
+          <TabsTrigger value="pricing">模型定价</TabsTrigger>
         </TabsList>
 
         <TabsContent value="profiles" className="mt-4">
@@ -980,6 +994,10 @@ export default function LLMPage() {
 
         <TabsContent value="retry" className="mt-4">
           <RetryPolicyPanel />
+        </TabsContent>
+
+        <TabsContent value="pricing" className="mt-4">
+          <ModelPricingPanel profiles={profiles} />
         </TabsContent>
       </Tabs>
 

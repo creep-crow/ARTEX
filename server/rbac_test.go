@@ -67,6 +67,19 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 			}
 		}
 	}
+	wantPricingPolicies := map[string][]string{
+		"GET /api/llm/pricing": {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"PUT /api/llm/pricing": {db.RoleAdmin},
+	}
+	for pattern, want := range wantPricingPolicies {
+		got, ok := policies[pattern]
+		if !ok {
+			t.Fatalf("missing explicit role policy for %q", pattern)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("route %q policy = %v, want %v", pattern, got, want)
+		}
+	}
 }
 
 func TestDenyByDefaultRejectsRouteWithoutRolePolicy(t *testing.T) {
@@ -216,6 +229,7 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 		{"DELETE", "/api/asset-intercept/rules/999999", nil},
 		{"DELETE", "/api/tasks/1/intercept-rules/999999", nil},
 		{"PUT", "/api/agents/worker/prompt", map[string]any{"template": "hi"}},
+		{"PUT", "/api/llm/pricing", map[string]any{"pricing": []any{}}},
 	}
 
 	for _, tc := range adminOnlyRoutes {
@@ -239,6 +253,12 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/audit/governance", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/audit/governance = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/llm/pricing", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/llm/pricing = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, operatorTok, "GET", "/api/llm/pricing", nil); rec.Code != 200 {
+		t.Errorf("operator GET /api/llm/pricing = %d, want 200", rec.Code)
 	}
 
 	// Operator cannot self-approve pending intercepts (separation of duties)
