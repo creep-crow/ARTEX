@@ -75,6 +75,7 @@ import type {
   MCPServer,
   MCPTool,
   MissingSkill,
+  ModelPricing,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
@@ -1091,6 +1092,10 @@ export const api = {
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
+  // 可配置的模型单价表（USD / 1M tokens，用于仪表盘费用估算）。
+  llmPricing: () => get<{ pricing: ModelPricing[] }>("/llm/pricing").then((r) => arr(r?.pricing)),
+  saveLLMPricing: (pricing: ModelPricing[]) =>
+    put<{ pricing: ModelPricing[] }>("/llm/pricing", { pricing }).then((r) => arr(r?.pricing)),
   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
     post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
       provider,

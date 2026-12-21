@@ -22,6 +22,7 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  ModelPricing,
   ScopeRow,
   Task,
   TaskArchive,
@@ -51,6 +52,15 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+let mockModelPricing: ModelPricing[] = [
+  {
+    model: "claude-opus-4-8",
+    input_per_million: 15,
+    output_per_million: 75,
+    cache_read_per_million: 1.5,
+    cache_write_per_million: 18.75,
+  },
+];
 
 // ── 关联流量证据(finding traffic) ─────────────────────────────────────────────
 // 后端把请求/响应快照独立存到 evidence 表,前端详情页用 FindingTrafficPanel 展示。
@@ -1549,44 +1559,141 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { ok: true };
   }
 
+  // ── 可配置的模型定价（demo）──
+  if (path === "/llm/pricing" && m === "GET") return { pricing: structuredClone(mockModelPricing) };
+  if (path === "/llm/pricing" && m === "PUT") {
+    const incoming = Array.isArray(b.pricing) ? (b.pricing as ModelPricing[]) : [];
+    mockModelPricing = incoming.map((item) => ({
+      model: String(item.model ?? "").trim(),
+      input_per_million: Number(item.input_per_million ?? 0),
+      output_per_million: Number(item.output_per_million ?? 0),
+      cache_read_per_million: Number(item.cache_read_per_million ?? 0),
+      cache_write_per_million: Number(item.cache_write_per_million ?? 0),
+    }));
+    return { pricing: structuredClone(mockModelPricing) };
+  }
+
   // ── 全局 llm_usage 聚合（仪表盘新版视图，demo）──
-  if (path === "/tokens/usage")
+  if (path === "/tokens/usage") {
+    const dayOffset = (delta: number) => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - delta);
+      return d.toISOString().slice(0, 10);
+    };
     return {
       by_profile: [
         {
-          profile_name: "default",
-          calls: 60,
-          tasks: 4,
-          input_tokens: 1570000,
-          output_tokens: 110000,
-          cache_read_tokens: 1120000,
-          cache_write_tokens: 140000,
+          profile_name: "Claude Opus 4.8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
       daily: [
         {
-          profile_name: "default",
-          date: "2026-08-18",
-          input_tokens: 520000,
-          output_tokens: 38000,
-          cache_read_tokens: 370000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(2),
+          input_tokens: 420000,
+          output_tokens: 30000,
+          cache_read_tokens: 310000,
+          cache_write_tokens: 45000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-19",
-          input_tokens: 640000,
-          output_tokens: 45000,
-          cache_read_tokens: 460000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(1),
+          input_tokens: 510000,
+          output_tokens: 36000,
+          cache_read_tokens: 390000,
+          cache_write_tokens: 48000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-20",
-          input_tokens: 410000,
-          output_tokens: 27000,
-          cache_read_tokens: 290000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(0),
+          input_tokens: 320000,
+          output_tokens: 20000,
+          cache_read_tokens: 240000,
+          cache_write_tokens: 27000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(1),
+          input_tokens: 190000,
+          output_tokens: 14000,
+          cache_read_tokens: 110000,
+          cache_write_tokens: 12000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(0),
+          input_tokens: 130000,
+          output_tokens: 10000,
+          cache_read_tokens: 70000,
+          cache_write_tokens: 8000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          date: dayOffset(2),
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
+        },
+      ],
+      by_model: [
+        {
+          profile_name: "Claude Opus 4.8",
+          model: "claude-opus-4-8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          model: "deepseek-v4-flash",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          model: "claude-sonnet-4-legacy",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
     };
+  }
 
   // ── 按模型 token 用量（demo：一条示例）──
   if (path === "/llm/records/by-model")
