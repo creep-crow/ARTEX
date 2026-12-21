@@ -121,3 +121,23 @@ func TestExportRedactorSyntheticSecrets(t *testing.T) {
 		t.Fatalf("RedactJSONLStream missing placeholder in:\n%s", gotJSONL)
 	}
 }
+
+func TestExportRedactorPreservesNumericTokenCounters(t *testing.T) {
+	r := DefaultExportRedactor()
+	raw := []byte(`{"input_tokens":120,"output_tokens":45,"total_tokens":165,"access_token":"secret_tok_123","tokens":["secret_a","secret_b"]}`)
+	got, err := r.RedactJSON(raw)
+	if err != nil {
+		t.Fatalf("RedactJSON error: %v", err)
+	}
+	s := string(got)
+	for _, want := range []string{`"input_tokens":120`, `"output_tokens":45`, `"total_tokens":165`, `"access_token":"[REDACTED]"`, `"tokens":"[REDACTED]"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("RedactJSON missing %s in %s", want, s)
+		}
+	}
+	for _, leak := range []string{"secret_tok_123", "secret_a", "secret_b"} {
+		if strings.Contains(s, leak) {
+			t.Fatalf("RedactJSON leaked %s in %s", leak, s)
+		}
+	}
+}

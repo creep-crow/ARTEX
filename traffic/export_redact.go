@@ -231,6 +231,11 @@ func (r ExportRedactor) redactExportJSONValue(v any) (any, bool) {
 		changed := false
 		for k, val := range x {
 			if isSensitiveKey(k) {
+				if isNumericTokenCounterKey(k) {
+					if _, isNum := val.(json.Number); isNum {
+						continue
+					}
+				}
 				if val != nil {
 					if s, ok := val.(string); !ok || s != "" {
 						x[k] = RedactedPlaceholder

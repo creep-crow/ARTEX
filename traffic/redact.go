@@ -399,12 +399,24 @@ func redactJSONBody(body []byte) ([]byte, bool) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
 }
 
+func isNumericTokenCounterKey(name string) bool {
+	norm := normalizeKey(name)
+	return strings.HasSuffix(norm, "tokens") ||
+		strings.HasSuffix(norm, "tokencount") ||
+		strings.HasSuffix(norm, "tokensused")
+}
+
 func redactJSONValue(v any) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
 		changed := false
 		for k, val := range x {
 			if isSensitiveKey(k) {
+				if isNumericTokenCounterKey(k) {
+					if _, isNum := val.(json.Number); isNum {
+						continue
+					}
+				}
 				if val != nil {
 					if s, ok := val.(string); !ok || s != "" {
 						x[k] = RedactedPlaceholder

@@ -581,6 +581,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
     format_version             INTEGER NOT NULL DEFAULT 2,
+    include_llm_records        BOOLEAN NOT NULL DEFAULT false,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -602,6 +603,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     redacted                   BOOLEAN NOT NULL DEFAULT TRUE
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS include_llm_records BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS redacted BOOLEAN NOT NULL DEFAULT TRUE;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
@@ -1222,6 +1224,7 @@ CREATE TABLE IF NOT EXISTS server_logs (
     text       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at);
 
 -- Independent /btw history and the latest provider-ready main checkpoint.
 CREATE TABLE IF NOT EXISTS side_question_sessions (
@@ -1488,3 +1491,22 @@ CREATE TABLE IF NOT EXISTS guard_attributions (
     PRIMARY KEY (task_id, class)
 );
 
+-- =====================================================================
+-- O. 流量筛选预设
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS traffic_filter_presets (
+    id          BIGSERIAL PRIMARY KEY,
+    key         TEXT UNIQUE,
+    name        TEXT NOT NULL,
+    nkey        TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    builtin     BOOLEAN NOT NULL DEFAULT false,
+    filters     JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_order
+    ON traffic_filter_presets(builtin DESC, updated_at DESC, id DESC);
+DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
+CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

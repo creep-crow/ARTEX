@@ -4168,11 +4168,29 @@ export const llmRecords = [
     status: "error",
     error: "429 Too Many Requests（已退避重试）",
   },
+  {
+    id: 5,
+    ts: T("2026-08-09T02:20:00Z"),
+    model: "claude-opus-4-8",
+    profile_name: "默认",
+    session_id: "chat-conv-12",
+    task_id: "",
+    worker: "judge",
+    latency_ms: 640,
+    input_tokens: 1024,
+    output_tokens: 128,
+    cache_read: 0,
+    cache_write: 0,
+    status: "ok",
+  },
 ];
 
 // Distinct tasks with counts, derived from llmRecords above (task picker).
 const llmTaskCounts: Record<string, number> = {};
-for (const r of llmRecords) if (r.task_id) llmTaskCounts[r.task_id] = (llmTaskCounts[r.task_id] ?? 0) + 1;
+for (const r of llmRecords) {
+  const key = r.task_id || "unassigned";
+  llmTaskCounts[key] = (llmTaskCounts[key] ?? 0) + 1;
+}
 export const llmTasks: LLMTask[] = Object.entries(llmTaskCounts).map(([task_id, count]) => ({ task_id, count }));
 
 export function llmRecordDetail(id: number, records = llmRecords) {

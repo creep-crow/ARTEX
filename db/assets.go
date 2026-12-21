@@ -160,6 +160,11 @@ func calcCSegment(ipStr string) string {
 	return ipnet.String()
 }
 
+// NormalizeURL lowercases scheme and host, and strips trailing slash from bare roots.
+func NormalizeURL(raw string) string {
+	return normalizeURL(raw)
+}
+
 // normalizeURL lowercases scheme and host, strips trailing slash from bare roots.
 func normalizeURL(raw string) string {
 	u, err := url.Parse(raw)
@@ -252,6 +257,12 @@ func nullableString(s string) any {
 		return nil
 	}
 	return s
+}
+
+// ResolveRootDomain returns the registrable root domain for a hostname,
+// falling back to the hostname itself if no public suffix rule applies.
+func ResolveRootDomain(domain string) string {
+	return resolveRootDomain(domain)
 }
 
 func resolveRootDomain(domain string) string {
@@ -1222,6 +1233,100 @@ func (s *AssetStore) DeleteByIDs(ids []int64) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// EndpointLookupKey uniquely identifies an endpoint row by normalized URL and uppercase HTTP method.
+type EndpointLookupKey struct {
+	URL    string
+	Method string
+}
+
+// ExistingHTTPServiceURLs returns the subset of normalized URLs that already
+// exist as HTTP service assets.
+func (s *AssetStore) ExistingHTTPServiceURLs(urls []string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	if len(urls) == 0 {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(urls))
+	norm := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		u := normalizeURL(raw)
+		if u == "" {
+			continue
+		}
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		norm = append(norm, u)
+	}
+	if len(norm) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT url FROM assets WHERE type = 'service' AND service_type = 'http' AND url = ANY($1::text[])`,
+		marshalStringArray(norm),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out[u] = true
+	}
+	return out, rows.Err()
+}
+
+// ExistingEndpoints returns the subset of (normalized URL, uppercase method) keys
+// that already exist as endpoint assets.
+func (s *AssetStore) ExistingEndpoints(keys []EndpointLookupKey) (map[EndpointLookupKey]bool, error) {
+	out := make(map[EndpointLookupKey]bool)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	want := make(map[EndpointLookupKey]struct{}, len(keys))
+	urlSeen := make(map[string]struct{}, len(keys))
+	urls := make([]string, 0, len(keys))
+	for _, k := range keys {
+		u := normalizeURL(k.URL)
+		m := strings.ToUpper(strings.TrimSpace(k.Method))
+		if u == "" || m == "" {
+			continue
+		}
+		nk := EndpointLookupKey{URL: u, Method: m}
+		want[nk] = struct{}{}
+		if _, ok := urlSeen[u]; !ok {
+			urlSeen[u] = struct{}{}
+			urls = append(urls, u)
+		}
+	}
+	if len(urls) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT url, method FROM assets WHERE type = 'endpoint' AND url = ANY($1::text[])`,
+		marshalStringArray(urls),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u, m string
+		if err := rows.Scan(&u, &m); err != nil {
+			return nil, err
+		}
+		k := EndpointLookupKey{URL: u, Method: strings.ToUpper(m)}
+		if _, ok := want[k]; ok {
+			out[k] = true
+		}
+	}
+	return out, rows.Err()
 }
 
 // CountsByType returns asset counts per type.
