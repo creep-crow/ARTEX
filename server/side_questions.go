@@ -270,19 +270,24 @@ func (s *Server) sideParent(w http.ResponseWriter, r *http.Request, kind string)
 	return p, true
 }
 
-func (s *Server) registerSideRoutes(mux *http.ServeMux) {
+func (s *Server) registerSideRoutes(rr *rbacRouter) {
 	for _, route := range []struct{ path, kind string }{{"/api/conversations/{id}", "conversation"}, {"/api/tasks/{id}/chat", "main"}, {"/api/tasks/{id}/intents/{iid}", "worker"}} {
 		for _, method := range []string{"GET", "POST", "DELETE"} {
-			mux.HandleFunc(method+" "+route.path+"/side-questions", func(w http.ResponseWriter, r *http.Request) {
-				p, ok := s.sideParent(w, r, route.kind)
+			roles := rolesOperatorAdmin
+			if method == "GET" {
+				roles = rolesAll
+			}
+			routeKind := route.kind
+			rr.Handle(method+" "+route.path+"/side-questions", roles, func(w http.ResponseWriter, r *http.Request) {
+				p, ok := s.sideParent(w, r, routeKind)
 				if ok {
 					s.handleSideQuestions(w, r, p)
 				}
 			})
 		}
 	}
-	mux.HandleFunc("GET /api/side-questions/{requestID}/events", s.sideEvents)
-	mux.HandleFunc("POST /api/side-questions/{requestID}/cancel", s.cancelSideRequest)
+	rr.Handle("GET /api/side-questions/{requestID}/events", rolesAll, s.sideEvents)
+	rr.Handle("POST /api/side-questions/{requestID}/cancel", rolesOperatorAdmin, s.cancelSideRequest)
 }
 
 func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p sidequestion.Parent) {

@@ -102,6 +102,9 @@ type DB struct {
 	// non-nil error simulates an audit write failure so tests can verify
 	// fail-closed transactional rollback.
 	auditWriteHook func(tx *sql.Tx, ev GovernanceAuditEvent) error
+	// governanceAuditLogWriteHook is an optional test-only hook invoked inside
+	// recordGovernanceAuditTx before inserting into governance_audit_logs.
+	governanceAuditLogWriteHook func(tx *sql.Tx, entry GovernanceAuditLogInput) error
 }
 
 // ensureDatabase connects to the postgres system database and creates the target

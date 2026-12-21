@@ -33,10 +33,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	s.llmProv = &scriptedLLMProvider{err: errors.New("test stub")}
 	s.cfgMu.Unlock()
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var r *http.Request

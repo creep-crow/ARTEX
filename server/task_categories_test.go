@@ -25,10 +25,7 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	token, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	token := testAdminToken(t, s)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/tasks/category/batch", strings.NewReader(body))

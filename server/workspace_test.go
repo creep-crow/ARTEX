@@ -19,14 +19,11 @@ func newWorkspaceTestServer(t *testing.T) (workDir string, handler http.Handler,
 	t.Helper()
 	workDir = t.TempDir()
 	jwtKey := []byte("0123456789abcdef0123456789abcdef")
-	tok, err := signJWT(jwtKey)
-	if err != nil {
-		t.Fatalf("signJWT: %v", err)
-	}
 	s := &Server{
 		m:      &Manager{dir: workDir},
 		jwtKey: jwtKey,
 	}
+	tok := testAdminToken(t, s)
 	return workDir, s.Handler(), "Bearer " + tok
 }
 
@@ -263,11 +260,8 @@ func TestWorkspaceSymlinkEscapesBlocked(t *testing.T) {
 	}
 
 	jwtKey := []byte("0123456789abcdef0123456789abcdef")
-	tok, err := signJWT(jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 	s := &Server{m: &Manager{dir: workDir}, jwtKey: jwtKey}
+	tok := testAdminToken(t, s)
 	handler := s.Handler()
 	auth := "Bearer " + tok
 

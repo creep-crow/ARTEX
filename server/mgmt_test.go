@@ -28,10 +28,7 @@ func TestMgmtAPI(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var r *http.Request
@@ -381,10 +378,7 @@ func TestMCPEnvMaskingAndMerge(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, string, map[string]any) {
 		var r *http.Request
@@ -611,10 +605,7 @@ func TestLLMProfileProxyMaskingAndPreserve(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, string, map[string]any) {
 		var r *http.Request

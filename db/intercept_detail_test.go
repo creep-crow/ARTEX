@@ -199,6 +199,13 @@ func TestInterceptDetails(t *testing.T) {
 			if legacy {
 				delete(row, "audit")
 				delete(row, "decision_source")
+				delete(row, "decided_by_id")
+				delete(row, "decided_by_email")
+				delete(row, "decided_by_role")
+				delete(row, "decision_justification")
+				delete(row, "decided_by")
+				delete(row, "resolution_type")
+				delete(row, "rationale")
 			}
 			archived, _ := json.Marshal([]map[string]any{row})
 			// Hard-delete the rule row directly to exercise missing-FK archive restore
@@ -247,6 +254,107 @@ func TestInterceptDetails(t *testing.T) {
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
 			}
+		}
+	})
+	t.Run("deleted rule and conversation preserve both original IDs and approver identity on restore", func(t *testing.T) {
+		rule, err := d.CreateInterceptRule("temp-restore-actor-rule", "tool_input", "string", "rm", "ask", "confirm rm", 10, true, false, 60, "deny")
+		if err != nil {
+			t.Fatal(err)
+		}
+		conv, err := d.CreateConversation("temp-restore-actor-conv", "main", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit := &InterceptAudit{
+			InitialAction:   "ask",
+			RuleName:        rule.Name,
+			ExecutionStatus: "not_started",
+		}
+		id, err := d.CreateInterceptPending(rule.ID, conv.ID, "restore-actor-metadata", "agent", "bash", []byte(`{"cmd":"rm -rf /tmp/test"}`), "confirm rm", audit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id)
+			_, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID)
+			_, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID)
+		})
+		actor := InterceptDecisionActor{
+			ID:            "usr-restore-reviewer-01",
+			Email:         "reviewer.restore@example.invalid",
+			Role:          RoleReviewer,
+			Justification: "Verified destructive command rejected during review",
+		}
+		ok, err := d.ResolveInterceptWithActor(id, "denied", "deny", "人工拒绝执行", actor)
+		if err != nil || !ok {
+			t.Fatalf("ResolveInterceptWithActor: ok=%t err=%v", ok, err)
+		}
+
+		var raw []byte
+		if err := d.QueryRow(`SELECT row_to_json(ip) FROM intercept_pending ip WHERE id=$1`, id).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var row map[string]any
+		if err := json.Unmarshal(raw, &row); err != nil {
+			t.Fatal(err)
+		}
+		archived, err := json.Marshal([]map[string]any{row})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Hard-delete the rule row directly to exercise missing-FK archive restore
+		// fallback (DeleteInterceptRule performs soft-delete revocation).
+		if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.DeleteConversation(conv.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		tx, err := d.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		warnings, err := restoreInterceptRows(tx, archived)
+		if err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("restoreInterceptRows failed: %v", err)
+		}
+		if len(warnings) != 2 {
+			_ = tx.Rollback()
+			t.Fatalf("expected 2 warnings, got %v", warnings)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		detail, err := d.GetInterceptDetail(id)
+		if err != nil || detail == nil {
+			t.Fatalf("GetInterceptDetail after restore: detail=%+v err=%v", detail, err)
+		}
+		if detail.RuleID != nil || detail.ConversationID != nil {
+			t.Fatalf("expected NULL FKs after restore, got rule_id=%v conv_id=%v", detail.RuleID, detail.ConversationID)
+		}
+		if detail.DecidedByID != actor.ID || detail.DecidedByEmail != actor.Email || detail.DecidedByRole != actor.Role || detail.DecisionJustification != actor.Justification {
+			t.Fatalf("top-level approver attribution lost on restore: %+v", detail.InterceptPending)
+		}
+		if detail.Audit == nil {
+			t.Fatal("expected non-nil audit after restore")
+		}
+		if detail.Audit.OriginalRuleID != rule.ID || detail.Audit.OriginalConversationID != conv.ID {
+			t.Fatalf("original IDs mismatch after restore: %+v", detail.Audit)
+		}
+		if detail.Audit.DecidedByID != actor.ID ||
+			detail.Audit.DecidedByEmail != actor.Email ||
+			detail.Audit.DecidedByRole != actor.Role ||
+			detail.Audit.DecisionJustification != actor.Justification ||
+			detail.Audit.DecidedAt == nil {
+			t.Fatalf("audit approver attribution lost on restore: %+v", detail.Audit)
 		}
 	})
 }

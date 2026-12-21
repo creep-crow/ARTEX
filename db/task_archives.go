@@ -246,7 +246,7 @@ type TaskArchiveQueueOptions struct {
 
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
-// Archives are redacted by default; use QueueTaskArchiveWithOptions for audited opt-out.
+// Archives are redacted by default; use QueueTaskArchiveWithOptionsAudited for audited opt-out.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, TaskArchiveQueueOptions{}, GovernanceAuditInput{})
 }

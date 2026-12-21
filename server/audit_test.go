@@ -26,10 +26,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	reqJSON := func(handler http.Handler, token, method, path string, body any) (int, []byte) {
 		var r *http.Request
@@ -137,10 +134,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	defer cancel2()
 	s2 := New(ctx2, m2, td2, td2, td2)
 	h2 := s2.Handler()
-	tok2, err := signJWT(s2.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt after restart: %v", err)
-	}
+	tok2 := testAdminToken(t, s2)
 
 	code, raw = reqJSON(h2, tok2, "GET", "/api/audit?task="+task.ID+"&limit=5", nil)
 	if code != 200 {

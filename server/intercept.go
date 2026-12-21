@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -135,6 +134,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.create", "intercept_rule", strconv.FormatInt(rule.ID, 10), map[string]any{"name": rule.Name, "action": rule.Action})
 	writeJSON(w, 200, rule)
 }
 
@@ -163,6 +163,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.update", "intercept_rule", strconv.FormatInt(rule.ID, 10), map[string]any{"name": rule.Name, "action": rule.Action})
 	writeJSON(w, 200, rule)
 }
 
@@ -203,6 +204,7 @@ func (s *Server) interceptRevokeRuleWithRequirement(w http.ResponseWriter, r *ht
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.delete", "intercept_rule", strconv.FormatInt(id, 10), nil)
 	writeJSON(w, 200, map[string]any{"deleted": id, "revoked": true, "rule": rule})
 }
 
@@ -419,14 +421,14 @@ func interceptPageParams(q url.Values) (int, int) {
 	return page, size
 }
 
-func reviewerIdentity(r *http.Request) string {
-	if label := strings.TrimSpace(os.Getenv("ARTEX_REVIEWER_LABEL")); label != "" {
-		return label
+func verifiedActorIdentity(actor Actor) string {
+	if email := strings.TrimSpace(actor.Email); email != "" {
+		return email
 	}
-	if sub := strings.TrimSpace(authSubjectFromContext(r.Context())); sub != "" {
-		return sub
+	if username := strings.TrimSpace(actor.Username); username != "" {
+		return username
 	}
-	return "ARTEX"
+	return strings.TrimSpace(actor.ID)
 }
 
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
@@ -436,8 +438,9 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Decision  string `json:"decision"` // "allowed" | "denied"
-		Rationale string `json:"rationale"`
+		Decision      string `json:"decision"`      // "allowed" | "denied"
+		Rationale     string `json:"rationale"`     // required human rationale
+		Justification string `json:"justification"` // alias for rationale
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -447,7 +450,15 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
 	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
 	rationale := strings.TrimSpace(req.Rationale)
+	if rationale == "" {
+		rationale = strings.TrimSpace(req.Justification)
+	}
 	if rationale == "" {
 		writeErr(w, 400, "rationale 不能为空")
 		return
@@ -456,8 +467,15 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("rationale 长度不能超过 %d 个字符", maxRationaleRunes))
 		return
 	}
-	decidedBy := reviewerIdentity(r)
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", decidedBy, rationale); err != nil {
+	decidedBy := verifiedActorIdentity(actor)
+	if err := s.m.interceptor.DecideWithActor(id, req.Decision == "allowed", intercept.DecideActor{
+		ID:            actor.ID,
+		Email:         actor.Email,
+		Role:          actor.Role,
+		DecidedBy:     decidedBy,
+		Justification: rationale,
+		Rationale:     rationale,
+	}); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -465,7 +483,21 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	s.recordAudit(r, "approval."+req.Decision, "intercept_pending", strconv.FormatInt(id, 10), map[string]any{
+		"decision":      req.Decision,
+		"rationale":     rationale,
+		"justification": rationale,
+	})
+	writeJSON(w, 200, map[string]any{
+		"ok":                     true,
+		"decision":               req.Decision,
+		"decided_by":             decidedBy,
+		"decided_by_id":          actor.ID,
+		"decided_by_email":       actor.Email,
+		"decided_by_role":        actor.Role,
+		"rationale":              rationale,
+		"decision_justification": rationale,
+	})
 }
 
 // interceptExportRecord is the default audit export projection. Raw tool_input
@@ -481,6 +513,9 @@ type interceptExportRecord struct {
 	DecisionSource string     `json:"decision_source"`
 	ResolutionType string     `json:"resolution_type"`
 	DecidedBy      string     `json:"decided_by"`
+	DecidedByID    string     `json:"decided_by_id,omitempty"`
+	DecidedByEmail string     `json:"decided_by_email,omitempty"`
+	DecidedByRole  string     `json:"decided_by_role,omitempty"`
 	DecidedAt      *time.Time `json:"decided_at"`
 	CreatedAt      time.Time  `json:"created_at"`
 	Reason         string     `json:"reason"`
@@ -556,6 +591,9 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 				DecisionSource: row.DecisionSource,
 				ResolutionType: row.ResolutionType,
 				DecidedBy:      row.DecidedBy,
+				DecidedByID:    row.DecidedByID,
+				DecidedByEmail: row.DecidedByEmail,
+				DecidedByRole:  row.DecidedByRole,
 				DecidedAt:      row.DecidedAt,
 				CreatedAt:      row.CreatedAt,
 				Reason:         row.Reason,
@@ -579,7 +617,8 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 	_ = cw.Write([]string{
 		"approval_id", "task_id", "conversation_id", "agent_name", "tool_name",
 		"status", "decision_source", "resolution_type",
-		"decided_by", "decided_at", "created_at", "reason", "rationale", "rule_name",
+		"decided_by", "decided_by_id", "decided_by_email", "decided_by_role",
+		"decided_at", "created_at", "reason", "rationale", "rule_name",
 	})
 	for _, row := range rows {
 		task := ""
@@ -604,6 +643,9 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			sanitizeCSVCell(row.DecisionSource),
 			sanitizeCSVCell(row.ResolutionType),
 			sanitizeCSVCell(row.DecidedBy),
+			sanitizeCSVCell(row.DecidedByID),
+			sanitizeCSVCell(row.DecidedByEmail),
+			sanitizeCSVCell(row.DecidedByRole),
 			decidedAt,
 			row.CreatedAt.UTC().Format(time.RFC3339),
 			sanitizeCSVCell(row.Reason),

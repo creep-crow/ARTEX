@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestTrafficPresetsHTTPCRUD(t *testing.T) {
@@ -23,10 +25,7 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
-	token, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token, adminUser := testAuthToken(t, s, db.RoleAdmin)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var data []byte
@@ -85,9 +84,9 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 		t.Fatalf("create status=%d body=%v", code, created)
 	}
 	id := int64(created["id"].(float64))
-	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, "ARTEX") })
-	if created["visibility"] != "private" || created["owner"] != "ARTEX" {
-		t.Fatalf("expected default private visibility owned by ARTEX, got %v", created)
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, adminUser.ID) })
+	if created["visibility"] != "private" || created["owner"] != adminUser.ID {
+		t.Fatalf("expected default private visibility owned by %s, got %v", adminUser.ID, created)
 	}
 
 	// Duplicate name -> 409.
@@ -120,14 +119,8 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
 
-	aliceToken, err := signJWTForSubject("alice", s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bobToken, err := signJWTForSubject("bob", s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	aliceToken, aliceUser := testAuthToken(t, s, db.RoleOperator)
+	bobToken, _ := testAuthToken(t, s, db.RoleOperator)
 
 	doRaw := func(tok, method, path string, body any) (int, string, map[string]any) {
 		var data []byte
@@ -164,8 +157,8 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 		t.Fatalf("create status=%d body=%v", code, created)
 	}
 	id := int64(created["id"].(float64))
-	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, "alice") })
-	if created["visibility"] != "private" || created["owner"] != "alice" {
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, aliceUser.ID) })
+	if created["visibility"] != "private" || created["owner"] != aliceUser.ID {
 		t.Fatalf("unexpected owner/visibility: %v", created)
 	}
 
@@ -227,10 +220,7 @@ func TestGetTrafficWithExclusionsHideStaticAndInScope(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
-	token, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := testAdminToken(t, s)
 
 	tr := m.Traffic()
 	if tr == nil {

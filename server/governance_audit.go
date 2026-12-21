@@ -12,17 +12,21 @@ import (
 )
 
 func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAuditInput {
-	actor, ok := authActorFromContext(r.Context())
-	if !ok {
-		if tok := extractToken(r); tok != "" && len(s.jwtKey) > 0 {
-			if parsed, valid := parseJWT(tok, s.jwtKey); valid {
-				actor = parsed
-				ok = true
-			}
+	var actorLabel, actorRole string
+	if actor, ok := actorFromContext(r.Context()); ok {
+		actorLabel = actor.Label()
+		actorRole = actor.Role
+	} else if tok, _, _ := s.extractToken(r); tok != "" {
+		if actor, err := s.lookupActorByToken(tok); err == nil && actor != nil {
+			actorLabel = actor.Label()
+			actorRole = actor.Role
 		}
 	}
-	if !ok {
-		actor = authActor{Actor: "ARTEX", Role: "admin"}
+	if actorLabel == "" {
+		actorLabel = "ARTEX"
+	}
+	if actorRole == "" {
+		actorRole = db.RoleAdmin
 	}
 	reason := strings.TrimSpace(bodyReason)
 	if reason == "" {
@@ -32,8 +36,8 @@ func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAud
 		reason = strings.TrimSpace(r.URL.Query().Get("reason"))
 	}
 	return db.GovernanceAuditInput{
-		Actor:     actor.Actor,
-		ActorRole: actor.Role,
+		Actor:     actorLabel,
+		ActorRole: actorRole,
 		Reason:    reason,
 	}
 }

@@ -520,12 +520,27 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, bad)
 		return
 	}
-	ver, err := pg.SavePrompt(a.ID, body.Template, body.Note, "ui")
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	ver, err := pg.SavePromptWithActor(a.ID, body.Template, body.Note, actor.Label(), actor.ID, actor.Role)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"version": ver})
+	s.recordAudit(r, "prompt.update", "agent_prompt", a.Key, map[string]any{
+		"agent_id": a.ID,
+		"version":  ver,
+		"note":     body.Note,
+	})
+	writeJSON(w, 200, map[string]any{
+		"version":         ver,
+		"updated_by":      actor.Label(),
+		"updated_by_id":   actor.ID,
+		"updated_by_role": actor.Role,
+	})
 }
 
 // pgResetPrompt restores an agent's prompt body to the in-code built-in default
@@ -540,12 +555,26 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "该 agent 无内置默认提示词，无法恢复")
 		return
 	}
-	ver, err := pg.ResetPromptToDefault(a.ID, tmpl)
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	ver, err := pg.ResetPromptToDefaultWithActor(a.ID, tmpl, actor.Label(), actor.ID, actor.Role)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"version": ver})
+	s.recordAudit(r, "prompt.reset", "agent_prompt", a.Key, map[string]any{
+		"agent_id": a.ID,
+		"version":  ver,
+	})
+	writeJSON(w, 200, map[string]any{
+		"version":         ver,
+		"updated_by":      actor.Label(),
+		"updated_by_id":   actor.ID,
+		"updated_by_role": actor.Role,
+	})
 }
 
 // pgSaveWrapup stores an agent's wrap-up (settlement) prompt — the text injected on

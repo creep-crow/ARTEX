@@ -13,16 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/golang-jwt/jwt/v5"
 )
-
-func signJWTWithSubject(key []byte, subject string) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   subject,
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(key)
-}
 
 func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	dsn, _, err := db.DSN()
@@ -39,10 +30,7 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
 	h := s.Handler()
 
-	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-reviewer-01")
-	if err != nil {
-		t.Fatal(err)
-	}
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
 
 	scope := "approval-http-audit-" + t.Name()
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
@@ -111,10 +99,10 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 		t.Fatalf("get detail: %v", err)
 	}
 	wantRationale := "Verified read-only synthetic governance check"
-	if detail.Status != "allowed" || detail.ResolutionType != db.ResolutionHumanApproved || detail.DecidedBy != "synthetic-reviewer-01" || detail.Rationale != wantRationale {
+	if detail.Status != "allowed" || detail.ResolutionType != db.ResolutionHumanApproved || detail.DecidedBy != reviewerUser.Email || detail.DecidedByID != reviewerUser.ID || detail.DecidedByEmail != reviewerUser.Email || detail.DecidedByRole != db.RoleReviewer || detail.Rationale != wantRationale || detail.DecisionJustification != wantRationale {
 		t.Fatalf("stored row mismatch: %+v", detail.InterceptApprovalRow)
 	}
-	if detail.Audit == nil || detail.Audit.ResolutionType != db.ResolutionHumanApproved || detail.Audit.DecidedBy != "synthetic-reviewer-01" || detail.Audit.Rationale != wantRationale {
+	if detail.Audit == nil || detail.Audit.ResolutionType != db.ResolutionHumanApproved || detail.Audit.DecidedBy != reviewerUser.Email || detail.Audit.DecidedByID != reviewerUser.ID || detail.Audit.DecidedByEmail != reviewerUser.Email || detail.Audit.DecidedByRole != db.RoleReviewer || detail.Audit.Rationale != wantRationale {
 		t.Fatalf("stored audit mismatch: %+v", detail.Audit)
 	}
 
@@ -154,7 +142,7 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	// History query with resolution_type=human_approved, tool_name=Bash, RFC 3339 from & to.
 	fromStr := pinTime.Add(-time.Minute).Format(time.RFC3339)
 	toStr := pinTime.Add(time.Minute).Format(time.RFC3339)
-	query := fmt.Sprintf("resolution_type=human_approved&tool_name=Bash&decided_by=synthetic-reviewer-01&from=%s&to=%s", fromStr, toStr)
+	query := fmt.Sprintf("resolution_type=human_approved&tool_name=Bash&decided_by=%s&from=%s&to=%s", reviewerUser.Email, fromStr, toStr)
 	rec := get("/api/intercept/history?"+query, reviewerToken)
 	if rec.Code != 200 {
 		t.Fatalf("history filter: got %d (%s)", rec.Code, rec.Body.String())
@@ -194,7 +182,7 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if _, hasToolInput := item["tool_input"]; hasToolInput {
 		t.Fatalf("json export unexpectedly included raw tool_input: %+v", item)
 	}
-	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != "synthetic-reviewer-01" || item["rationale"] != wantRationale {
+	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != reviewerUser.Email || item["decided_by_id"] != reviewerUser.ID || item["decided_by_role"] != db.RoleReviewer || item["rationale"] != wantRationale {
 		t.Fatalf("json export record mismatch: %+v", item)
 	}
 
@@ -254,10 +242,7 @@ func TestInterceptExportOmitsRawToolInputSecrets(t *testing.T) {
 	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
 	h := s.Handler()
 
-	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-auditor-02")
-	if err != nil {
-		t.Fatal(err)
-	}
+	reviewerToken, _ := testAuthToken(t, s, db.RoleReviewer)
 
 	scope := "approval-export-secret-omit-" + t.Name()
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
@@ -367,10 +352,7 @@ func TestInterceptExportRetainsSnapshotAfterDelete(t *testing.T) {
 	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
 	h := s.Handler()
 
-	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-auditor-03")
-	if err != nil {
-		t.Fatal(err)
-	}
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
 
 	scope := "approval-export-delete-retain-" + t.Name()
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
@@ -435,7 +417,9 @@ func TestInterceptExportRetainsSnapshotAfterDelete(t *testing.T) {
 	got := exported[0]
 	if int64(got["approval_id"].(float64)) != pendingID ||
 		got["rule_name"] != "Deleted Snapshot Rule" ||
-		got["decided_by"] != "synthetic-auditor-03" ||
+		got["decided_by"] != reviewerUser.Email ||
+		got["decided_by_id"] != reviewerUser.ID ||
+		got["decided_by_role"] != db.RoleReviewer ||
 		got["resolution_type"] != db.ResolutionHumanApproved ||
 		got["rationale"] != "Approved prior to conversation and rule deletion" {
 		t.Fatalf("json export retained snapshot mismatch: %+v", got)
@@ -465,7 +449,9 @@ func TestInterceptExportRetainsSnapshotAfterDelete(t *testing.T) {
 	}
 	row := records[1]
 	if row[idx["rule_name"]] != "Deleted Snapshot Rule" ||
-		row[idx["decided_by"]] != "synthetic-auditor-03" ||
+		row[idx["decided_by"]] != reviewerUser.Email ||
+		row[idx["decided_by_id"]] != reviewerUser.ID ||
+		row[idx["decided_by_role"]] != db.RoleReviewer ||
 		row[idx["resolution_type"]] != db.ResolutionHumanApproved ||
 		row[idx["rationale"]] != "Approved prior to conversation and rule deletion" {
 		t.Fatalf("csv export retained snapshot mismatch: %v", row)

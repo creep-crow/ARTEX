@@ -1282,11 +1282,52 @@ export interface PromptVar {
   source: "exploration" | "runtime" | "distilled";
 }
 
+export type UserRole = "reviewer" | "operator" | "admin";
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  email: string;
+  display_name: string;
+  role: UserRole;
+  is_active: boolean;
+  token_version: number;
+  created_at: string;
+  updated_at: string;
+  disabled_at?: string | null;
+  last_login_at?: string | null;
+}
+
+export interface AuthStatusResponse {
+  initialized: boolean;
+  needs_migration?: boolean;
+}
+
+export interface AuthSessionResponse {
+  ok?: boolean;
+  user: UserAccount;
+}
+
+export interface GovernanceAuditEntry {
+  id: number;
+  actor_id: string;
+  actor_email: string;
+  actor_role: UserRole;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  detail: Record<string, unknown>;
+  created_at: string;
+}
+
 export interface PromptVersion {
   version: number;
   ts: string;
   note: string;
   template_text: string;
+  updated_by?: string;
+  updated_by_id?: string;
+  updated_by_role?: string;
 }
 
 export interface AgentDetail {
@@ -1513,6 +1554,10 @@ export interface InterceptPending {
   tool_input: Record<string, any>;
   status: "pending" | "allowed" | "denied" | "timeout";
   reason: string; // 规则 message 或模型判定理由(模型判定带 [模型] 前缀)
+  decided_by_id?: string;
+  decided_by_email?: string;
+  decided_by_role?: string;
+  decision_justification?: string;
   decided_at?: string;
   created_at: string;
 }

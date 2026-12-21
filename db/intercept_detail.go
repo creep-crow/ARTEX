@@ -36,6 +36,11 @@ type InterceptAudit struct {
 	InitialReason          string                  `json:"initial_reason"`
 	EffectiveAction        string                  `json:"effective_action,omitempty"`
 	DecisionReason         string                  `json:"decision_reason,omitempty"`
+	DecidedByID            string                  `json:"decided_by_id,omitempty"`
+	DecidedByEmail         string                  `json:"decided_by_email,omitempty"`
+	DecidedByRole          string                  `json:"decided_by_role,omitempty"`
+	DecidedAt              *time.Time              `json:"decided_at,omitempty"`
+	DecisionJustification  string                  `json:"decision_justification,omitempty"`
 	DecidedBy              string                  `json:"decided_by,omitempty"`
 	ResolutionType         string                  `json:"resolution_type,omitempty"`
 	Rationale              string                  `json:"rationale,omitempty"`
@@ -64,7 +69,8 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
-		&out.DecisionSource, &out.DecidedBy, &out.ResolutionType, &out.Rationale,
+		&out.DecisionSource, &out.DecidedByID, &out.DecidedByEmail, &out.DecidedByRole, &out.DecisionJustification,
+		&out.DecidedBy, &out.ResolutionType, &out.Rationale,
 		&out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
 	if err == sql.ErrNoRows {
@@ -81,6 +87,17 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	return &out, nil
 }
 
+// InterceptDecisionActor carries verified actor attribution and audit metadata for a human approval decision.
+type InterceptDecisionActor struct {
+	ID             string
+	Email          string
+	Role           string
+	DecidedBy      string
+	ResolutionType string
+	Justification  string
+	Rationale      string
+}
+
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
@@ -89,16 +106,9 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 
 // ResolveInterceptContext atomically settles a pending request using ctx.
 func (d *DB) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error) {
-	resolutionType := ""
-	switch status {
-	case "timeout":
-		resolutionType = ResolutionTimeout
-	case "allowed":
-		resolutionType = ResolutionHumanApproved
-	case "denied":
-		resolutionType = ResolutionHumanDenied
-	}
-	return d.ResolveInterceptAuditContext(ctx, id, status, action, reason, resolutionType, "", "")
+	return d.ResolveInterceptWithActorContext(ctx, id, status, action, reason, InterceptDecisionActor{
+		ResolutionType: defaultResolveResolutionType(status),
+	})
 }
 
 // ResolveInterceptAudit atomically settles a pending request with explicit
@@ -110,14 +120,79 @@ func (d *DB) ResolveInterceptAudit(id int64, status, action, reason, resolutionT
 // ResolveInterceptAuditContext atomically settles a pending request using ctx
 // with explicit resolution_type, decided_by, and rationale fields mirrored into audit JSONB.
 func (d *DB) ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
+	return d.ResolveInterceptWithActorContext(ctx, id, status, action, reason, InterceptDecisionActor{
+		DecidedBy:      decidedBy,
+		ResolutionType: resolutionType,
+		Rationale:      rationale,
+		Justification:  rationale,
+	})
+}
+
+// ResolveInterceptWithActor atomically settles a pending request and persists
+// the verified actor identifier, email, role, timestamp, and justification/rationale.
+func (d *DB) ResolveInterceptWithActor(id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
+	return d.ResolveInterceptWithActorContext(context.Background(), id, status, action, reason, actor)
+}
+
+func defaultResolveResolutionType(status string) string {
+	switch status {
+	case "timeout":
+		return ResolutionTimeout
+	case "allowed":
+		return ResolutionHumanApproved
+	case "denied":
+		return ResolutionHumanDenied
+	default:
+		return ""
+	}
+}
+
+// ResolveInterceptWithActorContext atomically settles a pending request using ctx
+// and persists the verified actor identifier, email, role, timestamp, resolution_type,
+// decided_by, rationale, and justification.
+func (d *DB) ResolveInterceptWithActorContext(ctx context.Context, id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
 	}
+	resolutionType := actor.ResolutionType
+	if resolutionType == "" {
+		resolutionType = defaultResolveResolutionType(status)
+	}
+	decidedBy := actor.DecidedBy
+	if decidedBy == "" {
+		if actor.Email != "" {
+			decidedBy = actor.Email
+		} else if actor.ID != "" {
+			decidedBy = actor.ID
+		}
+	}
+	rationale := actor.Rationale
+	if rationale == "" {
+		rationale = actor.Justification
+	}
+	justification := actor.Justification
+	if justification == "" {
+		justification = rationale
+	}
+	decidedAt := time.Now().UTC()
 	patchMap := map[string]any{
 		"effective_action": action,
 		"decision_reason":  reason,
 		"execution_status": execution,
+		"decided_at":       decidedAt,
+	}
+	if actor.ID != "" {
+		patchMap["decided_by_id"] = actor.ID
+	}
+	if actor.Email != "" {
+		patchMap["decided_by_email"] = actor.Email
+	}
+	if actor.Role != "" {
+		patchMap["decided_by_role"] = actor.Role
+	}
+	if justification != "" {
+		patchMap["decision_justification"] = justification
 	}
 	if resolutionType != "" {
 		patchMap["resolution_type"] = resolutionType
@@ -133,11 +208,20 @@ func (d *DB) ResolveInterceptAuditContext(ctx context.Context, id int64, status,
 		return false, err
 	}
 	r, err := d.ExecContext(ctx, `UPDATE intercept_pending
-		SET status=$2, decided_at=NOW(), resolution_type=$5, decided_by=$6, rationale=$7,
-		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
+		SET status=$2,
+		    decided_at=$5,
+		    decided_by_id=$6,
+		    decided_by_email=$7,
+		    decided_by_role=$8,
+		    decision_justification=$9,
+		    resolution_type=$10,
+		    decided_by=$11,
+		    rationale=$12,
+		    audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action, resolutionType, decidedBy, rationale)
+        WHERE id=$1 AND status='pending'`,
+		id, status, patch, action, decidedAt, actor.ID, actor.Email, actor.Role, justification, resolutionType, decidedBy, rationale)
 	if err != nil {
 		return false, err
 	}
