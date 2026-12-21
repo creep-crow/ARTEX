@@ -9,8 +9,9 @@ import { MOCK } from "@/lib/mock/enabled";
 import {
   appendLogLines,
   createFrameBatcher,
-  dedupeIncomingLogs,
+  createLogBufferState,
   type FrameBatcher,
+  type LogBufferState,
   prependOlderLogLines,
 } from "@/lib/sse-stream-batch";
 import type { LogLine } from "@/lib/types";
@@ -81,7 +82,8 @@ function fmtTime(ts: string) {
 }
 
 export default function LogsPage() {
-  const [lines, setLines] = React.useState<LogLine[]>([]);
+  const [logState, setLogState] = React.useState<LogBufferState>(() => createLogBufferState());
+  const lines = logState.lines;
   const [q, setQ] = React.useState("");
   const [level, setLevel] = React.useState<"all" | LogLine["level"]>("all");
   const [paused, setPaused] = React.useState(false);
@@ -91,7 +93,6 @@ export default function LogsPage() {
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
-  const seenSeqsRef = React.useRef<Set<number>>(new Set());
   const batcherRef = React.useRef<FrameBatcher<LogLine> | null>(null);
   const scrollRafRef = React.useRef<number | null>(null);
 
@@ -120,15 +121,12 @@ export default function LogsPage() {
   // DB-restored history from the last 100 rows written before restart).
   React.useEffect(() => {
     if (MOCK) {
-      seenSeqsRef.current = new Set(MOCK_LOGS.map((l) => l.seq));
-      setLines(MOCK_LOGS);
+      setLogState(createLogBufferState(MOCK_LOGS));
       return;
     }
     const batcher = createFrameBatcher<LogLine>((batch) => {
       if (pausedRef.current) return;
-      const fresh = dedupeIncomingLogs(batch, seenSeqsRef.current);
-      if (fresh.length === 0) return;
-      setLines((prev) => appendLogLines(prev, fresh, seenSeqsRef.current));
+      setLogState((prev) => appendLogLines(prev, batch));
     });
     batcherRef.current = batcher;
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"));
@@ -163,7 +161,7 @@ export default function LogsPage() {
       const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => prependOlderLogLines(prev, data.items, seenSeqsRef.current));
+        setLogState((prev) => prependOlderLogLines(prev, data.items));
       }
       setHasMore(data.has_more ?? false);
     } finally {
@@ -242,14 +240,12 @@ export default function LogsPage() {
             size="sm"
             variant={paused ? "default" : "outline"}
             className="h-8"
-            onClick={() =>
-              setPaused((p) => {
-                const next = !p;
-                pausedRef.current = next;
-                if (next) batcherRef.current?.cancel();
-                return next;
-              })
-            }
+            onClick={() => {
+              const next = !pausedRef.current;
+              pausedRef.current = next;
+              if (next) batcherRef.current?.cancel();
+              setPaused(next);
+            }}
           >
             {paused ? "已暂停" : "暂停"}
           </Button>
@@ -259,8 +255,7 @@ export default function LogsPage() {
             className="h-8"
             onClick={() => {
               batcherRef.current?.cancel();
-              seenSeqsRef.current.clear();
-              setLines([]);
+              setLogState(createLogBufferState());
             }}
           >
             清空

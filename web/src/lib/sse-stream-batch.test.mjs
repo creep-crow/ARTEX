@@ -2,7 +2,7 @@ import {
   appendLogLines,
   applyActivityBatch,
   createFrameBatcher,
-  dedupeIncomingLogs,
+  createLogBufferState,
   MAX_HISTORY_LOGS,
   MAX_LIVE_LOGS,
   mergeBySeq,
@@ -223,61 +223,64 @@ test("applyActivityBatch groups by session, preserves unread/lastTs, accounting 
 });
 
 test("LogsPage batch ingestion deduplicates with Set<number>, evicts at 3,000, and resets on Clear", () => {
-  const seen = new Set();
-  let lines = [];
+  let state = createLogBufferState();
 
   // Duplicate frames within and across batches are ignored.
-  const fresh1 = dedupeIncomingLogs([makeLog(1), makeLog(2), makeLog(2), makeLog(3)], seen);
-  lines = appendLogLines(lines, fresh1, seen);
+  state = appendLogLines(state, [makeLog(1), makeLog(2), makeLog(2), makeLog(3)]);
   assert.deepEqual(
-    lines.map((l) => l.seq),
+    state.lines.map((l) => l.seq),
     [1, 2, 3],
   );
+  assert.deepEqual([...state.seenSeqs], [1, 2, 3]);
 
-  // StrictMode double-invocation of appendLogLines is idempotent.
-  const fresh2 = dedupeIncomingLogs([makeLog(3), makeLog(4)], seen);
-  const firstCall = appendLogLines(lines, fresh2, seen);
-  const secondCall = appendLogLines(lines, fresh2, seen);
-  assert.deepEqual(firstCall, secondCall);
-  lines = secondCall;
+  // All-duplicate batch returns the exact same state reference (no unnecessary commit).
+  const dupOnly = appendLogLines(state, [makeLog(2), makeLog(3)]);
+  assert.equal(dupOnly, state);
+
+  // StrictMode double-invocation of appendLogLines is pure and idempotent.
+  const firstCall = appendLogLines(state, [makeLog(3), makeLog(4)]);
+  const secondCall = appendLogLines(state, [makeLog(3), makeLog(4)]);
+  assert.deepEqual(firstCall.lines, secondCall.lines);
+  assert.deepEqual([...firstCall.seenSeqs], [...secondCall.seenSeqs]);
+  // Original state snapshot is not mutated.
+  assert.deepEqual([...state.seenSeqs], [1, 2, 3]);
+  state = secondCall;
   assert.deepEqual(
-    lines.map((l) => l.seq),
+    state.lines.map((l) => l.seq),
     [1, 2, 3, 4],
   );
 
-  // Fill beyond MAX_LIVE_LOGS (3000) and verify dropped seqs are evicted from Set.
+  // Fill beyond MAX_LIVE_LOGS (3000) and verify dropped seqs are evicted from seenSeqs.
   const burst = [];
   for (let seq = 5; seq <= MAX_LIVE_LOGS + 25; seq++) {
     burst.push(makeLog(seq));
   }
-  const freshBurst = dedupeIncomingLogs(burst, seen);
-  lines = appendLogLines(lines, freshBurst, seen);
-  assert.equal(lines.length, MAX_LIVE_LOGS);
-  assert.equal(lines[0].seq, 26);
-  assert.equal(lines[lines.length - 1].seq, MAX_LIVE_LOGS + 25);
-  assert.equal(seen.size, MAX_LIVE_LOGS);
-  assert.equal(seen.has(1), false);
-  assert.equal(seen.has(25), false);
-  assert.equal(seen.has(26), true);
+  state = appendLogLines(state, burst);
+  assert.equal(state.lines.length, MAX_LIVE_LOGS);
+  assert.equal(state.lines[0].seq, 26);
+  assert.equal(state.lines[state.lines.length - 1].seq, MAX_LIVE_LOGS + 25);
+  assert.equal(state.seenSeqs.size, MAX_LIVE_LOGS);
+  assert.equal(state.seenSeqs.has(1), false);
+  assert.equal(state.seenSeqs.has(25), false);
+  assert.equal(state.seenSeqs.has(26), true);
 
   // Evicted seq (e.g. 1) can be accepted again if replayed after eviction.
-  const replayed = dedupeIncomingLogs([makeLog(1)], seen);
-  assert.equal(replayed.length, 1);
+  const replayed = appendLogLines(state, [makeLog(1)]);
+  assert.equal(replayed.lines[replayed.lines.length - 1].seq, 1);
+  assert.equal(replayed.seenSeqs.has(1), true);
 
-  // Clear resets both lines and Set<number>.
-  seen.clear();
-  lines = [];
-  const afterClear = dedupeIncomingLogs([makeLog(26), makeLog(27)], seen);
-  lines = appendLogLines(lines, afterClear, seen);
+  // Clear resets both lines and seenSeqs atomically.
+  state = createLogBufferState();
+  state = appendLogLines(state, [makeLog(26), makeLog(27)]);
   assert.deepEqual(
-    lines.map((l) => l.seq),
+    state.lines.map((l) => l.seq),
     [26, 27],
   );
+  assert.deepEqual([...state.seenSeqs], [26, 27]);
 });
 
 test("prependOlderLogLines prepends synthetic negative seqs, deduplicates by db_id, and caps at 5,000", () => {
-  const seen = new Set([1, 2]);
-  const prev = [makeLog(1, { db_id: 101 }), makeLog(2, { db_id: 102 })];
+  const prev = createLogBufferState([makeLog(1, { db_id: 101 }), makeLog(2, { db_id: 102 })]);
 
   // Older history contains one overlapping db_id (101) and two older rows (99, 100).
   const older = [
@@ -286,34 +289,75 @@ test("prependOlderLogLines prepends synthetic negative seqs, deduplicates by db_
     makeLog(0, { db_id: 101, text: "older-101-dup" }),
   ];
 
-  // Verify idempotency under StrictMode double-invoke.
-  const first = prependOlderLogLines(prev, older, seen);
-  const second = prependOlderLogLines(prev, older, seen);
-  assert.deepEqual(first, second);
+  // Verify purity and idempotency under StrictMode double-invoke.
+  const first = prependOlderLogLines(prev, older);
+  const second = prependOlderLogLines(prev, older);
+  assert.deepEqual(first.lines, second.lines);
+  assert.deepEqual([...first.seenSeqs], [...second.seenSeqs]);
+  assert.deepEqual([...prev.seenSeqs], [1, 2]);
   assert.deepEqual(
-    second.map((l) => l.db_id),
+    second.lines.map((l) => l.db_id),
     [99, 100, 101, 102],
   );
   // Synthetic negative seqs assigned below current min (0 -> -3, -2, -1; dup 101 kept earlier copy).
-  assert.equal(second[0].seq < 0, true);
-  assert.equal(seen.size, second.length);
-  for (const l of second) assert.equal(seen.has(l.seq), true);
+  assert.equal(second.lines[0].seq < 0, true);
+  assert.equal(second.seenSeqs.size, second.lines.length);
+  for (const l of second.lines) assert.equal(second.seenSeqs.has(l.seq), true);
 
-  // Verify 5,000-line cap evicts oldest seqs from seen Set.
-  const bigPrev = [];
-  const bigSeen = new Set();
+  // Verify 5,000-line cap evicts oldest seqs from seenSeqs.
+  const bigPrevLines = [];
   for (let i = 1; i <= 4900; i++) {
-    bigPrev.push(makeLog(i, { db_id: 1000 + i }));
-    bigSeen.add(i);
+    bigPrevLines.push(makeLog(i, { db_id: 1000 + i }));
   }
+  const bigPrev = createLogBufferState(bigPrevLines);
   const bigOlder = [];
   for (let i = 1; i <= 250; i++) {
     bigOlder.push(makeLog(0, { db_id: i }));
   }
-  const capped = prependOlderLogLines(bigPrev, bigOlder, bigSeen);
-  assert.equal(capped.length, MAX_HISTORY_LOGS);
-  assert.equal(bigSeen.size, MAX_HISTORY_LOGS);
-  assert.equal(capped[0].db_id, 151);
+  const capped = prependOlderLogLines(bigPrev, bigOlder);
+  assert.equal(capped.lines.length, MAX_HISTORY_LOGS);
+  assert.equal(capped.seenSeqs.size, MAX_HISTORY_LOGS);
+  assert.equal(capped.lines[0].db_id, 151);
+});
+
+test("interleaved prependOlderLogLines and appendLogLines keep seenSeqs synchronized and reject duplicates", () => {
+  // Initial state has seq=2.
+  const initial = createLogBufferState([makeLog(2, { db_id: 2 })]);
+  const olderHistory = [makeLog(0, { db_id: 1, text: "older-1" })];
+  const liveBatch = [makeLog(3, { db_id: 3 })];
+
+  // Order 1: prependOlderLogLines commits before queued appendLogLines(seq=3).
+  const afterPrepend = prependOlderLogLines(initial, olderHistory);
+  const afterInterleavedAppend = appendLogLines(afterPrepend, liveBatch);
+  assert.deepEqual(
+    afterInterleavedAppend.lines.map((l) => l.seq),
+    [-1, 2, 3],
+  );
+  assert.deepEqual(
+    [...afterInterleavedAppend.seenSeqs].sort((a, b) => a - b),
+    [-1, 2, 3],
+  );
+
+  // Receiving seq=3 again must be rejected as a duplicate.
+  const afterDup = appendLogLines(afterInterleavedAppend, [makeLog(3, { db_id: 3 })]);
+  assert.equal(afterDup, afterInterleavedAppend);
+  assert.deepEqual(
+    afterDup.lines.map((l) => l.seq),
+    [-1, 2, 3],
+  );
+
+  // Order 2: appendLogLines(seq=3) commits before prependOlderLogLines.
+  const afterAppendFirst = appendLogLines(initial, liveBatch);
+  const afterPrependSecond = prependOlderLogLines(afterAppendFirst, olderHistory);
+  assert.deepEqual(
+    afterPrependSecond.lines.map((l) => l.seq),
+    [-1, 2, 3],
+  );
+  assert.deepEqual(
+    [...afterPrependSecond.seenSeqs].sort((a, b) => a - b),
+    [-1, 2, 3],
+  );
+  assert.equal(appendLogLines(afterPrependSecond, [makeLog(3, { db_id: 3 })]), afterPrependSecond);
 });
 
 test("createFrameBatcher batches pushes into a single rAF flush and supports 50ms fallback and cancel", () => {

@@ -195,59 +195,88 @@ export function applyActivityBatch(
   return next;
 }
 
-/**
- * Deduplicates incoming SSE log lines in O(1) time per line using `seenSeqs`.
- * Call outside React state updaters so StrictMode double-invocation cannot
- * drop newly accepted lines.
- */
-export function dedupeIncomingLogs(batch: LogLine[], seenSeqs: Set<number>): LogLine[] {
-  const fresh: LogLine[] = [];
-  for (const line of batch) {
-    if (seenSeqs.has(line.seq)) continue;
-    seenSeqs.add(line.seq);
-    fresh.push(line);
-  }
-  return fresh;
+export interface LogBufferState {
+  lines: LogLine[];
+  seenSeqs: ReadonlySet<number>;
 }
 
 /**
- * Appends already-deduplicated log lines, capping the buffer at `maxLive` and
- * evicting dropped `seq` values from `seenSeqs` (idempotent under StrictMode).
+ * Creates a synchronized `{ lines, seenSeqs }` buffer state for LogsPage.
+ */
+export function createLogBufferState(initialLines: LogLine[] = []): LogBufferState {
+  if (initialLines.length === 0) {
+    return { lines: [], seenSeqs: new Set<number>() };
+  }
+  const seenSeqs = new Set<number>();
+  const lines: LogLine[] = [];
+  for (const line of initialLines) {
+    if (seenSeqs.has(line.seq)) continue;
+    seenSeqs.add(line.seq);
+    lines.push(line);
+  }
+  return { lines, seenSeqs };
+}
+
+/**
+ * Purely deduplicates incoming SSE log lines in O(1) time per line against
+ * `prev.seenSeqs`, appends fresh lines, caps the buffer at `maxLive`, and
+ * returns a new `{ lines, seenSeqs }` snapshot so lines and dedup state commit
+ * atomically in React without mutating external Sets inside state updaters.
  */
 export function appendLogLines(
-  prev: LogLine[],
-  fresh: LogLine[],
-  seenSeqs: Set<number>,
+  prev: LogBufferState,
+  incoming: LogLine[],
   maxLive: number = MAX_LIVE_LOGS,
-): LogLine[] {
+): LogBufferState {
+  if (incoming.length === 0) return prev;
+  const fresh: LogLine[] = [];
+  const batchSeen = incoming.length > 1 ? new Set<number>() : null;
+  for (const line of incoming) {
+    if (prev.seenSeqs.has(line.seq) || batchSeen?.has(line.seq)) continue;
+    batchSeen?.add(line.seq);
+    fresh.push(line);
+  }
   if (fresh.length === 0) return prev;
-  const merged = prev.length ? prev.concat(fresh) : fresh.slice();
-  if (merged.length <= maxLive) return merged;
+
+  const merged = prev.lines.length ? prev.lines.concat(fresh) : fresh.slice();
+  if (merged.length <= maxLive) {
+    const seenSeqs = new Set(prev.seenSeqs);
+    for (const line of fresh) seenSeqs.add(line.seq);
+    return { lines: merged, seenSeqs };
+  }
+
   const dropCount = merged.length - maxLive;
+  const lines = merged.slice(dropCount);
+  if (dropCount >= prev.lines.length) {
+    const seenSeqs = new Set<number>();
+    for (const line of lines) seenSeqs.add(line.seq);
+    return { lines, seenSeqs };
+  }
+  const seenSeqs = new Set(prev.seenSeqs);
+  for (const line of fresh) seenSeqs.add(line.seq);
   for (let i = 0; i < dropCount; i++) {
     seenSeqs.delete(merged[i].seq);
   }
-  return merged.slice(dropCount);
+  return { lines, seenSeqs };
 }
 
 /**
- * Prepends older DB history rows with synthetic negative `seq` values,
- * deduplicates by `db_id`, caps at `maxHistory`, and synchronizes `seenSeqs`
- * (idempotent under StrictMode).
+ * Purely prepends older DB history rows with synthetic negative `seq` values,
+ * deduplicates by `db_id`, caps at `maxHistory`, and returns a synchronized
+ * `{ lines, seenSeqs }` snapshot without mutating external state.
  */
 export function prependOlderLogLines(
-  prev: LogLine[],
+  prev: LogBufferState,
   olderItems: LogLine[],
-  seenSeqs: Set<number>,
   maxHistory: number = MAX_HISTORY_LOGS,
-): LogLine[] {
+): LogBufferState {
   if (olderItems.length === 0) return prev;
-  const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
+  const minSeq = prev.lines.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
   const older = olderItems.map((l, i) => ({
     ...l,
     seq: minSeq - olderItems.length + i,
   }));
-  const merged = [...older, ...prev];
+  const merged = [...older, ...prev.lines];
   const seenDb = new Set<number>();
   const deduped = merged.filter((l) => {
     if (!l.db_id) return true;
@@ -255,8 +284,8 @@ export function prependOlderLogLines(
     seenDb.add(l.db_id);
     return true;
   });
-  const result = deduped.length > maxHistory ? deduped.slice(-maxHistory) : deduped;
-  seenSeqs.clear();
-  for (const l of result) seenSeqs.add(l.seq);
-  return result;
+  const lines = deduped.length > maxHistory ? deduped.slice(-maxHistory) : deduped;
+  const seenSeqs = new Set<number>();
+  for (const l of lines) seenSeqs.add(l.seq);
+  return { lines, seenSeqs };
 }
