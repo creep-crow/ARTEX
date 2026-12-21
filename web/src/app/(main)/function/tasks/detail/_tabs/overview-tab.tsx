@@ -36,6 +36,7 @@ import { Switch } from "@/components/ui/switch";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
+import { partitionTaskInterceptRules } from "@/lib/policy-audit-log";
 import {
   formatRewriteMatchSummary,
   isSensitiveRewriteRule,
@@ -1130,6 +1131,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   function startEdit(r: AssetInterceptRule) {
+    if (r.status === "revoked") return;
     setEditId(r.id);
     setEditAction(r.action ?? "block");
     setEditKind(r.kind);
@@ -1139,7 +1141,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   async function saveEdit(r: AssetInterceptRule) {
-    if (!editPattern.trim()) return;
+    if (!editPattern.trim() || r.status === "revoked") return;
     setBusy(true);
     setErr("");
     try {
@@ -1160,15 +1162,23 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   async function remove(r: AssetInterceptRule) {
-    setRules((prev) => prev.filter((x) => x.id !== r.id));
+    if (r.status === "revoked") return;
+    setBusy(true);
+    setErr("");
+    setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: false, status: "revoked" } : x)));
     try {
       await api.deleteTaskInterceptRule(taskId, r.id);
-    } catch {
       await load();
+    } catch (e) {
+      setErr((e as Error).message);
+      await load();
+    } finally {
+      setBusy(false);
     }
   }
 
   async function toggle(r: AssetInterceptRule) {
+    if (r.status === "revoked") return;
     setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x)));
     try {
       await api.toggleTaskInterceptRule(taskId, r.id, !r.enabled);
@@ -1176,6 +1186,11 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       await load();
     }
   }
+
+  const { active: activeRules, revoked: revokedRules } = React.useMemo(
+    () => partitionTaskInterceptRules(rules),
+    [rules],
+  );
 
   const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
@@ -1185,7 +1200,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
           <span className="text-muted-foreground text-xs font-normal">
-            （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
+            （仅本任务生效，不进全局；先拦截后允许，当前有效 {activeRules.length} 条
+            {revokedRules.length > 0 ? `，历史已撤销 ${revokedRules.length} 条` : ""}）
           </span>
         </CardTitle>
       </CardHeader>
@@ -1226,9 +1242,9 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           {err && <span className="text-xs text-red-500">{err}</span>}
         </div>
         {/* 规则列表 */}
-        {rules.length > 0 ? (
+        {activeRules.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            {rules.map((r) =>
+            {activeRules.map((r) =>
               editId === r.id ? (
                 <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
                   <NativeSelect
@@ -1318,6 +1334,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     variant="ghost"
                     className="h-6 shrink-0 px-1.5"
                     disabled={busy}
+                    title="撤销规则"
                     onClick={() => void remove(r)}
                   >
                     <Trash2Icon className="size-3.5 text-red-500" />
@@ -1328,8 +1345,40 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </div>
         ) : (
           <p className="text-muted-foreground text-sm">
-            暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
+            暂无当前有效任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
+        )}
+        {revokedRules.length > 0 && (
+          <div className="flex flex-col gap-1.5 border-t pt-2.5">
+            <p className="text-muted-foreground text-xs font-medium">
+              历史已撤销规则（只读，共 {revokedRules.length} 条，不再参与匹配且不可修改）
+            </p>
+            {revokedRules.map((r) => (
+              <div
+                key={r.id}
+                className="bg-muted/30 flex flex-wrap items-center gap-2 rounded-md border border-dashed px-2.5 py-1.5 text-sm opacity-75"
+              >
+                <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                  {r.action === "allow" ? "允许" : "拦截"}
+                </span>
+                <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
+                <code className="bg-muted text-muted-foreground min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs line-through">
+                  {r.pattern}
+                </code>
+                {r.revocation_reason && (
+                  <span
+                    className="text-muted-foreground max-w-[180px] shrink-0 truncate text-xs"
+                    title={r.revocation_reason}
+                  >
+                    撤销原因: {r.revocation_reason}
+                  </span>
+                )}
+                <Badge variant="outline" className="text-muted-foreground shrink-0 text-[10px]">
+                  已撤销 · 只读
+                </Badge>
+              </div>
+            ))}
+          </div>
         )}
       </CardContent>
     </Card>

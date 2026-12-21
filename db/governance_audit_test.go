@@ -352,3 +352,192 @@ func TestGovernanceAuditSecretRedaction(t *testing.T) {
 		t.Fatalf("notify_channel audit snapshot leaked secrets: %s", chSnap)
 	}
 }
+
+func TestSaveProfileAuditedNotFoundAndRollback(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+	tag := fmt.Sprintf("missing-prof-%d", time.Now().UnixNano())
+	audit := GovernanceAuditInput{
+		Actor:     "admin-" + tag,
+		ActorRole: "admin",
+		Reason:    "concurrent save after delete",
+	}
+
+	// 1. Updating a non-existent profile ID must return ErrLLMProfileNotFound and write no audit event.
+	missingID := int64(987654321)
+	if _, err := d.SaveProfileAudited(ctx, &LLMProfile{
+		ID:      missingID,
+		Name:    "Ghost " + tag,
+		Format:  "openai",
+		BaseURL: "https://api.example.invalid/v1",
+		Model:   "gpt-4o-mini",
+	}, audit); !errors.Is(err, ErrLLMProfileNotFound) {
+		t.Fatalf("expected ErrLLMProfileNotFound, got %v", err)
+	}
+	events, total, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "llm_profile",
+		ResourceID:   fmt.Sprintf("%d", missingID),
+		Actor:        audit.Actor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 || len(events) != 0 {
+		t.Fatalf("expected 0 audit events for missing profile update, got total=%d", total)
+	}
+
+	// 2. Existing profile update rolls back when audit write fails.
+	createdID, err := d.SaveProfileAudited(ctx, &LLMProfile{
+		Name:    "Original " + tag,
+		Format:  "openai",
+		BaseURL: "https://api.example.invalid/v1",
+		Model:   "gpt-4o-mini",
+	}, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE id = $1`, createdID)
+	})
+
+	boom := errors.New("simulated profile audit failure")
+	d.SetAuditWriteHook(func(_ *sql.Tx, _ GovernanceAuditEvent) error { return boom })
+	t.Cleanup(func() { d.SetAuditWriteHook(nil) })
+
+	if _, err := d.SaveProfileAudited(ctx, &LLMProfile{
+		ID:      createdID,
+		Name:    "Mutated " + tag,
+		Format:  "openai",
+		BaseURL: "https://api.example.invalid/v2",
+		Model:   "gpt-4o-mini",
+	}, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on failed audit write, got %v", err)
+	}
+	prof, err := d.ProfileByID(createdID)
+	if err != nil || prof == nil {
+		t.Fatalf("expected original profile intact, prof=%+v err=%v", prof, err)
+	}
+	if prof.Name != "Original "+tag {
+		t.Fatalf("expected profile update rolled back, got name=%q", prof.Name)
+	}
+}
+
+func TestGovernanceAuditStrictURLAndArrayRedaction(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+	tag := fmt.Sprintf("strict-redact-%d", time.Now().UnixNano())
+	audit := GovernanceAuditInput{
+		Actor:     "admin-" + tag,
+		ActorRole: "admin",
+		Reason:    "strict url and array redaction test",
+	}
+
+	// 1. Direct unit checks on RedactURL / RedactProxyURL / RedactConfigMap.
+	if got := RedactURL("https://fakeuser:fakepass@api.example.invalid:8443/v1/chat?api_key=fake-q-secret#frag"); got != "https://api.example.invalid:8443/v1/chat" {
+		t.Fatalf("unexpected RedactURL output: %q", got)
+	}
+	if got := RedactURL("http://user:bad%zz@broken.example.invalid/v1?token=raw-leak"); got != RedactedValue {
+		t.Fatalf("expected RedactedValue for malformed URL, got %q", got)
+	}
+	if got := RedactProxyURL("http://puser:ppass@proxy.example.invalid:8080/internal?token=proxy-secret#h"); got != "http://proxy.example.invalid:8080" {
+		t.Fatalf("unexpected RedactProxyURL output: %q", got)
+	}
+	if got := RedactProxyURL("://not-a-valid-proxy-with-secret-val"); got != RedactedValue {
+		t.Fatalf("expected RedactedValue for malformed proxy URL, got %q", got)
+	}
+
+	redactedCfg := RedactConfigMap(map[string]any{
+		"targets": []any{
+			map[string]any{
+				"name":          "hook-a",
+				"authorization": "Bearer fake-bearer-token-" + tag,
+				"webhook_url":   "https://u:p@hooks.example.invalid/a?token=fake-hook-q-" + tag,
+				"nested": []any{
+					map[string]any{
+						"api_key": "fake-nested-key-" + tag,
+						"proxy":   "http://u2:p2@proxy2.example.invalid:3128?auth=fake-p2-" + tag,
+					},
+				},
+			},
+		},
+	}, nil)
+	rawCfg, err := json.Marshal(redactedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStr := string(rawCfg)
+	for _, secret := range []string{"fake-bearer-token-" + tag, "fake-hook-q-" + tag, "fake-nested-key-" + tag, "fake-p2-" + tag, "u:p@", "u2:p2@"} {
+		if strings.Contains(cfgStr, secret) {
+			t.Fatalf("RedactConfigMap leaked %q in %s", secret, cfgStr)
+		}
+	}
+	if !strings.Contains(cfgStr, "https://hooks.example.invalid/a") || !strings.Contains(cfgStr, "http://proxy2.example.invalid:3128") {
+		t.Fatalf("expected non-sensitive URL fields retained in %s", cfgStr)
+	}
+
+	// 2. End-to-end before_snapshot and after_snapshot on LLM profile create + update.
+	beforeBase := "https://beforeuser:beforepass@llm-before.example.invalid/v1?api_key=before-query-" + tag
+	beforeProxy := "http://bpuser:bppass@proxy-before.example.invalid:8080/p?secret=before-proxy-q-" + tag
+	afterBase := "http://afteruser:bad%zz@llm-after.example.invalid/v2?token=after-malformed-" + tag
+	afterProxy := "http://apuser:appass@proxy-after.example.invalid:9090?auth=after-proxy-q-" + tag
+
+	prof := LLMProfile{
+		Name:    "RedactProfile " + tag,
+		Format:  "openai",
+		APIKey:  "sk-before-" + tag,
+		BaseURL: beforeBase,
+		Proxy:   beforeProxy,
+		Model:   "gpt-4o-mini",
+	}
+	profID, err := d.SaveProfileAudited(ctx, &prof, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE id = $1`, profID)
+	})
+
+	prof.ID = profID
+	prof.APIKey = "sk-after-" + tag
+	prof.BaseURL = afterBase
+	prof.Proxy = afterProxy
+	if _, err := d.SaveProfileAudited(ctx, &prof, audit); err != nil {
+		t.Fatal(err)
+	}
+
+	events, _, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "llm_profile",
+		ResourceID:   fmt.Sprintf("%d", profID),
+		Action:       "profile.updated",
+	})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected 1 profile.updated event, len=%d err=%v", len(events), err)
+	}
+	beforeStr := string(events[0].BeforeSnapshot)
+	afterStr := string(events[0].AfterSnapshot)
+	for _, secret := range []string{
+		"beforeuser", "beforepass", "before-query-" + tag,
+		"bpuser", "bppass", "before-proxy-q-" + tag,
+		"sk-before-" + tag,
+		"afteruser", "after-malformed-" + tag,
+		"apuser", "appass", "after-proxy-q-" + tag,
+		"sk-after-" + tag,
+	} {
+		if strings.Contains(beforeStr, secret) || strings.Contains(afterStr, secret) {
+			t.Fatalf("profile update snapshots leaked %q: before=%s after=%s", secret, beforeStr, afterStr)
+		}
+	}
+	var beforeMap, afterMap map[string]any
+	if err := json.Unmarshal(events[0].BeforeSnapshot, &beforeMap); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(events[0].AfterSnapshot, &afterMap); err != nil {
+		t.Fatal(err)
+	}
+	if beforeMap["base_url"] != "https://llm-before.example.invalid/v1" || beforeMap["proxy"] != "http://proxy-before.example.invalid:8080" {
+		t.Fatalf("expected sanitized before URLs, got %s", beforeStr)
+	}
+	if afterMap["base_url"] != RedactedValue || afterMap["proxy"] != "http://proxy-after.example.invalid:9090" {
+		t.Fatalf("expected malformed after base_url omitted as [REDACTED] and sanitized proxy, got %s", afterStr)
+	}
+}

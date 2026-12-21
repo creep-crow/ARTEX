@@ -1554,6 +1554,7 @@ export const api = {
     if (filter.actor) sp.set("actor", filter.actor);
     if (filter.from) sp.set("from", filter.from);
     if (filter.to) sp.set("to", filter.to);
+    if (filter.to_before) sp.set("to_before", filter.to_before);
     return get<import("@/lib/types").GovernanceAuditPage>(`/governance/audit-events?${sp}`).then((r) => ({
       events: arr(r.events),
       total: r.total ?? 0,
