@@ -121,6 +121,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -138,13 +139,6 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
 const UPLOAD_MARKER = "【上传文件（绝对路径）】";
@@ -153,7 +147,7 @@ const UPLOAD_MARKER = "【上传文件（绝对路径）】";
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
 // first upload adds the header, later uploads append bullets under it.
 function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${fmtBytes(a.size)}）`).join("\n");
+  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${formatBytes(a.size)}）`).join("\n");
   if (desc.includes(UPLOAD_MARKER)) {
     return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
   }
@@ -165,26 +159,6 @@ function appendUploads(desc: string, atts: ChatAttachment[]): string {
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
 const POLL_MS = 10_000;
 const MAX_SOURCE_TASKS = 8;
-
-// fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return String(n);
-}
-
-// fmtDuration renders a run duration in seconds as a compact human string.
-function fmtDuration(sec: number): string {
-  if (sec <= 0) return "—";
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
 
 // taskDuration is the task's run duration in seconds: created → now while running,
 // created → completion for a finished task, else created → last activity. 0 when it
@@ -219,15 +193,6 @@ function deleteDetails(result: DeleteCounts): string[] {
 function deleteSummary(result: DeleteTaskResult): string {
   const details = deleteDetails(result);
   return details.length > 0 ? `任务已删除（${details.join("，")}）` : "任务已删除";
-}
-
-// fmtDateTime renders a unix-seconds timestamp as a compact local date-time
-// (MM-DD HH:mm), or "—" when unset.
-function fmtDateTime(unix?: number): string {
-  if (!unix || unix <= 0) return "—";
-  const d = new Date(unix * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
@@ -1257,7 +1222,7 @@ const TaskRow = React.memo(function TaskRow({
         )}
       </TableCell>
       <TableCell className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums">
-        {fmtDateTime(task.created_unix)}
+        {formatTimestamp(task.created_unix, { style: "compact-local", unit: "s" })}
       </TableCell>
       <TableCell className="text-right text-xs whitespace-nowrap tabular-nums">
         {(() => {
@@ -1265,7 +1230,7 @@ const TaskRow = React.memo(function TaskRow({
           if (secs <= 0) return <span className="text-muted-foreground">—</span>;
           return (
             <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
-              {fmtDuration(secs)}
+              {formatDurationSec(secs)}
             </span>
           );
         })()}
@@ -1280,11 +1245,11 @@ const TaskRow = React.memo(function TaskRow({
       >
         {task.tokens ? (
           <span className="text-muted-foreground">
-            入 <span className="text-foreground">{fmtTokens(task.tokens.input_tokens)}</span>
+            入 <span className="text-foreground">{formatTokens(task.tokens.input_tokens)}</span>
             {" · 缓 "}
-            <span className="text-foreground">{fmtTokens(task.tokens.cache_read_tokens)}</span>
+            <span className="text-foreground">{formatTokens(task.tokens.cache_read_tokens)}</span>
             {" · 出 "}
-            <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
+            <span className="text-foreground">{formatTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
           "—"
@@ -1583,29 +1548,14 @@ function ArchiveStateBadge({ state }: { state: TaskArchiveState }) {
   return <Badge variant={variant}>{archiveStateLabel(state)}</Badge>;
 }
 
-function formatArchiveBytes(bytes: number): string {
-  if (bytes <= 0) return "—";
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
 function archiveCompressionLabel(archive: TaskArchive): string {
   if (archive.original_size <= 0 || archive.compressed_size <= 0) return "—";
   const saved = Math.max(0, 100 - (archive.compressed_size / archive.original_size) * 100);
-  return `${formatArchiveBytes(archive.compressed_size)} · 节省 ${saved.toFixed(0)}%`;
+  return `${formatBytes(archive.compressed_size, { maxUnit: "GB", zeroFallback: "—" })} · 节省 ${saved.toFixed(0)}%`;
 }
 
 function archiveDataTotal(archive: TaskArchive): number {
   return Object.values(archive.data_counts).reduce((sum, value) => sum + (Number(value) || 0), 0);
-}
-
-function archiveDate(value?: string): string {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString();
 }
 
 function ArchiveDeleteDialog({
@@ -1628,7 +1578,8 @@ function ArchiveDeleteDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>永久删除 {archives.length} 个任务归档？</AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            将永久删除约 {formatArchiveBytes(bytes)} 的归档包及 {rows.toLocaleString()} 条关联数据快照。此操作不可恢复。
+            将永久删除约 {formatBytes(bytes, { maxUnit: "GB", zeroFallback: "—" })} 的归档包及 {rows.toLocaleString()}{" "}
+            条关联数据快照。此操作不可恢复。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -1934,11 +1885,15 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     </TableCell>
                     <TableCell className="text-muted-foreground">{archive.category_name || "未分类"}</TableCell>
                     <TableCell className="text-muted-foreground whitespace-nowrap text-xs">
-                      {archiveDate(archive.archived_at || archive.requested_at)}
+                      {formatTimestamp(archive.archived_at || archive.requested_at, {
+                        style: "locale",
+                        emptyFallback: "—",
+                        invalidFallback: "—",
+                      })}
                     </TableCell>
                     <TableCell
                       className="whitespace-nowrap text-xs"
-                      title={`压缩前 ${formatArchiveBytes(archive.original_size)}`}
+                      title={`压缩前 ${formatBytes(archive.original_size, { maxUnit: "GB", zeroFallback: "—" })}`}
                     >
                       {archiveCompressionLabel(archive)}
                     </TableCell>

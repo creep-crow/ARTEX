@@ -37,18 +37,9 @@ import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { formatTimestamp } from "@/lib/format";
 import type { Agent, MCPServer, MissingSkill, SkillCall, SkillItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function fmtTime(ts?: string) {
-  if (!ts) return "从未调用";
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 // ── Tree node ──────────────────────────────────────────────────────────────
 interface TreeNode {
@@ -263,7 +254,7 @@ function SkillsOverview({
                     {s.name}
                   </span>
                   <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                    {fmtTime(s.last_used)}
+                    {formatTimestamp(s.last_used, { style: "zh-short", emptyFallback: "从未调用" })}
                   </span>
                 </button>
               ))}
@@ -836,7 +827,9 @@ export default function SkillsPage() {
                       {m.skill}
                     </code>
                     <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{m.calls} 次</span>
-                    <span className="shrink-0 text-xs text-muted-foreground">{fmtTime(m.last_used)}</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {formatTimestamp(m.last_used, { style: "zh-short", emptyFallback: "从未调用" })}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -916,7 +909,7 @@ export default function SkillsPage() {
                       {s.calls > 0 && (
                         <span
                           className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground"
-                          title={`被调用 ${s.calls} 次 · 最近 ${fmtTime(s.last_used)}`}
+                          title={`被调用 ${s.calls} 次 · 最近 ${formatTimestamp(s.last_used, { style: "zh-short", emptyFallback: "从未调用" })}`}
                         >
                           {s.calls}
                         </span>
@@ -1030,8 +1023,14 @@ export default function SkillsPage() {
                       <p className="text-xs text-muted-foreground">覆盖任务数</p>
                     </div>
                     <div className="rounded-md border p-2">
-                      <p className="truncate text-sm font-medium" title={fmtTime(selectedSkill.last_used)}>
-                        {fmtTime(selectedSkill.last_used)}
+                      <p
+                        className="truncate text-sm font-medium"
+                        title={formatTimestamp(selectedSkill.last_used, {
+                          style: "zh-short",
+                          emptyFallback: "从未调用",
+                        })}
+                      >
+                        {formatTimestamp(selectedSkill.last_used, { style: "zh-short", emptyFallback: "从未调用" })}
                       </p>
                       <p className="text-xs text-muted-foreground">最近调用</p>
                     </div>
@@ -1059,7 +1058,9 @@ export default function SkillsPage() {
                             key={`${c.ts}-${i}`}
                             className="flex items-center gap-2 border-b px-2 py-1 text-xs last:border-b-0"
                           >
-                            <span className="tabular-nums text-muted-foreground">{fmtTime(c.ts)}</span>
+                            <span className="tabular-nums text-muted-foreground">
+                              {formatTimestamp(c.ts, { style: "zh-short", emptyFallback: "从未调用" })}
+                            </span>
                             <Badge variant="outline" className="font-normal">
                               {c.agent_key || "—"}
                             </Badge>

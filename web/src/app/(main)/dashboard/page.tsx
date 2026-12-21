@@ -26,6 +26,7 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
 import type {
   Activity,
   Agent,
@@ -65,12 +66,6 @@ function fmtRel(ts?: string | number): string {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h 前`;
   return `${Math.floor(h / 24)}d 前`;
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
-  return String(n);
 }
 
 const ASSET_TYPE_LABELS: Record<string, string> = {
@@ -666,7 +661,7 @@ export default function DashboardPage() {
               <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
             ) : (
               <div className="text-2xl font-semibold tabular-nums">
-                {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+                {formatTokens(displayedTokens.input + displayedTokens.output, { decimals: "fixed" }) || "—"}
               </div>
             )}
           </CardHeader>
@@ -677,8 +672,9 @@ export default function DashboardPage() {
               <span className="text-destructive">加载失败</span>
             ) : (
               <>
-                入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
-                {fmtTokens(displayedTokens.output)}
+                入 {formatTokens(displayedTokens.input, { decimals: "fixed" })}（含缓存{" "}
+                {formatTokens(displayedTokens.cacheRead, { decimals: "fixed" })}）· 出{" "}
+                {formatTokens(displayedTokens.output, { decimals: "fixed" })}
               </>
             )}
           </CardContent>
@@ -782,7 +778,7 @@ export default function DashboardPage() {
             <div>
               <div className="text-[10px] text-muted-foreground">合计 (输入+输出)</div>
               <div className="mt-0.5 text-3xl font-bold tabular-nums tracking-tight">
-                {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+                {formatTokens(displayedTokens.input + displayedTokens.output, { decimals: "fixed" }) || "—"}
               </div>
               <div className="mt-0.5 text-[10px] text-muted-foreground">{displayedTokens.taskCount} 个任务</div>
             </div>
@@ -817,7 +813,9 @@ export default function DashboardPage() {
                     <div key={label}>
                       <div className="mb-1 flex items-center justify-between text-[10px]">
                         <span className="text-muted-foreground">{label}</span>
-                        <span className={cn("font-mono font-semibold tabular-nums", text)}>{fmtTokens(value)}</span>
+                        <span className={cn("font-mono font-semibold tabular-nums", text)}>
+                          {formatTokens(value, { decimals: "fixed" })}
+                        </span>
                       </div>
                       <div className="h-1.5 overflow-hidden rounded-full bg-muted">
                         <div
@@ -922,7 +920,7 @@ export default function DashboardPage() {
                       interval="preserveStartEnd"
                     />
                     <YAxis
-                      tickFormatter={(v) => fmtTokens(Number(v))}
+                      tickFormatter={(v) => formatTokens(Number(v), { decimals: "fixed" })}
                       tickLine={false}
                       axisLine={false}
                       tick={{ fontSize: 10 }}
@@ -939,7 +937,9 @@ export default function DashboardPage() {
                                 {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
                                   String(name)}
                               </span>
-                              <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
+                              <span className="font-mono font-semibold tabular-nums">
+                                {formatTokens(Number(value), { decimals: "fixed" })}
+                              </span>
                             </div>
                           )}
                         />
