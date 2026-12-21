@@ -3,9 +3,18 @@
 import * as React from "react";
 
 import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
@@ -25,6 +34,14 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
   Popover,
@@ -35,13 +52,14 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
-import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, isNotFoundError } from "@/lib/api";
+import { buildTabUrl, resolveTabParam, resolveVisibleTabs } from "@/lib/navigation-utils";
 import type { InterceptApprovalRow, LLMProfile, Stats, Task } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -55,18 +73,66 @@ import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 import { isTerminalTaskStatus, TaskDetailContext } from "./task-detail-context";
 
-const TABS = [
+const PRIMARY_TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "findings", label: "发现" },
+  { value: "intercept", label: "拦截审批" },
+  { value: "report", label: "报告" },
+] as const;
+
+const OVERFLOW_TABS = [
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
-  { value: "findings", label: "发现" },
   { value: "retests", label: "复测" },
   { value: "assets", label: "测试资产" },
   { value: "coverage", label: "资产覆盖图" },
-  { value: "intercept", label: "拦截审批" },
-  { value: "report", label: "报告" },
-];
+] as const;
+
+const TASK_TAB_VALUES = [...PRIMARY_TABS, ...OVERFLOW_TABS].map((t) => t.value);
+type TaskTabValue = (typeof TASK_TAB_VALUES)[number];
+const DEFAULT_TASK_TAB: TaskTabValue = "sessions";
+
+function renderTaskTabPanel(value: TaskTabValue, taskId: string, task: Task, activeTab: TaskTabValue) {
+  switch (value) {
+    case "sessions":
+      return (
+        <SectionErrorBoundary resetKeys={[taskId, activeTab]} title="会话面板渲染失败">
+          <SessionsTab taskId={taskId} />
+        </SectionErrorBoundary>
+      );
+    case "overview":
+      return <OverviewTab taskId={taskId} />;
+    case "findings":
+      return <FindingsTab taskId={taskId} />;
+    case "intercept":
+      return <InterceptTab taskId={taskId} />;
+    case "report":
+      return (
+        <SectionErrorBoundary resetKeys={[taskId, activeTab]} title="报告面板渲染失败">
+          <ReportTab taskId={taskId} />
+        </SectionErrorBoundary>
+      );
+    case "graph":
+      return (
+        <SectionErrorBoundary resetKeys={[taskId, activeTab]} title="探索链路图渲染失败">
+          <GraphTab taskId={taskId} />
+        </SectionErrorBoundary>
+      );
+    case "broadcast":
+      return <BroadcastTab taskId={taskId} />;
+    case "retests":
+      return <RetestsTab key={taskId} taskId={taskId} />;
+    case "assets":
+      return <AssetsTab taskId={taskId} />;
+    case "coverage":
+      return (
+        <SectionErrorBoundary resetKeys={[taskId, activeTab]} title="资产覆盖图渲染失败">
+          <CoverageGraphTab taskId={taskId} coverageEnabled={task.coverage_enabled !== false} />
+        </SectionErrorBoundary>
+      );
+  }
+}
 
 function taskProfileIDs(task: Task): string[] {
   if (task.llm_profile_ids && task.llm_profile_ids.length > 0) {
@@ -209,10 +275,12 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
 
 function TaskDetailInner() {
   const router = useRouter();
+  const pathname = usePathname();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
+  const tab = resolveTabParam(searchParams.get("tab"), TASK_TAB_VALUES, DEFAULT_TASK_TAB);
+  const { visibleTabs, activeOverflowTab } = resolveVisibleTabs(PRIMARY_TABS, OVERFLOW_TABS, tab);
   const [paused, setPaused] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
   const [task, setTask] = React.useState<Task | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [taskStatus, setTaskStatus] = React.useState<"loading" | "ready" | "error">(() => (id ? "loading" : "ready"));
@@ -235,6 +303,15 @@ function TaskDetailInner() {
       mountedRef.current = false;
     };
   }, []);
+
+  const handleTabChange = React.useCallback(
+    (next: string) => {
+      const validTab = resolveTabParam(next, TASK_TAB_VALUES, DEFAULT_TASK_TAB);
+      if (validTab === tab && searchParams.get("tab") === validTab) return;
+      router.push(buildTabUrl(pathname, searchParams, validTab), { scroll: false });
+    },
+    [pathname, router, searchParams, tab],
+  );
 
   React.useEffect(() => {
     api
@@ -260,19 +337,22 @@ function TaskDetailInner() {
 
   const isTerminal = isTerminalTaskStatus(task?.status);
 
-  const loadIntercepts = React.useCallback(async () => {
-    if (!id) return;
-    const reqId = ++interceptReqIdRef.current;
-    try {
-      const rows = await api.interceptTask(id);
-      if (!mountedRef.current || reqId !== interceptReqIdRef.current) return;
-      setInterceptRows(rows);
-      setInterceptError(null);
-    } catch (err) {
-      if (!mountedRef.current || reqId !== interceptReqIdRef.current) return;
-      setInterceptError(err);
-    }
-  }, [id]);
+  const loadIntercepts = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      if (!id) return;
+      const reqId = ++interceptReqIdRef.current;
+      try {
+        const rows = await api.interceptTask(id);
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== interceptReqIdRef.current) return;
+        setInterceptRows(rows);
+        setInterceptError(null);
+      } catch (err) {
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== interceptReqIdRef.current) return;
+        setInterceptError(err);
+      }
+    },
+    [id],
+  );
 
   const { refresh: refreshIntercepts } = useVisibilityPoll(loadIntercepts, {
     intervalMs: 5000,
@@ -281,48 +361,51 @@ function TaskDetailInner() {
     resetKey: id,
   });
 
-  const loadTask = React.useCallback(async () => {
-    if (!id) return;
-    const reqId = ++taskReqIdRef.current;
-    if (hasTaskRef.current) {
-      setTaskRefreshing(true);
-    } else {
-      setTaskStatus("loading");
-      setTaskError(null);
-    }
-    try {
-      const [fetchedTask, s] = await Promise.all([api.task(id), api.stats(id).catch(() => null)]);
-      if (!mountedRef.current || reqId !== taskReqIdRef.current) return;
-      const base = { ...fetchedTask };
-      const at = s?.active_task;
-      if (at) {
-        base.in_flight = at.in_flight;
-        base.goals_total = at.goals_total;
-        base.goals_met = at.goals_met;
-        base.engine_mode = s?.engine_mode ?? at.engine_mode;
-        base.paused = at.paused;
-      }
-      hasTaskRef.current = true;
-      setTask(base);
-      setStats(s);
-      setTaskStatus("ready");
-      setTaskError(null);
-      setTaskRefreshError(null);
-    } catch (err) {
-      if (!mountedRef.current || reqId !== taskReqIdRef.current) return;
+  const loadTask = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      if (!id) return;
+      const reqId = ++taskReqIdRef.current;
       if (hasTaskRef.current) {
-        setTaskStatus("ready");
-        setTaskRefreshError(err);
+        setTaskRefreshing(true);
       } else {
-        setTaskStatus("error");
-        setTaskError(err);
+        setTaskStatus("loading");
+        setTaskError(null);
       }
-    } finally {
-      if (mountedRef.current && reqId === taskReqIdRef.current) {
-        setTaskRefreshing(false);
+      try {
+        const [fetchedTask, s] = await Promise.all([api.task(id), api.stats(id).catch(() => null)]);
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== taskReqIdRef.current) return;
+        const base = { ...fetchedTask };
+        const at = s?.active_task;
+        if (at) {
+          base.in_flight = at.in_flight;
+          base.goals_total = at.goals_total;
+          base.goals_met = at.goals_met;
+          base.engine_mode = s?.engine_mode ?? at.engine_mode;
+          base.paused = at.paused;
+        }
+        hasTaskRef.current = true;
+        setTask(base);
+        setStats(s);
+        setTaskStatus("ready");
+        setTaskError(null);
+        setTaskRefreshError(null);
+      } catch (err) {
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== taskReqIdRef.current) return;
+        if (hasTaskRef.current) {
+          setTaskStatus("ready");
+          setTaskRefreshError(err);
+        } else {
+          setTaskStatus("error");
+          setTaskError(err);
+        }
+      } finally {
+        if (mountedRef.current && ctx.isCurrent() && reqId === taskReqIdRef.current) {
+          setTaskRefreshing(false);
+        }
       }
-    }
-  }, [id]);
+    },
+    [id],
+  );
 
   const { refresh: refreshTask } = useVisibilityPoll(loadTask, {
     intervalMs: 5000,
@@ -485,20 +568,24 @@ function TaskDetailInner() {
 
   return (
     <TaskDetailContext.Provider value={taskDetailContextValue}>
-      <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
+      <Tabs
+        value={tab}
+        onValueChange={handleTabChange}
+        data-content-padding="false"
+        className="flex flex-1 flex-col gap-0"
+      >
         {/* Top fixed area */}
-        <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
+        <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6 [html[data-navbar-style=sticky]_&]:top-12">
           <div className="flex items-center gap-2">
-            <SidebarTrigger className="-ml-1" />
             <Button asChild variant="ghost" size="icon" className="size-7">
               <Link href="/function/tasks">
                 <ArrowLeftIcon />
               </Link>
             </Button>
-            <h1 className="min-w-0 flex-1 truncate text-sm font-semibold" title={task.name || task.description}>
+            <h1 className="min-w-0 flex-1 truncate font-semibold text-sm" title={task.name || task.description}>
               {task.name || task.description}
             </h1>
-            <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground sm:inline">
+            <code className="hidden rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs sm:inline">
               {task.id}
             </code>
             <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
@@ -534,21 +621,49 @@ function TaskDetailInner() {
               {controlLabel}
             </Button>
           </div>
-          <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+          <p className="truncate text-muted-foreground text-xs">{task.goal}</p>
           {/* Tabs */}
-          <div className="no-scrollbar min-w-0 overflow-x-auto">
-            <TabsList variant="default" className="min-w-max">
-              {TABS.map((t) => (
+          <div className="flex flex-wrap items-center gap-2">
+            <TabsList variant="default">
+              {visibleTabs.map((t) => (
                 <TabsTrigger key={t.value} value={t.value}>
                   {t.label}
                   {t.value === "intercept" && interceptPendingCount > 0 && (
-                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
+                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">
                       {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
                     </span>
                   )}
                 </TabsTrigger>
               ))}
             </TabsList>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  data-active={activeOverflowTab ? "true" : undefined}
+                  aria-label={activeOverflowTab ? `更多视图，当前：${activeOverflowTab.label}` : "更多视图"}
+                  className={cn(
+                    "h-8 gap-1.5 px-2.5 font-medium text-sm",
+                    activeOverflowTab ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span>更多</span>
+                  <ChevronDownIcon className="size-3.5 opacity-70" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-44">
+                <DropdownMenuLabel>更多视图</DropdownMenuLabel>
+                <DropdownMenuRadioGroup value={activeOverflowTab?.value ?? ""} onValueChange={handleTabChange}>
+                  {OVERFLOW_TABS.map((t) => (
+                    <DropdownMenuRadioItem key={t.value} value={t.value}>
+                      {t.label}
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </header>
 
@@ -563,44 +678,11 @@ function TaskDetailInner() {
               className="mb-4"
             />
           )}
-          <TabsContent value="sessions" className="mt-0">
-            <SectionErrorBoundary resetKeys={[id, tab]} title="会话面板渲染失败">
-              <SessionsTab taskId={id} />
-            </SectionErrorBoundary>
-          </TabsContent>
-          <TabsContent value="overview" className="mt-0">
-            <OverviewTab taskId={id} />
-          </TabsContent>
-          <TabsContent value="graph" className="mt-0">
-            <SectionErrorBoundary resetKeys={[id, tab]} title="探索链路图渲染失败">
-              <GraphTab taskId={id} />
-            </SectionErrorBoundary>
-          </TabsContent>
-          <TabsContent value="broadcast" className="mt-0">
-            <BroadcastTab taskId={id} />
-          </TabsContent>
-          <TabsContent value="findings" className="mt-0">
-            <FindingsTab taskId={id} />
-          </TabsContent>
-          <TabsContent value="retests" className="mt-0">
-            <RetestsTab key={id} taskId={id} />
-          </TabsContent>
-          <TabsContent value="assets" className="mt-0">
-            <AssetsTab taskId={id} />
-          </TabsContent>
-          <TabsContent value="coverage" className="mt-0">
-            <SectionErrorBoundary resetKeys={[id, tab]} title="资产覆盖图渲染失败">
-              <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
-            </SectionErrorBoundary>
-          </TabsContent>
-          <TabsContent value="intercept" className="mt-0">
-            <InterceptTab taskId={id} />
-          </TabsContent>
-          <TabsContent value="report" className="mt-0">
-            <SectionErrorBoundary resetKeys={[id, tab]} title="报告面板渲染失败">
-              <ReportTab taskId={id} />
-            </SectionErrorBoundary>
-          </TabsContent>
+          {visibleTabs.map((t) => (
+            <TabsContent key={t.value} value={t.value} className="mt-0">
+              {renderTaskTabPanel(t.value, id, task, tab)}
+            </TabsContent>
+          ))}
         </div>
       </Tabs>
     </TaskDetailContext.Provider>

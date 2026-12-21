@@ -18,6 +18,16 @@ export interface VisibilityPollerOptions {
   clearIntervalFn?: (id: ReturnType<typeof setInterval>) => void;
 }
 
+export interface VisibilityPollContext {
+  /** Monotonically increasing identifier for this poller execution. */
+  readonly runId: number;
+  /**
+   * Returns true only while this run is still the latest started execution on
+   * this poller and the poller has not been disposed (e.g. unmount or task switch).
+   */
+  readonly isCurrent: () => boolean;
+}
+
 export interface VisibilityPoller {
   /** Start the poller (runs initial fetch if immediate=true, and attaches interval/visibility listeners if enabled=true). */
   start: () => void;
@@ -32,7 +42,7 @@ export interface VisibilityPoller {
 }
 
 export function createVisibilityPoller(
-  callback: () => Promise<void> | void,
+  callback: (ctx: VisibilityPollContext) => Promise<void> | void,
   options: VisibilityPollerOptions,
 ): VisibilityPoller {
   let doc: VisibilityDocumentLike | null = null;
@@ -51,6 +61,7 @@ export function createVisibilityPoller(
   let disposed = false;
   let started = false;
   let inFlightCount = 0;
+  let latestRunId = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let listenerAttached = false;
 
@@ -60,9 +71,15 @@ export function createVisibilityPoller(
     if (disposed) return;
     if (!force && inFlightCount > 0) return;
 
+    const runId = ++latestRunId;
+    const ctx: VisibilityPollContext = {
+      runId,
+      isCurrent: () => !disposed && runId === latestRunId,
+    };
+
     inFlightCount += 1;
     try {
-      await callback();
+      await callback(ctx);
     } catch {
       // Callers handle their own errors; swallow here to prevent unhandled rejections on interval ticks.
     } finally {

@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
-import { createVisibilityPoller, type VisibilityPoller } from "@/lib/visibility-poll";
+import { createVisibilityPoller, type VisibilityPollContext, type VisibilityPoller } from "@/lib/visibility-poll";
+
+export type { VisibilityPollContext };
 
 export interface UseVisibilityPollOptions {
   /** Polling interval in milliseconds. Values <= 0 disable periodic ticks. */
@@ -25,11 +27,13 @@ export interface UseVisibilityPollResult {
  *
  * - Skips interval and visibility-return ticks while a previous request is still in flight.
  * - Pauses interval ticks while `document.hidden` is true, and fires one catch-up fetch on return.
+ * - Passes a `VisibilityPollContext` (`isCurrent()`) so callbacks can discard stale responses when
+ *   a manual `refresh()` overlaps a scheduled poll or when `resetKey` changes / component unmounts.
  * - Supports `enabled: false` (e.g. terminal tasks) to stop periodic polling while still running
  *   the initial load (`immediate: true`) and allowing manual `refresh()` calls.
  */
 export function useVisibilityPoll(
-  callback: () => Promise<void> | void,
+  callback: (ctx: VisibilityPollContext) => Promise<void> | void,
   options: UseVisibilityPollOptions,
 ): UseVisibilityPollResult {
   const { intervalMs, enabled = true, immediate = true, resetKey } = options;
@@ -38,6 +42,14 @@ export function useVisibilityPoll(
   const enabledRef = React.useRef(enabled);
   const intervalMsRef = React.useRef(intervalMs);
   const pollerRef = React.useRef<VisibilityPoller | null>(null);
+  const mountedRef = React.useRef(true);
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     callbackRef.current = callback;
@@ -55,7 +67,7 @@ export function useVisibilityPoll(
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: resetKey intentionally resets and restarts the polling lifecycle.
   React.useEffect(() => {
-    const poller = createVisibilityPoller(() => callbackRef.current(), {
+    const poller = createVisibilityPoller((ctx) => callbackRef.current(ctx), {
       intervalMs: intervalMsRef.current,
       enabled: enabledRef.current,
       immediate,
@@ -76,7 +88,7 @@ export function useVisibilityPoll(
       return;
     }
     try {
-      await callbackRef.current();
+      await callbackRef.current({ runId: 0, isCurrent: () => mountedRef.current });
     } catch {
       // Callers handle their own errors.
     }

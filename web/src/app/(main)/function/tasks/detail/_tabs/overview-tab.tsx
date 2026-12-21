@@ -27,7 +27,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
-import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import type {
   AssetInterceptKind,
@@ -145,32 +145,46 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
 
-  const loadTokens = React.useCallback(async () => {
-    try {
-      const resp = await api.tokensByModel(taskId);
-      setModelTokens(resp.models);
-    } catch {
-      // 忽略：无 PG 时接口报错，卡片自然为空
-    }
-  }, [taskId]);
+  const mountedRef = React.useRef(true);
+  const taskIdRef = React.useRef(taskId);
+  taskIdRef.current = taskId;
+  const overviewReqIdRef = React.useRef(0);
+
+  const loadTokens = React.useCallback(
+    async (isCurrent?: () => boolean) => {
+      try {
+        const resp = await api.tokensByModel(taskId);
+        if (!mountedRef.current || taskIdRef.current !== taskId || (isCurrent && !isCurrent())) return;
+        setModelTokens(resp.models);
+      } catch {
+        // 忽略：无 PG 时接口报错，卡片自然为空
+      }
+    },
+    [taskId],
+  );
 
   const loadScope = React.useCallback(async () => {
     try {
       const resp = await api.taskScope(taskId);
+      if (!mountedRef.current || taskIdRef.current !== taskId) return;
       setScope(resp.scope);
     } catch {
       // 忽略：无 asset store 时接口 503，范围卡片自然为空
     }
   }, [taskId]);
 
-  const loadGoals = React.useCallback(async () => {
-    try {
-      const resp = await api.taskGoals(taskId);
-      setGoals(resp.goals);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
-    }
-  }, [taskId]);
+  const loadGoals = React.useCallback(
+    async (isCurrent?: () => boolean) => {
+      try {
+        const resp = await api.taskGoals(taskId);
+        if (!mountedRef.current || taskIdRef.current !== taskId || (isCurrent && !isCurrent())) return;
+        setGoals(resp.goals);
+      } catch {
+        // 忽略：瞬时错误，下次轮询重试
+      }
+    },
+    [taskId],
+  );
 
   const addGoal = async () => {
     const text = goalText.trim();
@@ -228,14 +242,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const loadConstraints = React.useCallback(async () => {
-    try {
-      const resp = await api.taskConstraints(taskId);
-      setConstraints(resp.constraints);
-    } catch {
-      // 忽略：瞬时错误，下次轮询重试
-    }
-  }, [taskId]);
+  const loadConstraints = React.useCallback(
+    async (isCurrent?: () => boolean) => {
+      try {
+        const resp = await api.taskConstraints(taskId);
+        if (!mountedRef.current || taskIdRef.current !== taskId || (isCurrent && !isCurrent())) return;
+        setConstraints(resp.constraints);
+      } catch {
+        // 忽略：瞬时错误，下次轮询重试
+      }
+    },
+    [taskId],
+  );
 
   const addConstraint = async () => {
     const text = conText.trim();
@@ -351,9 +369,6 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  const mountedRef = React.useRef(true);
-  const overviewReqIdRef = React.useRef(0);
-
   React.useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -366,25 +381,30 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     void loadScope();
   }, [loadScope]);
 
-  const loadOverview = React.useCallback(async () => {
-    const reqId = ++overviewReqIdRef.current;
-    await Promise.allSettled([
-      Promise.all([api.intents(taskId), api.findings(taskId)]).then(([intentsResp, findingsResp]) => {
-        if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
-        setIntents(intentsResp);
-        setFindings(findingsResp);
-      }),
-      // coverage is independent + may 503 when no asset store — fetch separately so
-      // its failure never blocks the others.
-      api.taskCoverage(taskId).then((c) => {
-        if (!mountedRef.current || reqId !== overviewReqIdRef.current) return;
-        setCoverage(c);
-      }),
-      loadTokens(),
-      loadGoals(),
-      loadConstraints(),
-    ]);
-  }, [taskId, loadTokens, loadGoals, loadConstraints]);
+  const loadOverview = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const reqId = ++overviewReqIdRef.current;
+      const isStillCurrent = () =>
+        mountedRef.current && taskIdRef.current === taskId && ctx.isCurrent() && reqId === overviewReqIdRef.current;
+      await Promise.allSettled([
+        Promise.all([api.intents(taskId), api.findings(taskId)]).then(([intentsResp, findingsResp]) => {
+          if (!isStillCurrent()) return;
+          setIntents(intentsResp);
+          setFindings(findingsResp);
+        }),
+        // coverage is independent + may 503 when no asset store — fetch separately so
+        // its failure never blocks the others.
+        api.taskCoverage(taskId).then((c) => {
+          if (!isStillCurrent()) return;
+          setCoverage(c);
+        }),
+        loadTokens(isStillCurrent),
+        loadGoals(isStillCurrent),
+        loadConstraints(isStillCurrent),
+      ]);
+    },
+    [taskId, loadTokens, loadGoals, loadConstraints],
+  );
 
   useVisibilityPoll(loadOverview, {
     intervalMs: 3000,
