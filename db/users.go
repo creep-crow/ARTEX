@@ -239,11 +239,14 @@ func (d *DB) MigrateLegacyAdmin(id, username, email, displayName, currentPasswor
 	}
 	var legacyHash string
 	err = tx.QueryRow(`SELECT value FROM settings WHERE key=$1`, legacyAuthPassKey).Scan(&legacyHash)
-	if err == sql.ErrNoRows || strings.TrimSpace(legacyHash) == "" {
-		return nil, ErrMigrationNotNeeded
-	}
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrMigrationNotNeeded
+		}
 		return nil, err
+	}
+	if strings.TrimSpace(legacyHash) == "" {
+		return nil, ErrMigrationNotNeeded
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(legacyHash), []byte(currentPassword)); err != nil {
 		return nil, ErrInvalidCredentials

@@ -4,24 +4,108 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 )
 
+const isolatedAuthTestDSNEnv = "ARTEX_TEST_PG_DSN"
+
+var isolatedAuthSchemaSeq atomic.Uint64
+
+// isolatedAuthTestDSN returns the explicitly configured disposable test DSN.
+// It intentionally never falls back to ARTEX_PG_DSN or the application config
+// file so destructive auth tests cannot wipe accounts in an existing database.
+func isolatedAuthTestDSN() (string, error) {
+	dsn := strings.TrimSpace(os.Getenv(isolatedAuthTestDSNEnv))
+	if dsn == "" {
+		return "", fmt.Errorf("%s is not set", isolatedAuthTestDSNEnv)
+	}
+	return dsn, nil
+}
+
+func withSearchPath(baseDSN, schema string) (string, error) {
+	u, err := url.Parse(baseDSN)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("search_path", schema)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func openIsolatedAuthTestDB(t *testing.T) (isolated *DB, baseDSN string, schema string) {
+	t.Helper()
+	var err error
+	baseDSN, err = isolatedAuthTestDSN()
+	if err != nil {
+		t.Skipf("skipping destructive auth test (%v): set %s to a disposable PostgreSQL database", err, isolatedAuthTestDSNEnv)
+	}
+
+	adminConn, err := sql.Open("pgx", baseDSN)
+	if err != nil {
+		t.Skipf("isolated test postgres open failed (%v)", err)
+	}
+	if err := adminConn.Ping(); err != nil {
+		_ = adminConn.Close()
+		t.Skipf("isolated test postgres unavailable (%v)", err)
+	}
+
+	schema = fmt.Sprintf("artex_auth_test_%d_%d", time.Now().UnixNano(), isolatedAuthSchemaSeq.Add(1))
+	if _, err := adminConn.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("create isolated schema %s: %v", schema, err)
+	}
+	// Registered first so it runs LAST (after isolated.Close()).
+	t.Cleanup(func() {
+		if _, err := adminConn.Exec(`DROP SCHEMA IF EXISTS ` + schema + ` CASCADE`); err != nil {
+			t.Errorf("drop isolated schema %s: %v", schema, err)
+		}
+		_ = adminConn.Close()
+	})
+
+	isolatedDSN, err := withSearchPath(baseDSN, schema)
+	if err != nil {
+		t.Fatalf("build isolated DSN: %v", err)
+	}
+	isolated, err = Open(isolatedDSN)
+	if err != nil {
+		t.Fatalf("open isolated auth test DB (schema %s): %v", schema, err)
+	}
+	t.Cleanup(func() { _ = isolated.Close() })
+
+	var curSchema string
+	if err := isolated.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("check current_schema: %v", err)
+	}
+	if curSchema != schema {
+		t.Fatalf("isolated auth DB current_schema=%q, want %q", curSchema, schema)
+	}
+	return isolated, baseDSN, schema
+}
+
 func openUserTestDB(t *testing.T) *DB {
 	t.Helper()
-	d, err := Open(testDSN(t))
-	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
-	}
-	t.Cleanup(func() { _ = d.Close() })
+	d, _, _ := openIsolatedAuthTestDB(t)
 	return d
 }
 
 func cleanAuthTables(t *testing.T, d *DB) {
 	t.Helper()
+	var curSchema string
+	if err := d.QueryRow(`SELECT current_schema()`).Scan(&curSchema); err != nil {
+		t.Fatalf("verify isolated schema before cleanup: %v", err)
+	}
+	if curSchema == "" || curSchema == "public" {
+		t.Fatalf("refusing to run destructive auth cleanup in non-isolated schema %q", curSchema)
+	}
 	_, _ = d.Exec(`DELETE FROM user_sessions`)
 	_, _ = d.Exec(`DELETE FROM users`)
 	_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, legacyAuthPassKey)
@@ -303,5 +387,119 @@ func TestUserManagementAuditFailClosedRollback(t *testing.T) {
 	}
 	if auditCount != 2 {
 		t.Fatalf("expected 2 committed audit logs (user.update + user.delete), got %d", auditCount)
+	}
+}
+
+func TestIsolatedAuthTestDBRequiresExplicitDSN(t *testing.T) {
+	t.Setenv(isolatedAuthTestDSNEnv, "")
+	t.Setenv("ARTEX_PG_DSN", "postgres://app:secret@127.0.0.1:5432/app_db?sslmode=disable")
+	if dsn, err := isolatedAuthTestDSN(); err == nil || dsn != "" {
+		t.Fatalf("isolatedAuthTestDSN() = (%q, %v), want empty DSN and non-nil error when %s is unset", dsn, err, isolatedAuthTestDSNEnv)
+	}
+}
+
+func TestIsolatedAuthTestDBPreservesUnrelatedRecords(t *testing.T) {
+	baseDSN, err := isolatedAuthTestDSN()
+	if err != nil {
+		t.Skipf("skipping isolated preservation test (%v)", err)
+	}
+	outer, err := Open(baseDSN)
+	if err != nil {
+		t.Skipf("isolated test postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = outer.Close() })
+
+	tag := fmt.Sprintf("sentinel-%d", time.Now().UnixNano())
+	sentinelUserID := "usr-" + tag
+	sentinelSessID := "ses-" + tag
+	hash, err := bcrypt.GenerateFromPassword([]byte("sentinel-pass-123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := outer.CreateUser(sentinelUserID, "sentinel_"+tag, tag+"@example.invalid", "Sentinel User", RoleAdmin, string(hash), true); err != nil {
+		t.Fatalf("seed unrelated sentinel user in base schema: %v", err)
+	}
+	if _, err := outer.CreateUserSession(sentinelSessID, sentinelUserID, time.Now().UTC().Add(time.Hour), "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("seed unrelated sentinel session in base schema: %v", err)
+	}
+	prevLegacyVal, hadLegacyVal, err := outer.GetSetting(legacyAuthPassKey)
+	if err != nil {
+		t.Fatalf("read base legacy setting: %v", err)
+	}
+	sentinelSettingVal := "sentinel-setting-" + tag
+	if !hadLegacyVal {
+		if err := outer.SetSetting(legacyAuthPassKey, sentinelSettingVal); err != nil {
+			t.Fatalf("seed unrelated legacy setting in base schema: %v", err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = outer.Exec(`DELETE FROM user_sessions WHERE id=$1`, sentinelSessID)
+		_, _ = outer.Exec(`DELETE FROM users WHERE id=$1`, sentinelUserID)
+		if hadLegacyVal {
+			_ = outer.SetSetting(legacyAuthPassKey, prevLegacyVal)
+		} else {
+			_, _ = outer.Exec(`DELETE FROM settings WHERE key=$1 AND value=$2`, legacyAuthPassKey, sentinelSettingVal)
+		}
+	})
+
+	// Run destructive auth cleanup + bootstrap + cleanup inside an isolated schema.
+	isolated, _, _ := openIsolatedAuthTestDB(t)
+	cleanAuthTables(t, isolated)
+	if _, err := isolated.BootstrapInitialAdmin("usr-iso-"+tag, "iso_"+tag, "iso."+tag+"@example.invalid", "Iso Admin", string(hash)); err != nil {
+		t.Fatalf("BootstrapInitialAdmin in isolated schema: %v", err)
+	}
+	cleanAuthTables(t, isolated)
+
+	// Unrelated records pre-populated in the outer schema must remain untouched.
+	gotUser, err := outer.GetUserByID(sentinelUserID)
+	if err != nil || gotUser == nil {
+		t.Fatalf("unrelated sentinel user in base schema was altered/deleted: user=%+v err=%v", gotUser, err)
+	}
+	gotSess, err := outer.GetActiveSession(sentinelSessID, sentinelUserID)
+	if err != nil || gotSess == nil {
+		t.Fatalf("unrelated sentinel session in base schema was altered/deleted: sess=%+v err=%v", gotSess, err)
+	}
+	wantSetting := sentinelSettingVal
+	if hadLegacyVal {
+		wantSetting = prevLegacyVal
+	}
+	gotSetting, ok, err := outer.GetSetting(legacyAuthPassKey)
+	if err != nil || !ok || gotSetting != wantSetting {
+		t.Fatalf("unrelated base setting %q changed: got=(%q, ok=%v, err=%v), want %q", legacyAuthPassKey, gotSetting, ok, err, wantSetting)
+	}
+}
+
+func TestMigrateLegacyAdminPreservesReadError(t *testing.T) {
+	d := openUserTestDB(t)
+	cleanAuthTables(t, d)
+
+	// 1. Missing auth.password_hash row -> ErrMigrationNotNeeded.
+	if _, err := d.MigrateLegacyAdmin("", "admin1", "admin1@example.invalid", "Admin 1", "any-pass", ""); !errors.Is(err, ErrMigrationNotNeeded) {
+		t.Fatalf("MigrateLegacyAdmin with missing setting = %v, want ErrMigrationNotNeeded", err)
+	}
+
+	// 2. Whitespace-only auth.password_hash value -> ErrMigrationNotNeeded.
+	if err := d.SetSetting(legacyAuthPassKey, "   "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.MigrateLegacyAdmin("", "admin1", "admin1@example.invalid", "Admin 1", "any-pass", ""); !errors.Is(err, ErrMigrationNotNeeded) {
+		t.Fatalf("MigrateLegacyAdmin with blank setting = %v, want ErrMigrationNotNeeded", err)
+	}
+
+	// 3. Simulated DB read failure on settings table -> must surface underlying DB error, NOT ErrMigrationNotNeeded.
+	if _, err := d.Exec(`DROP TABLE settings`); err != nil {
+		t.Fatalf("drop isolated settings table to simulate read error: %v", err)
+	}
+	_, err := d.MigrateLegacyAdmin("", "admin1", "admin1@example.invalid", "Admin 1", "any-pass", "")
+	if err == nil {
+		t.Fatal("expected database read error from MigrateLegacyAdmin, got nil")
+	}
+	if errors.Is(err, ErrMigrationNotNeeded) {
+		t.Fatalf("MigrateLegacyAdmin masked database read failure as ErrMigrationNotNeeded: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "42P01" {
+		t.Fatalf("expected PostgreSQL undefined_table (42P01) error, got %T: %v", err, err)
 	}
 }

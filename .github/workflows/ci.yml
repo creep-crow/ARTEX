@@ -33,6 +33,7 @@ jobs:
           --health-retries 10
     env:
       ARTEX_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable
+      ARTEX_TEST_PG_DSN: postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
