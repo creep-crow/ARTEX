@@ -286,6 +286,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
+	if err := d.seedDefaultTrafficFilterPresets(); err != nil {
+		return fmt.Errorf("seed traffic filter presets: %w", err)
+	}
 	return nil
 }
 

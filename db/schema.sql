@@ -1514,7 +1514,27 @@ CREATE TABLE IF NOT EXISTS guard_attributions (
 );
 
 -- =====================================================================
--- O. 治理审计日志（Append-Only Governance Audit Events）
+-- O. 流量筛选预设
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS traffic_filter_presets (
+    id          BIGSERIAL PRIMARY KEY,
+    key         TEXT UNIQUE,
+    name        TEXT NOT NULL,
+    nkey        TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    builtin     BOOLEAN NOT NULL DEFAULT false,
+    filters     JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_order
+    ON traffic_filter_presets(builtin DESC, updated_at DESC, id DESC);
+DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
+CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- P. 治理审计日志（Append-Only Governance Audit Events）
 -- =====================================================================
 -- 记录所有安全策略规则与系统配置的变更事实。
 -- 与业务变更处于同一 SQL 事务内，审计写入失败则整笔事务回滚（fail-closed）。

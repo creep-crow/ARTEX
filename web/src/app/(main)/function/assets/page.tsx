@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   BuildingIcon,
   ChevronLeftIcon,
@@ -15,6 +17,7 @@ import {
   RefreshCwIcon,
   SmartphoneIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -329,6 +332,11 @@ export default function AssetsPage() {
           )}
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <Link href="/function/sync?tab=import">
+              <UploadIcon className="size-3.5" /> 导入资产
+            </Link>
           </Button>
           <CompanyDialog onSaved={refresh} />
         </div>
