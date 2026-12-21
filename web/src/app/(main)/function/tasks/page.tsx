@@ -1228,13 +1228,13 @@ const TaskRow = React.memo(function TaskRow({
           );
           return (
             <span className="font-medium whitespace-nowrap" title="严重 / 高 / 中 / 低">
-              {seg(f.critical, "text-rose-600 dark:text-rose-400")}
+              {seg(f.critical, "text-rose-700 dark:text-rose-400")}
               <span className="text-muted-foreground">/</span>
-              {seg(f.high, "text-red-600 dark:text-red-400")}
+              {seg(f.high, "text-red-700 dark:text-red-400")}
               <span className="text-muted-foreground">/</span>
-              {seg(f.medium, "text-amber-600 dark:text-amber-400")}
+              {seg(f.medium, "text-amber-700 dark:text-amber-400")}
               <span className="text-muted-foreground">/</span>
-              {seg(f.low, "text-slate-600 dark:text-slate-400")}
+              {seg(f.low, "text-slate-700 dark:text-slate-400")}
             </span>
           );
         })()}
