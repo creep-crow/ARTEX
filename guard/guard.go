@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"log/slog"
 	"maps"
 	"regexp"
@@ -22,6 +23,7 @@ import (
 
 // AuditEntry records one gated tool call.
 type AuditEntry struct {
+	ID      int64  `json:"id,omitempty"`
 	TS      int64  `json:"ts"`
 	Tool    string `json:"tool"`
 	Action  string `json:"action"` // allow|block
@@ -29,24 +31,62 @@ type AuditEntry struct {
 	Command string `json:"command,omitempty"`
 }
 
+// AuditStore persists Guard audit entries and Observer/G5 failure-attribution
+// counters. Implementations are optional; when nil, Guard operates purely in RAM.
+type AuditStore interface {
+	AppendAudit(entry AuditEntry) (int64, error)
+	IncrementAttribution(class string) error
+	ListAudit(limit int, beforeID int64) ([]AuditEntry, bool, error)
+	LoadAttributions() (map[string]int, error)
+}
+
+// Options configures a Guard instance.
+type Options struct {
+	Interceptor   *intercept.Interceptor
+	Store         AuditStore
+	MaxCommandLen int   // <=0 defaults to DefaultMaxCommandLen
+	RedactSecrets *bool // nil defaults to true
+}
+
 // Guard enforces the side-effect policy via agent-core hooks.
 type Guard struct {
-	mu          sync.Mutex
-	audit       []AuditEntry
-	attrib      map[string]int // failure attribution counts (Observer / G5)
-	reg         *hook.Registry
-	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	mu            sync.Mutex
+	audit         []AuditEntry
+	attrib        map[string]int // failure attribution counts (Observer / G5)
+	reg           *hook.Registry
+	interceptor   *intercept.Interceptor // optional; nil disables user-configured rules
+	store         AuditStore             // optional; nil keeps audit/attrib purely in memory
+	maxCommandLen int
+	redactSecrets bool
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
 // tasks where the Interceptor is not yet available).
-func New() *Guard { return newGuard(nil) }
+func New() *Guard { return NewWithOptions(Options{}) }
 
 // NewWithInterceptor creates a Guard with user-configured intercept rules.
-func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
+func NewWithInterceptor(ic *intercept.Interceptor) *Guard {
+	return NewWithOptions(Options{Interceptor: ic})
+}
 
-func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
+// NewWithOptions creates a Guard with optional interceptor, persistent audit
+// store, command length bound, and secret-redaction controls.
+func NewWithOptions(opts Options) *Guard {
+	maxLen := opts.MaxCommandLen
+	if maxLen <= 0 {
+		maxLen = DefaultMaxCommandLen
+	}
+	redact := true
+	if opts.RedactSecrets != nil {
+		redact = *opts.RedactSecrets
+	}
+	g := &Guard{
+		attrib:        map[string]int{},
+		interceptor:   opts.Interceptor,
+		store:         opts.Store,
+		maxCommandLen: maxLen,
+		redactSecrets: redact,
+	}
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
 		On(hook.PostToolUse, g.postToolUse)
@@ -177,11 +217,29 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	g.mu.Lock()
 	g.attrib[class]++
 	g.mu.Unlock()
+	if g.store != nil {
+		if err := g.store.IncrementAttribution(class); err != nil {
+			log.Printf("[guard] persist attribution failed (class=%s): %v", class, err)
+		}
+	}
 	return hook.Result{}
 }
 
 // Attributions returns failure-attribution counts (Observer / G5).
+// When a persistent AuditStore is attached, persisted counts are preferred so
+// totals survive restarts; on store read error, it logs a warning and falls
+// back to in-memory counts.
 func (g *Guard) Attributions() map[string]int {
+	if g.store != nil {
+		if stored, err := g.store.LoadAttributions(); err == nil {
+			if stored == nil {
+				return map[string]int{}
+			}
+			return stored
+		} else {
+			log.Printf("[guard] load attributions failed, falling back to memory: %v", err)
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make(map[string]int, len(g.attrib))
@@ -195,9 +253,24 @@ func (g *Guard) block(tool, reason, cmd string) hook.Result {
 }
 
 func (g *Guard) record(tool, action, reason, cmd string) {
+	entry := AuditEntry{
+		TS:      time.Now().Unix(),
+		Tool:    tool,
+		Action:  action,
+		Reason:  reason,
+		Command: SanitizeCommand(cmd, g.maxCommandLen, g.redactSecrets),
+	}
+	if g.store != nil {
+		id, err := g.store.AppendAudit(entry)
+		if err != nil {
+			log.Printf("[guard] persist audit entry failed (tool=%s action=%s): %v", tool, action, err)
+		} else {
+			entry.ID = id
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
+	g.audit = append(g.audit, entry)
 	if len(g.audit) > 2000 {
 		g.audit = g.audit[len(g.audit)-2000:]
 	}
@@ -205,9 +278,58 @@ func (g *Guard) record(tool, action, reason, cmd string) {
 
 // Audit returns a snapshot of recent gated calls (most recent last).
 func (g *Guard) Audit() []AuditEntry {
+	if g.store != nil {
+		if entries, _, err := g.store.ListAudit(2000, 0); err == nil {
+			if entries == nil {
+				return []AuditEntry{}
+			}
+			return entries
+		} else {
+			log.Printf("[guard] load audit entries failed, falling back to memory: %v", err)
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	out := make([]AuditEntry, len(g.audit))
 	copy(out, g.audit)
 	return out
+}
+
+// AuditPage returns up to limit audit entries in chronological order
+// (oldest-first), optionally strictly older than beforeID. hasMore reports
+// whether older entries exist before the returned page.
+func (g *Guard) AuditPage(limit int, beforeID int64) ([]AuditEntry, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if g.store != nil {
+		entries, hasMore, err := g.store.ListAudit(limit, beforeID)
+		if err != nil {
+			return nil, false, err
+		}
+		if entries == nil {
+			entries = []AuditEntry{}
+		}
+		return entries, hasMore, nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	filtered := g.audit
+	if beforeID > 0 {
+		var older []AuditEntry
+		for _, e := range g.audit {
+			if e.ID > 0 && e.ID < beforeID {
+				older = append(older, e)
+			}
+		}
+		filtered = older
+	}
+	hasMore := false
+	if len(filtered) > limit {
+		hasMore = true
+		filtered = filtered[len(filtered)-limit:]
+	}
+	out := make([]AuditEntry, len(filtered))
+	copy(out, filtered)
+	return out, hasMore, nil
 }
