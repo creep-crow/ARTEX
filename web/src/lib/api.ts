@@ -85,6 +85,9 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyRewriteRule,
+  ProxyRewriteRuleInput,
+  ProxyRewriteRulesResp,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -301,6 +304,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    rewriteRules?: ProxyRewriteRuleInput[];
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -315,6 +319,7 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      rewrite_rules: input.rewriteRules ?? [], // 任务级代理 Match & Replace 规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -465,6 +470,20 @@ export const api = {
     del<{ deleted: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}`),
   toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
+
+  // ---- 任务级代理 Match & Replace 规则（总览）----
+  taskRewriteRules: (id: string) =>
+    get<{ rules: ProxyRewriteRule[] | null }>(`/tasks/${id}/rewrite-rules`).then((r) => arr(r.rules)),
+  createTaskRewriteRule: (id: string, rule: ProxyRewriteRuleInput) =>
+    post<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules`, rule),
+  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules/${ruleId}`, rule),
+  deleteTaskRewriteRule: (id: string, ruleId: number) =>
+    del<{ deleted: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}`),
+  toggleTaskRewriteRule: (id: string, ruleId: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
+  reorderTaskRewriteRules: (id: string, ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
 
   // 本任务测试范围列表（含继承自来源任务的范围）。
   taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
@@ -999,6 +1018,20 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // ---- 全局代理 Match & Replace 规则 ----
+  trafficRewriteRules: () =>
+    get<ProxyRewriteRulesResp>(`/traffic/rewrite-rules`).then((r) => ({
+      ...r,
+      rules: arr(r.rules),
+    })),
+  createTrafficRewriteRule: (rule: ProxyRewriteRuleInput) => post<ProxyRewriteRule>(`/traffic/rewrite-rules`, rule),
+  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
+  deleteTrafficRewriteRule: (id: number) => del<{ deleted: boolean }>(`/traffic/rewrite-rules/${id}`),
+  toggleTrafficRewriteRule: (id: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+  reorderTrafficRewriteRules: (ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/traffic/rewrite-rules/reorder`, { ids }),
   trafficBlob: async (hash: string): Promise<Uint8Array | null> => {
     if (MOCK) return null;
     const token = getToken();

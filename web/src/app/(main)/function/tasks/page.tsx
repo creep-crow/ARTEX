@@ -50,6 +50,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskArchiveConfirmDialog } from "@/components/task-archive-confirm-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskRewriteRulesEditor } from "@/components/task-rewrite-rules-editor";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
   AlertDialog,
@@ -132,6 +133,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   LLMProfile,
+  ProxyRewriteRuleInput,
   Task,
   TaskArchive,
   TaskArchiveState,
@@ -3049,6 +3051,7 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
+  const [rewriteRules, setRewriteRules] = React.useState<ProxyRewriteRuleInput[]>([]); // 任务级代理 Match & Replace 规则(仅任务活跃时生效)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3118,6 +3121,14 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
+        rewriteRules: rewriteRules
+          .map((r) => ({
+            ...r,
+            name: r.name.trim(),
+            scope_pattern: r.scope_pattern.trim(),
+            match_key: r.match_key.trim(),
+          }))
+          .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
       setName("");
@@ -3133,6 +3144,7 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
+      setRewriteRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3277,6 +3289,14 @@ function CreateTaskSheet({
               <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
               <FieldDescription>
                 仅对本任务生效，不写入全局规则。判定顺序：先按「拦截」规则（含全局）匹配，命中即禁止测试；未命中且本任务配置了「允许」规则时，须命中某条允许规则才放行，否则同样不允许测试；未配置任何允许规则则不启用白名单。
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="task-rewrite-rules">任务级代理替换规则（Match &amp; Replace，可选）</FieldLabel>
+              <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
+              <FieldDescription>
+                仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie 或改写请求，所有
+                Bash / curl / WebFetch 流量均透明受益。
               </FieldDescription>
             </Field>
             <Field>
