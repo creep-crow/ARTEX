@@ -3,6 +3,8 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -335,4 +337,116 @@ func TestFlushBarrierBeforeMaintenanceAndEvidenceReads(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestLegacyDataCompatibilityAndGcSkipsTempBlobs(t *testing.T) {
+	tr, dir := openTraffic(t)
+
+	// 1. Seed a legacy on-disk exchange (non-empty path, no exchange_bodies row).
+	legacyRel := filepath.Join("legacy.example.com", "old-capture")
+	legacyDir := filepath.Join(dir, legacyRel)
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "request.http"), []byte("GET /legacy HTTP/1.1\nHost: legacy.example.com\n\nreq-legacy"), 0o644); err != nil {
+		t.Fatalf("write legacy request: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "response.http"), []byte("HTTP/1.1 200 OK\nContent-Type: text/plain\n\nresp-legacy"), 0o644); err != nil {
+		t.Fatalf("write legacy response: %v", err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('legacy-1', 100, 'legacy.example.com', 'GET', '/legacy', 'http://legacy.example.com/legacy', 200, 'text/plain', 10, 11, ?)`, legacyRel); err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+
+	// 2. Seed a two-level legacy blob layout (_blobs/sha256/<aa>/<bb>/<hash>.bin).
+	legacyBlobData := bytes.Repeat([]byte("TWO_LEVEL_BLOB_"), (maxInlineBody/15)+10)
+	sum := sha256.Sum256(legacyBlobData)
+	legacyHash := hex.EncodeToString(sum[:])
+	twoLevelDir := filepath.Join(dir, "_blobs", "sha256", legacyHash[:2], legacyHash[2:4])
+	if err := os.MkdirAll(twoLevelDir, 0o755); err != nil {
+		t.Fatalf("mkdir two-level blob dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(twoLevelDir, legacyHash+".bin"), legacyBlobData, 0o644); err != nil {
+		t.Fatalf("write two-level blob: %v", err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('legacy-2', 101, 'legacy.example.com', 'GET', '/blob', 'http://legacy.example.com/blob', 200, 'text/plain', 0, ?, '')`, len(legacyBlobData)); err != nil {
+		t.Fatalf("insert legacy-2 row: %v", err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES('legacy-2', 'GET /blob HTTP/1.1', X'', NULL, 'HTTP 200', ?, ?)`, legacyBlobData[:64], legacyHash); err != nil {
+		t.Fatalf("insert legacy-2 body: %v", err)
+	}
+	if _, err := tr.DB().Exec(`INSERT INTO blob_refs(hash,exchange_id) VALUES(?, 'legacy-2')`, legacyHash); err != nil {
+		t.Fatalf("insert legacy-2 blob_ref: %v", err)
+	}
+
+	// 3. Enqueue a new async exchange on the same host.
+	s := &sink{t: tr}
+	s.Response(newFlow("legacy.example.com", "POST", "/new", []byte("new-req"), []byte("new-resp")))
+
+	// Verify ExportHosts (LEFT JOIN) handles both legacy on-disk rows, 2-level blobs, and new async rows.
+	exportDir := filepath.Join(t.TempDir(), "legacy-export")
+	exported, err := tr.ExportHosts([]string{"legacy.example.com"}, exportDir)
+	if err != nil || exported != 3 {
+		t.Fatalf("ExportHosts exported=%d err=%v, want 3", exported, err)
+	}
+
+	// Verify ReadEvidence works for both legacy-1 (on-disk) and legacy-2 (2-level blob).
+	var readIDs []string
+	if err := tr.ReadEvidence(context.Background(), []string{"legacy-1", "legacy-2"}, func(e EvidenceExchange) error {
+		b, err := io.ReadAll(e.Response)
+		if err != nil {
+			return err
+		}
+		if len(b) == 0 {
+			return fmt.Errorf("empty response for %s", e.ID)
+		}
+		readIDs = append(readIDs, e.ID)
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadEvidence legacy: %v", err)
+	}
+	if len(readIDs) != 2 {
+		t.Fatalf("ReadEvidence read %d legacy rows, want 2", len(readIDs))
+	}
+
+	// Verify public Blob() flushes and reads the two-level blob cleanly.
+	f, sz, err := tr.Blob(legacyHash)
+	if err != nil {
+		t.Fatalf("Blob(legacyHash): %v", err)
+	}
+	_ = f.Close()
+	if sz != int64(len(legacyBlobData)) {
+		t.Fatalf("Blob size = %d, want %d", sz, len(legacyBlobData))
+	}
+
+	// 4. Verify gcBlobs skips in-flight .tmp-* files while still sweeping unreferenced .bin files.
+	bucketDir := filepath.Join(dir, "_blobs", "sha256", "aa")
+	if err := os.MkdirAll(bucketDir, 0o755); err != nil {
+		t.Fatalf("mkdir bucket: %v", err)
+	}
+	tmpPath := filepath.Join(bucketDir, ".tmp-inflight-12345")
+	if err := os.WriteFile(tmpPath, []byte("staging"), 0o644); err != nil {
+		t.Fatalf("write tmp blob: %v", err)
+	}
+	orphanHash := strings.Repeat("a", 64)
+	orphanPath := filepath.Join(bucketDir, orphanHash+".bin")
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o644); err != nil {
+		t.Fatalf("write orphan blob: %v", err)
+	}
+
+	tr.wmu.Lock()
+	err = tr.gcBlobs()
+	tr.wmu.Unlock()
+	if err != nil {
+		t.Fatalf("gcBlobs: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); err != nil {
+		t.Fatalf("gcBlobs removed in-flight .tmp-* file: %v", err)
+	}
+	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+		t.Fatalf("gcBlobs did not remove unreferenced orphan blob (err=%v)", err)
+	}
 }

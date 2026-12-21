@@ -783,8 +783,8 @@ func (t *Traffic) writerLoop() {
 			batch, lastSeq := t.popBatchLocked(batchSize)
 			t.qmu.Unlock()
 			stopTimer()
-			t.writeBatch(batch)
-			t.markCommitted(lastSeq, int64(len(batch)))
+			committed := t.writeBatch(batch)
+			t.markCommitted(lastSeq, committed)
 			continue
 		}
 
@@ -802,8 +802,8 @@ func (t *Traffic) writerLoop() {
 			if len(t.queue) > 0 {
 				batch, lastSeq := t.popBatchLocked(batchSize)
 				t.qmu.Unlock()
-				t.writeBatch(batch)
-				t.markCommitted(lastSeq, int64(len(batch)))
+				committed := t.writeBatch(batch)
+				t.markCommitted(lastSeq, committed)
 			} else {
 				t.qmu.Unlock()
 			}
@@ -829,10 +829,11 @@ type preparedRecord struct {
 
 // writeBatch spills large bodies to _blobs outside the SQLite transaction and
 // commits the entire batch in a single SQLite transaction under t.wmu.Lock() so
-// gcBlobs cannot race active blob writes or blob_refs inserts.
-func (t *Traffic) writeBatch(batch []pendingRecord) {
+// gcBlobs cannot race active blob writes or blob_refs inserts. Returns the
+// number of records committed.
+func (t *Traffic) writeBatch(batch []pendingRecord) int64 {
 	if len(batch) == 0 {
-		return
+		return 0
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -851,7 +852,7 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 	tx, err := t.db.Begin()
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（开启事务，%d 条）：%v", len(batch), err)
-		return
+		return 0
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
@@ -859,7 +860,7 @@ func (t *Traffic) writeBatch(batch []pendingRecord) {
 VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备写索引）：%v", err)
-		return
+		return 0
 	}
 	defer stmtEx.Close()
 
@@ -867,14 +868,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备写正文）：%v", err)
-		return
+		return 0
 	}
 	defer stmtBody.Close()
 
 	stmtRef, err := tx.Prepare(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`)
 	if err != nil {
 		log.Printf("[traffic] 记录批量流量失败（准备登记 blob 引用）：%v", err)
-		return
+		return 0
 	}
 	defer stmtRef.Close()
 
@@ -883,7 +884,7 @@ VALUES(?,?,?,?,?,?,?)`)
 		stmtFTS, err = tx.Prepare(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`)
 		if err != nil {
 			log.Printf("[traffic] 记录批量流量失败（准备写全文索引）：%v", err)
-			return
+			return 0
 		}
 		defer stmtFTS.Close()
 	}
@@ -897,19 +898,19 @@ VALUES(?,?,?,?,?,?,?)`)
 			len(rec.reqBody), len(rec.respBody))
 		if err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写索引）：%v", rec.url, err)
-			return
+			return 0
 		}
 		rowid, err := res.LastInsertId()
 		if err != nil {
 			log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", rec.url, err)
-			return
+			return 0
 		}
 
 		if _, err := stmtBody.Exec(
 			rec.id, rec.reqHead, item.reqB.inline, nullIfEmpty(item.reqB.hash),
 			rec.respHead, item.respB.inline, nullIfEmpty(item.respB.hash)); err != nil {
 			log.Printf("[traffic] 记录 %s 失败（写正文）：%v", rec.url, err)
-			return
+			return 0
 		}
 
 		for _, h := range []string{item.reqB.hash, item.respB.hash} {
@@ -918,7 +919,7 @@ VALUES(?,?,?,?,?,?,?)`)
 			}
 			if _, err := stmtRef.Exec(h, rec.id); err != nil {
 				log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", rec.url, err)
-				return
+				return 0
 			}
 		}
 
@@ -928,14 +929,16 @@ VALUES(?,?,?,?,?,?,?)`)
 			idx := strings.Join([]string{rec.url, rec.reqHead, item.reqB.index, rec.respHead, item.respB.index}, "\n")
 			if _, err := stmtFTS.Exec(rowid, idx); err != nil {
 				log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", rec.url, err)
-				return
+				return 0
 			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录批量流量失败（提交，%d 条）：%v", len(batch), err)
+		return 0
 	}
+	return int64(len(batch))
 }
 
 // writeBlobFile writes body to a temp file in blobDir and atomically renames it
@@ -1167,6 +1170,13 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
+	t.Flush()
+	return t.openBlob(hash)
+}
+
+// openBlob opens a spilled body without calling Flush; used by callers that
+// already flushed and hold t.wmu (such as ReadEvidence).
+func (t *Traffic) openBlob(hash string) (*os.File, int64, error) {
 	p, err := t.blobPath(hash)
 	if err != nil {
 		return nil, 0, err
@@ -1188,7 +1198,7 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 // pulling all of it into the model's context.
 func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, total int64, err error) {
 	t.Flush()
-	f, size, err := t.Blob(hash)
+	f, size, err := t.openBlob(hash)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2303,6 +2313,11 @@ func (t *Traffic) gcBlobs() error {
 			if p != root {
 				buckets = append(buckets, p)
 			}
+			return nil
+		}
+		// Skip in-flight atomic temp files written by concurrent ImportArchive
+		// pre-lock blob staging.
+		if strings.HasPrefix(d.Name(), ".tmp-") {
 			return nil
 		}
 		h := strings.TrimSuffix(d.Name(), ".bin")
