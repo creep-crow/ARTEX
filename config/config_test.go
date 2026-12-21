@@ -77,3 +77,39 @@ func TestAllowUnredactedExportsPrecedence(t *testing.T) {
 		t.Fatal("expected env true to override config false")
 	}
 }
+
+func TestAuditConfigPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	t.Setenv("ARTEX_CONFIG", filepath.Join(dir, "missing.json"))
+	t.Setenv("ARTEX_AUDIT_MAX_COMMAND_LEN", "")
+	t.Setenv("ARTEX_AUDIT_REDACT_SECRETS", "")
+
+	// Defaults when neither env nor file specifies values.
+	if got := AuditMaxCommandLen(4096); got != 4096 {
+		t.Fatalf("default max len: got %d want 4096", got)
+	}
+	if !AuditRedactSecrets() {
+		t.Fatalf("default redact secrets should be true")
+	}
+
+	// Config file overrides defaults.
+	os.WriteFile(cfgPath, []byte(`{"audit":{"max_command_len":1024,"redact_secrets":false}}`), 0o644)
+	t.Setenv("ARTEX_CONFIG", cfgPath)
+	if got := AuditMaxCommandLen(4096); got != 1024 {
+		t.Fatalf("file max len: got %d want 1024", got)
+	}
+	if AuditRedactSecrets() {
+		t.Fatalf("file redact_secrets=false should apply")
+	}
+
+	// Env overrides config file.
+	t.Setenv("ARTEX_AUDIT_MAX_COMMAND_LEN", "2048")
+	t.Setenv("ARTEX_AUDIT_REDACT_SECRETS", "true")
+	if got := AuditMaxCommandLen(4096); got != 2048 {
+		t.Fatalf("env max len: got %d want 2048", got)
+	}
+	if !AuditRedactSecrets() {
+		t.Fatalf("env redact_secrets=true should override file")
+	}
+}

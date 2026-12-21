@@ -24,11 +24,18 @@ type Database struct {
 	SSLMode  string `json:"sslmode"`
 }
 
+// Audit configures guard audit log privacy and size bounds.
+type Audit struct {
+	MaxCommandLen int   `json:"max_command_len"`
+	RedactSecrets *bool `json:"redact_secrets,omitempty"`
+}
+
 // Config is the on-disk config file shape.
 type Config struct {
 	Database               Database `json:"database"`
 	SkillDir               string   `json:"skill_dir"`
 	AllowUnredactedExports bool     `json:"allow_unredacted_exports"`
+	Audit                  Audit    `json:"audit"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -190,6 +197,38 @@ func (d Database) buildDSN() string {
 	}
 	u.RawQuery = url.Values{"sslmode": {ssl}}.Encode()
 	return u.String()
+}
+
+// AuditMaxCommandLen returns the configured maximum byte length for persisted
+// guard audit commands with precedence:
+//
+//	env ARTEX_AUDIT_MAX_COMMAND_LEN  >  config file (audit.max_command_len)  >  defaultLen
+func AuditMaxCommandLen(defaultLen int) int {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_AUDIT_MAX_COMMAND_LEN")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	if n := Load().Audit.MaxCommandLen; n > 0 {
+		return n
+	}
+	return defaultLen
+}
+
+// AuditRedactSecrets reports whether sensitive tokens in guard audit commands
+// should be redacted before storage, with precedence:
+//
+//	env ARTEX_AUDIT_REDACT_SECRETS  >  config file (audit.redact_secrets)  >  true
+func AuditRedactSecrets() bool {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_AUDIT_REDACT_SECRETS")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	if b := Load().Audit.RedactSecrets; b != nil {
+		return *b
+	}
+	return true
 }
 
 // String is a redacted view of the resolved DSN (password masked) for logging.
