@@ -122,17 +122,50 @@ is_sensitive_relpath() {
   return 1
 }
 
+has_compose_file() {
+  local dir="$1"
+  [ -f "${dir}/docker-compose.yml" ] \
+    || [ -f "${dir}/docker-compose.yaml" ] \
+    || [ -f "${dir}/compose.yml" ] \
+    || [ -f "${dir}/compose.yaml" ]
+}
+
 check_container_stopped() {
   local allow_running="$1"
+  local data_dir="${2:-}"
   [ "$allow_running" -eq 1 ] && return 0
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    if [ -f docker-compose.yml ]; then
-      local running=""
-      running="$(docker compose ps -q --status running artex 2>/dev/null || true)"
-      if [ -n "$running" ]; then
-        die "检测到 artex 容器正在运行 (${running})。请先执行 'docker compose stop artex' 停止服务后再迁移或回滚，以免写入竞争损坏数据。"
-      fi
-    fi
+
+  local compose_dir=""
+  if has_compose_file "."; then
+    compose_dir="."
+  elif [ -n "$data_dir" ] && has_compose_file "$(dirname "$data_dir")"; then
+    compose_dir="$(dirname "$data_dir")"
+  else
+    return 0
+  fi
+
+  if ! command -v docker >/dev/null 2>&1; then
+    die "检测到 Compose 配置文件，但未找到 docker 命令，无法确认 artex 容器是否已停止。为避免并发写入损坏数据已中止操作，原数据目录未被修改；请检查 Docker 环境，或在确认服务已停止后使用 --allow-running。"
+  fi
+
+  local compose_err_file compose_err
+  compose_err_file="$(mktemp)"
+  if ! (cd "$compose_dir" && docker compose version >/dev/null 2>"$compose_err_file"); then
+    compose_err="$(tr '\n' ' ' < "$compose_err_file" | sed 's/[[:space:]]*$//')"
+    rm -f "$compose_err_file"
+    die "检测到 Compose 配置文件，但 docker compose 不可用${compose_err:+ (${compose_err})}，无法确认 artex 容器是否已停止。为避免并发写入损坏数据已中止操作，原数据目录未被修改；请检查 Docker 服务状态与权限，或在确认服务已停止后使用 --allow-running。"
+  fi
+
+  local running=""
+  if ! running="$(cd "$compose_dir" && docker compose ps -q --status running artex 2>"$compose_err_file")"; then
+    compose_err="$(tr '\n' ' ' < "$compose_err_file" | sed 's/[[:space:]]*$//')"
+    rm -f "$compose_err_file"
+    die "无法查询 artex 容器运行状态（docker compose ps 失败）${compose_err:+: ${compose_err}}。为避免并发写入损坏数据已中止操作，原数据目录未被修改；请检查 Docker 服务状态与权限，或在确认服务已停止后使用 --allow-running。"
+  fi
+  rm -f "$compose_err_file"
+
+  if [ -n "$running" ]; then
+    die "检测到 artex 容器正在运行 (${running})。请先执行 'docker compose stop artex' 停止服务后再迁移或回滚，以免写入竞争损坏数据。"
   fi
 }
 
@@ -429,7 +462,7 @@ cmd_migrate() {
   fi
 
   if [ "$dry_run" -eq 0 ]; then
-    check_container_stopped "$allow_running"
+    check_container_stopped "$allow_running" "$data_dir"
   fi
 
   # 统计待变更条目数
@@ -609,7 +642,8 @@ cmd_rollback() {
   done
 
   [ "$(id -u)" -eq 0 ] || die "回滚属主/恢复备份需要 root 权限，请使用 sudo 运行"
-  check_container_stopped "$allow_running"
+  data_dir="$(resolve_abs_path "$data_dir")"
+  check_container_stopped "$allow_running" "$data_dir"
 
   backup_dir="$(resolve_backup_dir "$backup_dir")"
   backup_dir="$(resolve_abs_path "$backup_dir")"
@@ -619,7 +653,6 @@ cmd_rollback() {
   local archive_sha="${backup_dir}/data-backup.tar.gz.sha256"
 
   [ -f "$manifest_file" ] || die "未找到备份清单: $manifest_file"
-  data_dir="$(resolve_abs_path "$data_dir")"
 
   if [ "$restore_files" -eq 1 ]; then
     [ -f "$archive_file" ] || die "未找到备份归档: $archive_file"

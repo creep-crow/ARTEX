@@ -46,7 +46,9 @@ update_docker(){
     if [ -n "$need_migrate" ]; then
       warn "检测到 ./data 存在非 UID/GID 10001 的历史文件（如旧版 root 容器创建的目录或 jwt.key）。"
       info "停止 artex 容器并执行数据卷属主迁移（保留原权限、自动备份并校验 SHA-256）…"
-      docker compose stop artex || true
+      if ! docker compose stop artex; then
+        die "停止 artex 容器失败，已中止升级与数据迁移，./data 未被修改；请检查 Docker 服务状态与权限后重试"
+      fi
       if [ "$(id -u)" -eq 0 ]; then
         ./scripts/migrate-data-uid.sh migrate --data-dir ./data
       else
