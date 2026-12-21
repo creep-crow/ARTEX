@@ -254,11 +254,54 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 		"llm_records_retention_days": 7,
 		"llm_usage_retention_days": 7,
 		"server_logs_retention_days": 7,
+		"retention_prune_interval_minutes": 45,
 		"llm_record_max_capture_bytes": 65536,
 		"archive_include_llm_records": false
 	}`)
 	if res.Code != http.StatusOK {
 		t.Fatalf("PUT /api/settings status=%d body=%s", res.Code, res.Body.String())
+	}
+
+	// Verify GET /api/settings returns both retention/archive fields and masked proxy credentials.
+	origGlobalProxy := m.GlobalProxy()
+	origWSOn, origWSBackend, origWSBrave, origWSTavily, origWSProxy := m.WebSearch()
+	defer func() {
+		_ = m.SetGlobalProxy(origGlobalProxy)
+		_ = m.SetWebSearch(origWSOn, origWSBackend, &origWSBrave, &origWSTavily, &origWSProxy)
+	}()
+	credGlobal := "http://ret-user:ret-secret@proxy.example.invalid:8080"
+	credWS := "http://ws-user:ws-secret@ws-proxy.example.invalid:8081"
+	if err := m.SetGlobalProxy(credGlobal); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetWebSearch(origWSOn, origWSBackend, nil, nil, &credWS); err != nil {
+		t.Fatal(err)
+	}
+	getRes := req(http.MethodGet, "/api/settings", "")
+	if getRes.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings status=%d body=%s", getRes.Code, getRes.Body.String())
+	}
+	rawSettings := getRes.Body.String()
+	if strings.Contains(rawSettings, "ret-secret") || strings.Contains(rawSettings, "ws-secret") {
+		t.Fatalf("GET /api/settings leaked proxy credentials: %s", rawSettings)
+	}
+	var gotSettings map[string]any
+	if err := json.Unmarshal(getRes.Body.Bytes(), &gotSettings); err != nil {
+		t.Fatal(err)
+	}
+	if gotSettings["global_proxy"] != "http://***:***@proxy.example.invalid:8080" {
+		t.Fatalf("GET /api/settings global_proxy=%v, want masked", gotSettings["global_proxy"])
+	}
+	if gotSettings["web_search_proxy"] != "http://***:***@ws-proxy.example.invalid:8081" {
+		t.Fatalf("GET /api/settings web_search_proxy=%v, want masked", gotSettings["web_search_proxy"])
+	}
+	if gotSettings["llm_records_retention_days"] != float64(7) ||
+		gotSettings["llm_usage_retention_days"] != float64(7) ||
+		gotSettings["server_logs_retention_days"] != float64(7) ||
+		gotSettings["retention_prune_interval_minutes"] != float64(45) ||
+		gotSettings["llm_record_max_capture_bytes"] != float64(65536) ||
+		gotSettings["archive_include_llm_records"] != false {
+		t.Fatalf("GET /api/settings missing or mismatched retention/archive fields: %v", gotSettings)
 	}
 
 	deadline := time.Now().Add(5 * time.Second)
