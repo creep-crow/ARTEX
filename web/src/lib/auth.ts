@@ -16,10 +16,25 @@ const MOCK_USER: CurrentUser = {
   role: "operator",
 };
 
+const LEGACY_TOKEN_STORAGE_KEY = "artex_token";
+
 let cachedUser: CurrentUser | null = null;
 let inflightMe: Promise<CurrentUser | null> | null = null;
 
+function clearLegacyTokenStorage(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors when browser privacy settings disable localStorage.
+  }
+}
+
+clearLegacyTokenStorage();
+
 export const auth = {
+  clearLegacyTokenStorage,
+
   getCachedUser(): CurrentUser | null {
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     return cachedUser;
@@ -32,9 +47,11 @@ export const auth = {
   clearCachedUser(): void {
     cachedUser = null;
     inflightMe = null;
+    clearLegacyTokenStorage();
   },
 
   async fetchCurrentUser(force = false): Promise<CurrentUser | null> {
+    clearLegacyTokenStorage();
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     if (!force && cachedUser) return cachedUser;
     if (!force && inflightMe !== null) return inflightMe;
@@ -72,6 +89,7 @@ export const auth = {
     if (process.env.NEXT_PUBLIC_MOCK === "1") {
       cachedUser = null;
       inflightMe = null;
+      clearLegacyTokenStorage();
       return;
     }
     let res: Response;
@@ -97,5 +115,6 @@ export const auth = {
     }
     cachedUser = null;
     inflightMe = null;
+    clearLegacyTokenStorage();
   },
 };
