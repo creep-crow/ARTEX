@@ -39,9 +39,10 @@ type Audit struct {
 
 // Config is the on-disk config file shape.
 type Config struct {
-	Database Database `json:"database"`
-	SkillDir string   `json:"skill_dir"`
-	Audit    Audit    `json:"audit"`
+	Database               Database `json:"database"`
+	SkillDir               string   `json:"skill_dir"`
+	AllowUnredactedExports bool     `json:"allow_unredacted_exports"`
+	Audit                  Audit    `json:"audit"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -138,6 +139,20 @@ func SkillDir() string {
 	}
 	_ = os.MkdirAll(d, 0o755)
 	return d
+}
+
+// AllowUnredactedExports reports whether administrators are permitted to opt
+// out of default export/archive redaction with an audited reason.
+// Precedence: env ARTEX_ALLOW_UNREDACTED_EXPORTS > config file > false.
+func AllowUnredactedExports() bool {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_UNREDACTED_EXPORTS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return false
+		}
+		return b
+	}
+	return Load().AllowUnredactedExports
 }
 
 // PostgresDSN resolves the connection string with precedence:

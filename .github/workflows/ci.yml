@@ -43,6 +43,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            printf '%s\n' "Unformatted Go files (run gofmt -w):" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
       - name: Vet Go packages
         run: go vet ./...
 

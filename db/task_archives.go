@@ -80,6 +80,31 @@ type TaskArchive struct {
 	RequestedAt             time.Time       `json:"requested_at"`
 	CreatedAt               time.Time       `json:"created_at"`
 	UpdatedAt               time.Time       `json:"updated_at"`
+	Redacted                *bool           `json:"redacted"`
+	RedactionStatus         string          `json:"redaction_status"`
+}
+
+const (
+	TaskArchiveRedactionUnknown    = "unknown"
+	TaskArchiveRedactionRedacted   = "redacted"
+	TaskArchiveRedactionUnredacted = "unredacted"
+)
+
+func taskArchiveRedactionStatus(redacted *bool) string {
+	if redacted == nil {
+		return TaskArchiveRedactionUnknown
+	}
+	if *redacted {
+		return TaskArchiveRedactionRedacted
+	}
+	return TaskArchiveRedactionUnredacted
+}
+
+// IsRedactedConfirmed reports whether this archive is explicitly verified as
+// redacted. Pre-migration historical archives have Redacted==nil ("unknown")
+// and return false so callers never treat unverified bundles as redacted.
+func (a *TaskArchive) IsRedactedConfirmed() bool {
+	return a != nil && a.Redacted != nil && *a.Redacted
 }
 
 // TaskArchiveBlockers returns one live direct dependent for every source task
@@ -119,6 +144,7 @@ type TaskArchivePage struct {
 // package files listed in StreamedTables so their size is not bounded by memory.
 type TaskArchiveSnapshot struct {
 	FormatVersion     int                        `json:"format_version"`
+	Redacted          bool                       `json:"redacted"`
 	CreatedAt         time.Time                  `json:"created_at"`
 	TaskID            int64                      `json:"task_id"`
 	ExplorationID     int64                      `json:"exploration_id"`
@@ -142,7 +168,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
 		&item.DataCounts, &item.AggregateStats, &item.ArchivedAt, &item.RequestedAt,
-		&item.CreatedAt, &item.UpdatedAt,
+		&item.CreatedAt, &item.UpdatedAt, &item.Redacted,
 	)
 	if err != nil {
 		return nil, err
@@ -159,6 +185,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	if len(item.AggregateStats) == 0 {
 		item.AggregateStats = json.RawMessage("{}")
 	}
+	item.RedactionStatus = taskArchiveRedactionStatus(item.Redacted)
 	return &item, nil
 }
 
@@ -168,18 +195,10 @@ compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
 COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
 remaining_timeout_seconds, data_counts, aggregate_stats, archived_at,
-requested_at, created_at, updated_at`
+requested_at, created_at, updated_at, redacted`
 
 func (d *DB) GetTaskArchive(id int64) (*TaskArchive, error) {
 	item, err := scanTaskArchive(d.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE id=$1`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return item, err
-}
-
-func (d *DB) GetTaskArchiveByTask(taskID int64) (*TaskArchive, error) {
-	item, err := scanTaskArchive(d.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE task_id=$1`, taskID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -222,24 +241,14 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 // so background execution never drifts if global settings change while queued.
 type TaskArchiveQueueOptions struct {
 	IncludeLLMRecords bool
+	Unredacted        bool
 }
 
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
+// Archives are redacted by default; use QueueTaskArchiveWithOptionsAudited for audited opt-out.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
 	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, TaskArchiveQueueOptions{}, GovernanceAuditInput{})
-}
-
-// QueueTaskArchiveWithOptions queues a task archive with an explicit policy
-// snapshot persisted on the task_archives row.
-func (d *DB) QueueTaskArchiveWithOptions(taskID int64, opts TaskArchiveQueueOptions) (*TaskArchive, error) {
-	return d.QueueTaskArchiveWithOptionsAudited(context.Background(), taskID, opts, GovernanceAuditInput{})
-}
-
-// QueueTaskArchiveAudited queues a task archive and records an archive.queued
-// audit event in the same SQL transaction.
-func (d *DB) QueueTaskArchiveAudited(ctx context.Context, taskID int64, audit GovernanceAuditInput) (*TaskArchive, error) {
-	return d.QueueTaskArchiveWithOptionsAudited(ctx, taskID, TaskArchiveQueueOptions{}, audit)
 }
 
 // QueueTaskArchiveWithOptionsAudited queues a task archive with an explicit
@@ -249,6 +258,7 @@ func (d *DB) QueueTaskArchiveWithOptionsAudited(ctx context.Context, taskID int6
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	redacted := !opts.Unredacted
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -315,8 +325,8 @@ LIMIT 1`, taskID).Scan(&dependent)
 	_, err = tx.Exec(`INSERT INTO task_archives(
  task_id,state,phase,progress,error,warnings,format_version,include_llm_records,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
- category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
+ category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at,redacted)
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now(),$13)
 	ON CONFLICT (task_id) DO UPDATE SET
 	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
@@ -324,9 +334,10 @@ VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
 	 include_llm_records=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.include_llm_records ELSE task_archives.include_llm_records END,
-	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
+	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END,
+	 redacted=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.redacted ELSE task_archives.redacted END`,
 		taskID, ArchiveQueued, TaskArchiveFormatVersion, opts.IncludeLLMRecords, name, description, goal, status,
-		categoryID, categoryName, sources, remaining)
+		categoryID, categoryName, sources, remaining, redacted)
 	if err != nil {
 		return nil, err
 	}
@@ -403,10 +414,6 @@ WHERE id=$1 AND state IN ('ready','restore_failed') RETURNING `+taskArchiveCols,
 		return nil, err
 	}
 	return item, tx.Commit()
-}
-
-func (d *DB) QueueTaskArchiveDelete(id int64) (*TaskArchive, error) {
-	return d.QueueTaskArchiveDeleteAudited(context.Background(), id, GovernanceAuditInput{})
 }
 
 func (d *DB) QueueTaskArchiveDeleteAudited(ctx context.Context, id int64, audit GovernanceAuditInput) (*TaskArchive, error) {

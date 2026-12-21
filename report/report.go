@@ -45,11 +45,17 @@ func parseFinding(n *db.Node) findingView {
 
 var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 
-// Markdown renders the report.
+// Markdown renders the report with default-on redaction.
 func Markdown(in Input) string {
+	return MarkdownWithOptions(in, DefaultExportOptions())
+}
+
+// MarkdownWithOptions renders the task Markdown report using the given export options.
+func MarkdownWithOptions(in Input, opts ExportOptions) string {
+	redactor := redactorFor(opts)
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
-	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
+	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", redactor.RedactText(nz(in.Title, "未命名任务")))
+	fmt.Fprintf(&b, "- **任务目标**：%s\n", redactor.RedactText(nz(in.Goal, "（未指定）")))
 	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
 
 	// summary
@@ -76,7 +82,11 @@ func Markdown(in Input) string {
 	} else {
 		fs := make([]findingView, 0, len(in.Findings))
 		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
+			fv := parseFinding(n)
+			fv.Name = redactor.RedactText(fv.Name)
+			fv.Summary = redactor.RedactText(fv.Summary)
+			fv.PoC = redactor.RedactText(fv.PoC)
+			fs = append(fs, fv)
 		}
 		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
 		for i, f := range fs {

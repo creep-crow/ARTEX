@@ -100,9 +100,16 @@ func statusDisplay(status string) string {
 
 // FindingsHTML renders a batch of findings and their resolved assets into a
 // single self-contained, offline-readable, print-ready HTML5 report with
-// embedded CSS and XSS-safe escaping.
+// embedded CSS, XSS-safe escaping, and default-on redaction.
 func FindingsHTML(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time) ([]byte, error) {
-	items := filterNonNilFindings(fs)
+	return FindingsHTMLWithOptions(fs, assets, generatedAt, DefaultExportOptions())
+}
+
+// FindingsHTMLWithOptions renders findings into HTML5 using the given export options.
+func FindingsHTMLWithOptions(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt time.Time, opts ExportOptions) ([]byte, error) {
+	redactor := redactorFor(opts)
+	redactedFS, redactedAssets := redactor.RedactFindings(fs, assets)
+	items := filterNonNilFindings(redactedFS)
 	sortFindingsForExport(items)
 
 	counts := map[string]int{}
@@ -114,8 +121,8 @@ func FindingsHTML(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt ti
 		var assetLabels []string
 		seenAsset := make(map[string]bool)
 		for _, aid := range f.AssetIDs {
-			if a := assets[aid]; a != nil {
-				lbl := assetDisplayLabel(a)
+			if a := redactedAssets[aid]; a != nil {
+				lbl := assetDisplayLabelWithRedactor(a, redactor)
 				if lbl != "" && !seenAsset[lbl] {
 					seenAsset[lbl] = true
 					assetLabels = append(assetLabels, lbl)
@@ -130,7 +137,7 @@ func FindingsHTML(fs []*db.DBFinding, assets map[int64]*db.Asset, generatedAt ti
 				ID:     b.ID,
 				Role:   nz(b.Role, "supporting"),
 				Method: b.Snapshot.Method,
-				URL:    sanitizeExportURL(b.Snapshot.URL),
+				URL:    redactor.RedactURL(strings.TrimSpace(b.Snapshot.URL)),
 				Status: b.Snapshot.Status,
 				Note:   strings.TrimSpace(b.Note),
 			})

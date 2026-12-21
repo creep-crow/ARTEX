@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -737,5 +738,150 @@ func TestDeleteConversationPreservesInterceptPendingAudit(t *testing.T) {
 	}
 	if got.ConversationID != nil {
 		t.Fatalf("expected conversation_id=nil after conversation deletion, got %v", *got.ConversationID)
+	}
+}
+
+func TestTaskArchiveMigrationPreservesUnknownRedactionStatus(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	// 1. Exercise the real PostgreSQL schema migration on an isolated pre-upgrade
+	// task_archives table that does NOT yet have the `redacted` column.
+	schemaName := fmt.Sprintf("test_archive_redaction_mig_%d", time.Now().UnixNano())
+	if _, err := d.Exec(`CREATE SCHEMA ` + schemaName); err != nil {
+		t.Fatalf("create isolated schema: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DROP SCHEMA IF EXISTS ` + schemaName + ` CASCADE`)
+	})
+
+	if _, err := d.Exec(`CREATE TABLE ` + schemaName + `.task_archives (
+		id                         BIGSERIAL PRIMARY KEY,
+		task_id                    BIGINT NOT NULL UNIQUE,
+		state                      TEXT NOT NULL DEFAULT 'ready',
+		phase                      TEXT NOT NULL DEFAULT 'ready',
+		progress                   INTEGER NOT NULL DEFAULT 100,
+		error                      TEXT NOT NULL DEFAULT '',
+		warnings                   JSONB NOT NULL DEFAULT '[]',
+		format_version             INTEGER NOT NULL DEFAULT 2,
+		include_llm_records        BOOLEAN NOT NULL DEFAULT false,
+		archive_path               TEXT NOT NULL DEFAULT '',
+		sha256                     TEXT NOT NULL DEFAULT '',
+		original_size              BIGINT NOT NULL DEFAULT 0,
+		compressed_size            BIGINT NOT NULL DEFAULT 0,
+		task_name                  TEXT NOT NULL DEFAULT '',
+		task_description           TEXT NOT NULL DEFAULT '',
+		task_goal                  TEXT NOT NULL DEFAULT '',
+		original_status            TEXT NOT NULL DEFAULT 'completed',
+		category_id_snapshot       BIGINT,
+		category_name_snapshot     TEXT NOT NULL DEFAULT '',
+		source_task_ids            BIGINT[] NOT NULL DEFAULT '{}',
+		remaining_timeout_seconds  BIGINT NOT NULL DEFAULT 0,
+		data_counts                JSONB NOT NULL DEFAULT '{}',
+		aggregate_stats            JSONB NOT NULL DEFAULT '{}',
+		archived_at                TIMESTAMPTZ,
+		requested_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+		created_at                 TIMESTAMPTZ NOT NULL DEFAULT now(),
+		updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
+	)`); err != nil {
+		t.Fatalf("create pre-upgrade task_archives: %v", err)
+	}
+	if _, err := d.Exec(`INSERT INTO ` + schemaName + `.task_archives(task_id, state, phase, progress, task_name, archived_at)
+		VALUES (90001, 'ready', 'ready', 100, 'legacy-pre-upgrade-archive', now())`); err != nil {
+		t.Fatalf("insert pre-upgrade archive row: %v", err)
+	}
+
+	// Run the exact migration statements from db/schema.sql.
+	for _, stmt := range []string{
+		`ALTER TABLE ` + schemaName + `.task_archives ADD COLUMN IF NOT EXISTS redacted BOOLEAN`,
+		`ALTER TABLE ` + schemaName + `.task_archives ALTER COLUMN redacted DROP NOT NULL`,
+		`ALTER TABLE ` + schemaName + `.task_archives ALTER COLUMN redacted DROP DEFAULT`,
+	} {
+		if _, err := d.Exec(stmt); err != nil {
+			t.Fatalf("migration statement %q failed: %v", stmt, err)
+		}
+	}
+
+	migrated, err := scanTaskArchive(d.QueryRow(`SELECT ` + taskArchiveCols + ` FROM ` + schemaName + `.task_archives WHERE task_id=90001`))
+	if err != nil {
+		t.Fatalf("scan migrated pre-upgrade archive: %v", err)
+	}
+	if migrated.Redacted != nil {
+		t.Fatalf("pre-upgrade archive must have redacted=nil (unknown), got %v", *migrated.Redacted)
+	}
+	if migrated.RedactionStatus != TaskArchiveRedactionUnknown {
+		t.Fatalf("pre-upgrade archive redaction_status=%q, want %q", migrated.RedactionStatus, TaskArchiveRedactionUnknown)
+	}
+	if migrated.IsRedactedConfirmed() {
+		t.Fatal("pre-upgrade archive must not report IsRedactedConfirmed()=true")
+	}
+	migratedJSON, err := json.Marshal(migrated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(migratedJSON), `"redacted":null`) ||
+		!strings.Contains(string(migratedJSON), `"redaction_status":"unknown"`) {
+		t.Fatalf("pre-upgrade archive JSON should expose unknown redaction state, got: %s", string(migratedJSON))
+	}
+
+	// 2. Verify live DB behavior for pre-migration NULL row vs post-migration new archives.
+	legacyTask, err := d.CreateTask("synthetic pre-upgrade task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDefaultTask, err := d.CreateTask("synthetic post-migration default task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newOptOutTask, err := d.CreateTask("synthetic post-migration opt-out task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, id := range []int64{legacyTask.ID, newDefaultTask.ID, newOptOutTask.ID} {
+			_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, id)
+			_ = d.DeleteTask(id)
+		}
+	})
+
+	// Simulate an existing pre-upgrade archive row (redacted IS NULL) in live task_archives.
+	var legacyArchiveID int64
+	if err := d.QueryRow(`INSERT INTO task_archives(task_id, state, phase, progress, task_name, archived_at)
+		VALUES ($1, 'ready', 'ready', 100, 'legacy-pre-upgrade', now()) RETURNING id`, legacyTask.ID).Scan(&legacyArchiveID); err != nil {
+		t.Fatalf("insert legacy live archive: %v", err)
+	}
+	gotLegacy, err := d.GetTaskArchive(legacyArchiveID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotLegacy == nil || gotLegacy.Redacted != nil || gotLegacy.RedactionStatus != TaskArchiveRedactionUnknown || gotLegacy.IsRedactedConfirmed() {
+		t.Fatalf("legacy live archive should remain unknown/unconfirmed, got %+v", gotLegacy)
+	}
+
+	// Post-migration default archive must record redacted=true ("redacted").
+	if err := d.SetPaused(newDefaultTask.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	defaultArchive, err := d.QueueTaskArchive(newDefaultTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultArchive.Redacted == nil || !*defaultArchive.Redacted || defaultArchive.RedactionStatus != TaskArchiveRedactionRedacted || !defaultArchive.IsRedactedConfirmed() {
+		t.Fatalf("post-migration default archive should be confirmed redacted, got %+v", defaultArchive)
+	}
+
+	// Post-migration explicit opt-out archive must record redacted=false ("unredacted").
+	if err := d.SetPaused(newOptOutTask.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	optOutArchive, err := d.QueueTaskArchiveWithOptionsAudited(context.Background(), newOptOutTask.ID, TaskArchiveQueueOptions{Unredacted: true}, GovernanceAuditInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optOutArchive.Redacted == nil || *optOutArchive.Redacted || optOutArchive.RedactionStatus != TaskArchiveRedactionUnredacted || optOutArchive.IsRedactedConfirmed() {
+		t.Fatalf("post-migration opt-out archive should be unredacted, got %+v", optOutArchive)
 	}
 }
