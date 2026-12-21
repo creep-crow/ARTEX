@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -493,13 +494,22 @@ func identity(s string) string { return s }
 // shellQuote single-quotes a value for safe shell interpolation.
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// renderTemplate replaces {name} placeholders with each param's rendered value.
+// renderTemplate replaces {name} placeholders with each param's rendered value
+// in a single pass so substituted values are never re-scanned or re-expanded.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {
-	out := tmpl
-	for k, v := range params {
-		out = strings.ReplaceAll(out, "{"+k+"}", quote(valToStr(v)))
+	if len(params) == 0 || tmpl == "" {
+		return tmpl
 	}
-	return out
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	oldnew := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		oldnew = append(oldnew, "{"+k+"}", quote(valToStr(params[k])))
+	}
+	return strings.NewReplacer(oldnew...).Replace(tmpl)
 }
 
 // valToStr renders a param value: scalars as-is, arrays/objects as compact JSON.
