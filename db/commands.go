@@ -221,6 +221,10 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 	return err
 }
 
+// UnassignedLLMTaskID is the explicit filter/picker sentinel representing
+// llm_records rows whose task_id IS NULL (non-task calls such as chat or judge).
+const UnassignedLLMTaskID = "unassigned"
+
 // ListLLMRecords returns paginated LLM records with optional filters.
 func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
 	if size <= 0 {
@@ -244,7 +248,9 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 		args = append(args, "%"+session+"%")
 		argN++
 	}
-	if task != "" {
+	if task == UnassignedLLMTaskID {
+		where += ` AND task_id IS NULL`
+	} else if task != "" {
 		where += fmt.Sprintf(` AND task_id = $%d`, argN)
 		args = append(args, task)
 		argN++
@@ -297,11 +303,12 @@ type LLMTask struct {
 	Count  int    `json:"count"`
 }
 
-// LLMTasks returns distinct non-empty task_ids with record counts, most recent
-// first — powers the LLM-records page's task picker.
+// LLMTasks returns distinct task_ids with record counts, most recent first —
+// powers the LLM-records page's task picker. Non-task rows (task_id IS NULL)
+// are grouped under UnassignedLLMTaskID so operators can inspect and delete them.
 func (d *DB) LLMTasks() ([]LLMTask, error) {
-	rows, err := d.Query(`SELECT task_id, COUNT(*) AS n FROM llm_records
-WHERE task_id IS NOT NULL GROUP BY task_id ORDER BY MAX(id) DESC`)
+	rows, err := d.Query(`SELECT COALESCE(task_id, $1) AS task_id, COUNT(*) AS n FROM llm_records
+GROUP BY task_id ORDER BY MAX(id) DESC`, UnassignedLLMTaskID)
 	if err != nil {
 		return nil, err
 	}
@@ -318,13 +325,14 @@ WHERE task_id IS NOT NULL GROUP BY task_id ORDER BY MAX(id) DESC`)
 }
 
 // DeleteLLMRecords removes every LLM record for one exact task_id — the same
-// match the page's task picker/filter uses. Returns rows deleted.
+// match the page's task picker/filter uses. Passing "" or UnassignedLLMTaskID
+// deletes non-task rows (task_id IS NULL). Returns rows deleted.
 func (d *DB) DeleteLLMRecords(task string) (int64, error) {
 	var (
 		res sql.Result
 		err error
 	)
-	if task == "" {
+	if task == "" || task == UnassignedLLMTaskID {
 		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id IS NULL`)
 	} else {
 		res, err = d.Exec(`DELETE FROM llm_records WHERE task_id = $1`, task)

@@ -61,7 +61,10 @@ func (s *Server) pgListLLMRecords(w http.ResponseWriter, r *http.Request) {
 	size := atoiDefault(q.Get("size"), 50)
 	model := q.Get("model")
 	session := q.Get("session")
-	task := q.Get("task")
+	task := strings.TrimSpace(q.Get("task"))
+	if isUnassignedQuery(q.Get("unassigned")) {
+		task = db.UnassignedLLMTaskID
+	}
 
 	records, total, err := s.m.PG().ListLLMRecords(model, session, task, page, size)
 	if err != nil {
@@ -101,16 +104,24 @@ func (s *Server) pgTokenByModel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 	pg := s.m.PG()
 	if pg == nil {
-		writeJSON(w, 200, map[string]any{"by_profile": []db.ProfileUsage{}, "daily": []db.ProfileDayUsage{}})
+		writeJSON(w, 200, map[string]any{
+			"by_profile": []db.ProfileUsage{},
+			"daily":      []db.ProfileDayUsage{},
+			"by_model":   []db.ProfileModelUsage{},
+		})
 		return
 	}
 	days := atoiDefault(r.URL.Query().Get("days"), 365)
-	byProfile, daily, err := pg.UsageStats(days)
+	byProfile, daily, byModel, err := pg.UsageStats(days)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
+	writeJSON(w, 200, map[string]any{
+		"by_profile": byProfile,
+		"daily":      daily,
+		"by_model":   byModel,
+	})
 }
 
 // pgLLMTasks returns distinct recorded tasks with counts, for the page's task
@@ -125,9 +136,14 @@ func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgDeleteLLMRecords removes all LLM records for one exact task_id (the same
-// match the task picker uses). Empty task → 400. Returns rows deleted.
+// match the task picker uses), or non-task rows (task_id IS NULL) when given
+// task=unassigned or unassigned=true. Missing both → 400. Returns rows deleted.
 func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
-	task := strings.TrimSpace(r.URL.Query().Get("task"))
+	q := r.URL.Query()
+	task := strings.TrimSpace(q.Get("task"))
+	if isUnassignedQuery(q.Get("unassigned")) {
+		task = db.UnassignedLLMTaskID
+	}
 	if task == "" {
 		writeErr(w, 400, "missing task")
 		return
@@ -138,6 +154,11 @@ func (s *Server) pgDeleteLLMRecords(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": n})
+}
+
+func isUnassignedQuery(v string) bool {
+	v = strings.TrimSpace(v)
+	return strings.EqualFold(v, "true") || v == "1"
 }
 
 // pgGetLLMRecord returns a single LLM record with full request/response bodies.

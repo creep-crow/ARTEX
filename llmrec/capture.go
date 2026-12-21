@@ -26,21 +26,59 @@ type captureContextKey struct{}
 //
 // The transport writes from norma's stream-reading goroutine while the Recorder
 // snapshots at stream end, so all state is mutex-guarded.
+// DefaultMaxCaptureBytes is the default per-attempt wire capture cap (1 MiB).
+const DefaultMaxCaptureBytes = 1 << 20
+
+// TruncationMarker is appended to captured wire request or response bodies when
+// they exceed the configured byte cap.
+const TruncationMarker = "\n... [TRUNCATED: wire capture limit exceeded]"
+
 type Capture struct {
 	mu       sync.Mutex
+	maxBytes int
 	request  string
 	attempts []*attempt
 }
 
 type attempt struct {
-	status int
-	body   strings.Builder
+	status    int
+	body      strings.Builder
+	truncated bool
 }
 
-// NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
+func (a *attempt) text() string {
+	if a.truncated {
+		return a.body.String() + TruncationMarker
+	}
+	return a.body.String()
+}
+
+// NewCapture returns a context carrying a fresh Capture bounded by
+// DefaultMaxCaptureBytes, plus the Capture itself.
 func NewCapture(ctx context.Context) (context.Context, *Capture) {
-	c := &Capture{}
+	return NewCaptureWithLimit(ctx, DefaultMaxCaptureBytes)
+}
+
+// NewCaptureWithLimit returns a context carrying a fresh Capture whose per-body
+// wire buffer is capped at maxBytes (falling back to DefaultMaxCaptureBytes when
+// maxBytes <= 0).
+func NewCaptureWithLimit(ctx context.Context, maxBytes int) (context.Context, *Capture) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxCaptureBytes
+	}
+	c := &Capture{maxBytes: maxBytes}
 	return context.WithValue(ctx, captureContextKey{}, c), c
+}
+
+// MaxBytes returns the configured per-body capture byte cap for this Capture.
+func (c *Capture) MaxBytes() int {
+	if c == nil {
+		return 0
+	}
+	if c.maxBytes <= 0 {
+		return DefaultMaxCaptureBytes
+	}
+	return c.maxBytes
 }
 
 // CaptureFrom returns the Capture attached to ctx, or nil when raw capture is
@@ -54,8 +92,8 @@ func CaptureFrom(ctx context.Context) *Capture {
 	return c
 }
 
-// SetRequest stores the outgoing request body. Retries re-send identical bytes,
-// so only the first attempt's body is kept.
+// SetRequest stores the outgoing request body, capped at MaxBytes. Retries
+// re-send identical bytes, so only the first attempt's body is kept.
 func (c *Capture) SetRequest(body string) {
 	if c == nil || body == "" {
 		return
@@ -63,7 +101,15 @@ func (c *Capture) SetRequest(body string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.request == "" {
-		c.request = body
+		limit := c.maxBytes
+		if limit <= 0 {
+			limit = DefaultMaxCaptureBytes
+		}
+		if len(body) > limit {
+			c.request = body[:limit] + TruncationMarker
+		} else {
+			c.request = body
+		}
 	}
 }
 
@@ -105,12 +151,12 @@ func (c *Capture) RawResponse() string {
 	case 0:
 		return ""
 	case 1:
-		return c.attempts[0].body.String()
+		return c.attempts[0].text()
 	}
 	var b strings.Builder
 	for i, a := range c.attempts {
 		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(c.attempts), a.status)
-		body := a.body.String()
+		body := a.text()
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
@@ -136,7 +182,7 @@ func (c *Capture) Attempts() []Attempt {
 	defer c.mu.Unlock()
 	out := make([]Attempt, 0, len(c.attempts))
 	for _, a := range c.attempts {
-		out = append(out, Attempt{Status: a.status, Body: a.body.String()})
+		out = append(out, Attempt{Status: a.status, Body: a.text()})
 	}
 	return out
 }
@@ -153,7 +199,21 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
+		limit := t.c.maxBytes
+		if limit <= 0 {
+			limit = DefaultMaxCaptureBytes
+		}
+		rem := limit - t.a.body.Len()
+		if rem > 0 {
+			if n <= rem {
+				t.a.body.Write(p[:n])
+			} else {
+				t.a.body.Write(p[:rem])
+				t.a.truncated = true
+			}
+		} else {
+			t.a.truncated = true
+		}
 		t.c.mu.Unlock()
 	}
 	return n, err

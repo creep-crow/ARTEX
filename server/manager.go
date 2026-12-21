@@ -19,6 +19,8 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -231,8 +233,11 @@ type Manager struct {
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
-	trafficOn   bool // 流量捕获开关（默认关；settings.traffic_capture）
-	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
+	trafficOn   bool             // 流量捕获开关（默认关；settings.traffic_capture）
+	llmRecOn    bool             // LLM 录制开关（默认关；settings.llm_record）
+	llmRedactor *redact.Redactor // 编译后的 LLM 审计脱敏器（内置规则 + 自定义正则）
+	llmRedactP  string           // 自定义脱敏正则（换行分隔；settings.llm_record_redact_patterns）
+	llmCapBytes int              // HTTP 原文单次抓包字节上限（settings.llm_record_max_capture_bytes）
 	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
 	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
 	webSearchOn      bool
@@ -262,6 +267,18 @@ const (
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
 	settingLLMRecord   = "llm_record"
+	// LLM 审计脱敏、抓包上限、归档导出与留存 TTL 配置。
+	settingLLMRecordRedactPatterns  = "llm_record_redact_patterns"
+	settingLLMRecordMaxCaptureBytes = "llm_record_max_capture_bytes"
+	settingArchiveIncludeLLMRecords = "archive_include_llm_records"
+	settingLLMRecordsRetentionDays  = "llm_records_retention_days"
+	settingLLMUsageRetentionDays    = "llm_usage_retention_days"
+	settingServerLogsRetentionDays  = "server_logs_retention_days"
+	settingRetentionPruneInterval   = "retention_prune_interval_minutes"
+	// defaultRetentionPruneIntervalMinutes is the default background pruning cadence.
+	defaultRetentionPruneIntervalMinutes = 60
+	// minLLMRecordMaxCaptureBytes prevents absurdly small capture limits.
+	minLLMRecordMaxCaptureBytes = 1024
 	// LLM 轮询(故障转移)。默认关闭——开启后走「全局激活配置」的 agent 在当前配置
 	// 不可用(余额不足/key 失效/限流/服务异常)时自动切到下一个配置。
 	// settingLLMPoolBindFallback 仅在轮询开启时有意义:默认关闭,即 agent/任务显式
@@ -373,6 +390,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
+	if err := pg.EnsureRetentionIndexes(); err != nil {
+		log.Printf("[retention] ensure indexes: %v", err)
+	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
@@ -412,6 +432,21 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
+	m.llmRedactor = redact.Default()
+	if v, ok, _ := pg.GetSetting(settingLLMRecordRedactPatterns); ok && strings.TrimSpace(v) != "" {
+		if r, err := redact.New(redact.ParsePatterns(v)); err != nil {
+			log.Printf("[llmrec] invalid persisted redact patterns ignored: %v", err)
+		} else {
+			m.llmRedactor = r
+			m.llmRedactP = v
+		}
+	}
+	m.llmCapBytes = llmrec.DefaultMaxCaptureBytes
+	if v, ok, _ := pg.GetSetting(settingLLMRecordMaxCaptureBytes); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= minLLMRecordMaxCaptureBytes {
+			m.llmCapBytes = n
+		}
+	}
 	// Load persisted web-search config (default: off, ddgs).
 	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
 	if v, ok, _ := pg.GetSetting(settingWebSearchBackend); ok && v != "" {
@@ -490,6 +525,186 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	m.llmRecOn = on
 	m.mu.Unlock()
 	return nil
+}
+
+// LLMRedactor returns the active deterministic redactor (built-in rules plus
+// any configured custom regex patterns).
+func (m *Manager) LLMRedactor() *redact.Redactor {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.llmRedactor == nil {
+		return redact.Default()
+	}
+	return m.llmRedactor
+}
+
+// LLMRecordRedactPatterns returns the raw newline-separated custom regex patterns.
+func (m *Manager) LLMRecordRedactPatterns() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.llmRedactP
+}
+
+// SetLLMRecordRedactPatterns validates, persists, and activates custom regex
+// redaction patterns. Invalid regexes are rejected without modifying state.
+func (m *Manager) SetLLMRecordRedactPatterns(raw string) error {
+	r, err := redact.New(redact.ParsePatterns(raw))
+	if err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingLLMRecordRedactPatterns, raw); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.llmRedactor = r
+	m.llmRedactP = raw
+	m.mu.Unlock()
+	return nil
+}
+
+// LLMRecordMaxCaptureBytes returns the configured per-attempt wire capture byte cap.
+func (m *Manager) LLMRecordMaxCaptureBytes() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.llmCapBytes < minLLMRecordMaxCaptureBytes {
+		return llmrec.DefaultMaxCaptureBytes
+	}
+	return m.llmCapBytes
+}
+
+// SetLLMRecordMaxCaptureBytes validates, persists, and applies the wire capture cap.
+func (m *Manager) SetLLMRecordMaxCaptureBytes(limit int) error {
+	if limit < minLLMRecordMaxCaptureBytes {
+		return fmt.Errorf("llm_record_max_capture_bytes 必须 >= %d", minLLMRecordMaxCaptureBytes)
+	}
+	if err := m.pg.SetSetting(settingLLMRecordMaxCaptureBytes, strconv.Itoa(limit)); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.llmCapBytes = limit
+	m.mu.Unlock()
+	return nil
+}
+
+// ArchiveIncludeLLMRecords reports whether task archives opt in to exporting
+// redacted llm_records (default false = excluded).
+func (m *Manager) ArchiveIncludeLLMRecords() bool {
+	if m.pg == nil {
+		return false
+	}
+	return m.pg.GetBool(settingArchiveIncludeLLMRecords, false)
+}
+
+// SetArchiveIncludeLLMRecords persists the opt-in toggle for including redacted
+// llm_records in task archives.
+func (m *Manager) SetArchiveIncludeLLMRecords(on bool) error {
+	return m.pg.SetBool(settingArchiveIncludeLLMRecords, on)
+}
+
+// RetentionPolicy returns the configured TTL windows (in days; 0 = disabled)
+// for llm_records, llm_usage, and server_logs. Out-of-range values fall back to 0.
+func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
+	if m.pg == nil {
+		return pgdb.RetentionPolicy{}
+	}
+	readDays := func(key string) int {
+		v, ok, _ := m.pg.GetSetting(key)
+		if !ok {
+			return 0
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || pgdb.ValidateRetentionDays(n) != nil {
+			return 0
+		}
+		return n
+	}
+	return pgdb.RetentionPolicy{
+		LLMRecordsTTLDays: readDays(settingLLMRecordsRetentionDays),
+		LLMUsageTTLDays:   readDays(settingLLMUsageRetentionDays),
+		ServerLogsTTLDays: readDays(settingServerLogsRetentionDays),
+		BatchSize:         pgdb.DefaultRetentionBatchSize,
+	}
+}
+
+// RetentionPolicyValidated parses and validates all configured retention TTL
+// settings, returning an error if any persisted value is non-numeric or outside
+// [0, pgdb.MaxRetentionDays]. Callers should halt pruning when this returns an error.
+func (m *Manager) RetentionPolicyValidated() (pgdb.RetentionPolicy, error) {
+	if m.pg == nil {
+		return pgdb.RetentionPolicy{}, nil
+	}
+	readDays := func(key string) (int, error) {
+		v, ok, err := m.pg.GetSetting(key)
+		if err != nil {
+			return 0, fmt.Errorf("read %s: %w", key, err)
+		}
+		if !ok || strings.TrimSpace(v) == "" {
+			return 0, nil
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, fmt.Errorf("%s 值无效: %q", key, v)
+		}
+		if err := pgdb.ValidateRetentionDays(n); err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		return n, nil
+	}
+	llmRecords, err := readDays(settingLLMRecordsRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	llmUsage, err := readDays(settingLLMUsageRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	serverLogs, err := readDays(settingServerLogsRetentionDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	policy := pgdb.RetentionPolicy{
+		LLMRecordsTTLDays: llmRecords,
+		LLMUsageTTLDays:   llmUsage,
+		ServerLogsTTLDays: serverLogs,
+		BatchSize:         pgdb.DefaultRetentionBatchSize,
+	}
+	if err := policy.Validate(); err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
+	return policy, nil
+}
+
+// SetRetentionDays persists a validated TTL (in days; 0 disables pruning) for
+// one retention setting key.
+func (m *Manager) SetRetentionDays(key string, days int) error {
+	if err := pgdb.ValidateRetentionDays(days); err != nil {
+		return fmt.Errorf("%s 需在 0 到 %d 天之间", key, pgdb.MaxRetentionDays)
+	}
+	return m.pg.SetSetting(key, strconv.Itoa(days))
+}
+
+// RetentionPruneIntervalMinutes returns the background pruning cadence in minutes.
+func (m *Manager) RetentionPruneIntervalMinutes() int {
+	if m.pg == nil {
+		return defaultRetentionPruneIntervalMinutes
+	}
+	v, ok, _ := m.pg.GetSetting(settingRetentionPruneInterval)
+	if !ok {
+		return defaultRetentionPruneIntervalMinutes
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 1 {
+		return defaultRetentionPruneIntervalMinutes
+	}
+	return n
+}
+
+// SetRetentionPruneIntervalMinutes persists the pruning cadence (1..1440 min).
+func (m *Manager) SetRetentionPruneIntervalMinutes(mins int) error {
+	if mins < 1 || mins > 24*60 {
+		return fmt.Errorf("retention_prune_interval_minutes 需在 1 到 1440 分钟之间")
+	}
+	return m.pg.SetSetting(settingRetentionPruneInterval, strconv.Itoa(mins))
 }
 
 // NoaCompactionEnabled reports whether the experimental noa context-compression

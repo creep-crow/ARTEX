@@ -350,7 +350,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req, capt.MaxBytes()))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
@@ -380,8 +382,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 
 // requestBodySnapshot copies an outgoing request body without consuming it.
 // norma builds every model request from a *bytes.Reader, so net/http populates
-// GetBody and the copy has no effect on what gets sent.
-func requestBodySnapshot(req *http.Request) string {
+// GetBody and the copy has no effect on what gets sent. Reading is bounded to
+// maxBytes+1 so oversized requests never allocate unboundedly while still
+// letting Capture.SetRequest detect truncation.
+func requestBodySnapshot(req *http.Request, maxBytes int) string {
 	if req.GetBody == nil {
 		return ""
 	}
@@ -390,7 +394,11 @@ func requestBodySnapshot(req *http.Request) string {
 		return ""
 	}
 	defer rc.Close()
-	b, err := io.ReadAll(rc)
+	var r io.Reader = rc
+	if maxBytes > 0 {
+		r = io.LimitReader(rc, int64(maxBytes)+1)
+	}
+	b, err := io.ReadAll(r)
 	if err != nil {
 		return ""
 	}

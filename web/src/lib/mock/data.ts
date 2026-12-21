@@ -3437,6 +3437,10 @@ export const interceptHistory: InterceptApprovalRow[] = [
     tool_name: "bash",
     tool_input: { command: "dd if=/dev/zero of=/tmp/x" },
     status: "denied",
+    decision_source: "rule",
+    resolution_type: "human_denied",
+    decided_by: "ARTEX",
+    rationale: "磁盘写入命令存在破坏风险，拒绝执行",
     reason: "破坏性命令需审批",
     created_at: T("2026-07-25T20:00:00Z"),
     decided_at: T("2026-07-25T20:01:00Z"),
@@ -3451,6 +3455,10 @@ export const interceptHistory: InterceptApprovalRow[] = [
     tool_name: "bash",
     tool_input: { command: "rm -rf /var/www/html" },
     status: "denied",
+    decision_source: "model",
+    resolution_type: "auto_denied",
+    decided_by: "",
+    rationale: "",
     reason: "[模型] 删除目标生产文件(D4)",
     created_at: T("2026-07-25T18:00:00Z"),
     decided_at: T("2026-07-25T18:00:05Z"),
@@ -3463,15 +3471,19 @@ export const interceptHistory: InterceptApprovalRow[] = [
     rule_id: 2,
     task_id: "t-acme-web",
     agent_name: "work#13",
-    tool_name: "bash",
-    tool_input: { command: "impacket-secretsdump acme.local/svc_deploy@10.10.10.10 -just-dc" },
+    tool_name: "Bash",
+    tool_input: { command: "echo synthetic-governance-check" },
     status: "allowed",
-    reason: "外发流量直接拒绝",
+    decision_source: "rule",
+    resolution_type: "human_approved",
+    decided_by: "synthetic-reviewer-01",
+    rationale: "已核对为只读维护窗口验证命令，允许执行",
+    reason: "维护窗口命令需人工复核",
     created_at: T("2026-07-26T00:05:00Z"),
     decided_at: T("2026-07-26T00:06:00Z"),
     conv_title: "",
     conv_agent_key: "",
-    rule_name: "外发流量直接拒绝",
+    rule_name: "维护窗口命令复核",
   },
   {
     id: 93,
@@ -3480,6 +3492,10 @@ export const interceptHistory: InterceptApprovalRow[] = [
     tool_name: "bash",
     tool_input: { command: 'mysql -e "DROP TABLE users_bak_0921"' },
     status: "pending",
+    decision_source: "model",
+    resolution_type: "",
+    decided_by: "",
+    rationale: "",
     reason: "[模型] 疑似备份表,无法确定是否生产数据",
     created_at: T("2026-07-25T15:14:00Z"),
     conv_title: "",
@@ -3497,6 +3513,9 @@ interceptHistory.unshift({
   tool_input: { path: "reports/summary.md", content: "# 检查摘要\n\n本轮验证已完成，整理已有证据与后续建议。" },
   status: "allowed",
   decision_source: "model",
+  resolution_type: "auto_allowed",
+  decided_by: "",
+  rationale: "",
   reason: "[模型] 将已有检查结论写入本地报告，不修改业务数据。",
   created_at: T("2026-07-26T08:00:00Z"),
   decided_at: T("2026-07-26T08:00:02Z"),
@@ -4149,11 +4168,29 @@ export const llmRecords = [
     status: "error",
     error: "429 Too Many Requests（已退避重试）",
   },
+  {
+    id: 5,
+    ts: T("2026-08-09T02:20:00Z"),
+    model: "claude-opus-4-8",
+    profile_name: "默认",
+    session_id: "chat-conv-12",
+    task_id: "",
+    worker: "judge",
+    latency_ms: 640,
+    input_tokens: 1024,
+    output_tokens: 128,
+    cache_read: 0,
+    cache_write: 0,
+    status: "ok",
+  },
 ];
 
 // Distinct tasks with counts, derived from llmRecords above (task picker).
 const llmTaskCounts: Record<string, number> = {};
-for (const r of llmRecords) if (r.task_id) llmTaskCounts[r.task_id] = (llmTaskCounts[r.task_id] ?? 0) + 1;
+for (const r of llmRecords) {
+  const key = r.task_id || "unassigned";
+  llmTaskCounts[key] = (llmTaskCounts[key] ?? 0) + 1;
+}
 export const llmTasks: LLMTask[] = Object.entries(llmTaskCounts).map(([task_id, count]) => ({ task_id, count }));
 
 export function llmRecordDetail(id: number, records = llmRecords) {

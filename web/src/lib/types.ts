@@ -108,6 +108,7 @@ export interface TaskArchive {
   error?: string;
   warnings?: string[];
   format_version: number;
+  include_llm_records?: boolean;
   sha256?: string;
   original_size: number;
   compressed_size: number;
@@ -842,12 +843,35 @@ export interface ProfileDayUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+}
+
+// Global per-(profile, model) token spend from the llm_usage ledger.
+export interface ProfileModelUsage {
+  profile_name: string;
+  model: string;
+  calls: number;
+  tasks: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+// Operator-configured per-model USD pricing rates (per 1M tokens).
+export interface ModelPricing {
+  model: string;
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
 }
 
 // Response of GET /api/tokens/usage — the dashboard's "new" (llm_usage) token view.
 export interface UsageStats {
   by_profile: ProfileUsage[];
   daily: ProfileDayUsage[];
+  by_model?: ProfileModelUsage[];
 }
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the
@@ -929,6 +953,13 @@ export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
+  llm_record_redact_patterns?: string; // 自定义审计脱敏正则（换行分隔）
+  llm_record_max_capture_bytes?: number; // HTTP 原文单次抓包字节上限
+  archive_include_llm_records?: boolean; // 任务归档是否显式导出脱敏后的 llm_records（默认 false）
+  llm_records_retention_days?: number; // llm_records 留存天数（0=不自动清理）
+  llm_usage_retention_days?: number; // llm_usage 留存天数（0=不自动清理）
+  server_logs_retention_days?: number; // server_logs 留存天数（0=不自动清理）
+  retention_prune_interval_minutes?: number; // 后台留存清理周期（分钟）
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
@@ -1364,8 +1395,19 @@ export interface GovernanceAuditPage {
   page_size: number;
 }
 
+export type InterceptResolutionType =
+  | "human_approved"
+  | "human_denied"
+  | "auto_allowed"
+  | "auto_denied"
+  | "timeout"
+  | "canceled";
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1410,6 +1452,11 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  resolution_type?: InterceptResolutionType;
+  tool_name?: string;
+  decided_by?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1557,6 +1604,9 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;

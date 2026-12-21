@@ -54,13 +54,14 @@ type fakeInterceptStore struct {
 	mu       sync.Mutex
 	settings map[string]string
 
-	createDecidedFn  func(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*db.InterceptAudit) (int64, error)
-	createPendingFn  func(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*db.InterceptAudit) (int64, error)
-	resolveCtxFn     func(ctx context.Context, id int64, status, action, reason string) (bool, error)
-	completeCtxFn    func(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error
-	decidedAttempts  int
-	resolveCtxCalled bool
-	completeCalled   bool
+	createDecidedFn    func(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*db.InterceptAudit) (int64, error)
+	createPendingFn    func(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*db.InterceptAudit) (int64, error)
+	resolveCtxFn       func(ctx context.Context, id int64, status, action, reason string) (bool, error)
+	completeCtxFn      func(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error
+	decidedAttempts    int
+	resolveCtxCalled   bool
+	lastResolutionType string
+	completeCalled     bool
 }
 
 func newFakeStore() *fakeInterceptStore {
@@ -123,6 +124,15 @@ func (f *fakeInterceptStore) ResolveInterceptContext(ctx context.Context, id int
 		return fn(ctx, id, status, action, reason)
 	}
 	return true, nil
+}
+func (f *fakeInterceptStore) ResolveInterceptAudit(id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
+	return f.ResolveInterceptAuditContext(context.Background(), id, status, action, reason, resolutionType, decidedBy, rationale)
+}
+func (f *fakeInterceptStore) ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, _, _ string) (bool, error) {
+	f.mu.Lock()
+	f.lastResolutionType = resolutionType
+	f.mu.Unlock()
+	return f.ResolveInterceptContext(ctx, id, status, action, reason)
 }
 func (f *fakeInterceptStore) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
 	return f.CompleteInterceptContext(context.Background(), id, runID, toolUseID, status, output, truncated)
@@ -249,8 +259,8 @@ func TestHandleAskCancelDetachedContextAndErrorLogging(t *testing.T) {
 		if !store.resolveCtxCalled || !store.completeCalled {
 			t.Fatalf("expected both resolve and complete to run on cancel: resolve=%t complete=%t", store.resolveCtxCalled, store.completeCalled)
 		}
-		if resolveStatus != "denied" || resolveAction != "deny" {
-			t.Fatalf("expected denied/deny resolution, got %s/%s", resolveStatus, resolveAction)
+		if resolveStatus != "denied" || resolveAction != "deny" || store.lastResolutionType != db.ResolutionCanceled {
+			t.Fatalf("expected denied/deny/canceled resolution, got %s/%s/%s", resolveStatus, resolveAction, store.lastResolutionType)
 		}
 		if resolveCtxErr != nil || completeCtxErr != nil {
 			t.Fatalf("expected detached non-cancelled context, got resolve=%v complete=%v", resolveCtxErr, completeCtxErr)

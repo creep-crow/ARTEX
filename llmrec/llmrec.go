@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
@@ -71,7 +72,9 @@ type Recorder struct {
 	// CompletionRequest 上,故 Recorder 需在此单独带一份,序列化时写进录制。
 	thinkingType    string
 	reasoningEffort string
-	enabled         func() bool // reports whether recording is currently on; nil = always record
+	enabled         func() bool             // reports whether recording is currently on; nil = always record
+	redactor        func() *redact.Redactor // optional dynamic redactor; nil = redact.Default()
+	maxCaptureBytes func() int              // optional wire capture cap; nil/<=0 = DefaultMaxCaptureBytes
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -83,6 +86,38 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+}
+
+// WithRedactor installs a dynamic redactor provider invoked before persisting
+// each llm_records row. When unset or returning nil, redact.Default() is used.
+func (r *Recorder) WithRedactor(fn func() *redact.Redactor) *Recorder {
+	r.redactor = fn
+	return r
+}
+
+// WithMaxCaptureBytes installs a dynamic byte-cap resolver for wire capture
+// buffers. When unset or returning <= 0, DefaultMaxCaptureBytes is used.
+func (r *Recorder) WithMaxCaptureBytes(fn func() int) *Recorder {
+	r.maxCaptureBytes = fn
+	return r
+}
+
+func (r *Recorder) activeRedactor() *redact.Redactor {
+	if r.redactor != nil {
+		if red := r.redactor(); red != nil {
+			return red
+		}
+	}
+	return redact.Default()
+}
+
+func (r *Recorder) captureLimit() int {
+	if r.maxCaptureBytes != nil {
+		if n := r.maxCaptureBytes(); n > 0 {
+			return n
+		}
+	}
+	return DefaultMaxCaptureBytes
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -144,7 +179,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	var capt *Capture
 	if recordBodies {
 		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
+		ctx, capt = NewCaptureWithLimit(ctx, r.captureLimit())
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
@@ -237,7 +272,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	var capt *Capture
 	if recordBodies {
 		reqBody = r.serializeRequest(req)
-		ctx, capt = NewCapture(ctx)
+		ctx, capt = NewCaptureWithLimit(ctx, r.captureLimit())
 	}
 
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
@@ -324,6 +359,7 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 	model = r.model
 
+	red := r.activeRedactor()
 	rec := &db.LLMRecord{
 		SessionID:    session,
 		TaskID:       taskID,
@@ -336,14 +372,14 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		CacheRead:    usage.CacheReadTokens,
 		CacheWrite:   usage.CacheWriteTokens,
 		Status:       status,
-		Error:        errMsg,
-		RequestBody:  reqBody,
-		ResponseBody: string(respBody),
+		Error:        red.Redact(errMsg),
+		RequestBody:  red.Redact(reqBody),
+		ResponseBody: red.Redact(string(respBody)),
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
 		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
+		RawRequest:  red.Redact(capt.RawRequest()),
+		RawResponse: red.Redact(capt.RawResponse()),
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
