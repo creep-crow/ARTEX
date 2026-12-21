@@ -194,6 +194,117 @@ RETURNING `+governanceAuditCols,
 	return scanGovernanceAuditEvent(row)
 }
 
+func createAuditedRule[T any](
+	ctx context.Context,
+	d *DB,
+	audit GovernanceAuditInput,
+	resourceType string,
+	insert func(ctx context.Context, tx *sql.Tx) (T, error),
+	resourceID func(T) string,
+) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	in := normalizeAuditInput(audit)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	rule, err := insert(ctx, tx)
+	if err != nil {
+		return zero, err
+	}
+	afterSnap, err := marshalSnapshot(rule)
+	if err != nil {
+		return zero, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:  resourceType,
+		ResourceID:    resourceID(rule),
+		Action:        "rule.created",
+		Actor:         in.Actor,
+		ActorRole:     in.ActorRole,
+		Reason:        in.Reason,
+		AfterSnapshot: afterSnap,
+	}); err != nil {
+		return zero, err
+	}
+	if err := tx.Commit(); err != nil {
+		return zero, err
+	}
+	return rule, nil
+}
+
+func mutateAuditedRule[T any](
+	ctx context.Context,
+	d *DB,
+	audit GovernanceAuditInput,
+	resourceType, resourceID, action string,
+	lock func(ctx context.Context, tx *sql.Tx) (T, error),
+	status func(T) string,
+	validate func(before T, in GovernanceAuditInput) error,
+	update func(ctx context.Context, tx *sql.Tx, in GovernanceAuditInput) (T, error),
+) (T, error) {
+	var zero T
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	in := normalizeAuditInput(audit)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return zero, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	beforeRule, err := lock(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return zero, ErrRuleNotFound
+	}
+	if err != nil {
+		return zero, err
+	}
+	if status(beforeRule) == RuleStatusRevoked {
+		return zero, ErrRuleRevoked
+	}
+	if validate != nil {
+		if err := validate(beforeRule, in); err != nil {
+			return zero, err
+		}
+	}
+
+	afterRule, err := update(ctx, tx, in)
+	if err != nil {
+		return zero, err
+	}
+	beforeSnap, err := marshalSnapshot(beforeRule)
+	if err != nil {
+		return zero, err
+	}
+	afterSnap, err := marshalSnapshot(afterRule)
+	if err != nil {
+		return zero, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   resourceType,
+		ResourceID:     resourceID,
+		Action:         action,
+		Actor:          in.Actor,
+		ActorRole:      in.ActorRole,
+		Reason:         in.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return zero, err
+	}
+	if err := tx.Commit(); err != nil {
+		return zero, err
+	}
+	return afterRule, nil
+}
+
 // ListGovernanceAuditEvents returns one 1-based page of immutable audit events
 // ordered newest-first, along with the total matching count.
 func (d *DB) ListGovernanceAuditEvents(ctx context.Context, page, size int, filter GovernanceAuditFilter) ([]GovernanceAuditEvent, int, error) {

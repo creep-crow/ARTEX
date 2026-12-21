@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -104,105 +103,47 @@ func (d *DB) CreateInterceptRule(name, matchTarget, matchType, pattern, action, 
 	return d.CreateInterceptRuleAudited(context.Background(), name, matchTarget, matchType, pattern, action, message, priority, enabled, timeoutEnabled, timeoutSeconds, timeoutAction, GovernanceAuditInput{})
 }
 
+func lockInterceptRule(id int64) func(context.Context, *sql.Tx) (InterceptRule, error) {
+	return func(ctx context.Context, tx *sql.Tx) (InterceptRule, error) {
+		return scanInterceptRule(tx.QueryRowContext(ctx, `SELECT `+interceptRuleCols+` FROM intercept_rules WHERE id=$1 FOR UPDATE`, id))
+	}
+}
+
+func interceptRuleStatus(r InterceptRule) string { return r.Status }
+
 // CreateInterceptRuleAudited inserts a new intercept rule and appends an audit
 // event in the same SQL transaction.
 func (d *DB) CreateInterceptRuleAudited(ctx context.Context, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string, audit GovernanceAuditInput) (InterceptRule, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	rule, err := scanInterceptRule(tx.QueryRowContext(ctx, `
+	return createAuditedRule(
+		ctx, d, audit, "intercept_rule",
+		func(ctx context.Context, tx *sql.Tx) (InterceptRule, error) {
+			return scanInterceptRule(tx.QueryRowContext(ctx, `
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, status)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active')
 RETURNING `+interceptRuleCols,
-		name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction))
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	after, err := marshalSnapshot(rule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
-		ResourceType:  "intercept_rule",
-		ResourceID:    strconv.FormatInt(rule.ID, 10),
-		Action:        "rule.created",
-		Actor:         audit.Actor,
-		ActorRole:     audit.ActorRole,
-		Reason:        audit.Reason,
-		AfterSnapshot: after,
-	}); err != nil {
-		return InterceptRule{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return InterceptRule{}, err
-	}
-	return rule, nil
+				name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction))
+		},
+		func(rule InterceptRule) string { return strconv.FormatInt(rule.ID, 10) },
+	)
 }
 
 // UpdateInterceptRuleAudited updates an active rule and records an audit event
 // atomically in one transaction.
 func (d *DB) UpdateInterceptRuleAudited(ctx context.Context, id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string, audit GovernanceAuditInput) (InterceptRule, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	beforeRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `SELECT `+interceptRuleCols+` FROM intercept_rules WHERE id=$1 FOR UPDATE`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return InterceptRule{}, ErrRuleNotFound
-	}
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if beforeRule.Status == RuleStatusRevoked {
-		return InterceptRule{}, ErrRuleRevoked
-	}
-
-	afterRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `
+	return mutateAuditedRule(
+		ctx, d, audit, "intercept_rule", strconv.FormatInt(id, 10), "rule.updated",
+		lockInterceptRule(id), interceptRuleStatus, nil,
+		func(ctx context.Context, tx *sql.Tx, _ GovernanceAuditInput) (InterceptRule, error) {
+			return scanInterceptRule(tx.QueryRowContext(ctx, `
 UPDATE intercept_rules
    SET name=$2, enabled=$3, priority=$4, match_target=$5,
        match_type=$6, pattern=$7, action=$8, message=$9,
        timeout_enabled=$10, timeout_seconds=$11, timeout_action=$12
 WHERE id=$1
 RETURNING `+interceptRuleCols,
-		id, name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction))
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	beforeSnap, err := marshalSnapshot(beforeRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	afterSnap, err := marshalSnapshot(afterRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
-		ResourceType:   "intercept_rule",
-		ResourceID:     strconv.FormatInt(id, 10),
-		Action:         "rule.updated",
-		Actor:          audit.Actor,
-		ActorRole:      audit.ActorRole,
-		Reason:         audit.Reason,
-		BeforeSnapshot: beforeSnap,
-		AfterSnapshot:  afterSnap,
-	}); err != nil {
-		return InterceptRule{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return InterceptRule{}, err
-	}
-	return afterRule, nil
+				id, name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction))
+		},
+	)
 }
 
 // DeleteInterceptRule soft-deletes (revokes) a rule instead of hard-deleting it
@@ -216,114 +157,31 @@ func (d *DB) DeleteInterceptRule(id int64) error {
 // state (preserving the row and FK references) and writes a rule.revoked audit
 // event in the same SQL transaction.
 func (d *DB) RevokeInterceptRuleAudited(ctx context.Context, id int64, audit GovernanceAuditInput) (InterceptRule, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	in := normalizeAuditInput(audit)
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	beforeRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `SELECT `+interceptRuleCols+` FROM intercept_rules WHERE id=$1 FOR UPDATE`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return InterceptRule{}, ErrRuleNotFound
-	}
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if beforeRule.Status == RuleStatusRevoked {
-		return InterceptRule{}, ErrRuleRevoked
-	}
-
-	afterRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `
+	return mutateAuditedRule(
+		ctx, d, audit, "intercept_rule", strconv.FormatInt(id, 10), "rule.revoked",
+		lockInterceptRule(id), interceptRuleStatus, nil,
+		func(ctx context.Context, tx *sql.Tx, in GovernanceAuditInput) (InterceptRule, error) {
+			return scanInterceptRule(tx.QueryRowContext(ctx, `
 UPDATE intercept_rules
    SET status='revoked', enabled=false, revoked_at=NOW(), revoked_by=$2, revocation_reason=$3
 WHERE id=$1
 RETURNING `+interceptRuleCols, id, in.Actor, in.Reason))
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	beforeSnap, err := marshalSnapshot(beforeRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	afterSnap, err := marshalSnapshot(afterRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
-		ResourceType:   "intercept_rule",
-		ResourceID:     strconv.FormatInt(id, 10),
-		Action:         "rule.revoked",
-		Actor:          in.Actor,
-		ActorRole:      in.ActorRole,
-		Reason:         in.Reason,
-		BeforeSnapshot: beforeSnap,
-		AfterSnapshot:  afterSnap,
-	}); err != nil {
-		return InterceptRule{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return InterceptRule{}, err
-	}
-	return afterRule, nil
+		},
+	)
 }
 
 // ToggleInterceptRuleAudited flips enabled on an active rule and records an
 // audit event in the same SQL transaction.
 func (d *DB) ToggleInterceptRuleAudited(ctx context.Context, id int64, enabled bool, audit GovernanceAuditInput) (InterceptRule, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	beforeRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `SELECT `+interceptRuleCols+` FROM intercept_rules WHERE id=$1 FOR UPDATE`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return InterceptRule{}, ErrRuleNotFound
-	}
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if beforeRule.Status == RuleStatusRevoked {
-		return InterceptRule{}, ErrRuleRevoked
-	}
-
-	afterRule, err := scanInterceptRule(tx.QueryRowContext(ctx, `
+	return mutateAuditedRule(
+		ctx, d, audit, "intercept_rule", strconv.FormatInt(id, 10), "rule.toggled",
+		lockInterceptRule(id), interceptRuleStatus, nil,
+		func(ctx context.Context, tx *sql.Tx, _ GovernanceAuditInput) (InterceptRule, error) {
+			return scanInterceptRule(tx.QueryRowContext(ctx, `
 UPDATE intercept_rules SET enabled=$2 WHERE id=$1
 RETURNING `+interceptRuleCols, id, enabled))
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	beforeSnap, err := marshalSnapshot(beforeRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	afterSnap, err := marshalSnapshot(afterRule)
-	if err != nil {
-		return InterceptRule{}, err
-	}
-	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
-		ResourceType:   "intercept_rule",
-		ResourceID:     strconv.FormatInt(id, 10),
-		Action:         "rule.toggled",
-		Actor:          audit.Actor,
-		ActorRole:      audit.ActorRole,
-		Reason:         audit.Reason,
-		BeforeSnapshot: beforeSnap,
-		AfterSnapshot:  afterSnap,
-	}); err != nil {
-		return InterceptRule{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return InterceptRule{}, err
-	}
-	return afterRule, nil
+		},
+	)
 }
 
 // CreateInterceptPending inserts a pending approval record and returns its ID.
