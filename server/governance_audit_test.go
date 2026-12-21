@@ -14,6 +14,26 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
+func createGovernanceAuditTestToken(t *testing.T, d *db.DB, jwtKey []byte, username, email, displayName, role, sessID string) string {
+	t.Helper()
+	user, err := d.CreateUser("", username, email, displayName, role, "$2a$10$abcdefghijklmnopqrstuv", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM user_sessions WHERE user_id = $1`, user.ID)
+		_, _ = d.Exec(`DELETE FROM users WHERE id = $1`, user.ID)
+	})
+	if _, err := d.CreateUserSession(sessID, user.ID, time.Now().UTC().Add(time.Hour), "test-agent", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := signJWT(jwtKey, user, sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -32,22 +52,7 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 	tag := fmt.Sprintf("govhttp-%d", time.Now().UnixNano())
 	actor := "admin.bob." + tag + "@example.invalid"
 	role := db.RoleAdmin
-	user, err := d.CreateUser("", "admin-bob-"+tag, actor, "Admin Bob", role, "$2a$10$abcdefghijklmnopqrstuv", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM user_sessions WHERE user_id = $1`, user.ID)
-		_, _ = d.Exec(`DELETE FROM users WHERE id = $1`, user.ID)
-	})
-	sessID := "ses-" + tag
-	if _, err := d.CreateUserSession(sessID, user.ID, time.Now().UTC().Add(time.Hour), "test-agent", "127.0.0.1"); err != nil {
-		t.Fatal(err)
-	}
-	token, err := signJWT(s.jwtKey, user, sessID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-bob-"+tag, actor, "Admin Bob", role, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any, auth bool) *httptest.ResponseRecorder {
 		var body []byte
@@ -311,10 +316,7 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("settings-%d", time.Now().UnixNano())
 	actor := "admin.settings." + tag + "@example.invalid"
-	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-settings-"+tag, actor, "Admin Settings", db.RoleAdmin, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
 		var body []byte
@@ -435,10 +437,7 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("tz-%d", time.Now().UnixNano())
 	actor := "tz.auditor." + tag + "@example.invalid"
-	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "tz-auditor-"+tag, actor, "TZ Auditor", db.RoleAdmin, "ses-"+tag)
 
 	cst := time.FixedZone("Asia/Shanghai", 8*3600)
 	samples := []struct {
