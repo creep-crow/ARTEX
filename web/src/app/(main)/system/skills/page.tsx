@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -329,6 +330,7 @@ export default function SkillsPage() {
   const [detailMcps, setDetailMcps] = React.useState<string[]>([]);
 
   // delete confirmation
+  const confirm = useConfirm();
   const [pendingDelete, setPendingDelete] = React.useState<PendingDelete>(null);
   const [deleting, setDeleting] = React.useState(false);
 
@@ -373,6 +375,7 @@ export default function SkillsPage() {
   // ── Upload a .zip skill ───────────────────────────────────────────────────
   async function uploadZip(file: File, overwrite = false) {
     setUploading(true);
+    let conflictMsg: string | null = null;
     try {
       const r = await api.uploadSkill(file, overwrite);
       toast.success(`已安装 Skill：${r.name}（${r.files} 个文件）`);
@@ -381,15 +384,34 @@ export default function SkillsPage() {
       const msg = (e as Error).message;
       // offer overwrite when the skill already exists
       if (!overwrite && msg.includes("已存在")) {
-        if (window.confirm(`${msg}\n\n是否覆盖同名 Skill？`)) {
-          await uploadZip(file, true);
-          return;
-        }
+        conflictMsg = msg;
       } else {
         toast.error("上传失败：" + msg);
       }
     } finally {
       setUploading(false);
+    }
+
+    if (conflictMsg) {
+      await confirm({
+        title: "覆盖同名 Skill？",
+        description: conflictMsg,
+        impacts: ["将用新上传压缩包中的全部文件替换现有同名 Skill。", "原有 Skill 中未备份的修改将被覆盖且无法恢复。"],
+        confirmLabel: "确认覆盖",
+        variant: "destructive",
+        onConfirm: async () => {
+          setUploading(true);
+          try {
+            const r = await api.uploadSkill(file, true);
+            toast.success(`已覆盖安装 Skill：${r.name}（${r.files} 个文件）`);
+            load();
+          } catch (err) {
+            toast.error("上传失败：" + (err as Error).message);
+          } finally {
+            setUploading(false);
+          }
+        },
+      });
     }
   }
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
