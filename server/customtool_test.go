@@ -6,10 +6,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -34,6 +39,79 @@ func TestRenderTemplateHTTP(t *testing.T) {
 	got := renderTemplate("https://x/submit?flag={flag}", map[string]any{"flag": "CTF{abc}"}, identity)
 	if got != "https://x/submit?flag=CTF{abc}" {
 		t.Fatalf("http render: %q", got)
+	}
+}
+
+func TestRenderTemplateSinglePass(t *testing.T) {
+	// Cross-parameter placeholders and shell metacharacters must not be re-expanded.
+	got := renderTemplate("printf '%s|%s\\n' {a} {b} {unknown}", map[string]any{
+		"a": "; touch /tmp/pwn # {b}",
+		"b": "x'y; touch /tmp/pwn # {a}",
+	}, shellQuote)
+	want := `printf '%s|%s\n' '; touch /tmp/pwn # {b}' 'x'\''y; touch /tmp/pwn # {a}' {unknown}`
+	if got != want {
+		t.Fatalf("single-pass shell render mismatch:\n got: %q\nwant: %q", got, want)
+	}
+
+	// Self-referential placeholder must not be re-expanded.
+	selfGot := renderTemplate("echo {a}", map[string]any{"a": "{a}"}, shellQuote)
+	if selfGot != "echo '{a}'" {
+		t.Fatalf("self-referential render: got %q, want %q", selfGot, "echo '{a}'")
+	}
+
+	// HTTP identity quoting must also expand in a single pass.
+	httpGot := renderTemplate("https://x/submit?flag={flag}&note={note}&keep={missing}", map[string]any{
+		"flag": "CTF{abc}",
+		"note": "literal {flag}",
+	}, identity)
+	httpWant := "https://x/submit?flag=CTF{abc}&note=literal {flag}&keep={missing}"
+	if httpGot != httpWant {
+		t.Fatalf("single-pass http render mismatch:\n got: %q\nwant: %q", httpGot, httpWant)
+	}
+
+	// Empty params and empty keys should be handled deterministically.
+	if empty := renderTemplate("echo {a}", nil, shellQuote); empty != "echo {a}" {
+		t.Fatalf("nil params: got %q", empty)
+	}
+	if emptyKey := renderTemplate("echo {} {a}", map[string]any{"": "v0", "a": "{}"}, shellQuote); emptyKey != "echo 'v0' '{}'" {
+		t.Fatalf("empty key render: got %q", emptyKey)
+	}
+}
+
+func TestRunCommandToolNoCrossParamInjection(t *testing.T) {
+	workDir := t.TempDir()
+	canary := filepath.Join(workDir, "canary")
+
+	execRaw, _ := json.Marshal(map[string]any{
+		"command":    "printf '%s|%s\\n' {a} {b}",
+		"timeout_ms": 10000,
+	})
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key:  "verify_cmd_tool",
+		Kind: "command",
+		Exec: execRaw,
+	})
+
+	argA := "; touch " + canary + " # {b}"
+	argB := "; touch " + canary + " # {a}"
+	inJSON, _ := json.Marshal(map[string]any{
+		"a": argA,
+		"b": argB,
+	})
+
+	res, err := tool.Call(context.Background(), inJSON, &actool.ToolContext{WorkingDir: workDir})
+	if err != nil {
+		t.Fatalf("tool.Call error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("unexpected tool error result: %s", res.Flatten())
+	}
+	if _, statErr := os.Stat(canary); !os.IsNotExist(statErr) {
+		t.Fatalf("command injection occurred: canary file exists at %s", canary)
+	}
+	wantLine := argA + "|" + argB
+	if out := res.Flatten(); !strings.Contains(out, wantLine) {
+		t.Fatalf("output missing literal args %q:\n%s", wantLine, out)
 	}
 }
 
