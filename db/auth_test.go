@@ -278,6 +278,8 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 	for _, table := range []string{
 		"guard_audit_entries",
 		"guard_attributions",
+		"traffic_filter_presets",
+		"proxy_rewrite_rules",
 		"auth_sessions",
 		"auth_audit_events",
 	} {
@@ -292,6 +294,9 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 
 	for _, idx := range []string{
 		"idx_guard_audit_entries_task_id",
+		"idx_traffic_filter_presets_order",
+		"idx_proxy_rewrite_rules_scope",
+		"idx_proxy_rewrite_rules_enabled",
 		"idx_auth_sessions_active",
 		"idx_auth_sessions_subject_active",
 		"idx_auth_sessions_expires_at",

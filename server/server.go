@@ -707,6 +707,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
+	// 任务级代理 Match & Replace 规则
+	mux.HandleFunc("GET /api/tasks/{id}/rewrite-rules", s.taskListRewriteRules)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules", s.taskCreateRewriteRule)
+	mux.HandleFunc("PUT /api/tasks/{id}/rewrite-rules/{rid}", s.taskUpdateRewriteRule)
+	mux.HandleFunc("DELETE /api/tasks/{id}/rewrite-rules/{rid}", s.taskDeleteRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/toggle", s.taskToggleRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/reorder", s.taskReorderRewriteRules)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
@@ -815,6 +822,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/traffic/presets", s.pgCreateTrafficPreset)
 	mux.HandleFunc("PATCH /api/traffic/presets/{id}", s.pgUpdateTrafficPreset)
 	mux.HandleFunc("DELETE /api/traffic/presets/{id}", s.pgDeleteTrafficPreset)
+	// 全局代理 Match & Replace 规则
+	mux.HandleFunc("GET /api/traffic/rewrite-rules", s.trafficListRewriteRules)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules", s.trafficCreateRewriteRule)
+	mux.HandleFunc("PUT /api/traffic/rewrite-rules/{id}", s.trafficUpdateRewriteRule)
+	mux.HandleFunc("DELETE /api/traffic/rewrite-rules/{id}", s.trafficDeleteRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/toggle", s.trafficToggleRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/reorder", s.trafficReorderRewriteRules)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1481,6 +1495,8 @@ type createTaskReq struct {
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	// RewriteRules 任务级代理 Match & Replace 规则(创建时录入,存 proxy_rewrite_rules)。
+	RewriteRules []proxyRewriteRuleReq `json:"rewrite_rules,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1532,12 +1548,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
+	rewriteRules, err := buildTaskRewriteRules(req.RewriteRules)
+	if err != nil {
+		writeErr(w, 400, "任务级替换规则无效："+err.Error())
+		return
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
+		RewriteRules:    rewriteRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3304,14 +3326,19 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"enabled":              s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":                s.m.ProxyAddr(),
+		"count":                count,   // total recorded (unfiltered)
+		"total":                matched, // rows matching the current filter (for pagination)
+		"page":                 page,
+		"size":                 size,
+		"exchanges":            trafficDTOs(ex),
+		"active_rewrite_rules": activeRewriteRules,
 	})
 }
 
@@ -3473,9 +3500,14 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
 	retPolicy := s.m.RetentionPolicy()
 	return map[string]any{
 		"traffic_capture":                  s.m.TrafficEnabled(),
+		"active_rewrite_rules":             activeRewriteRules,
 		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":                       s.m.LLMRecordEnabled(),
 		"llm_record_redact_patterns":       s.m.LLMRecordRedactPatterns(),

@@ -23,6 +23,7 @@ import type {
   FindingTrafficBinding,
   IntentAsset,
   ModelPricing,
+  ProxyRewriteRule,
   ScopeRow,
   Task,
   TaskArchive,
@@ -146,6 +147,79 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+const mockSettings = structuredClone(D.settings);
+let mockRewriteNextId = 100;
+const mockGlobalRewriteRules: ProxyRewriteRule[] = [
+  {
+    id: 1,
+    name: "Acme API Bearer 认证",
+    priority: 10,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "api.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Authorization",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "Bearer eyJhbGciOiJIUzI1NiJ9.mock-token-value",
+    created_at: "2026-12-20T08:00:00Z",
+    updated_at: "2026-12-20T08:00:00Z",
+  },
+  {
+    id: 2,
+    name: "Bug Bounty 标识头",
+    priority: 20,
+    enabled: true,
+    scope_type: "wildcard_host",
+    scope_pattern: "*.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "add",
+    match_key: "X-Bug-Bounty",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "researcher-01",
+    created_at: "2026-12-20T08:05:00Z",
+    updated_at: "2026-12-20T08:05:00Z",
+  },
+  {
+    id: 3,
+    name: "Admin 会话 Cookie",
+    priority: 30,
+    enabled: false,
+    scope_type: "exact_host",
+    scope_pattern: "admin.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Cookie",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "sid=s3cr3t-admin-session-99",
+    created_at: "2026-12-20T08:10:00Z",
+    updated_at: "2026-12-20T08:10:00Z",
+  },
+  {
+    id: 4,
+    name: "移除响应 CSP 限制",
+    priority: 40,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "www.acme.com",
+    methods: [],
+    section: "response_header",
+    action: "remove",
+    match_key: "Content-Security-Policy",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "",
+    created_at: "2026-12-20T08:15:00Z",
+    updated_at: "2026-12-20T08:15:00Z",
+  },
+];
+const mockTaskRewriteRules = new Map<number, ProxyRewriteRule[]>();
 let mockModelPricing: ModelPricing[] = [
   {
     model: "claude-opus-4-8",
@@ -2479,6 +2553,132 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
+  if (path === "/traffic/rewrite-rules" && m === "GET") {
+    const active = mockGlobalRewriteRules.filter((r) => r.enabled).length;
+    return {
+      rules: [...mockGlobalRewriteRules].sort((a, b2) => a.priority - b2.priority || a.id - b2.id),
+      traffic_capture: mockSettings.traffic_capture,
+      active_rewrite_rules: active,
+    };
+  }
+  if (path === "/traffic/rewrite-rules" && m === "POST") {
+    const now = new Date().toISOString();
+    const created: ProxyRewriteRule = {
+      id: ++mockRewriteNextId,
+      name: String(b.name ?? ""),
+      priority: Number(b.priority ?? 100),
+      enabled: b.enabled !== false,
+      scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+      scope_pattern: String(b.scope_pattern ?? ""),
+      methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+      section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+      action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+      match_key: String(b.match_key ?? ""),
+      match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+      match_pattern: String(b.match_pattern ?? ""),
+      replace_value: String(b.replace_value ?? ""),
+      created_at: now,
+      updated_at: now,
+    };
+    mockGlobalRewriteRules.push(created);
+    return created;
+  }
+  if (path === "/traffic/rewrite-rules/reorder" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+    ids.forEach((id, idx) => {
+      const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+      if (rule) rule.priority = (idx + 1) * 10;
+    });
+    mockGlobalRewriteRules.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+    return { ok: true, rules: mockGlobalRewriteRules };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "toggle" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+    if (rule) rule.enabled = Boolean(b.enabled);
+    return { ok: true, enabled: Boolean(b.enabled) };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "PUT") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) {
+      mockGlobalRewriteRules[idx] = {
+        ...mockGlobalRewriteRules[idx],
+        ...b,
+        id,
+        updated_at: new Date().toISOString(),
+      };
+      return mockGlobalRewriteRules[idx];
+    }
+    return { error: "not found" };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) mockGlobalRewriteRules.splice(idx, 1);
+    return { deleted: idx >= 0 };
+  }
+  if (seg[0] === "tasks" && seg[2] === "rewrite-rules") {
+    const taskId = Number(seg[1]);
+    if (!mockTaskRewriteRules.has(taskId)) mockTaskRewriteRules.set(taskId, []);
+    const list = mockTaskRewriteRules.get(taskId)!;
+    if (seg.length === 3 && m === "GET") {
+      return { rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id) };
+    }
+    if (seg.length === 3 && m === "POST") {
+      const now = new Date().toISOString();
+      const created: ProxyRewriteRule = {
+        id: ++mockRewriteNextId,
+        task_id: taskId,
+        name: String(b.name ?? ""),
+        priority: Number(b.priority ?? (list.length + 1) * 10),
+        enabled: b.enabled !== false,
+        scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+        scope_pattern: String(b.scope_pattern ?? ""),
+        methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+        section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+        action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+        match_key: String(b.match_key ?? ""),
+        match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+        match_pattern: String(b.match_pattern ?? ""),
+        replace_value: String(b.replace_value ?? ""),
+        created_at: now,
+        updated_at: now,
+      };
+      list.push(created);
+      return created;
+    }
+    if (seg.length === 4 && seg[3] === "reorder" && m === "POST") {
+      const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+      ids.forEach((id, idx) => {
+        const rule = list.find((r) => r.id === id);
+        if (rule) rule.priority = (idx + 1) * 10;
+      });
+      list.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+      return { ok: true, rules: list };
+    }
+    if (seg.length === 5 && seg[4] === "toggle" && m === "POST") {
+      const rid = Number(seg[3]);
+      const rule = list.find((r) => r.id === rid);
+      if (rule) rule.enabled = Boolean(b.enabled);
+      return { ok: true, enabled: Boolean(b.enabled) };
+    }
+    if (seg.length === 4 && m === "PUT") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...b, id: rid, task_id: taskId, updated_at: new Date().toISOString() };
+        return list[idx];
+      }
+      return { error: "not found" };
+    }
+    if (seg.length === 4 && m === "DELETE") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) list.splice(idx, 1);
+      return { deleted: idx >= 0 };
+    }
+  }
   if (path === "/traffic/presets" && m === "GET") {
     return { presets: structuredClone(mockTrafficPresets) };
   }
@@ -2592,6 +2792,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const size = Number(q.get("size") ?? "50") || 50;
     return {
       ...D.traffic,
+      enabled: mockSettings.traffic_capture,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
       total: filtered.length,
       page,
       size,
@@ -2666,8 +2868,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       },
     };
   }
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") {
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
+  if (path === "/settings" && m === "PUT") {
+    Object.assign(mockSettings, b);
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
