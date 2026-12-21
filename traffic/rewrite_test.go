@@ -359,3 +359,59 @@ func TestRewriteLiveProxyEndToEnd(t *testing.T) {
 		t.Errorf("disabled body rule should leave marker intact, got %q", string(body2))
 	}
 }
+
+func TestValidateRewriteRuleClearsUnusedFields(t *testing.T) {
+	// Action "remove" on header clears stale replace_value, match_pattern, and resets match_mode.
+	removeRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestHeader,
+		Action:       ActionRemove,
+		MatchKey:     "Authorization",
+		MatchMode:    MatchModeRegex,
+		MatchPattern: "old-dummy-.*",
+		ReplaceValue: "Bearer stale-dummy-secret",
+	}
+	if err := ValidateRewriteRule(&removeRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(remove): %v", err)
+	}
+	if removeRule.ReplaceValue != "" || removeRule.MatchPattern != "" || removeRule.MatchMode != MatchModeString {
+		t.Fatalf("remove rule did not clear unused fields: %+v", removeRule)
+	}
+
+	// Action "set" clears stale match_pattern and resets match_mode while keeping replace_value.
+	setRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestHeader,
+		Action:       ActionSet,
+		MatchKey:     "Cookie",
+		MatchMode:    MatchModeRegex,
+		MatchPattern: "[not-even-valid-regex",
+		ReplaceValue: "sid=dummy-001",
+	}
+	if err := ValidateRewriteRule(&setRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(set): %v", err)
+	}
+	if setRule.MatchPattern != "" || setRule.MatchMode != MatchModeString || setRule.ReplaceValue != "sid=dummy-001" {
+		t.Fatalf("set rule did not normalize unused fields: %+v", setRule)
+	}
+
+	// Body section clears stale match_key.
+	bodyRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestBody,
+		Action:       ActionReplace,
+		MatchKey:     "Authorization",
+		MatchMode:    MatchModeString,
+		MatchPattern: "old-dummy",
+		ReplaceValue: "new-dummy",
+	}
+	if err := ValidateRewriteRule(&bodyRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(body): %v", err)
+	}
+	if bodyRule.MatchKey != "" {
+		t.Fatalf("body rule did not clear match_key: %+v", bodyRule)
+	}
+}

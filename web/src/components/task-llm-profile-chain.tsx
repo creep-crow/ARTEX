@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
-import { ArrowDownIcon, ArrowUpIcon, XIcon } from "lucide-react";
+import Link from "next/link";
+
+import { AlertTriangleIcon, ArrowDownIcon, ArrowRightIcon, ArrowUpIcon, XIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -136,7 +138,23 @@ export function TaskLLMProfileChain({
       </Combobox>
 
       {value.length === 0 ? (
-        <p className="text-muted-foreground text-xs">未指定配置时，任务跟随 Agent 或全局激活配置。</p>
+        profilesUnavailable ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-800 text-xs dark:text-amber-300">
+            <span className="flex items-center gap-1.5">
+              <AlertTriangleIcon className="size-3.5 shrink-0" />
+              尚未配置可用的 LLM 提供商，无法运行任务。
+            </span>
+            <Link
+              href="/system/llm"
+              className="inline-flex shrink-0 items-center gap-1 font-medium underline underline-offset-4 hover:opacity-80"
+            >
+              前往配置 LLM
+              <ArrowRightIcon className="size-3" />
+            </Link>
+          </div>
+        ) : (
+          <p className="text-muted-foreground text-xs">未指定配置时，任务跟随 Agent 或全局激活配置。</p>
+        )
       ) : (
         <div className="flex flex-col divide-y rounded-lg border">
           {value.map((id, index) => {

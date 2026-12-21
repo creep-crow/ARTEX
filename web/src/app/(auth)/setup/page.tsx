@@ -49,7 +49,16 @@ export default function SetupPage() {
     try {
       const res = await api.initPassword(password);
       if (res.user) auth.setCachedUser(res.user);
-      window.location.replace("/function/tasks");
+      let nextPath = "/function/tasks";
+      try {
+        const stats = await api.stats();
+        if (!stats.llm_configured) {
+          nextPath = "/system/llm?onboarding=1";
+        }
+      } catch {
+        // Fall back cleanly to /function/tasks if the readiness check fails.
+      }
+      window.location.replace(nextPath);
     } catch (err) {
       setError(err instanceof Error ? err.message : "初始化失败");
     } finally {

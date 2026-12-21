@@ -539,6 +539,32 @@ func (s *Server) extractToken(r *http.Request) (token string, transport string, 
 	return "", "", false
 }
 
+// verifyAdminSession validates the request's PostgreSQL-backed session (from
+// HttpOnly cookie or Authorization: Bearer header) and requires both a
+// non-empty subject and an explicit "admin" role on the stored session row.
+// Sessions with missing, empty, or non-admin roles fail closed so privileged
+// opt-outs cannot bypass role checks.
+func (s *Server) verifyAdminSession(r *http.Request) (authActor, bool) {
+	tok, _, _ := s.extractToken(r)
+	if tok == "" {
+		return authActor{}, false
+	}
+	store := s.sessionStore()
+	if store == nil {
+		return authActor{}, false
+	}
+	sess, err := store.ValidateAuthSession(hashSessionToken(tok))
+	if err != nil || sess == nil {
+		return authActor{}, false
+	}
+	subject := strings.TrimSpace(sess.Subject)
+	role := strings.TrimSpace(sess.Role)
+	if subject == "" || !strings.EqualFold(role, "admin") {
+		return authActor{}, false
+	}
+	return authActor{Actor: subject, Role: role}, true
+}
+
 // recordAuthAudit logs a structured JSON authentication audit event and
 // persists it to auth_audit_events. Never pass raw session tokens, plaintext
 // passwords, or password hashes in ev.
