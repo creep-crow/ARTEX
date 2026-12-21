@@ -533,12 +533,7 @@ export default function FindingsPage() {
   }, []);
 
   const refreshAfterBatchMutation = React.useCallback(() => {
-    api
-      .findingStats()
-      .then(setStats)
-      .catch(() => {
-        // Keep the previous aggregate snapshot until the next poll.
-      });
+    refreshStats();
     refreshActiveRetestsNow();
     if (view === "asset") {
       void loadFlat();
@@ -556,7 +551,7 @@ export default function FindingsPage() {
         void loadGroup(key, state.page, state.pageSize);
       }
     }
-  }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, view]);
+  }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, refreshStats, view]);
 
   const handleBatchStatus = React.useCallback(
     async (nextStatus: FindingStatus) => {
