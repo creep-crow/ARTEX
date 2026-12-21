@@ -766,7 +766,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
 	mux.HandleFunc("PATCH /api/exploration/findings/batch/status", s.batchPatchFindingStatus)
 	mux.HandleFunc("POST /api/exploration/findings/batch/delete", s.batchDeleteFindings)
-	mux.HandleFunc("POST /api/exploration/findings/batch/retests", s.batchStartFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
 	mux.HandleFunc("PATCH /api/exploration/findings/{id}", s.patchFinding)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)

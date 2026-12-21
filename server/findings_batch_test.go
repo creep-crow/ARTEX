@@ -1,17 +1,14 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
 )
 
 func batchFindingReq(handler http.HandlerFunc, method, path string, payload any) *httptest.ResponseRecorder {
@@ -172,83 +169,5 @@ func TestBatchDeleteFindingsValidationAndTransaction(t *testing.T) {
 	}
 	if remNodes != 0 {
 		t.Fatalf("expected originating exploration_nodes removed, remaining=%d", remNodes)
-	}
-}
-
-func TestBatchStartFindingRetestsDedupAndGuardrails(t *testing.T) {
-	s, fid1 := newRetestServer(t)
-	fid2, err := s.m.pg.AddFinding(0, 0, "RCE", "batch-retest-2", "critical", "summary", "proof", "worker", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		waitRetestIdle(t, s)
-		_, _ = s.m.pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid2)
-		_, _ = s.m.pg.DeleteFinding(fid2)
-	})
-
-	var calls atomic.Int32
-	setRetestProvider(s, retestProvider{complete: func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-		calls.Add(1)
-		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("retest done")}}, "end_turn", llm.Usage{}, nil
-	}})
-
-	// Empty IDs -> 400
-	w := batchFindingReq(s.batchStartFindingRetests, http.MethodPost, "/api/exploration/findings/batch/retests", map[string]any{
-		"ids":   []string{},
-		"notes": "",
-	})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("empty ids: status=%d body=%s", w.Code, w.Body.String())
-	}
-
-	// >20 IDs -> 400
-	tooMany := make([]int64, db.MaxFindingRetestBatchSize+1)
-	for i := range tooMany {
-		tooMany[i] = int64(i + 1)
-	}
-	w = batchFindingReq(s.batchStartFindingRetests, http.MethodPost, "/api/exploration/findings/batch/retests", map[string]any{
-		"ids":   tooMany,
-		"notes": "check patch",
-	})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("oversized retest batch: status=%d body=%s", w.Code, w.Body.String())
-	}
-
-	// Pre-create an active retest for fid1 so batch skips fid1 and starts fid2
-	if _, _, created, err := s.m.pg.CreateFindingRetest(t.Context(), fid1, "existing"); err != nil || !created {
-		t.Fatalf("pre-create active retest: created=%v err=%v", created, err)
-	}
-
-	w = batchFindingReq(s.batchStartFindingRetests, http.MethodPost, "/api/exploration/findings/batch/retests", map[string]any{
-		"ids":   []string{strconv.FormatInt(fid1, 10), strconv.FormatInt(fid2, 10)},
-		"notes": "shared patch note",
-	})
-	if w.Code != http.StatusAccepted {
-		t.Fatalf("batch retest: status=%d body=%s", w.Code, w.Body.String())
-	}
-	var resp struct {
-		Started    int      `json:"started"`
-		Skipped    int      `json:"skipped"`
-		Missing    int      `json:"missing"`
-		StartedIDs []string `json:"started_ids"`
-		SkippedIDs []string `json:"skipped_ids"`
-		MissingIDs []string `json:"missing_ids"`
-	}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
-	}
-	if resp.Started != 1 || resp.Skipped != 1 || resp.Missing != 0 {
-		t.Fatalf("unexpected counts: %+v", resp)
-	}
-	if len(resp.StartedIDs) != 1 || resp.StartedIDs[0] != strconv.FormatInt(fid2, 10) {
-		t.Fatalf("StartedIDs=%v, want [%d]", resp.StartedIDs, fid2)
-	}
-	if len(resp.SkippedIDs) != 1 || resp.SkippedIDs[0] != strconv.FormatInt(fid1, 10) {
-		t.Fatalf("SkippedIDs=%v, want [%d]", resp.SkippedIDs, fid1)
-	}
-	waitRetestIdle(t, s)
-	if calls.Load() == 0 {
-		t.Fatal("expected retester conversation to run for newly started finding")
 	}
 }

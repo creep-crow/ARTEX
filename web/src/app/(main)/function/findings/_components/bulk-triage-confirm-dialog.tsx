@@ -1,0 +1,215 @@
+"use client";
+
+import * as React from "react";
+
+import { EyeOffIcon, TriangleAlertIcon, XIcon } from "lucide-react";
+
+import { StatusBadge } from "@/components/status-badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Spinner } from "@/components/ui/spinner";
+import { statusMeta } from "@/lib/status";
+import type { FindingStatus, Severity } from "@/lib/types";
+
+import { MAX_BULK_MUTATION_SIZE } from "./bulk-triage-bar";
+
+export interface SelectedFindingSummary {
+  id: string;
+  name: string;
+  vulnclass: string;
+  severity: Severity;
+  status: FindingStatus;
+  task_id: string | null;
+}
+
+export type BulkTriagePendingAction = { type: "status"; status: FindingStatus } | { type: "delete" };
+
+interface BulkTriageConfirmDialogProps {
+  action: BulkTriagePendingAction;
+  selectedIds: string[];
+  visibleIds: Set<string>;
+  summaries: Record<string, SelectedFindingSummary>;
+  submitting: boolean;
+  onExcludeId: (id: string) => void;
+  onConfirm: (targetIds: string[]) => void;
+  onClose: () => void;
+}
+
+export function BulkTriageConfirmDialog({
+  action,
+  selectedIds,
+  visibleIds,
+  summaries,
+  submitting,
+  onExcludeId,
+  onConfirm,
+  onClose,
+}: BulkTriageConfirmDialogProps) {
+  const visibleSelectedIds = React.useMemo(
+    () => selectedIds.filter((id) => visibleIds.has(id)),
+    [selectedIds, visibleIds],
+  );
+  const hiddenSelectedIds = React.useMemo(
+    () => selectedIds.filter((id) => !visibleIds.has(id)),
+    [selectedIds, visibleIds],
+  );
+
+  // When both visible and invisible records are selected, default to "visible"
+  // so operators do not accidentally mutate hidden records after filtering/paginating/refreshing.
+  const [scopeMode, setScopeMode] = React.useState<"visible" | "all">(() =>
+    hiddenSelectedIds.length > 0 && visibleSelectedIds.length > 0 ? "visible" : "all",
+  );
+
+  const isDelete = action.type === "delete";
+  const targetStatusLabel = action.type === "status" ? statusMeta("finding", action.status).label : "";
+  const targetIds = scopeMode === "visible" ? visibleSelectedIds : selectedIds;
+  const hiddenInTarget = targetIds.filter((id) => !visibleIds.has(id)).length;
+  const exceedsLimit = targetIds.length > MAX_BULK_MUTATION_SIZE;
+  const hasMixedVisibility = hiddenSelectedIds.length > 0 && visibleSelectedIds.length > 0;
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-xl">
+        <DialogHeader>
+          <DialogTitle>{isDelete ? "确认批量删除漏洞" : `确认批量修改状态为「${targetStatusLabel}」`}</DialogTitle>
+          <DialogDescription>
+            {isDelete
+              ? "将在单个事务中永久删除所选漏洞及其来源探索节点，删除后无法恢复。提交前请确认实际删除范围。"
+              : "将在单个事务中更新所选漏洞的处置状态并同步登记通知事件。提交前请确认实际修改范围。"}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="flex flex-col gap-3">
+          {hiddenSelectedIds.length > 0 && (
+            <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+              <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <p className="leading-relaxed">
+                {visibleSelectedIds.length > 0
+                  ? `当前已选共 ${selectedIds.length} 条，其中 ${hiddenSelectedIds.length} 条在当前视图/分页不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。默认仅操作当前可见的 ${visibleSelectedIds.length} 条，如需包含不可见记录请手动切换范围。`
+                  : `当前已选的 ${selectedIds.length} 条记录在当前视图/分页中均不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。请核对下方列表后再确认提交。`}
+              </p>
+            </div>
+          )}
+
+          {hasMixedVisibility && (
+            <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 px-3 py-2.5">
+              <span className="text-xs font-medium text-muted-foreground">实际生效范围</span>
+              <RadioGroup
+                value={scopeMode}
+                onValueChange={(value) => setScopeMode(value as "visible" | "all")}
+                className="gap-2"
+              >
+                <label htmlFor="bulk-scope-visible" className="flex cursor-pointer items-center gap-2 text-sm">
+                  <RadioGroupItem id="bulk-scope-visible" value="visible" disabled={submitting} />
+                  <span>仅当前可见（{visibleSelectedIds.length} 条）</span>
+                </label>
+                <label htmlFor="bulk-scope-all" className="flex cursor-pointer items-center gap-2 text-sm">
+                  <RadioGroupItem id="bulk-scope-all" value="all" disabled={submitting} />
+                  <span>
+                    全部已选（{selectedIds.length} 条，含 {hiddenSelectedIds.length} 条当前不可见）
+                  </span>
+                </label>
+              </RadioGroup>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span className="font-medium tabular-nums">
+                本次将{isDelete ? "删除" : "修改"}的记录（共 {targetIds.length} 条）
+              </span>
+              {hiddenInTarget > 0 && (
+                <span className="inline-flex items-center gap-1 text-amber-700 tabular-nums dark:text-amber-300">
+                  <EyeOffIcon className="size-3.5" aria-hidden="true" />含 {hiddenInTarget} 条当前不可见
+                </span>
+              )}
+            </div>
+
+            {targetIds.length === 0 ? (
+              <div className="rounded-md border border-dashed py-6 text-center text-xs text-muted-foreground">
+                当前范围内没有待处理的记录
+              </div>
+            ) : (
+              <ul className="max-h-56 divide-y overflow-y-auto rounded-md border">
+                {targetIds.map((id) => {
+                  const summary = summaries[id];
+                  const isVisible = visibleIds.has(id);
+                  const title = summary ? summary.name || summary.vulnclass || `漏洞 #${id}` : `漏洞 #${id}`;
+                  return (
+                    <li key={id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="shrink-0 font-mono text-muted-foreground tabular-nums">#{id}</span>
+                        {summary && <StatusBadge domain="severity" value={summary.severity} dot />}
+                        <span className="truncate font-medium" title={title}>
+                          {title}
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {summary && <StatusBadge domain="finding" value={summary.status} />}
+                        {!isVisible && (
+                          <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            <EyeOffIcon className="size-3" aria-hidden="true" />
+                            当前不可见
+                          </span>
+                        )}
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={submitting}
+                          aria-label={`移出漏洞 #${id}`}
+                          onClick={() => onExcludeId(id)}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {exceedsLimit && (
+            <p className="text-xs text-destructive">
+              单次最多支持 {MAX_BULK_MUTATION_SIZE} 条，当前范围共 {targetIds.length} 条，请缩小范围后再提交。
+            </p>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" disabled={submitting} onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            variant={isDelete ? "destructive" : "default"}
+            disabled={submitting || targetIds.length === 0 || exceedsLimit}
+            onClick={() => onConfirm(targetIds)}
+          >
+            {submitting && <Spinner data-icon="inline-start" />}
+            {isDelete
+              ? submitting
+                ? "删除中…"
+                : `确认删除 ${targetIds.length} 条漏洞`
+              : submitting
+                ? "更新中…"
+                : `确认修改 ${targetIds.length} 条`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

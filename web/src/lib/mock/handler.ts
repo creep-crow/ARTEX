@@ -1965,68 +1965,6 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     return { deleted: deleted_ids.length, deleted_ids, missing_ids };
   }
-  if (path === "/exploration/findings/batch/retests" && m === "POST") {
-    const rawIds = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : [];
-    const notes = String(b.notes ?? "").trim();
-    if (rawIds.length === 0 || rawIds.length > 20) throw new Error("ids must contain 1-20 finding ids");
-    const uniqueIds = [...new Set(rawIds)];
-    const started_ids: string[] = [];
-    const skipped_ids: string[] = [];
-    const missing_ids: string[] = [];
-    const retests: FindingRetest[] = [];
-    const now = new Date().toISOString();
-    for (const id of uniqueIds) {
-      const finding = mockFindings.find((item) => item.id === id);
-      if (!finding) {
-        missing_ids.push(id);
-        continue;
-      }
-      const findingID = D.findings.findIndex((item) => item.id === finding.id) + 1;
-      const existing = mockRetests.find(
-        (item) => item.finding_id === findingID && ["pending", "running"].includes(item.status),
-      );
-      if (existing) {
-        skipped_ids.push(id);
-        retests.push(structuredClone(existing));
-        continue;
-      }
-      const conversationID = mockConversations.reduce((max, item) => Math.max(max, item.id), 0) + 1;
-      mockConversations.unshift({
-        id: conversationID,
-        agent_key: "retester",
-        title: `复测 #${finding.id} · ${finding.name || finding.vulnclass}`,
-        pinned: false,
-        created_at: now,
-        updated_at: now,
-      });
-      const retest: FindingRetest = {
-        id: mockRetests.length + 1,
-        finding_id: findingID,
-        conversation_id: conversationID,
-        status: "running",
-        verdict: "",
-        notes,
-        summary: "",
-        evidence: "",
-        error: "",
-        created_at: now,
-        started_at: now,
-        finished_at: null,
-      };
-      mockRetests.unshift(retest);
-      started_ids.push(id);
-      retests.push(structuredClone(retest));
-    }
-    return {
-      started: started_ids.length,
-      skipped: skipped_ids.length,
-      missing: missing_ids.length,
-      started_ids,
-      skipped_ids,
-      missing_ids,
-      retests,
-    };
-  }
   if (path === "/exploration/findings/retests/active" && m === "GET") {
     return {
       retests: mockRetests

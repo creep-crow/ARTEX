@@ -49,11 +49,8 @@ const (
 	FindingRiskAccepted  = "risk_accepted"  // 风险接受
 )
 
-// Batch triage guardrails shared by DB and HTTP handlers.
-const (
-	MaxFindingBatchSize       = 200
-	MaxFindingRetestBatchSize = 20
-)
+// Batch triage guardrail shared by DB and HTTP handlers.
+const MaxFindingBatchSize = 200
 
 // uniqueSortedPositiveIDs deduplicates positive finding IDs and sorts them
 // ascending so multi-row transactions lock rows in a deterministic order.

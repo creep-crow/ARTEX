@@ -28,7 +28,6 @@ import type {
   BatchCategoryItem,
   BatchControlItem,
   BatchFindingDeleteResponse,
-  BatchFindingRetestResponse,
   BatchFindingStatusResponse,
   ChatAttachment,
   CommandRecord,
@@ -716,9 +715,6 @@ export const api = {
   // 批量删除漏洞与来源探索节点（单事务，单次最多 200 条）。
   batchDeleteFindings: (ids: string[]) =>
     post<BatchFindingDeleteResponse>("/exploration/findings/batch/delete", { ids }),
-  // 批量发起复测（跳过已有活跃复测的漏洞，单次最多 20 条）。
-  batchStartFindingRetests: (ids: string[], notes: string) =>
-    post<BatchFindingRetestResponse>("/exploration/findings/batch/retests", { ids, notes }),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),

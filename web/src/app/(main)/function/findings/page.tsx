@@ -21,16 +21,6 @@ import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { StaleDataBanner } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -64,8 +54,12 @@ import type {
 import { cn } from "@/lib/utils";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
-import { BatchRetestDialog } from "./_components/batch-retest-dialog";
-import { BulkTriageBar, MAX_BULK_MUTATION_SIZE, MAX_BULK_RETEST_SIZE } from "./_components/bulk-triage-bar";
+import { BulkTriageBar } from "./_components/bulk-triage-bar";
+import {
+  BulkTriageConfirmDialog,
+  type BulkTriagePendingAction,
+  type SelectedFindingSummary,
+} from "./_components/bulk-triage-confirm-dialog";
 import {
   FINDING_STATUSES,
   type FindingEdit,
@@ -264,15 +258,87 @@ export default function FindingsPage() {
 
   // 勾选导出 / 批量处置:按 finding_id(独立表 id)记选中项,跨页保留。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [selectedSummaries, setSelectedSummaries] = React.useState<Record<string, SelectedFindingSummary>>({});
+  const [pendingBulkAction, setPendingBulkAction] = React.useState<BulkTriagePendingAction | null>(null);
   const [bulkUpdatingStatus, setBulkUpdatingStatus] = React.useState(false);
-  const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
   const [bulkDeleting, setBulkDeleting] = React.useState(false);
-  const [bulkRetestOpen, setBulkRetestOpen] = React.useState(false);
   // 导出弹窗状态:范围(当前筛选/全部/选中) × 格式(md 单文件/md 分文件 zip/csv/json)。
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
   const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "csv" | "json">("md-single");
   const [exporting, setExporting] = React.useState(false);
+
+  // 当前视图中实际渲染在屏幕上的发现列表，用于在批量操作前区分“当前可见”与“当前不可见”的已选项。
+  const visibleFindings = React.useMemo(() => {
+    if (view === "flat" || view === "asset") return flat.items;
+    const items: Finding[] = [];
+    for (const group of groups) {
+      const key = findingGroupKey(group);
+      if (!expandedGroups.has(key)) continue;
+      const state = groupFindings[key];
+      if (state?.items.length) items.push(...state.items);
+    }
+    return items;
+  }, [expandedGroups, flat.items, groupFindings, groups, view]);
+
+  const visibleIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of visibleFindings) {
+      if (item.finding_id) ids.add(item.finding_id);
+    }
+    return ids;
+  }, [visibleFindings]);
+
+  const selectedIdList = React.useMemo(() => [...selectedIds], [selectedIds]);
+  const hiddenSelectedCount = React.useMemo(
+    () => selectedIdList.filter((id) => !visibleIds.has(id)).length,
+    [selectedIdList, visibleIds],
+  );
+
+  // 同步已选项的元数据快照，便于在跨页/改筛选/刷新后于确认弹窗中展示每条待操作记录。
+  React.useEffect(() => {
+    if (selectedIds.size === 0) {
+      setSelectedSummaries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    const visibleById = new Map<string, Finding>();
+    for (const item of visibleFindings) {
+      if (item.finding_id) visibleById.set(item.finding_id, item);
+    }
+    setSelectedSummaries((prev) => {
+      let changed = false;
+      const next: Record<string, SelectedFindingSummary> = {};
+      for (const id of selectedIds) {
+        const live = visibleById.get(id);
+        if (live) {
+          const summary: SelectedFindingSummary = {
+            id,
+            name: live.name ?? "",
+            vulnclass: live.vulnclass,
+            severity: live.severity,
+            status: live.status,
+            task_id: live.task_id ?? null,
+          };
+          const old = prev[id];
+          if (
+            !old ||
+            old.name !== summary.name ||
+            old.vulnclass !== summary.vulnclass ||
+            old.severity !== summary.severity ||
+            old.status !== summary.status ||
+            old.task_id !== summary.task_id
+          ) {
+            changed = true;
+          }
+          next[id] = summary;
+        } else if (prev[id]) {
+          next[id] = prev[id];
+        }
+      }
+      if (!changed && Object.keys(next).length === Object.keys(prev).length) return prev;
+      return next;
+    });
+  }, [selectedIds, visibleFindings]);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -554,13 +620,8 @@ export default function FindingsPage() {
   }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, refreshStats, view]);
 
   const handleBatchStatus = React.useCallback(
-    async (nextStatus: FindingStatus) => {
-      const ids = [...selectedIds];
+    async (nextStatus: FindingStatus, ids: string[]) => {
       if (ids.length === 0 || bulkUpdatingStatus) return;
-      if (ids.length > MAX_BULK_MUTATION_SIZE) {
-        toast.error(`批量修改状态单次最多支持 ${MAX_BULK_MUTATION_SIZE} 条，当前已选 ${ids.length} 条`);
-        return;
-      }
       setBulkUpdatingStatus(true);
       try {
         const result = await api.batchSetFindingStatus(ids, nextStatus);
@@ -586,6 +647,7 @@ export default function FindingsPage() {
             return next;
           });
         }
+        setPendingBulkAction(null);
         refreshAfterBatchMutation();
       } catch (e) {
         toast.error(`批量更新状态失败：${(e as Error).message}`);
@@ -593,55 +655,51 @@ export default function FindingsPage() {
         setBulkUpdatingStatus(false);
       }
     },
-    [bulkUpdatingStatus, refreshAfterBatchMutation, selectedIds, status],
+    [bulkUpdatingStatus, refreshAfterBatchMutation, status],
   );
 
-  const handleOpenBatchDelete = React.useCallback(() => {
-    if (selectedIds.size === 0) return;
-    if (selectedIds.size > MAX_BULK_MUTATION_SIZE) {
-      toast.error(`批量删除单次最多支持 ${MAX_BULK_MUTATION_SIZE} 条，当前已选 ${selectedIds.size} 条`);
-      return;
-    }
-    setBulkDeleteOpen(true);
-  }, [selectedIds.size]);
+  const handleConfirmBatchDelete = React.useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0 || bulkDeleting) return;
+      setBulkDeleting(true);
+      try {
+        const result = await api.batchDeleteFindings(ids);
+        const removed = new Set<string>([...result.deleted_ids, ...result.missing_ids]);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of removed) next.delete(id);
+          return next;
+        });
+        setExpanded((cur) => {
+          if (cur?.startsWith("finding:") && removed.has(cur.slice("finding:".length))) {
+            setEdit(null);
+            return null;
+          }
+          return cur;
+        });
+        setPendingBulkAction(null);
+        toast.success(result.deleted > 0 ? `已删除 ${result.deleted} 条漏洞` : "所选漏洞已不存在");
+        refreshAfterBatchMutation();
+      } catch (e) {
+        toast.error(`批量删除失败：${(e as Error).message}`);
+      } finally {
+        setBulkDeleting(false);
+      }
+    },
+    [bulkDeleting, refreshAfterBatchMutation],
+  );
 
-  const handleConfirmBatchDelete = React.useCallback(async () => {
-    const ids = [...selectedIds];
-    if (ids.length === 0 || bulkDeleting) return;
-    setBulkDeleting(true);
-    try {
-      const result = await api.batchDeleteFindings(ids);
-      const removed = new Set<string>([...result.deleted_ids, ...result.missing_ids]);
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of removed) next.delete(id);
-        return next;
-      });
-      setExpanded((cur) => {
-        if (cur?.startsWith("finding:") && removed.has(cur.slice("finding:".length))) {
-          setEdit(null);
-          return null;
-        }
-        return cur;
-      });
-      setBulkDeleteOpen(false);
-      toast.success(result.deleted > 0 ? `已删除 ${result.deleted} 条漏洞` : "所选漏洞已不存在");
-      refreshAfterBatchMutation();
-    } catch (e) {
-      toast.error(`批量删除失败：${(e as Error).message}`);
-    } finally {
-      setBulkDeleting(false);
-    }
-  }, [bulkDeleting, refreshAfterBatchMutation, selectedIds]);
-
-  const handleOpenBatchRetest = React.useCallback(() => {
-    if (selectedIds.size === 0) return;
-    if (selectedIds.size > MAX_BULK_RETEST_SIZE) {
-      toast.error(`批量复测单次最多支持 ${MAX_BULK_RETEST_SIZE} 条，当前已选 ${selectedIds.size} 条`);
-      return;
-    }
-    setBulkRetestOpen(true);
-  }, [selectedIds.size]);
+  const handleConfirmBulkAction = React.useCallback(
+    (targetIds: string[]) => {
+      if (!pendingBulkAction) return;
+      if (pendingBulkAction.type === "status") {
+        void handleBatchStatus(pendingBulkAction.status, targetIds);
+      } else {
+        void handleConfirmBatchDelete(targetIds);
+      }
+    },
+    [handleBatchStatus, handleConfirmBatchDelete, pendingBulkAction],
+  );
 
   // Reset every view's pagination and expansion when a shared finding filter changes.
   React.useEffect(() => {
@@ -1264,53 +1322,28 @@ export default function FindingsPage() {
 
       <BulkTriageBar
         selectedCount={selectedIds.size}
+        hiddenCount={hiddenSelectedCount}
         updatingStatus={bulkUpdatingStatus}
         deleting={bulkDeleting}
-        onStatusChange={(nextStatus) => void handleBatchStatus(nextStatus)}
-        onRetest={handleOpenBatchRetest}
+        onStatusChange={(nextStatus) => setPendingBulkAction({ type: "status", status: nextStatus })}
         onExport={openExport}
-        onDelete={handleOpenBatchDelete}
+        onDelete={() => setPendingBulkAction({ type: "delete" })}
         onClear={() => setSelectedIds(new Set())}
       />
 
-      {bulkRetestOpen ? (
-        <BatchRetestDialog
-          findingIds={[...selectedIds]}
-          onCompleted={() => refreshAfterBatchMutation()}
-          onClose={() => setBulkRetestOpen(false)}
+      {pendingBulkAction ? (
+        <BulkTriageConfirmDialog
+          key={pendingBulkAction.type === "status" ? `status:${pendingBulkAction.status}` : "delete"}
+          action={pendingBulkAction}
+          selectedIds={selectedIdList}
+          visibleIds={visibleIds}
+          summaries={selectedSummaries}
+          submitting={bulkUpdatingStatus || bulkDeleting}
+          onExcludeId={(id) => toggleSelected(id, false)}
+          onConfirm={handleConfirmBulkAction}
+          onClose={() => setPendingBulkAction(null)}
         />
       ) : null}
-
-      <AlertDialog
-        open={bulkDeleteOpen}
-        onOpenChange={(open) => {
-          if (!open && bulkDeleting) return;
-          setBulkDeleteOpen(open);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>确认批量删除 {selectedIds.size} 条漏洞？</AlertDialogTitle>
-            <AlertDialogDescription>
-              此操作将在单个事务中永久删除已选中的 {selectedIds.size} 条漏洞记录及其来源探索节点，删除后无法恢复。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={bulkDeleting}>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={bulkDeleting}
-              onClick={(event) => {
-                event.preventDefault();
-                void handleConfirmBatchDelete();
-              }}
-            >
-              {bulkDeleting && <Spinner data-icon="inline-start" />}
-              {bulkDeleting ? "删除中…" : `删除 ${selectedIds.size} 条漏洞`}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
 
       {retestFinding?.finding_id ? (
         <FindingRetestDialog

@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { DownloadIcon, RotateCcwIcon, Trash2Icon, XIcon } from "lucide-react";
+import { DownloadIcon, EyeOffIcon, Trash2Icon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -13,14 +13,13 @@ import type { FindingStatus } from "@/lib/types";
 import { FINDING_STATUSES } from "./findings-table";
 
 export const MAX_BULK_MUTATION_SIZE = 200;
-export const MAX_BULK_RETEST_SIZE = 20;
 
 interface BulkTriageBarProps {
   selectedCount: number;
+  hiddenCount: number;
   updatingStatus: boolean;
   deleting: boolean;
   onStatusChange: (status: FindingStatus) => void;
-  onRetest: () => void;
   onExport: () => void;
   onDelete: () => void;
   onClear: () => void;
@@ -28,10 +27,10 @@ interface BulkTriageBarProps {
 
 export function BulkTriageBar({
   selectedCount,
+  hiddenCount,
   updatingStatus,
   deleting,
   onStatusChange,
-  onRetest,
   onExport,
   onDelete,
   onClear,
@@ -48,6 +47,11 @@ export function BulkTriageBar({
         className="pointer-events-auto flex w-fit max-w-full flex-wrap items-center gap-2 rounded-xl border bg-background/95 px-3.5 py-2.5 shadow-lg backdrop-blur supports-[backdrop-filter]:bg-background/85"
       >
         <span className="text-sm font-medium tabular-nums">已选 {selectedCount} 条</span>
+        {hiddenCount > 0 && (
+          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-700 tabular-nums dark:text-amber-300">
+            <EyeOffIcon className="size-3.5" aria-hidden="true" />含 {hiddenCount} 条当前不可见
+          </span>
+        )}
         <span className="h-4 w-px bg-border" aria-hidden="true" />
 
         <Select
@@ -76,11 +80,6 @@ export function BulkTriageBar({
             ))}
           </SelectContent>
         </Select>
-
-        <Button size="sm" variant="outline" disabled={busy} onClick={onRetest}>
-          <RotateCcwIcon />
-          批量复测
-        </Button>
 
         <Button size="sm" variant="outline" disabled={busy} onClick={onExport}>
           <DownloadIcon />

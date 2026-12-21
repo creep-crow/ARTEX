@@ -563,16 +563,6 @@ export interface BatchFindingDeleteResponse {
   missing_ids: string[];
 }
 
-export interface BatchFindingRetestResponse {
-  started: number;
-  skipped: number;
-  missing: number;
-  started_ids: string[];
-  skipped_ids: string[];
-  missing_ids: string[];
-  retests: FindingRetest[];
-}
-
 // FindingStats 是发现全表聚合(统计卡 + 漏洞类型下拉),服务端计算,不受分页影响。
 export interface FindingStats {
   total: number;
