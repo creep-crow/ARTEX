@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 const (
@@ -59,6 +61,7 @@ type TaskArchive struct {
 	Error                   string          `json:"error,omitempty"`
 	Warnings                json.RawMessage `json:"warnings"`
 	FormatVersion           int             `json:"format_version"`
+	IncludeLLMRecords       bool            `json:"include_llm_records"`
 	ArchivePath             string          `json:"-"`
 	SHA256                  string          `json:"sha256,omitempty"`
 	OriginalSize            int64           `json:"original_size"`
@@ -134,7 +137,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	var sources string
 	err := sc.Scan(
 		&item.ID, &item.TaskID, &item.State, &item.Phase, &item.Progress, &item.Error,
-		&item.Warnings, &item.FormatVersion, &item.ArchivePath, &item.SHA256,
+		&item.Warnings, &item.FormatVersion, &item.IncludeLLMRecords, &item.ArchivePath, &item.SHA256,
 		&item.OriginalSize, &item.CompressedSize, &item.TaskName, &item.TaskDescription,
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
@@ -160,7 +163,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 }
 
 const taskArchiveCols = `id, task_id, state, phase, progress, COALESCE(error,''), warnings,
-format_version, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
+format_version, include_llm_records, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
 compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
 COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
@@ -215,9 +218,21 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 	return out, rows.Err()
 }
 
+// TaskArchiveQueueOptions captures the confirmed archive policy at enqueue time
+// so background execution never drifts if global settings change while queued.
+type TaskArchiveQueueOptions struct {
+	IncludeLLMRecords bool
+}
+
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
+	return d.QueueTaskArchiveWithOptions(taskID, TaskArchiveQueueOptions{})
+}
+
+// QueueTaskArchiveWithOptions queues a task archive with an explicit policy
+// snapshot persisted on the task_archives row.
+func (d *DB) QueueTaskArchiveWithOptions(taskID int64, opts TaskArchiveQueueOptions) (*TaskArchive, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -282,18 +297,19 @@ LIMIT 1`, taskID).Scan(&dependent)
 		remaining = max(int64(time.Until(*deadline).Seconds()), 0)
 	}
 	_, err = tx.Exec(`INSERT INTO task_archives(
- task_id,state,phase,progress,error,warnings,format_version,task_name,
+ task_id,state,phase,progress,error,warnings,format_version,include_llm_records,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
  category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
 	ON CONFLICT (task_id) DO UPDATE SET
 	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
+	 include_llm_records=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.include_llm_records ELSE task_archives.include_llm_records END,
 	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
-		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
+		taskID, ArchiveQueued, TaskArchiveFormatVersion, opts.IncludeLLMRecords, name, description, goal, status,
 		categoryID, categoryName, sources, remaining)
 	if err != nil {
 		return nil, err
@@ -479,11 +495,26 @@ func writeArchiveRows(rows interface {
 	Scan(dest ...any) error
 	Err() error
 }, writer io.Writer) (int64, error) {
+	return writeArchiveRowsTransformed(rows, writer, nil)
+}
+
+func writeArchiveRowsTransformed(rows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+}, writer io.Writer, transform func([]byte) ([]byte, error)) (int64, error) {
 	var count int64
 	for rows.Next() {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
 			return 0, err
+		}
+		if transform != nil {
+			var err error
+			raw, err = transform(raw)
+			if err != nil {
+				return 0, err
+			}
 		}
 		if written, err := writer.Write(raw); err != nil {
 			return 0, err
@@ -505,13 +536,22 @@ func writeArchiveRows(rows interface {
 
 func streamArchiveRows(q interface {
 	Query(query string, args ...any) (*sql.Rows, error)
-}, writer io.Writer, inner string, args ...any) (int64, error) {
+}, writer io.Writer, transform func([]byte) ([]byte, error), inner string, args ...any) (int64, error) {
 	rows, err := q.Query(`SELECT row_to_json(row_data)::text FROM (`+inner+`) row_data`, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	return writeArchiveRows(rows, writer)
+	return writeArchiveRowsTransformed(rows, writer, transform)
+}
+
+func redactLLMRecordArchiveRow(red *redact.Redactor) func([]byte) ([]byte, error) {
+	if red == nil {
+		red = redact.Default()
+	}
+	return func(raw []byte) ([]byte, error) {
+		return red.RedactJSONFields(raw, "request_body", "response_body", "raw_request", "raw_response", "error")
+	}
 }
 
 func rawRowCount(raw json.RawMessage) int64 {
@@ -533,24 +573,48 @@ UNION SELECT value::bigint FROM findings finding
       ) value WHERE finding.task_id=$1 AND value ~ '^[0-9]+$'`
 }
 
+// TaskArchiveSnapshotOptions controls optional archive export behavior.
+// By default llm_records are excluded so sensitive prompt/response bodies are
+// not exported unless an operator explicitly opts in; when opted in, every row
+// is redacted before being written.
+type TaskArchiveSnapshotOptions struct {
+	IncludeLLMRecords bool
+	LLMRecordsWriter  io.Writer
+	Redactor          *redact.Redactor
+}
+
 // SnapshotTaskArchive reads one repeatable PostgreSQL snapshot. Task-owned Agent
 // writes are already quiescent at the server barrier; repeatable-read also keeps
 // the asset and accounting views mutually consistent during serialization.
+// llm_records are excluded by default.
 func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
-	return d.snapshotTaskArchive(taskID, nil)
+	return d.SnapshotTaskArchiveWithOptions(taskID, TaskArchiveSnapshotOptions{})
 }
 
-// SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
-// llmRecords while all other task-owned data is read from the same repeatable
-// PostgreSQL snapshot.
+// SnapshotTaskArchiveWithLLMRecords opts into streaming redacted llm_records
+// history to llmRecords while all other task-owned data is read from the same
+// repeatable PostgreSQL snapshot.
 func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
 	if llmRecords == nil {
 		return nil, errors.New("nil LLM record archive writer")
 	}
-	return d.snapshotTaskArchive(taskID, llmRecords)
+	return d.SnapshotTaskArchiveWithOptions(taskID, TaskArchiveSnapshotOptions{
+		IncludeLLMRecords: true,
+		LLMRecordsWriter:  llmRecords,
+		Redactor:          redact.Default(),
+	})
 }
 
-func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+// SnapshotTaskArchiveWithOptions reads one repeatable PostgreSQL snapshot using
+// explicit archive export options.
+func (d *DB) SnapshotTaskArchiveWithOptions(taskID int64, opts TaskArchiveSnapshotOptions) (*TaskArchiveSnapshot, error) {
+	if opts.IncludeLLMRecords && opts.LLMRecordsWriter == nil {
+		return nil, errors.New("nil LLM record archive writer")
+	}
+	return d.snapshotTaskArchive(taskID, opts)
+}
+
+func (d *DB) snapshotTaskArchive(taskID int64, opts TaskArchiveSnapshotOptions) (*TaskArchiveSnapshot, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -598,8 +662,13 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
-		if query.name == "llm_records" && llmRecords != nil {
-			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+		if query.name == "llm_records" {
+			if !opts.IncludeLLMRecords {
+				tables[query.name] = json.RawMessage("[]")
+				counts[query.name] = 0
+				continue
+			}
+			count, err := streamArchiveRows(tx, opts.LLMRecordsWriter, redactLLMRecordArchiveRow(opts.Redactor), query.query, query.args...)
 			if err != nil {
 				return nil, fmt.Errorf("snapshot %s: %w", query.name, err)
 			}

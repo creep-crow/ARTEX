@@ -67,11 +67,12 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 			}
 		}
 	}
-	wantPricingPolicies := map[string][]string{
-		"GET /api/llm/pricing": {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
-		"PUT /api/llm/pricing": {db.RoleAdmin},
+	wantExplicitPolicies := map[string][]string{
+		"GET /api/llm/pricing":              {db.RoleAdmin, db.RoleOperator, db.RoleReviewer},
+		"PUT /api/llm/pricing":              {db.RoleAdmin},
+		"GET /api/intercept/history/export": {db.RoleAdmin, db.RoleReviewer},
 	}
-	for pattern, want := range wantPricingPolicies {
+	for pattern, want := range wantExplicitPolicies {
 		got, ok := policies[pattern]
 		if !ok {
 			t.Fatalf("missing explicit role policy for %q", pattern)
@@ -253,6 +254,15 @@ func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/audit/governance", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/audit/governance = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/intercept/history/export?format=json", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/intercept/history/export = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, adminTok, "GET", "/api/intercept/history/export?format=json", nil); rec.Code != 200 {
+		t.Errorf("admin GET /api/intercept/history/export = %d, want 200", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, operatorTok, "GET", "/api/intercept/history/export?format=json", nil); rec.Code != 403 {
+		t.Errorf("operator GET /api/intercept/history/export = %d, want 403", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/llm/pricing", nil); rec.Code != 200 {
 		t.Errorf("reviewer GET /api/llm/pricing = %d, want 200", rec.Code)

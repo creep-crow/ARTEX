@@ -138,6 +138,8 @@ type interceptStore interface {
 	ResolveIntercept(id int64, status, action, reason string) (bool, error)
 	ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error)
 	ResolveInterceptWithActor(id int64, status, action, reason string, actor db.InterceptDecisionActor) (bool, error)
+	ResolveInterceptAudit(id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error)
+	ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error)
 	CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error
 	CompleteInterceptContext(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error
 }
@@ -694,7 +696,7 @@ func isRetryableLogError(err error) bool {
 func (i *Interceptor) cancelPending(ctx context.Context, pendingID int64, audit *db.InterceptAudit, toolName string) {
 	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelAuditTimeout)
 	defer cancel()
-	if _, err := i.store.ResolveInterceptContext(cancelCtx, pendingID, "denied", "deny", "工作已取消"); err != nil {
+	if _, err := i.store.ResolveInterceptAuditContext(cancelCtx, pendingID, "denied", "deny", "工作已取消", db.ResolutionCanceled, "", ""); err != nil {
 		i.logError("intercept cancel resolve failed",
 			"pending_id", pendingID,
 			"tool", toolName,
@@ -794,7 +796,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.store.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		resolved, err := i.store.ResolveInterceptAudit(pendingID, "timeout", action, "审批超时，按超时策略处理", db.ResolutionTimeout, "", "")
 		if err != nil {
 			i.logError("intercept timeout resolve failed",
 				"pending_id", pendingID,
@@ -822,32 +824,63 @@ type DecideActor struct {
 	ID            string
 	Email         string
 	Role          string
+	DecidedBy     string
 	Justification string
+	Rationale     string
 }
 
-// Decide resolves a pending request. Called by internal callers or legacy tests.
-func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
-	return i.DecideWithActor(pendingID, allowed, DecideActor{})
+// Decide resolves a pending request with explicit reviewer attribution and rationale.
+func (i *Interceptor) Decide(pendingID int64, allowed bool, decidedBy, rationale string) error {
+	return i.DecideWithActor(pendingID, allowed, DecideActor{
+		DecidedBy:     decidedBy,
+		Rationale:     rationale,
+		Justification: rationale,
+	})
 }
 
-// DecideWithActor resolves a pending request and records verified actor attribution.
+// DecideWithActor resolves a pending request and records verified actor attribution
+// along with resolution_type, decided_by, and rationale audit fields.
 func (i *Interceptor) DecideWithActor(pendingID int64, allowed bool, actor DecideActor) error {
 	status := "denied"
+	action := "deny"
+	resolutionType := db.ResolutionHumanDenied
+	rationale := strings.TrimSpace(actor.Rationale)
+	if rationale == "" {
+		rationale = strings.TrimSpace(actor.Justification)
+	}
+	justification := strings.TrimSpace(actor.Justification)
+	if justification == "" {
+		justification = rationale
+	}
+	decisionReason := rationale
 	if allowed {
 		status = "allowed"
+		action = "allow"
+		resolutionType = db.ResolutionHumanApproved
 	}
-	action, reason := "deny", "人工拒绝执行"
-	if allowed {
-		action, reason = "allow", "人工允许执行"
+	if decisionReason == "" {
+		if allowed {
+			decisionReason = "人工允许执行"
+		} else {
+			decisionReason = "人工拒绝执行"
+		}
 	}
-	if strings.TrimSpace(actor.Justification) != "" {
-		reason = strings.TrimSpace(actor.Justification)
+	decidedBy := strings.TrimSpace(actor.DecidedBy)
+	if decidedBy == "" {
+		if email := strings.TrimSpace(actor.Email); email != "" {
+			decidedBy = email
+		} else {
+			decidedBy = strings.TrimSpace(actor.ID)
+		}
 	}
-	resolved, err := i.store.ResolveInterceptWithActor(pendingID, status, action, reason, db.InterceptDecisionActor{
-		ID:            actor.ID,
-		Email:         actor.Email,
-		Role:          actor.Role,
-		Justification: strings.TrimSpace(actor.Justification),
+	resolved, err := i.store.ResolveInterceptWithActor(pendingID, status, action, decisionReason, db.InterceptDecisionActor{
+		ID:             actor.ID,
+		Email:          actor.Email,
+		Role:           actor.Role,
+		DecidedBy:      decidedBy,
+		ResolutionType: resolutionType,
+		Justification:  justification,
+		Rationale:      rationale,
 	})
 	if err != nil {
 		return err

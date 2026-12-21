@@ -29,6 +29,16 @@ type InterceptRule struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// InterceptPending resolution types persisted on intercept_pending.resolution_type.
+const (
+	ResolutionHumanApproved = "human_approved"
+	ResolutionHumanDenied   = "human_denied"
+	ResolutionAutoAllowed   = "auto_allowed"
+	ResolutionAutoDenied    = "auto_denied"
+	ResolutionTimeout       = "timeout"
+	ResolutionCanceled      = "canceled"
+)
+
 // InterceptPending is one row of intercept_pending.
 type InterceptPending struct {
 	ID                    int64           `json:"id"`
@@ -40,6 +50,9 @@ type InterceptPending struct {
 	ToolInput             json.RawMessage `json:"tool_input"`
 	Status                string          `json:"status"`
 	DecisionSource        string          `json:"decision_source"`
+	DecidedBy             string          `json:"decided_by"`
+	ResolutionType        string          `json:"resolution_type"`
+	Rationale             string          `json:"rationale"`
 	Reason                string          `json:"reason"` // 规则 message 或模型判定理由(前缀 [模型])
 	DecidedByID           string          `json:"decided_by_id,omitempty"`
 	DecidedByEmail        string          `json:"decided_by_email,omitempty"`
@@ -170,20 +183,38 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	if ruleID != 0 {
 		ruleIDPtr = &ruleID
 	}
+	resolutionType := autoResolutionType(status)
+	if len(audits) > 0 && audits[0] != nil && audits[0].ResolutionType == "" && resolutionType != "" {
+		audits[0].ResolutionType = resolutionType
+	}
 	var id int64
 	err := d.QueryRow(`
-INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), d.marshalInterceptAudit(ruleID, convID, audits)).Scan(&id)
+INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, resolution_type, audit)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10, $11) RETURNING id`,
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), resolutionType, d.marshalInterceptAudit(ruleID, convID, audits)).Scan(&id)
 	return id, err
 }
 
-const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, COALESCE(decided_by_id,''), COALESCE(decided_by_email,''), COALESCE(decided_by_role,''), COALESCE(decision_justification,'')`
+func autoResolutionType(status string) string {
+	switch status {
+	case "allowed":
+		return ResolutionAutoAllowed
+	case "denied":
+		return ResolutionAutoDenied
+	case "timeout":
+		return ResolutionTimeout
+	default:
+		return ""
+	}
+}
+
+const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, COALESCE(decided_by_id,''), COALESCE(decided_by_email,''), COALESCE(decided_by_role,''), COALESCE(decision_justification,''), COALESCE(decided_by,''), COALESCE(resolution_type,''), COALESCE(rationale,'')`
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
 	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
 		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource,
-		&p.DecidedByID, &p.DecidedByEmail, &p.DecidedByRole, &p.DecisionJustification)
+		&p.DecidedByID, &p.DecidedByEmail, &p.DecidedByRole, &p.DecisionJustification,
+		&p.DecidedBy, &p.ResolutionType, &p.Rationale)
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
@@ -230,6 +261,7 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
 		&r.DecisionSource, &r.DecidedByID, &r.DecidedByEmail, &r.DecidedByRole, &r.DecisionJustification,
+		&r.DecidedBy, &r.ResolutionType, &r.Rationale,
 		&r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
 	)
 }
@@ -242,6 +274,7 @@ const approvalDecisionSource = `COALESCE(NULLIF(ip.decision_source,''), CASE
 const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(ip.decided_by_id,''), COALESCE(ip.decided_by_email,''), COALESCE(ip.decided_by_role,''), COALESCE(ip.decision_justification,''),
+       COALESCE(ip.decided_by,''), COALESCE(ip.resolution_type,''), COALESCE(ip.rationale,''),
        COALESCE(NULLIF(c.title,''), NULLIF(ip.audit->>'conv_title',''), '') AS conv_title,
        COALESCE(NULLIF(c.agent_key,''), NULLIF(ip.audit->>'conv_agent_key',''), '') AS conv_agent_key,
        COALESCE(NULLIF(ir.name,''), NULLIF(ip.audit->>'rule_name',''), '') AS rule_name`
@@ -337,11 +370,82 @@ func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
 	return out, rows.Err()
 }
 
-// InterceptApprovalFilter combines exact status and decision-source filters.
-// Empty fields include all values.
+// InterceptApprovalFilter combines exact status, trigger source, resolution,
+// actor, tool name, and created_at range filters. Empty/nil fields include all values.
 type InterceptApprovalFilter struct {
 	Status         string
 	DecisionSource string
+	ResolutionType string
+	ToolName       string
+	DecidedBy      string
+	From           *time.Time
+	To             *time.Time
+}
+
+// IsEmpty reports whether no filter criteria are set.
+func (f InterceptApprovalFilter) IsEmpty() bool {
+	return f.Status == "" &&
+		f.DecisionSource == "" &&
+		f.ResolutionType == "" &&
+		f.ToolName == "" &&
+		f.DecidedBy == "" &&
+		f.From == nil &&
+		f.To == nil
+}
+
+func buildInterceptFilterWhere(taskID string, filter InterceptApprovalFilter) (string, []any) {
+	conditions := []string{}
+	args := []any{}
+	add := func(column, value string) {
+		if value != "" {
+			args = append(args, value)
+			conditions = append(conditions, column+"=$"+fmt.Sprint(len(args)))
+		}
+	}
+	add("ip.task_id", taskID)
+	add("ip.status", filter.Status)
+	add(approvalDecisionSource, filter.DecisionSource)
+	add("ip.resolution_type", filter.ResolutionType)
+	add("ip.tool_name", filter.ToolName)
+	add("ip.decided_by", filter.DecidedBy)
+	if filter.From != nil {
+		args = append(args, *filter.From)
+		conditions = append(conditions, "ip.created_at>=$"+fmt.Sprint(len(args)))
+	}
+	if filter.To != nil {
+		args = append(args, *filter.To)
+		conditions = append(conditions, "ip.created_at<=$"+fmt.Sprint(len(args)))
+	}
+	if len(conditions) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conditions, " AND "), args
+}
+
+// ListInterceptsForExport returns bounded filtered rows ordered newest first for audit export.
+func (d *DB) ListInterceptsForExport(taskID string, filter InterceptApprovalFilter, limit int) ([]InterceptApprovalRow, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	where, args := buildInterceptFilterWhere(taskID, filter)
+	limitArg := len(args) + 1
+	dataQ := approvalRowSelect + where +
+		" ORDER BY ip.created_at DESC, ip.id DESC LIMIT $" + fmt.Sprint(limitArg)
+	args = append(args, limit)
+	rows, err := d.Query(dataQ, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []InterceptApprovalRow{}
+	for rows.Next() {
+		var r InterceptApprovalRow
+		if err := scanInterceptApprovalRow(rows, &r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // ListAllInterceptsPage returns one 1-based page and the total matching count.
@@ -384,21 +488,7 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 	}
 	offset := (page - 1) * size
 
-	conditions := []string{}
-	args := []any{}
-	add := func(column, value string) {
-		if value != "" {
-			args = append(args, value)
-			conditions = append(conditions, column+"=$"+fmt.Sprint(len(args)))
-		}
-	}
-	add("ip.task_id", taskID)
-	add("ip.status", filter.Status)
-	add(approvalDecisionSource, filter.DecisionSource)
-	where := ""
-	if len(conditions) > 0 {
-		where = " WHERE " + strings.Join(conditions, " AND ")
-	}
+	where, args := buildInterceptFilterWhere(taskID, filter)
 	var total int
 	if err := d.QueryRow("SELECT COUNT(*) FROM intercept_pending ip"+where, args...).Scan(&total); err != nil {
 		return nil, 0, err

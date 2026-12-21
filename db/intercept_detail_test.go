@@ -203,6 +203,9 @@ func TestInterceptDetails(t *testing.T) {
 				delete(row, "decided_by_email")
 				delete(row, "decided_by_role")
 				delete(row, "decision_justification")
+				delete(row, "decided_by")
+				delete(row, "resolution_type")
+				delete(row, "rationale")
 			}
 			archived, _ := json.Marshal([]map[string]any{row})
 			if err := d.DeleteInterceptRule(rule.ID); err != nil {

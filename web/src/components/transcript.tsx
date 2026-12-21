@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
 import { ApprovalDetail } from "@/components/approval-records";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
@@ -240,12 +241,26 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     };
   }, [pendingId, retry]);
 
-  async function decide(decision: "allowed" | "denied") {
+  const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
+
+  async function decide(decision: "allowed" | "denied", rationale: string) {
     if (step.inherited || !pendingId || deciding) return;
     setDeciding(true);
     try {
-      await api.interceptDecide(pendingId, decision);
+      await api.interceptDecide(pendingId, decision, rationale);
       setDecided(decision);
+      setPending((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: decision,
+              resolution_type: decision === "allowed" ? "human_approved" : "human_denied",
+              rationale,
+              decided_at: new Date().toISOString(),
+            }
+          : prev,
+      );
+      setConfirmDecision(null);
       toast.success(decision === "allowed" ? "已允许执行" : "已拒绝执行");
     } catch (e) {
       toast.error((e as Error).message);
@@ -298,7 +313,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               size="sm"
               className="h-6 px-2 text-xs"
               disabled={deciding || !pendingId}
-              onClick={() => decide("allowed")}
+              onClick={() => setConfirmDecision("allowed")}
             >
               <CheckIcon className="h-3 w-3" />
               允许
@@ -308,7 +323,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               variant="destructive"
               className="h-6 px-2 text-xs"
               disabled={deciding || !pendingId}
-              onClick={() => decide("denied")}
+              onClick={() => setConfirmDecision("denied")}
             >
               <XIcon className="h-3 w-3" />
               拒绝
@@ -316,6 +331,26 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           </div>
         )}
       </div>
+      {pendingId && confirmDecision ? (
+        <ApprovalDecisionDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setConfirmDecision(null);
+          }}
+          decision={confirmDecision}
+          approvalId={pendingId}
+          toolName={toolName}
+          toolInput={
+            (pending?.tool_input ??
+              (detail?.input && typeof detail.input === "object"
+                ? (detail.input as Record<string, unknown>)
+                : null)) as Record<string, unknown> | null
+          }
+          reason={pending?.reason}
+          busy={deciding}
+          onConfirm={(rationale) => decide(confirmDecision, rationale)}
+        />
+      ) : null}
       {pendingId ? (
         <Collapsible open={expanded} onOpenChange={setExpanded} className="mt-2 min-w-0">
           <CollapsibleTrigger asChild>
@@ -329,7 +364,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               <ApprovalDetail
                 row={row}
                 busy={deciding}
-                decide={(_id, decision) => decide(decision)}
+                decide={(_id, decision, rationale) => decide(decision, rationale)}
                 revision={retry}
                 readOnly={Boolean(step.inherited)}
                 defaultExpanded

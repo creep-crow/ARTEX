@@ -2482,12 +2482,34 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── LLM ──
-  if (path === "/llm/records" && m === "GET") return { records: mockLLMRecords, total: mockLLMRecords.length };
-  if (path === "/llm/records" && m === "DELETE") return { deleted: 0 };
+  if (path === "/llm/records" && m === "GET") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    const filtered = mockLLMRecords.filter((record) => {
+      if (unassigned) return !record.task_id;
+      if (rawTask) return record.task_id === rawTask;
+      return true;
+    });
+    return { records: filtered, total: filtered.length };
+  }
+  if (path === "/llm/records" && m === "DELETE") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    let deleted = 0;
+    for (let i = mockLLMRecords.length - 1; i >= 0; i--) {
+      const match = unassigned ? !mockLLMRecords[i].task_id : rawTask !== "" && mockLLMRecords[i].task_id === rawTask;
+      if (match) {
+        mockLLMRecords.splice(i, 1);
+        deleted++;
+      }
+    }
+    return { deleted };
+  }
   if (path === "/llm/records/tasks") {
     const counts = new Map<string, number>();
     for (const record of mockLLMRecords) {
-      if (record.task_id) counts.set(record.task_id, (counts.get(record.task_id) ?? 0) + 1);
+      const key = record.task_id || "unassigned";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return { tasks: [...counts].map(([task_id, count]) => ({ task_id, count })) };
   }
@@ -2649,12 +2671,22 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
     if (row?.status !== "pending") throw new Error("审批已处理或不存在，请刷新记录");
     if (b.decision !== "allowed" && b.decision !== "denied") throw new Error("无效审批动作");
+    const rationale = typeof b.rationale === "string" ? b.rationale.trim() : "";
+    if (!rationale) throw new Error("rationale 不能为空");
+    if (Array.from(rationale).length > 1000) throw new Error("rationale 长度不能超过 1000 个字符");
+    const resolutionType = b.decision === "allowed" ? "human_approved" : "human_denied";
     row.status = b.decision;
     row.decided_at = new Date().toISOString();
+    row.resolution_type = resolutionType;
+    row.decided_by = "ARTEX";
+    row.rationale = rationale;
     const detail = mockInterceptDetails[id];
     if (detail) {
       detail.effective_action = b.decision === "allowed" ? "allow" : "deny";
-      detail.decision_reason = b.decision === "allowed" ? "人工允许执行" : "人工拒绝执行";
+      detail.decision_reason = rationale;
+      detail.resolution_type = resolutionType;
+      detail.decided_by = "ARTEX";
+      detail.rationale = rationale;
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "演示模式未执行工具。" : "";
     }
@@ -2670,19 +2702,40 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";
+    const resolutionType = q.get("resolution_type") || "";
+    const toolName = (q.get("tool_name") || "").trim();
+    const decidedBy = (q.get("decided_by") || "").trim();
+    const from = (q.get("from") || "").trim();
+    const to = (q.get("to") || "").trim();
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("无效审批状态");
     if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("无效判定来源");
+    if (
+      resolutionType &&
+      !["human_approved", "human_denied", "auto_allowed", "auto_denied", "timeout", "canceled"].includes(resolutionType)
+    ) {
+      throw new Error("无效裁决类型");
+    }
+    const fromMs = from ? Date.parse(from) : Number.NaN;
+    const toMs = to ? Date.parse(to) : Number.NaN;
+    if (from && Number.isNaN(fromMs)) throw new Error("无效起始时间");
+    if (to && Number.isNaN(toMs)) throw new Error("无效结束时间");
     const filtered = mockInterceptHistory.filter((row) => {
       const source =
         row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown");
+      const createdMs = Date.parse(row.created_at);
       return (
         (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
         (!status || row.status === status) &&
-        (!decisionSource || source === decisionSource)
+        (!decisionSource || source === decisionSource) &&
+        (!resolutionType || row.resolution_type === resolutionType) &&
+        (!toolName || row.tool_name === toolName) &&
+        (!decidedBy || row.decided_by === decidedBy) &&
+        (!from || (!Number.isNaN(createdMs) && createdMs >= fromMs)) &&
+        (!to || (!Number.isNaN(createdMs) && createdMs <= toMs))
       );
     });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource)
-      return { items: filtered, total: filtered.length };
+    const hasFilter = Boolean(status || decisionSource || resolutionType || toolName || decidedBy || from || to);
+    if (!q.has("page") && !q.has("size") && !hasFilter) return { items: filtered, total: filtered.length };
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;
