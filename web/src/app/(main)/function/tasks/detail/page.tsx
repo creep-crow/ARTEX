@@ -8,6 +8,8 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
+import { SectionErrorBoundary } from "@/components/section-error-boundary";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -23,6 +25,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import {
   Popover,
   PopoverContent,
@@ -36,7 +39,8 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { usePollingQuery } from "@/hooks/use-polling-query";
+import { api, isNotFoundError } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -206,9 +210,7 @@ function TaskDetailInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
-  const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
-  const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
@@ -222,58 +224,51 @@ function TaskDetailInner() {
   }, []);
 
   React.useEffect(() => {
+    if (!id) return;
     let alive = true;
-    const load = () =>
+    const loadIntercepts = () =>
       api
         .interceptTask(id)
         .then((rows) => {
           if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
         })
         .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+          // Badge count is auxiliary; the Intercept tab surfaces full fetch state.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    void loadIntercepts();
+    const t = setInterval(loadIntercepts, 5000);
     return () => {
       alive = false;
       clearInterval(t);
     };
   }, [id]);
 
-  const taskLoadInFlight = React.useRef<string | null>(null);
-  const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
-    taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== id) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = at.paused;
-        }
-        setTask(base);
-        setPaused(at?.paused ?? base.paused ?? false);
-      })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
-      })
-      .finally(() => {
-        if (taskLoadInFlight.current === id) {
-          taskLoadInFlight.current = null;
-          setLoaded(true);
-        }
-      });
+  const fetchTask = React.useCallback(async (): Promise<Task> => {
+    const [fetchedTask, s] = await Promise.all([api.task(id), api.stats(id).catch(() => null)]);
+    const base = { ...fetchedTask };
+    const at = s?.active_task;
+    if (at) {
+      base.in_flight = at.in_flight;
+      base.goals_total = at.goals_total;
+      base.goals_met = at.goals_met;
+      base.engine_mode = s?.engine_mode ?? at.engine_mode;
+      base.paused = at.paused;
+    }
+    return base;
   }, [id]);
+
+  const taskQuery = usePollingQuery(fetchTask, {
+    enabled: Boolean(id),
+    resetKey: id,
+    intervalMs: 5000,
+  });
+  const task = taskQuery.data;
+
   React.useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
-  }, [load]);
+    if (task) {
+      setPaused(task.paused ?? false);
+    }
+  }, [task]);
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -281,6 +276,7 @@ function TaskDetailInner() {
     try {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
+      taskQuery.setData((cur) => (cur ? { ...cur, paused: next } : cur));
       toast.success(next ? "已暂停探索" : "已恢复探索");
     } catch (e) {
       toast.error("操作失败：" + (e as Error).message);
@@ -300,19 +296,62 @@ function TaskDetailInner() {
     }
   }
 
-  if (!task) {
+  const backButton = (
+    <Button asChild variant="outline" size="sm">
+      <Link href="/function/tasks">
+        <ArrowLeftIcon data-icon="inline-start" /> 返回任务列表
+      </Link>
+    </Button>
+  );
+
+  if (!id) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
-        <p className="text-muted-foreground">{loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…"}</p>
-        {loaded && (
-          <Button asChild variant="outline">
-            <Link href="/function/tasks">
-              <ArrowLeftIcon /> 返回任务列表
-            </Link>
-          </Button>
-        )}
+      <div className="flex flex-1 items-center justify-center p-6">
+        <Empty className="max-w-md border py-12">
+          <EmptyHeader>
+            <EmptyTitle>未指定任务</EmptyTitle>
+            <EmptyDescription>链接缺少有效的任务 ID，请返回任务列表重新选择。</EmptyDescription>
+          </EmptyHeader>
+          <EmptyContent>{backButton}</EmptyContent>
+        </Empty>
       </div>
     );
+  }
+
+  if (taskQuery.status === "loading" && !task) {
+    return <DetailSkeleton />;
+  }
+
+  if (taskQuery.status === "error" && !task) {
+    if (isNotFoundError(taskQuery.error)) {
+      return (
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Empty className="max-w-md border py-12">
+            <EmptyHeader>
+              <EmptyTitle>任务不存在</EmptyTitle>
+              <EmptyDescription>任务 {id} 已被删除、归档或不存在。</EmptyDescription>
+            </EmptyHeader>
+            <EmptyContent>{backButton}</EmptyContent>
+          </Empty>
+        </div>
+      );
+    }
+    return (
+      <div className="flex flex-1 items-center justify-center p-6">
+        <QueryErrorState
+          title="任务详情加载失败"
+          error={taskQuery.error}
+          onRetry={taskQuery.retry}
+          retrying={taskQuery.isRefreshing}
+          secondaryAction={backButton}
+          className="max-w-lg"
+        />
+      </div>
+    );
+  }
+
+  if (!task) {
+    return <DetailSkeleton />;
   }
 
   const completed = task.status === "done";
@@ -365,7 +404,7 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <TaskLLMControl task={task} profiles={profiles} onUpdated={taskQuery.retry} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
             <AlertDialog>
@@ -417,14 +456,27 @@ function TaskDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+        {Boolean(taskQuery.refreshError) && (
+          <StaleDataBanner
+            title="任务状态刷新失败，当前显示的是上次获取的数据"
+            error={taskQuery.refreshError}
+            onRetry={taskQuery.retry}
+            retrying={taskQuery.isRefreshing}
+            className="mb-4"
+          />
+        )}
         <TabsContent value="sessions" className="mt-0">
-          <SessionsTab taskId={id} />
+          <SectionErrorBoundary resetKeys={[id, tab]} title="会话面板渲染失败">
+            <SessionsTab taskId={id} />
+          </SectionErrorBoundary>
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          <SectionErrorBoundary resetKeys={[id, tab]} title="探索链路图渲染失败">
+            <GraphTab taskId={id} />
+          </SectionErrorBoundary>
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
           <BroadcastTab taskId={id} />
@@ -439,13 +491,17 @@ function TaskDetailInner() {
           <AssetsTab taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
-          <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+          <SectionErrorBoundary resetKeys={[id, tab]} title="资产覆盖图渲染失败">
+            <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+          </SectionErrorBoundary>
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />
         </TabsContent>
         <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
+          <SectionErrorBoundary resetKeys={[id, tab]} title="报告面板渲染失败">
+            <ReportTab taskId={id} />
+          </SectionErrorBoundary>
         </TabsContent>
       </div>
     </Tabs>

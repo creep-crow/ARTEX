@@ -29,6 +29,7 @@ import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
+import { StaleDataBanner } from "@/components/query-state";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { Transcript } from "@/components/transcript";
@@ -50,7 +51,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { api, sseUrl } from "@/lib/api";
+import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -772,12 +773,30 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
           });
         })
-        .catch(() => {
+        .catch((err) => {
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
+          toast.error(`加载更早会话记录失败：${formatApiError(err)}`);
         });
     },
     [taskId, store, patchStore],
   );
+
+  const [pollErrors, setPollErrors] = React.useState<Record<string, unknown>>({});
+  const setPollError = React.useCallback((source: string, err: unknown) => {
+    setPollErrors((prev) => {
+      if (err === null) {
+        if (!(source in prev)) return prev;
+        const next = { ...prev };
+        delete next[source];
+        return next;
+      }
+      return { ...prev, [source]: err };
+    });
+  }, []);
+  const activePollError = React.useMemo(() => {
+    const first = Object.values(pollErrors)[0];
+    return first ?? null;
+  }, [pollErrors]);
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
   React.useEffect(() => {
@@ -789,9 +808,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           if (!alive) return;
           setTaskTokens(r.total);
           setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+          setPollError("tokens", null);
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+        .catch((err) => {
+          if (alive) setPollError("tokens", err);
         });
     void load();
     const t = setInterval(load, 5000);
@@ -799,7 +819,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       alive = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   React.useEffect(() => {
     let alive = true;
@@ -809,11 +829,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       return api
         .chatStatus(taskId)
         .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
+          if (alive && chatStatusRequestRef.current === request) {
+            setMainChatRunning(running);
+            setPollError("chatStatus", null);
+          }
         })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
+        .catch((err) => {
+          if (alive) setPollError("chatStatus", err);
         });
     };
     void load();
@@ -822,7 +844,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       alive = false;
       clearInterval(timer);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   React.useEffect(() => {
     let alive = true;
@@ -830,10 +852,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       api
         .taskLLMResolution(taskId)
         .then((value) => {
-          if (alive) setLLMResolutions(value);
+          if (alive) {
+            setLLMResolutions(value);
+            setPollError("llmResolution", null);
+          }
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+        .catch((err) => {
+          if (alive) setPollError("llmResolution", err);
         });
     void load();
     const timer = setInterval(load, 10_000);
@@ -841,7 +866,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       alive = false;
       clearInterval(timer);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   React.useEffect(() => {
     let alive = true;
@@ -849,10 +874,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       api
         .interceptTask(taskId)
         .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+          if (alive) {
+            setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+            setPollError("intercepts", null);
+          }
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+        .catch((err) => {
+          if (alive) setPollError("intercepts", err);
         });
     void load();
     const t = setInterval(load, 5000);
@@ -860,7 +888,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       alive = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
   const [, setTick] = React.useState(0);
@@ -995,10 +1023,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             void api
               .taskLLMResolution(taskId)
               .then((value) => {
-                if (alive) setLLMResolutions(value);
+                if (alive) {
+                  setLLMResolutions(value);
+                  setPollError("llmResolution", null);
+                }
               })
-              .catch(() => {
-                // The periodic resolver poll will retry if this event-triggered refresh fails.
+              .catch((err) => {
+                if (alive) setPollError("llmResolution", err);
               });
           }
           const k = sessionKeyOf(a);
@@ -1045,7 +1076,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, setPollError]);
 
   React.useEffect(() => {
     let active = true;
@@ -1053,10 +1084,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       api
         .taskIntentAssets(taskId)
         .then((assets) => {
-          if (active) setIntentAssets(assets);
+          if (active) {
+            setIntentAssets(assets);
+            setPollError("intentAssets", null);
+          }
         })
-        .catch(() => {
-          // The next poll retries; Worker controls and transcripts remain available.
+        .catch((err) => {
+          if (active) setPollError("intentAssets", err);
         });
     void load();
     const timer = setInterval(load, 5000);
@@ -1064,7 +1098,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       active = false;
       clearInterval(timer);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
   React.useEffect(() => {
@@ -1094,9 +1128,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           firstIntentsRef.current = r.items;
           setIntents(r.items);
           setFirstIntentsHasMore(r.hasMore);
+          setPollError("intents", null);
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+        .catch((err) => {
+          if (active) setPollError("intents", err);
         });
     void load();
     const t = setInterval(load, 5000);
@@ -1104,7 +1139,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       active = false;
       clearInterval(t);
     };
-  }, [taskId]);
+  }, [setPollError, taskId]);
 
   const loadOlderIntents = React.useCallback(() => {
     if (loadingOlderIntents) return;
@@ -1122,8 +1157,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         setOlderIntentsHasMore(r.hasMore);
         setHasLoadedOlderIntentsPage(true);
       })
-      .catch(() => {
-        // A later manual retry can fetch this page again.
+      .catch((err) => {
+        toast.error(`加载更多 Worker 会话失败：${formatApiError(err)}`);
       })
       .finally(() => setLoadingOlderIntents(false));
   }, [taskId, intents, olderIntents, loadingOlderIntents]);
@@ -1653,6 +1688,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             )}
           >
             <div className="flex w-full flex-col gap-3 p-2">
+              {Boolean(activePollError) && (
+                <StaleDataBanner title="会话状态刷新失败" error={activePollError} className="text-xs" />
+              )}
               {(["mainagent", "planner", "system", "worker"] as const).map((role) => {
                 const items = grouped[role];
                 if (!items.length) return null;
