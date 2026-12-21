@@ -51,7 +51,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
@@ -841,84 +841,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const intentAssetsReqIdRef = React.useRef(0);
   const intentsReqIdRef = React.useRef(0);
 
-  // Operators can still chat with the main agent after task completion, so keep
-  // chatStatus and tokenStats polling active while a main-agent turn is in flight.
-  const mainChatTurnActive = Boolean(sending || mainChatRunning);
-
-  // ── task token total (whole task, all agents) ───────────────────────────────────
-  const loadTokenStats = React.useCallback(async () => {
-    const reqId = ++tokenReqIdRef.current;
-    try {
-      const r = await api.tokenStats(taskId);
-      if (!mountedRef.current || reqId !== tokenReqIdRef.current) return;
-      setTaskTokens(r.total);
-      setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-      setPollError("tokens", null);
-    } catch (err) {
-      if (mountedRef.current && reqId === tokenReqIdRef.current) {
-        setPollError("tokens", err);
-      }
-    }
-  }, [setPollError, taskId]);
-
-  useVisibilityPoll(loadTokenStats, {
-    intervalMs: 5000,
-    enabled: !isTerminal || mainChatTurnActive,
-    immediate: true,
-    resetKey: taskId,
-  });
-
-  const loadChatStatus = React.useCallback(async () => {
-    const request = ++chatStatusRequestRef.current;
-    try {
-      const { running } = await api.chatStatus(taskId);
-      if (mountedRef.current && chatStatusRequestRef.current === request) {
-        setMainChatRunning(running);
-        setPollError("chatStatus", null);
-      }
-    } catch (err) {
-      if (mountedRef.current && chatStatusRequestRef.current === request) {
-        setPollError("chatStatus", err);
-      }
-    }
-  }, [setPollError, taskId]);
-
-  useVisibilityPoll(loadChatStatus, {
-    intervalMs: 2000,
-    enabled: !isTerminal || mainChatTurnActive,
-    immediate: true,
-    resetKey: taskId,
-  });
-
-  const loadLLMResolution = React.useCallback(async () => {
-    const reqId = ++llmResReqIdRef.current;
-    try {
-      const value = await api.taskLLMResolution(taskId);
-      if (mountedRef.current && reqId === llmResReqIdRef.current) {
-        setLLMResolutions(value);
-        setPollError("llmResolution", null);
-      }
-    } catch (err) {
-      if (mountedRef.current && reqId === llmResReqIdRef.current) {
-        setPollError("llmResolution", err);
-      }
-    }
-  }, [setPollError, taskId]);
-
-  const llmConfigKey = `${taskId}:${task?.active_llm_profile_id ?? ""}:${task?.llm_profile_ids?.join(",") ?? ""}`;
-  useVisibilityPoll(loadLLMResolution, {
-    intervalMs: 10_000,
-    enabled: !isTerminal,
-    immediate: true,
-    resetKey: llmConfigKey,
-  });
-
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
   // it, THEN open ONE task SSE at since=snapshot_cursor. History covers id≤cursor and
   // the SSE covers id>cursor with no gap. The SSE tails ALL agents; frames are routed
   // by session_key. EventSource auto-reconnects and (via our `id:` lines → Last-Event-
   // ID) resumes from the DB, so a dropped realtime link self-heals; seq-merge dedups.
+  // Declared before the immediate useVisibilityPoll hooks so task-switch ref bumps and
+  // state resets commit before initial fetches start (matching page.tsx & overview-tab.tsx).
   React.useEffect(() => {
     tokenReqIdRef.current += 1;
     llmResReqIdRef.current += 1;
@@ -1086,6 +1016,87 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current = null;
     };
   }, [taskId, patchStore, setPollError]);
+
+  // Operators can still chat with the main agent after task completion, so keep
+  // chatStatus and tokenStats polling active while a main-agent turn is in flight.
+  const mainChatTurnActive = Boolean(sending || mainChatRunning);
+
+  // ── task token total (whole task, all agents) ───────────────────────────────────
+  const loadTokenStats = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const reqId = ++tokenReqIdRef.current;
+      try {
+        const r = await api.tokenStats(taskId);
+        if (!mountedRef.current || !ctx.isCurrent() || reqId !== tokenReqIdRef.current) return;
+        setTaskTokens(r.total);
+        setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+        setPollError("tokens", null);
+      } catch (err) {
+        if (mountedRef.current && ctx.isCurrent() && reqId === tokenReqIdRef.current) {
+          setPollError("tokens", err);
+        }
+      }
+    },
+    [setPollError, taskId],
+  );
+
+  useVisibilityPoll(loadTokenStats, {
+    intervalMs: 5000,
+    enabled: !isTerminal || mainChatTurnActive,
+    immediate: true,
+    resetKey: taskId,
+  });
+
+  const loadChatStatus = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const request = ++chatStatusRequestRef.current;
+      try {
+        const { running } = await api.chatStatus(taskId);
+        if (mountedRef.current && ctx.isCurrent() && chatStatusRequestRef.current === request) {
+          setMainChatRunning(running);
+          setPollError("chatStatus", null);
+        }
+      } catch (err) {
+        if (mountedRef.current && ctx.isCurrent() && chatStatusRequestRef.current === request) {
+          setPollError("chatStatus", err);
+        }
+      }
+    },
+    [setPollError, taskId],
+  );
+
+  useVisibilityPoll(loadChatStatus, {
+    intervalMs: 2000,
+    enabled: !isTerminal || mainChatTurnActive,
+    immediate: true,
+    resetKey: taskId,
+  });
+
+  const loadLLMResolution = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const reqId = ++llmResReqIdRef.current;
+      try {
+        const value = await api.taskLLMResolution(taskId);
+        if (mountedRef.current && ctx.isCurrent() && reqId === llmResReqIdRef.current) {
+          setLLMResolutions(value);
+          setPollError("llmResolution", null);
+        }
+      } catch (err) {
+        if (mountedRef.current && ctx.isCurrent() && reqId === llmResReqIdRef.current) {
+          setPollError("llmResolution", err);
+        }
+      }
+    },
+    [setPollError, taskId],
+  );
+
+  const llmConfigKey = `${taskId}:${task?.active_llm_profile_id ?? ""}:${task?.llm_profile_ids?.join(",") ?? ""}`;
+  useVisibilityPoll(loadLLMResolution, {
+    intervalMs: 10_000,
+    enabled: !isTerminal,
+    immediate: true,
+    resetKey: llmConfigKey,
+  });
 
   const loadIntentAssets = React.useCallback(async () => {
     const reqId = ++intentAssetsReqIdRef.current;

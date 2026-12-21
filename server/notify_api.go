@@ -41,7 +41,7 @@ type notifyDeliveryDTO struct {
 	ID          int64      `json:"id"`
 	FindingID   int64      `json:"finding_id,string"`
 	EventKind   string     `json:"event_kind"`
-	ChannelID   int64      `json:"channel_id"`
+	ChannelID   *int64     `json:"channel_id"`
 	ChannelName string     `json:"channel_name"`
 	ChannelKind string     `json:"channel_kind"`
 	State       string     `json:"state"`

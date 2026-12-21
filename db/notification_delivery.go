@@ -39,7 +39,7 @@ const MaxDigestBatchSize = 500
 type NotificationDelivery struct {
 	ID            int64           `json:"id"`
 	EventID       int64           `json:"event_id"`
-	ChannelID     int64           `json:"channel_id"`
+	ChannelID     *int64          `json:"channel_id"`
 	State         string          `json:"state"`
 	Attempts      int             `json:"attempts"`
 	NextAttemptAt time.Time       `json:"next_attempt_at"`
@@ -58,34 +58,47 @@ type NotificationDelivery struct {
 	ChannelKind string `json:"channel_kind"`
 }
 
-const notificationDeliveryCols = `d.id, d.event_id, d.channel_id, d.state, d.attempts, d.next_attempt_at,
+const notificationDeliveryCols = `d.id, d.event_id, d.channel_id, d.channel_name, d.channel_kind, d.state, d.attempts, d.next_attempt_at,
        d.last_error, d.batch_id, d.created_at, d.sent_at`
 
-// joinedDeliveryQuery 是投递行的统一读取形状：投递 + 事件快照 + 渠道配置。
-// 渲染一条消息三者缺一不可，分开查会写出三次往返。
+// joinedDeliveryQuery 是投递行的统一读取形状：投递 + 事件快照 + 可选渠道配置。
+// 渠道删除后通过 LEFT JOIN 回退到投递行上的 channel_name / channel_kind 快照。
 const joinedDeliveryQuery = `SELECT ` + notificationDeliveryCols + `,
        e.snapshot, e.kind, e.finding_id,
        c.id, c.name, c.kind, c.enabled, c.config, c.mode, c.filter, c.rate_per_min
 FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
-JOIN notification_channels c ON c.id = d.channel_id`
+LEFT JOIN notification_channels c ON c.id = d.channel_id`
 
 func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*NotificationDelivery, error) {
 	var (
 		dl        NotificationDelivery
+		channelID sql.NullInt64
+		snapName  string
+		snapKind  string
 		lastErr   sql.NullString
 		batchID   sql.NullInt64
 		sentAt    sql.NullTime
 		snapshot  []byte
 		eventKind string
-		channel   NotificationChannel
-		chEnabled bool
+		chID      sql.NullInt64
+		chName    sql.NullString
+		chKind    sql.NullString
+		chEnabled sql.NullBool
+		chConfig  []byte
+		chMode    sql.NullString
+		chFilter  []byte
+		chRate    sql.NullInt64
 	)
-	if err := sc.Scan(&dl.ID, &dl.EventID, &dl.ChannelID, &dl.State, &dl.Attempts, &dl.NextAttemptAt,
+	if err := sc.Scan(&dl.ID, &dl.EventID, &channelID, &snapName, &snapKind, &dl.State, &dl.Attempts, &dl.NextAttemptAt,
 		&lastErr, &batchID, &dl.CreatedAt, &sentAt,
 		&snapshot, &eventKind, &dl.FindingID,
-		&channel.ID, &channel.Name, &channel.Kind, &chEnabled, &channel.Config, &channel.Mode, &channel.Filter, &channel.RatePerMin); err != nil {
+		&chID, &chName, &chKind, &chEnabled, &chConfig, &chMode, &chFilter, &chRate); err != nil {
 		return nil, err
+	}
+	if channelID.Valid {
+		id := channelID.Int64
+		dl.ChannelID = &id
 	}
 	dl.LastError = lastErr.String
 	if batchID.Valid {
@@ -96,10 +109,28 @@ func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*Notification
 	}
 	dl.Snapshot = json.RawMessage(snapshot)
 	dl.EventKind = eventKind
-	dl.ChannelName = channel.Name
-	dl.ChannelKind = channel.Kind
-	channel.Enabled = &chEnabled
-	dl.Channel = &channel
+	if chID.Valid {
+		enabled := chEnabled.Bool
+		channel := NotificationChannel{
+			ID:         chID.Int64,
+			Name:       chName.String,
+			Kind:       chKind.String,
+			Enabled:    &enabled,
+			Config:     json.RawMessage(chConfig),
+			Mode:       chMode.String,
+			Filter:     json.RawMessage(chFilter),
+			RatePerMin: int(chRate.Int64),
+		}
+		dl.Channel = &channel
+		dl.ChannelName = channel.Name
+		dl.ChannelKind = channel.Kind
+	}
+	if dl.ChannelName == "" {
+		dl.ChannelName = snapName
+	}
+	if dl.ChannelKind == "" {
+		dl.ChannelKind = snapKind
+	}
 	return &dl, nil
 }
 
@@ -300,7 +331,7 @@ func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.D
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, next_attempt_at=now()+make_interval(secs => $2), last_error=$3
-WHERE id IN (`+ph+`)`,
+WHERE channel_id IS NOT NULL AND id IN (`+ph+`)`,
 		append([]any{NotifyStatePending, delay.Seconds(), truncateNotifyError(errMsg)}, args...)...)
 	return err
 }
@@ -321,7 +352,7 @@ func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) er
 	}
 	_, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=GREATEST(attempts-1, 0), next_attempt_at=now(), last_error=$2
-WHERE id IN (`+ph+`)`,
+WHERE channel_id IS NOT NULL AND id IN (`+ph+`)`,
 		append([]any{NotifyStatePending, truncateNotifyError(reason)}, args...)...)
 	return err
 }
@@ -342,9 +373,23 @@ func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) err
 // 立即到期。清计数是刻意的——人工点「重发」意味着前几次失败的原因已被处理，
 // 再拿旧计数限制它没有道理。
 func (d *DB) RetryNotificationDelivery(ctx context.Context, id int64) error {
+	var (
+		state     string
+		channelID sql.NullInt64
+	)
+	err := d.QueryRowContext(ctx, `SELECT state, channel_id FROM notification_deliveries WHERE id=$1`, id).Scan(&state, &channelID)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("投递 %d 不存在或当前状态不允许重发", id)
+	}
+	if err != nil {
+		return err
+	}
+	if !channelID.Valid {
+		return fmt.Errorf("投递 %d 关联的通知渠道已删除，无法重发", id)
+	}
 	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
-WHERE id=$1 AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped)
+WHERE id=$1 AND channel_id IS NOT NULL AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, NotifyStateSkipped)
 	if err != nil {
 		return err
 	}
