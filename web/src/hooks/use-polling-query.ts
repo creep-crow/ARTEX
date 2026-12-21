@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import type { AsyncQueryState, AsyncQueryStatus, UseAsyncQueryOptions } from "@/hooks/use-async-query";
+import { createVisibilityPoller } from "@/lib/visibility-poll";
 
 export interface UsePollingQueryOptions<T> extends UseAsyncQueryOptions<T> {
   /** Polling interval in milliseconds. */
@@ -117,12 +118,15 @@ export function usePollingQuery<T>(fetcher: () => Promise<T>, options: UsePollin
     void execute({ forceLoading: true, allowOverlap: true });
     if (intervalMs <= 0) return;
 
-    const timer = setInterval(() => {
-      void execute({ forceLoading: false, allowOverlap: false });
-    }, intervalMs);
+    const poller = createVisibilityPoller(() => execute({ forceLoading: false, allowOverlap: false }), {
+      intervalMs,
+      enabled: true,
+      immediate: false,
+    });
+    poller.start();
 
     return () => {
-      clearInterval(timer);
+      poller.dispose();
     };
   }, [enabled, intervalMs, resetKey, execute]);
 

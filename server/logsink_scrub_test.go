@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -194,6 +195,7 @@ func TestLogSinkRestoreAndHistoryScrubLegacyRowsPG(t *testing.T) {
 	var buf bytes.Buffer
 	sink := &logSinkT{cap: 200, subs: map[chan LogLine]struct{}{}, out: &buf}
 	sink.SetDB(ctx, m.pg)
+	defer func() { _ = sink.Flush(context.Background()) }()
 
 	restored, _ := sink.recent(0, 200)
 	var found1, found2 *LogLine
@@ -263,5 +265,40 @@ func TestLogSinkRestoreAndHistoryScrubLegacyRowsPG(t *testing.T) {
 	if !strings.Contains(hist2.Text, `Cookie="session=[REDACTED]"`) ||
 		!strings.Contains(hist2.Text, "postgres://[REDACTED]@127.0.0.1:5432/artex") {
 		t.Errorf("history row 2 not scrubbed as expected: %s", hist2.Text)
+	}
+}
+
+func TestLogSinkDBWriteErrorStderrScrubbed(t *testing.T) {
+	var stderr syncBuffer
+	sink := newTestDBLogSink(&stderr)
+
+	mockDB := &fakeLogDB{
+		insertHook: func(level, tag, text string, call int) error {
+			return errors.New(`dial postgres://db_admin:super_secret_pw@127.0.0.1:5432/artex failed Authorization="Bearer secret_err_token_1234"`)
+		},
+	}
+
+	sink.setDB(context.Background(), mockDB)
+	_, _ = sink.Write([]byte("2026/01/01 00:00:00 [pg] trigger insert error\n"))
+
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sink.Flush(flushCtx); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	if got := mockDB.insertCalls.Load(); got != logInsertMaxRetries+1 {
+		t.Fatalf("insertCalls = %d, want %d", got, logInsertMaxRetries+1)
+	}
+
+	errText := stderr.String()
+	for _, secret := range []string{"db_admin", "super_secret_pw", "secret_err_token_1234"} {
+		if strings.Contains(errText, secret) {
+			t.Errorf("stderr output leaked %q: %s", secret, errText)
+		}
+	}
+	if !strings.Contains(errText, "[logsink] db write: dial postgres://[REDACTED]@127.0.0.1:5432/artex failed") ||
+		!strings.Contains(errText, `Authorization="Bearer [REDACTED]"`) {
+		t.Errorf("stderr output not scrubbed as expected: %q", errText)
 	}
 }

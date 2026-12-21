@@ -541,12 +541,32 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad approval id")
 		return
 	}
+	checkDeletedConversation := func() bool {
+		// Conversation deletion now preserves approval audit rows with conversation_id=NULL.
+		// A stale source link still carries its conversation ID, allowing a precise 410 Gone
+		// message without retaining deleted conversations.
+		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
+			conv, getErr := pg.GetConversation(convID)
+			if getErr != nil {
+				writeErr(w, 500, getErr.Error())
+				return true
+			}
+			if conv == nil {
+				writeErr(w, http.StatusGone, "对话已被删除")
+				return true
+			}
+		}
+		return false
+	}
 	target, err := pg.GetInterceptExecution(id)
 	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) {
 		writeErr(w, http.StatusGone, err.Error())
 		return
 	}
 	if errors.Is(err, db.ErrInterceptExecutionUnavailable) {
+		if checkDeletedConversation() {
+			return
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}
@@ -555,19 +575,8 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target == nil {
-		// Conversation deletion cascades approval rows. A stale source link still
-		// carries its conversation ID, allowing a precise message without retaining
-		// deleted conversations or changing their deletion semantics.
-		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
-			conv, getErr := pg.GetConversation(convID)
-			if getErr != nil {
-				writeErr(w, 500, getErr.Error())
-				return
-			}
-			if conv == nil {
-				writeErr(w, http.StatusGone, "对话已被删除")
-				return
-			}
+		if checkDeletedConversation() {
+			return
 		}
 		writeErr(w, 404, "审批记录已被删除或不存在")
 		return

@@ -137,6 +137,14 @@ type ProfileUsage struct {
 // UsageByProfile returns global token spend grouped by profile name, most-used
 // first. profile_name may be empty for calls made on env/non-persisted configs.
 func (d *DB) UsageByProfile() ([]ProfileUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return d.usageByProfileWithArchived(archived)
+}
+
+func (d *DB) usageByProfileWithArchived(archived []taskArchiveAggregate) ([]ProfileUsage, error) {
 	rows, err := d.Query(`
 SELECT COALESCE(profile_name,'') AS profile_name, COUNT(*) AS calls,
        COUNT(DISTINCT task_id) AS tasks,
@@ -159,10 +167,6 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
 		return nil, err
 	}
 	byName := make(map[string]ProfileUsage, len(out))
@@ -211,6 +215,14 @@ type ProfileDayUsage struct {
 // UsageDaily returns per-(profile, day) token buckets for the past `days` days
 // (default 365 when days<=0), so the dashboard can slice by profile + range.
 func (d *DB) UsageDaily(days int) ([]ProfileDayUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, err
+	}
+	return d.usageDailyWithArchived(days, archived)
+}
+
+func (d *DB) usageDailyWithArchived(days int, archived []taskArchiveAggregate) ([]ProfileDayUsage, error) {
 	if days <= 0 {
 		days = 365
 	}
@@ -235,10 +247,6 @@ ORDER BY day`, days)
 		out = append(out, p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	archived, err := d.archivedTaskAggregates()
-	if err != nil {
 		return nil, err
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -days).Format("2006-01-02")
@@ -272,6 +280,25 @@ ORDER BY day`, days)
 		return out[i].ProfileName < out[j].ProfileName
 	})
 	return out, nil
+}
+
+// UsageStats returns both per-profile all-time totals and per-(profile, day)
+// token buckets for the past `days` days (default 365 when days<=0), loading
+// archived task aggregates once and sharing them across both aggregations.
+func (d *DB) UsageStats(days int) ([]ProfileUsage, []ProfileDayUsage, error) {
+	archived, err := d.archivedTaskAggregates()
+	if err != nil {
+		return nil, nil, err
+	}
+	byProfile, err := d.usageByProfileWithArchived(archived)
+	if err != nil {
+		return nil, nil, err
+	}
+	daily, err := d.usageDailyWithArchived(days, archived)
+	if err != nil {
+		return nil, nil, err
+	}
+	return byProfile, daily, nil
 }
 
 // JudgeDayUsage is one UTC-day token bucket for the intercept fallback judge,
