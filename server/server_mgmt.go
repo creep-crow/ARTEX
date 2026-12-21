@@ -25,6 +25,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -842,10 +843,66 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if ms == nil {
-		ms = []*db.MCPServer{}
+	writeJSON(w, 200, map[string]any{"servers": mcpServerDTOs(ms)})
+}
+
+// prepareMCPEnvUpdate merges incoming MCPServer.Env with stored values.
+// Unchanged masked placeholders keep stored secrets, empty strings clear keys,
+// and masked placeholders are rejected when URL or Command changes (or when no
+// stored record/key exists).
+func prepareMCPEnvUpdate(stored, incoming *db.MCPServer) (json.RawMessage, error) {
+	raw := bytes.TrimSpace(incoming.Env)
+	inMap := map[string]string{}
+	if len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+		if err := json.Unmarshal(raw, &inMap); err != nil {
+			return nil, fmt.Errorf("env 必须是字符串键值对 JSON 对象: %w", err)
+		}
 	}
-	writeJSON(w, 200, map[string]any{"servers": ms})
+
+	storedMap := map[string]string{}
+	destChanged := false
+	if stored != nil {
+		destChanged = strings.TrimSpace(incoming.URL) != strings.TrimSpace(stored.URL) ||
+			strings.TrimSpace(incoming.Command) != strings.TrimSpace(stored.Command)
+		if len(stored.Env) > 0 {
+			var rawStored map[string]any
+			if err := json.Unmarshal(stored.Env, &rawStored); err == nil {
+				for k, v := range rawStored {
+					if s, ok := v.(string); ok {
+						storedMap[k] = s
+					}
+				}
+			}
+		}
+	}
+
+	merged := make(map[string]string, len(inMap))
+	for k, v := range inMap {
+		if notify.IsMasked(v) {
+			if stored == nil {
+				return nil, fmt.Errorf("环境变量 %s 包含掩码占位符，新建配置请填写实际值", k)
+			}
+			if destChanged {
+				return nil, fmt.Errorf("目标地址或命令已变更，请重新填写环境变量 %s 或留空清除", k)
+			}
+			prev, ok := storedMap[k]
+			if !ok || prev == "" {
+				return nil, fmt.Errorf("环境变量 %s 无法解析掩码占位符，请填写实际值", k)
+			}
+			merged[k] = prev
+			continue
+		}
+		if v == "" {
+			continue // explicit clear
+		}
+		merged[k] = v
+	}
+
+	out, err := json.Marshal(merged)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
 }
 
 func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
@@ -859,6 +916,21 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isNew := m.ID == 0
+	var stored *db.MCPServer
+	if !isNew {
+		var err error
+		stored, err = pg.MCPByID(m.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	mergedEnv, err := prepareMCPEnvUpdate(stored, &m)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	m.Env = mergedEnv
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1797,6 +1869,16 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	if p.ID != 0 {
+		stored, err := pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if stored != nil {
+			p.Proxy = resolveProxyURL(p.Proxy, stored.Proxy)
+		}
+	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
@@ -1976,12 +2058,20 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key: form input > profile stored key.
+	// Resolve API key and redacted proxy: form input > profile stored value.
 	apiKey := strings.TrimSpace(req.APIKey)
-	if apiKey == "" && req.ProfileID != nil {
+	proxy := strings.TrimSpace(req.Proxy)
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			if apiKey == "" {
+				apiKey = p.APIKey
+			}
+			proxy = resolveProxyURL(proxy, p.Proxy)
 		}
+	} else {
+		s.cfgMu.Lock()
+		proxy = resolveProxyURL(proxy, s.llmCfg.Proxy)
+		s.cfgMu.Unlock()
 	}
 	if apiKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
@@ -2039,8 +2129,8 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 
 	// Build HTTP client with optional proxy.
 	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
+	if proxy != "" {
+		if pu, err := url.Parse(proxy); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
