@@ -430,6 +430,35 @@ resolve_backup_dir() {
   die "未指定 --backup-dir 且未找到 ${DEFAULT_BACKUP_ROOT}/LATEST"
 }
 
+validate_migrate_backup_dir() {
+  local data_dir="$1"
+  local backup_dir="$2"
+  local raw_backup_dir="${3:-$backup_dir}"
+
+  local data_prefix="${data_dir%/}/"
+  if [ "$backup_dir" = "$data_dir" ] || [[ "$backup_dir" == "${data_prefix}"* ]]; then
+    die "备份目录不能是数据目录本身或其子目录: ${backup_dir}（数据目录: ${data_dir}），以免备份文件被纳入迁移扫描或破坏数据树"
+  fi
+
+  if [ -L "$raw_backup_dir" ] && [ ! -e "$raw_backup_dir" ]; then
+    die "备份路径是悬空符号链接，拒绝写入: ${raw_backup_dir}"
+  fi
+
+  if [ -e "$backup_dir" ] && [ ! -d "$backup_dir" ]; then
+    die "备份路径已存在且不是目录，拒绝覆盖: ${backup_dir}"
+  fi
+
+  if [ -d "$backup_dir" ]; then
+    local existing_entry=""
+    if ! existing_entry="$(find "$backup_dir" -mindepth 1 -maxdepth 1 -print -quit)"; then
+      die "无法检查备份目录是否为空: ${backup_dir}"
+    fi
+    if [ -n "$existing_entry" ]; then
+      die "备份目录非空，拒绝复用以免覆盖原有回退清单与归档: ${backup_dir}（请指定新的空目录或不传 --backup-dir 以使用独立时间戳目录）"
+    fi
+  fi
+}
+
 cmd_migrate() {
   local data_dir="$DEFAULT_DATA_DIR"
   local target_uid="$DEFAULT_UID"
@@ -465,6 +494,12 @@ cmd_migrate() {
     check_container_stopped "$allow_running" "$data_dir"
   fi
 
+  if [ -n "$backup_dir" ]; then
+    local raw_backup_dir="$backup_dir"
+    backup_dir="$(resolve_abs_path "$backup_dir")"
+    validate_migrate_backup_dir "$data_dir" "$backup_dir" "$raw_backup_dir"
+  fi
+
   # 统计待变更条目数
   local total=0 to_change=0 rel full cur_uid cur_gid cur_mode
   while IFS= read -r -d '' rel; do
@@ -495,11 +530,12 @@ cmd_migrate() {
   fi
 
   if [ -z "$backup_dir" ]; then
-    local ts
+    local ts raw_backup_dir
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
-    backup_dir="${DEFAULT_BACKUP_ROOT}/${ts}"
+    raw_backup_dir="${DEFAULT_BACKUP_ROOT}/${ts}"
+    backup_dir="$(resolve_abs_path "$raw_backup_dir")"
+    validate_migrate_backup_dir "$data_dir" "$backup_dir" "$raw_backup_dir"
   fi
-  backup_dir="$(resolve_abs_path "$backup_dir")"
 
   mkdir -p "$backup_dir"
   chmod 700 "$backup_dir"
