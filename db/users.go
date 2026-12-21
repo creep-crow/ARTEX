@@ -880,7 +880,7 @@ func (d *DB) ListUserSessions(userID string, limit int) ([]UserSession, error) {
 		limit = 50
 	}
 	rows, err := d.Query(`
-SELECT id, user_id, revoked_at, expires_at, created_at, last_seen_at, user_agent, ip_address
+SELECT id, user_id, revoked_at, revoked_reason, expires_at, created_at, last_seen_at, user_agent, ip_address
 FROM user_sessions
 WHERE user_id=$1
 ORDER BY created_at DESC
@@ -892,7 +892,7 @@ LIMIT $2`, userID, limit)
 	out := []UserSession{}
 	for rows.Next() {
 		var s UserSession
-		if err := rows.Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress); err != nil {
+		if err := rows.Scan(&s.ID, &s.UserID, &s.RevokedAt, &s.RevokedReason, &s.ExpiresAt, &s.CreatedAt, &s.LastSeenAt, &s.UserAgent, &s.IPAddress); err != nil {
 			return nil, err
 		}
 		out = append(out, s)

@@ -1565,6 +1565,59 @@ func TestMultiAccountLogoutAndSessionRevocationIsolation(t *testing.T) {
 	if disabledLoginRec.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled alice login status=%d want 401; body=%s", disabledLoginRec.Code, disabledLoginRec.Body.String())
 	}
+
+	// 6. Admin session list readback: GET /api/users/{id}/sessions returns persisted revoked_reason.
+	fetchUserSessions := func(userID string) []db.UserSession {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/users/"+userID+"/sessions", nil)
+		req.AddCookie(adminC)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/users/%s/sessions status=%d want 200; body=%s", userID, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Sessions []db.UserSession `json:"sessions"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode GET /api/users/%s/sessions: %v; body=%s", userID, err, rec.Body.String())
+		}
+		return resp.Sessions
+	}
+
+	aliceSessions := fetchUserSessions(aliceID)
+	aliceReasons := map[string]int{}
+	for _, sess := range aliceSessions {
+		if sess.RevokedAt == nil {
+			t.Fatalf("expected all alice sessions revoked, got active session %+v", sess)
+		}
+		aliceReasons[sess.RevokedReason]++
+	}
+	for _, wantReason := range []string{"user_logout", "password_changed", "account_disabled"} {
+		if aliceReasons[wantReason] != 1 {
+			t.Fatalf("expected 1 alice session with revoked_reason=%q, got counts=%v sessions=%+v", wantReason, aliceReasons, aliceSessions)
+		}
+	}
+
+	bobSessions := fetchUserSessions(bobID)
+	bobAdminRevoked := 0
+	bobActive := 0
+	for _, sess := range bobSessions {
+		if sess.RevokedAt != nil {
+			if sess.RevokedReason != "admin_revoked" {
+				t.Fatalf("expected revoked bob session to have revoked_reason=admin_revoked, got %+v", sess)
+			}
+			bobAdminRevoked++
+		} else {
+			if sess.RevokedReason != "" {
+				t.Fatalf("expected active bob session to have empty revoked_reason, got %+v", sess)
+			}
+			bobActive++
+		}
+	}
+	if bobAdminRevoked != 2 || bobActive != 1 {
+		t.Fatalf("expected bob sessions to have 2 admin_revoked and 1 active, got admin_revoked=%d active=%d sessions=%+v", bobAdminRevoked, bobActive, bobSessions)
+	}
 }
 
 func TestAuthLoginFailedAuditPrivacyAndAttribution(t *testing.T) {
