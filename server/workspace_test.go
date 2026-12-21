@@ -372,3 +372,131 @@ func TestWorkspaceSymlinkEscapesBlocked(t *testing.T) {
 		t.Fatalf("control read inside.txt body=%s", rec.Body.String())
 	}
 }
+
+func TestWorkspaceBackslashFilenameNoAliasing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is not a legal filename character on Windows")
+	}
+
+	workDir, handler, auth := newWorkspaceTestServer(t)
+
+	backslashFile := filepath.Join(workDir, `notes\draft.txt`)
+	slashFile := filepath.Join(workDir, "notes", "draft.txt")
+	if err := os.MkdirAll(filepath.Dir(slashFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backslashFile, []byte("ROOT_BACKSLASH_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(slashFile, []byte("SUBDIR_SLASH_CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	assertFileContent := func(path, want string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("file %q content=%q want %q", path, string(got), want)
+		}
+	}
+
+	// 1. List: root omits unsupported backslash entry; subdir lists notes/draft.txt.
+	rec := doWSRequest(t, handler, auth, "GET", "/api/workspace/list?path=", nil, "")
+	if rec.Code != 200 {
+		t.Fatalf("list root status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var rootList struct {
+		Entries []wsEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &rootList); err != nil {
+		t.Fatal(err)
+	}
+	if len(rootList.Entries) != 1 || rootList.Entries[0].Name != "notes" || rootList.Entries[0].Path != "notes" || !rootList.Entries[0].Dir {
+		t.Fatalf("expected only 'notes' dir in root listing, got %+v", rootList.Entries)
+	}
+
+	rec = doWSRequest(t, handler, auth, "GET", "/api/workspace/list?path=notes", nil, "")
+	if rec.Code != 200 {
+		t.Fatalf("list notes status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var notesList struct {
+		Entries []wsEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &notesList); err != nil {
+		t.Fatal(err)
+	}
+	if len(notesList.Entries) != 1 || notesList.Entries[0].Name != "draft.txt" || notesList.Entries[0].Path != "notes/draft.txt" {
+		t.Fatalf("expected only 'notes/draft.txt' in notes listing, got %+v", notesList.Entries)
+	}
+
+	// 2. Read: backslash path is explicitly rejected and never redirects to notes/draft.txt.
+	rec = doWSRequest(t, handler, auth, "GET", "/api/workspace/read?path="+url.QueryEscape(`notes\draft.txt`), nil, "")
+	if rec.Code != 400 {
+		t.Fatalf("read backslash path status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "SUBDIR_SLASH_CONTENT") || strings.Contains(rec.Body.String(), "ROOT_BACKSLASH_CONTENT") {
+		t.Fatalf("read backslash path unexpectedly leaked file content: %s", rec.Body.String())
+	}
+
+	rec = doWSRequest(t, handler, auth, "GET", "/api/workspace/read?path=notes/draft.txt", nil, "")
+	if rec.Code != 200 {
+		t.Fatalf("read slash path status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var readResp struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &readResp); err != nil {
+		t.Fatal(err)
+	}
+	if readResp.Path != "notes/draft.txt" || readResp.Content != "SUBDIR_SLASH_CONTENT" {
+		t.Fatalf("unexpected read response: %+v", readResp)
+	}
+	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
+
+	// 3. Download: backslash path is explicitly rejected and never downloads notes/draft.txt.
+	rec = doWSRequest(t, handler, auth, "GET", "/api/workspace/download?path="+url.QueryEscape(`notes\draft.txt`), nil, "")
+	if rec.Code != 400 {
+		t.Fatalf("download backslash path status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "SUBDIR_SLASH_CONTENT") {
+		t.Fatalf("download backslash path leaked subdir file content")
+	}
+
+	// 4. Write: backslash path is explicitly rejected and leaves both files untouched.
+	rec = doWSRequest(t, handler, auth, "POST", "/api/workspace/write", strings.NewReader(`{"path":"notes\\draft.txt","content":"OVERWRITTEN_BY_BACKSLASH"}`), "application/json")
+	if rec.Code != 400 {
+		t.Fatalf("write backslash path status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	assertFileContent(slashFile, "SUBDIR_SLASH_CONTENT")
+	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
+
+	// Writing notes/draft.txt updates only notes/draft.txt and leaves notes\draft.txt unchanged.
+	rec = doWSRequest(t, handler, auth, "POST", "/api/workspace/write", strings.NewReader(`{"path":"notes/draft.txt","content":"UPDATED_SUBDIR_CONTENT"}`), "application/json")
+	if rec.Code != 200 {
+		t.Fatalf("write slash path status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	assertFileContent(slashFile, "UPDATED_SUBDIR_CONTENT")
+	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
+
+	// 5. Delete: backslash path is explicitly rejected and deletes neither file.
+	rec = doWSRequest(t, handler, auth, "DELETE", "/api/workspace/delete?path="+url.QueryEscape(`notes\draft.txt`), nil, "")
+	if rec.Code != 400 {
+		t.Fatalf("delete backslash path status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	assertFileContent(slashFile, "UPDATED_SUBDIR_CONTENT")
+	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
+
+	// Deleting notes/draft.txt removes only notes/draft.txt and leaves notes\draft.txt intact.
+	rec = doWSRequest(t, handler, auth, "DELETE", "/api/workspace/delete?path=notes/draft.txt", nil, "")
+	if rec.Code != 200 {
+		t.Fatalf("delete slash path status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(slashFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %q to be deleted, stat err=%v", slashFile, err)
+	}
+	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
+}

@@ -28,14 +28,13 @@ const (
 
 // wsResolve validates and normalizes a user-supplied workspace path into a clean
 // root-relative path with forward slashes and no leading slash ("." for the root
-// directory itself). It returns ok=false if the path contains NUL bytes, drive
-// prefixes, or ".." traversal escaping the root.
+// directory itself). It returns ok=false if the path contains NUL bytes,
+// backslashes, drive prefixes, or ".." traversal escaping the root.
 func (s *Server) wsResolve(rel string) (string, bool) {
-	if strings.ContainsRune(rel, 0) {
+	if strings.ContainsRune(rel, 0) || strings.ContainsRune(rel, '\\') {
 		return "", false
 	}
-	rel = strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
-	rel = strings.TrimLeft(rel, "/")
+	rel = strings.TrimLeft(strings.TrimSpace(rel), "/")
 	if rel == "" {
 		return ".", true
 	}
@@ -153,6 +152,11 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		entryRel := wsJoinRel(rel, e.Name())
+		// Only expose entries whose path round-trips cleanly through wsResolve
+		// so every listed entry uniquely identifies itself and cannot alias another.
+		if resolved, ok := s.wsResolve(entryRel); !ok || resolved != entryRel {
+			continue
+		}
 		isDir := e.IsDir()
 		size := info.Size()
 		mtime := info.ModTime().UnixMilli()
