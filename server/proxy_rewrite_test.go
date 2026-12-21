@@ -657,6 +657,15 @@ RETURNING id`, syntheticLegacyGlobal, syntheticLegacyGlobal).Scan(&legacyGlobalI
 	}
 	assertNoSecretLeak("global list (legacy remove row)", legacyGlobalListRec.Body.String(), syntheticLegacyGlobal)
 
+	legacyGlobalRevealRec := httptest.NewRecorder()
+	legacyGlobalRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/traffic/rewrite-rules/%d/reveal", legacyGlobalID), nil)
+	legacyGlobalRevealReq.SetPathValue("id", fmt.Sprintf("%d", legacyGlobalID))
+	srv.trafficRevealRewriteRule(legacyGlobalRevealRec, legacyGlobalRevealReq)
+	if legacyGlobalRevealRec.Code != http.StatusOK {
+		t.Fatalf("global reveal on legacy remove row status = %d, want 200", legacyGlobalRevealRec.Code)
+	}
+	assertNoSecretLeak("global reveal (legacy remove row)", legacyGlobalRevealRec.Body.String(), syntheticLegacyGlobal)
+
 	// 6. Task scope: create, list, reorder, partial update, sensitive-to-plain rename, reveal, cross-scope 404, legacy remove row.
 	task, err := pg.CreateTaskWithOptions("synthetic rewrite task", "verify task rewrite credential protection", db.TaskCreateOptions{})
 	if err != nil {
@@ -838,6 +847,16 @@ RETURNING id`, task.ID, syntheticLegacyTaskOld, syntheticLegacyTaskNew).Scan(&le
 	}
 	assertNoSecretLeak("task list (legacy remove row)", tLegacyListRec.Body.String(), syntheticLegacyTaskOld, syntheticLegacyTaskNew)
 
+	tLegacyRevealRec := httptest.NewRecorder()
+	tLegacyRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d/reveal", task.ID, legacyTaskRuleID), nil)
+	tLegacyRevealReq.SetPathValue("id", taskIDStr)
+	tLegacyRevealReq.SetPathValue("rid", fmt.Sprintf("%d", legacyTaskRuleID))
+	srv.taskRevealRewriteRule(tLegacyRevealRec, tLegacyRevealReq)
+	if tLegacyRevealRec.Code != http.StatusOK {
+		t.Fatalf("task reveal on legacy remove row status = %d, want 200", tLegacyRevealRec.Code)
+	}
+	assertNoSecretLeak("task reveal (legacy remove row)", tLegacyRevealRec.Body.String(), syntheticLegacyTaskOld, syntheticLegacyTaskNew)
+
 	// 7. Delete succeeds in DB even when subsequent proxy reload fails -> 200 with deleted:true + reload_error.
 	var brokenID int64
 	err = pg.QueryRow(`
@@ -871,5 +890,153 @@ RETURNING id`).Scan(&brokenID)
 	}
 	if _, err := pg.GetGlobalProxyRewriteRule(created.ID); err == nil {
 		t.Fatalf("expected deleted rule id=%d to be absent from DB", created.ID)
+	}
+}
+
+func TestProxyRewriteCredentialRegressionUnit(t *testing.T) {
+	const (
+		placeholderSecret = "Bearer dummy-unit-secret-001"
+		placeholderOld    = "old-dummy-unit-sid="
+		placeholderNew    = "new-dummy-unit-sid="
+	)
+
+	// 1. Renaming match_key from sensitive -> non-sensitive must NOT carry over omitted secret fields.
+	existingAuthSet := db.ProxyRewriteRule{
+		ID:           1,
+		Name:         "Dummy Auth",
+		Priority:     10,
+		Enabled:      true,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionSet,
+		MatchKey:     "Authorization",
+		MatchMode:    traffic.MatchModeString,
+		ReplaceValue: placeholderSecret,
+	}
+	inSameKey, err := validateProxyRewriteRuleReq(&proxyRewriteRuleReq{
+		Name:         "Dummy Auth Renamed",
+		Priority:     15,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionSet,
+		MatchKey:     "Authorization",
+		MatchMode:    traffic.MatchModeString,
+	}, &existingAuthSet)
+	if err != nil {
+		t.Fatalf("validateProxyRewriteRuleReq same sensitive key: %v", err)
+	}
+	if inSameKey.ReplaceValue != placeholderSecret {
+		t.Fatalf("same sensitive key replace_value = %q, want %q", inSameKey.ReplaceValue, placeholderSecret)
+	}
+
+	inPlainKey, err := validateProxyRewriteRuleReq(&proxyRewriteRuleReq{
+		Name:         "Downgraded Header",
+		Priority:     15,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionSet,
+		MatchKey:     "X-Debug-Header",
+		MatchMode:    traffic.MatchModeString,
+	}, &existingAuthSet)
+	if err != nil {
+		t.Fatalf("validateProxyRewriteRuleReq downgraded key: %v", err)
+	}
+	if inPlainKey.ReplaceValue != "" {
+		t.Fatalf("downgraded sensitive->plain key carried over secret: %q", inPlainKey.ReplaceValue)
+	}
+
+	existingCookieReplace := db.ProxyRewriteRule{
+		ID:           2,
+		Name:         "Dummy Cookie Replace",
+		Priority:     10,
+		Enabled:      true,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionReplace,
+		MatchKey:     "Cookie",
+		MatchMode:    traffic.MatchModeString,
+		MatchPattern: placeholderOld,
+		ReplaceValue: placeholderNew,
+	}
+	inPlainReplace, err := validateProxyRewriteRuleReq(&proxyRewriteRuleReq{
+		Name:         "Downgraded Replace",
+		Priority:     10,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionReplace,
+		MatchKey:     "X-Trace-Header",
+		MatchMode:    traffic.MatchModeString,
+	}, &existingCookieReplace)
+	if err != nil {
+		t.Fatalf("validateProxyRewriteRuleReq downgraded replace: %v", err)
+	}
+	if inPlainReplace.MatchPattern != "" || inPlainReplace.ReplaceValue != "" {
+		t.Fatalf("downgraded replace carried over secrets: match_pattern=%q replace_value=%q", inPlainReplace.MatchPattern, inPlainReplace.ReplaceValue)
+	}
+
+	// 2. Legacy pre-upgrade remove rules with residual values must be stripped on read/redact
+	// and must not resurrect residual values if switched back to set.
+	legacyRemove := db.ProxyRewriteRule{
+		ID:           3,
+		Name:         "Legacy Remove",
+		Priority:     10,
+		Enabled:      true,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "legacy.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionRemove,
+		MatchKey:     "Authorization",
+		MatchMode:    traffic.MatchModeRegex,
+		MatchPattern: placeholderOld,
+		ReplaceValue: placeholderSecret,
+	}
+	redactedLegacy := redactProxyRewriteRule(legacyRemove)
+	if redactedLegacy.MatchPattern != "" || redactedLegacy.ReplaceValue != "" || redactedLegacy.HasMatchPattern || redactedLegacy.HasReplaceValue {
+		t.Fatalf("redactProxyRewriteRule leaked legacy remove fields: %+v", redactedLegacy)
+	}
+
+	resurrected, err := validateProxyRewriteRuleReq(&proxyRewriteRuleReq{
+		Name:         "Switch Legacy Remove To Set",
+		Priority:     10,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "legacy.example.test",
+		Section:      traffic.SectionRequestHeader,
+		Action:       traffic.ActionSet,
+		MatchKey:     "Authorization",
+		MatchMode:    traffic.MatchModeString,
+	}, &legacyRemove)
+	if err != nil {
+		t.Fatalf("validateProxyRewriteRuleReq switch legacy remove to set: %v", err)
+	}
+	if resurrected.ReplaceValue != "" || resurrected.MatchPattern != "" {
+		t.Fatalf("switching legacy remove to set resurrected residual secret: %+v", resurrected)
+	}
+
+	// Legacy body remove rule with residual replace_value and match_key.
+	legacyBodyRemove := db.ProxyRewriteRule{
+		ID:           4,
+		Name:         "Legacy Body Remove",
+		Priority:     10,
+		Enabled:      true,
+		ScopeType:    traffic.ScopeExactHost,
+		ScopePattern: "legacy.example.test",
+		Section:      traffic.SectionRequestBody,
+		Action:       traffic.ActionRemove,
+		MatchKey:     "Authorization",
+		MatchMode:    traffic.MatchModeString,
+		MatchPattern: "dummy-body-snippet",
+		ReplaceValue: placeholderSecret,
+	}
+	redactedBodyRemove := redactProxyRewriteRule(legacyBodyRemove)
+	if redactedBodyRemove.MatchKey != "" || redactedBodyRemove.ReplaceValue != "" || redactedBodyRemove.HasReplaceValue {
+		t.Fatalf("redactProxyRewriteRule leaked legacy body remove fields: %+v", redactedBodyRemove)
+	}
+	if redactedBodyRemove.MatchPattern != "dummy-body-snippet" {
+		t.Fatalf("redactProxyRewriteRule dropped active body remove match_pattern: %+v", redactedBodyRemove)
 	}
 }

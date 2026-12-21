@@ -50,9 +50,17 @@ func findingTitle(f *db.DBFinding) string {
 }
 
 // FindingsMarkdown 把一批 findings 整合成一份汇总报告(摘要 + 按严重等级分组,
-// 每条含类别/状态/所属任务/证据/详细报告)。
+// 每条含类别/状态/所属任务/证据/详细报告)，默认开启脱敏。
 func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
-	items := filterNonNilFindings(fs)
+	return FindingsMarkdownWithOptions(fs, generatedAt, DefaultExportOptions())
+}
+
+// FindingsMarkdownWithOptions renders findings as a single Markdown document
+// using the given export options.
+func FindingsMarkdownWithOptions(fs []*db.DBFinding, generatedAt time.Time, opts ExportOptions) string {
+	redactor := redactorFor(opts)
+	redactedFS, _ := redactor.RedactFindings(fs, nil)
+	items := filterNonNilFindings(redactedFS)
 	sortFindingsForExport(items)
 
 	var b strings.Builder
@@ -107,8 +115,19 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 	return b.String()
 }
 
-// SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
+// SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)，默认开启脱敏。
 func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
+	return SingleFindingMarkdownWithOptions(f, generatedAt, DefaultExportOptions())
+}
+
+// SingleFindingMarkdownWithOptions renders a single finding as Markdown using
+// the given export options.
+func SingleFindingMarkdownWithOptions(f *db.DBFinding, generatedAt time.Time, opts ExportOptions) string {
+	if f == nil {
+		return ""
+	}
+	redactedFS, _ := redactorFor(opts).RedactFindings([]*db.DBFinding{f}, nil)
+	f = redactedFS[0]
 	var b strings.Builder
 	fmt.Fprintf(&b, "# [%s] %s\n\n", strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
 	if f.VulnClass != "" {
@@ -157,10 +176,16 @@ func FindingFilename(f *db.DBFinding) string {
 	return name + ".md"
 }
 
-// FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
+// FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)，默认开启脱敏。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
 func FindingsCSV(fs []*db.DBFinding) []byte {
-	items := filterNonNilFindings(fs)
+	return FindingsCSVWithOptions(fs, DefaultExportOptions())
+}
+
+// FindingsCSVWithOptions renders findings as CSV using the given export options.
+func FindingsCSVWithOptions(fs []*db.DBFinding, opts ExportOptions) []byte {
+	redactedFS, _ := redactorFor(opts).RedactFindings(fs, nil)
+	items := filterNonNilFindings(redactedFS)
 	sortFindingsForExport(items)
 
 	var buf bytes.Buffer

@@ -23,6 +23,7 @@ const taskArchivePollInterval = 2 * time.Second
 
 type archiveQueueRequest struct {
 	IncludeLLMRecords *bool  `json:"include_llm_records,omitempty"`
+	Redaction         string `json:"redaction,omitempty"`
 	Reason            string `json:"reason,omitempty"`
 }
 
@@ -30,6 +31,7 @@ type archiveBatchRequest struct {
 	TaskIDs           []string `json:"task_ids"`
 	ArchiveIDs        []int64  `json:"archive_ids"`
 	IncludeLLMRecords *bool    `json:"include_llm_records,omitempty"`
+	Redaction         string   `json:"redaction,omitempty"`
 	Reason            string   `json:"reason,omitempty"`
 }
 
@@ -212,7 +214,8 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackage(archivePath, fileStage.payload, snapshot)
+	redactPackage := job.Redacted == nil || *job.Redacted
+	originalSize, compressedSize, checksum, err := writeTaskArchivePackageWithOptions(archivePath, fileStage.payload, snapshot, redactPackage)
 	if err != nil {
 		return err
 	}
@@ -364,6 +367,9 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 	if err != nil {
 		return err
 	}
+	if snapshot.Redacted {
+		warnings = append(warnings, redactedArchiveRestoreNotice)
+	}
 	for _, warning := range warnings {
 		log.Printf("[task-archive] restored task %d with warning: %s", job.TaskID, warning)
 	}
@@ -500,19 +506,47 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	mode := request.Redaction
+	if mode == "" {
+		mode = r.URL.Query().Get("redaction")
+	}
+	reason := request.Reason
+	if reason == "" {
+		reason = r.URL.Query().Get("reason")
+	}
+	dec, status, msg := s.resolveExportRedaction(r, mode, reason)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	if !dec.Redacted {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_archive",
+			Format:    "tar.zst",
+			Scope:     "task",
+			TaskIDs:   []string{id},
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
 	includeLLMRecords := s.m.ArchiveIncludeLLMRecords()
 	if request.IncludeLLMRecords != nil {
 		includeLLMRecords = *request.IncludeLLMRecords
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
+	audit := s.auditInput(r, reason)
+	audit.Reason = sanitizeAuditReason(audit.Reason)
 	item, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{
 		IncludeLLMRecords: includeLLMRecords,
-	}, s.auditInput(r, request.Reason))
+		Unredacted:        !dec.Redacted,
+	}, audit)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
 	}
 	s.notifyTaskArchiveWorker()
+	stampExportHeaders(w, dec.Redacted)
 	writeJSON(w, http.StatusAccepted, item)
 }
 
@@ -554,6 +588,19 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
+	mode := request.Redaction
+	if mode == "" {
+		mode = r.URL.Query().Get("redaction")
+	}
+	reason := request.Reason
+	if reason == "" {
+		reason = r.URL.Query().Get("reason")
+	}
+	dec, status, msg := s.resolveExportRedaction(r, mode, reason)
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
 	parsed := normalizeBatchTaskIDs(request.TaskIDs)
 	if len(parsed) == 0 {
 		writeErr(w, 400, "task_ids 不能为空")
@@ -577,11 +624,24 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		includeLLMRecords = *request.IncludeLLMRecords
 	}
 	ids = s.orderLiveTaskArchiveBatch(ids)
-	audit := s.auditInput(r, request.Reason)
+	if !dec.Redacted && len(ids) > 0 {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_archive_batch",
+			Format:    "tar.zst",
+			Scope:     "batch",
+			TaskIDs:   ids,
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
+	audit := s.auditInput(r, reason)
+	audit.Reason = sanitizeAuditReason(audit.Reason)
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
 		archive, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{
 			IncludeLLMRecords: includeLLMRecords,
+			Unredacted:        !dec.Redacted,
 		}, audit)
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
@@ -592,6 +652,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		items = append(items, item)
 	}
 	s.notifyTaskArchiveWorker()
+	stampExportHeaders(w, dec.Redacted)
 	writeJSON(w, http.StatusAccepted, map[string]any{"items": items})
 }
 
