@@ -101,3 +101,58 @@ func TestCaptureEmptyWhenNoHTTPHappened(t *testing.T) {
 		t.Fatal("unused capture should be empty")
 	}
 }
+
+func TestCaptureMultiMegabyteResponseStopsBufferingAtCap(t *testing.T) {
+	const capBytes = 4096
+	const totalBytes = 4 << 20 // 4 MiB simulated HTTP response
+	_, c := NewCaptureWithLimit(context.Background(), capBytes)
+
+	payload := strings.Repeat("A", totalBytes)
+	body := c.TeeResponse(200, io.NopCloser(strings.NewReader(payload)))
+	buf := make([]byte, 32*1024)
+	var readTotal int
+	for {
+		n, err := body.Read(buf)
+		readTotal += n
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+	}
+	if readTotal != totalBytes {
+		t.Fatalf("stream caller read %d bytes, want %d", readTotal, totalBytes)
+	}
+
+	c.mu.Lock()
+	bufferedLen := c.attempts[0].body.Len()
+	truncated := c.attempts[0].truncated
+	c.mu.Unlock()
+	if bufferedLen != capBytes {
+		t.Fatalf("bufferedLen=%d, want exact cap %d", bufferedLen, capBytes)
+	}
+	if !truncated {
+		t.Fatal("expected attempt to be marked truncated")
+	}
+
+	raw := c.RawResponse()
+	want := strings.Repeat("A", capBytes) + TruncationMarker
+	if raw != want {
+		t.Fatalf("RawResponse len=%d suffix=%q want len=%d", len(raw), raw[len(raw)-min(len(raw), 60):], len(want))
+	}
+	attempts := c.Attempts()
+	if len(attempts) != 1 || attempts[0].Body != want {
+		t.Fatalf("Attempts()[0].Body mismatch: len=%d", len(attempts[0].Body))
+	}
+}
+
+func TestCaptureRequestTruncatedAtCap(t *testing.T) {
+	const capBytes = 64
+	_, c := NewCaptureWithLimit(context.Background(), capBytes)
+	c.SetRequest(strings.Repeat("R", 256))
+	want := strings.Repeat("R", capBytes) + TruncationMarker
+	if got := c.RawRequest(); got != want {
+		t.Fatalf("RawRequest()=%q want %q", got, want)
+	}
+}
