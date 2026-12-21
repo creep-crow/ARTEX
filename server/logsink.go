@@ -2,15 +2,30 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+const (
+	defaultDBChCap          = 2000
+	defaultRetryBackoff     = 50 * time.Millisecond
+	defaultDropWarnInterval = 10 * time.Second
+	logInsertMaxRetries     = 3
+)
+
+// logDB is the minimal DB surface required by logSinkT (satisfied by *db.DB).
+type logDB interface {
+	InsertLog(level, tag, text string) (int64, error)
+	RecentLogs(limit int) ([]*db.DBLog, error)
+}
 
 // LogLine is one captured backend log entry exposed by the /api/logs endpoints.
 type LogLine struct {
@@ -39,8 +54,19 @@ type logSinkT struct {
 	subs map[chan LogLine]struct{}
 	out  io.Writer // passthrough (stderr)
 
-	dbOnce sync.Once
-	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
+	dbOnce   sync.Once
+	dbCh     chan dbWriteReq // buffered async channel; nil until SetDB is called or after Flush
+	dbClosed bool
+	wg       sync.WaitGroup
+
+	dropped      atomic.Int64
+	lastDropWarn atomic.Int64
+
+	// Optional overrides for deterministic unit tests (zero uses production defaults).
+	dbChCap          int
+	retryBackoff     time.Duration
+	dropWarnInterval time.Duration
+	errOut           io.Writer
 }
 
 var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
@@ -49,23 +75,62 @@ var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.St
 // (still writing to stderr). Call once at startup, as early as possible.
 func StartLogCapture() { log.SetOutput(logSink) }
 
+// FlushLogs stops enqueueing new DB log writes, closes the async channel, and
+// waits until queued entries are persisted or ctx expires.
+func FlushLogs(ctx context.Context) error { return logSink.Flush(ctx) }
+
+func (s *logSinkT) writeStderr(msg string) {
+	w := s.errOut
+	if w == nil {
+		w = os.Stderr
+	}
+	_, _ = io.WriteString(w, msg)
+}
+
+// DroppedCount returns the total number of log entries dropped due to a full DB queue.
+func (s *logSinkT) DroppedCount() int64 { return s.dropped.Load() }
+
 // SetDB wires a postgres DB into the sink once (idempotent). It:
 //  1. Restores the last 100 log rows from DB into the ring so the /logs page
 //     shows history immediately after restart.
-//  2. Starts an async goroutine that persists every subsequent log line to DB.
+//  2. Enqueues pre-SetDB startup entries already in the ring (DBID == 0).
+//  3. Starts an async goroutine that persists queued and subsequent log lines to DB
+//     until Flush closes the channel and drains all pending writes.
 func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 	if pg == nil {
 		return
 	}
-	s.dbOnce.Do(func() {
-		ch := make(chan dbWriteReq, 2000)
-		s.mu.Lock()
-		s.dbCh = ch
-		s.mu.Unlock()
+	s.setDB(ctx, pg)
+}
 
-		// Restore last 100 rows from DB → prepend to ring as history context.
-		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
-			s.mu.Lock()
+func (s *logSinkT) setDB(_ context.Context, pg logDB) {
+	if pg == nil {
+		return
+	}
+	s.dbOnce.Do(func() {
+		// Restore last 100 rows from DB before locking so DB I/O does not hold s.mu.
+		logs, recentErr := pg.RecentLogs(100)
+
+		chCap := s.dbChCap
+		if chCap <= 0 {
+			chCap = defaultDBChCap
+		}
+
+		s.mu.Lock()
+		if s.dbClosed {
+			s.mu.Unlock()
+			return
+		}
+
+		// Snapshot pre-SetDB startup entries (DBID == 0) in order before prepending history.
+		pending := make([]dbWriteReq, 0, len(s.ring))
+		for _, l := range s.ring {
+			if l.DBID == 0 {
+				pending = append(pending, dbWriteReq{seq: l.Seq, ll: l})
+			}
+		}
+
+		if recentErr == nil && len(logs) > 0 {
 			restored := make([]LogLine, 0, len(logs))
 			for _, l := range logs {
 				s.seq++
@@ -83,38 +148,111 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 			if len(s.ring) > s.cap {
 				s.ring = s.ring[len(s.ring)-s.cap:]
 			}
-			s.mu.Unlock()
 		}
 
-		// Async writer: picks from channel and inserts into server_logs.
+		ch := make(chan dbWriteReq, chCap)
+		s.dbCh = ch
+		for _, req := range pending {
+			s.enqueueLocked(req)
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+
+		// Async writer: drains channel until closed by Flush and inserts into server_logs.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
 		go func() {
-			for {
-				select {
-				case req, ok := <-ch:
-					if !ok {
-						return
-					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
-					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
-						continue
-					}
-					// Stamp DBID back into the ring entry so history pagination works.
-					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
-							break
-						}
-					}
-					s.mu.Unlock()
-				case <-ctx.Done():
-					return
+			defer s.wg.Done()
+			for req := range ch {
+				id, err := s.insertWithRetry(pg, req.ll)
+				if err != nil {
+					s.writeStderr("[logsink] db write: " + err.Error() + "\n")
+					continue
 				}
+				// Stamp DBID back into the ring entry so history pagination works.
+				s.mu.Lock()
+				for i := range s.ring {
+					if s.ring[i].Seq == req.seq {
+						s.ring[i].DBID = id
+						break
+					}
+				}
+				s.mu.Unlock()
 			}
 		}()
 	})
+}
+
+func (s *logSinkT) insertWithRetry(pg logDB, ll LogLine) (int64, error) {
+	backoff := s.retryBackoff
+	if backoff <= 0 {
+		backoff = defaultRetryBackoff
+	}
+	var lastErr error
+	for attempt := 0; attempt <= logInsertMaxRetries; attempt++ {
+		if attempt > 0 {
+			time.Sleep(backoff)
+			backoff *= 2
+		}
+		id, err := pg.InsertLog(ll.Level, ll.Tag, ll.Text)
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+	}
+	return 0, lastErr
+}
+
+// Flush stops enqueueing new DB writes, closes the async channel, and waits
+// until the writer goroutine drains all buffered entries or ctx expires.
+func (s *logSinkT) Flush(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if !s.dbClosed {
+		s.dbClosed = true
+		if s.dbCh != nil {
+			close(s.dbCh)
+			s.dbCh = nil
+		}
+	}
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// enqueueLocked performs a non-blocking send to s.dbCh; caller must hold s.mu.
+func (s *logSinkT) enqueueLocked(req dbWriteReq) {
+	if s.dbCh == nil || s.dbClosed {
+		return
+	}
+	select {
+	case s.dbCh <- req:
+	default:
+		total := s.dropped.Add(1)
+		interval := s.dropWarnInterval
+		if interval <= 0 {
+			interval = defaultDropWarnInterval
+		}
+		now := time.Now().UnixNano()
+		prev := s.lastDropWarn.Load()
+		if prev == 0 || now-prev >= int64(interval) {
+			if s.lastDropWarn.CompareAndSwap(prev, now) {
+				s.writeStderr(fmt.Sprintf("[logsink] db queue full: dropped %d log(s)\n", total))
+			}
+		}
+	}
 }
 
 // Write implements io.Writer for the log package: one call per log.Printf line.
@@ -135,20 +273,13 @@ func (s *logSinkT) add(l LogLine) {
 	if len(s.ring) > s.cap {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
-	ch := s.dbCh
+	// Non-blocking enqueue under s.mu prevents send-on-closed-channel during Flush.
+	s.enqueueLocked(dbWriteReq{seq: l.Seq, ll: l})
 	subs := make([]chan LogLine, 0, len(s.subs))
 	for sub := range s.subs {
 		subs = append(subs, sub)
 	}
 	s.mu.Unlock()
-
-	// Async DB write (non-blocking; drops if channel is full under extreme load).
-	if ch != nil {
-		select {
-		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
-	}
 
 	for _, sub := range subs {
 		select {
