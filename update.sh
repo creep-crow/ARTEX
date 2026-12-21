@@ -110,6 +110,43 @@ resolve_target_image_uid_gid(){
   return 1
 }
 
+# 检查指定目录下是否存在非目标 uid:gid 的条目。
+# 返回值：
+#   0 = 检查完成，全部条目均匹配目标 uid:gid（未发现不匹配项）
+#   1 = 发现至少一个不匹配项
+#   2 = 检查失败（如无权限进入子目录、I/O 错误等；详情写入 DATA_UID_CHECK_ERR）
+DATA_UID_CHECK_ERR=""
+check_data_dir_uid_gid(){
+  local dir="$1"
+  local expected_uid="$2"
+  local expected_gid="$3"
+  local err_file out rc=0
+
+  DATA_UID_CHECK_ERR=""
+  if ! err_file="$(mktemp)"; then
+    DATA_UID_CHECK_ERR="无法创建临时文件以记录 find 错误输出"
+    return 2
+  fi
+
+  if out="$(find "$dir" \( ! -uid "$expected_uid" -o ! -gid "$expected_gid" \) -print -quit 2>"$err_file")"; then
+    rc=0
+  else
+    rc=$?
+  fi
+
+  if [ "$rc" -ne 0 ]; then
+    DATA_UID_CHECK_ERR="$(tr '\n' ' ' < "$err_file" | sed 's/[[:space:]]*$//')"
+    rm -f "$err_file"
+    return 2
+  fi
+  rm -f "$err_file"
+
+  if [ -n "$out" ]; then
+    return 1
+  fi
+  return 0
+}
+
 run_data_uid_migration(){
   [ -x ./scripts/migrate-data-uid.sh ] \
     || die "未找到可执行迁移脚本 ./scripts/migrate-data-uid.sh，已中止升级，原服务仍在运行且 ./data 未被修改"
@@ -207,43 +244,66 @@ update_docker(){
       die "目标镜像 ${target_image} 的运行身份为 ${target_uid_gid}，与非 root 迁移目标 ${TARGET_NONROOT_UID_GID} 不匹配；已中止升级，原服务仍在运行且 ./data 未被修改"
     fi
     if [ -d ./data ]; then
-      local need_migrate=""
-      need_migrate="$(find ./data \( ! -uid "$TARGET_NONROOT_UID" -o ! -gid "$TARGET_NONROOT_GID" \) -print -quit 2>/dev/null || true)"
-      if [ -n "$need_migrate" ]; then
-        run_data_uid_migration
-        migrated=1
-      else
-        info "./data 全部条目已归属 ${TARGET_NONROOT_UID_GID}，无需迁移"
-      fi
+      local check_rc=0
+      check_data_dir_uid_gid ./data "$TARGET_NONROOT_UID" "$TARGET_NONROOT_GID" || check_rc=$?
+      case "$check_rc" in
+        0)
+          info "./data 全部条目已归属 ${TARGET_NONROOT_UID_GID}，无需迁移"
+          ;;
+        1)
+          run_data_uid_migration
+          migrated=1
+          ;;
+        *)
+          restore_env
+          die "检查 ./data 属主失败（无法确认目录内是否仍有非 ${TARGET_NONROOT_UID_GID} 属主文件），已中止升级，原服务与设置均保持不变。${DATA_UID_CHECK_ERR:+错误详情：${DATA_UID_CHECK_ERR}。}请以具有完整读取权限的用户（如 sudo）重试"
+          ;;
+      esac
     fi
   elif [ -d ./data ]; then
     if [ "$target_uid_gid" = "$TARGET_NONROOT_UID_GID" ]; then
-      local need_migrate=""
-      need_migrate="$(find ./data \( ! -uid "$TARGET_NONROOT_UID" -o ! -gid "$TARGET_NONROOT_GID" \) -print -quit 2>/dev/null || true)"
-      if [ -n "$need_migrate" ]; then
-        warn "目标镜像 ${target_image} 以非 root 身份 (${TARGET_NONROOT_UID_GID}) 运行，但 ./data 仍包含非 ${TARGET_NONROOT_UID_GID} 属主的历史文件。"
-        warn "为保护现有服务与数据，脚本不会自动修改 ./data 属主。"
-        if [ "$(ask "确认停止 artex 并将 ./data 属主迁移为 ${TARGET_NONROOT_UID_GID}（保留原权限、自动备份并校验）? (y/n)" n)" = y ]; then
-          run_data_uid_migration
-          migrated=1
-        else
+      local check_rc=0
+      check_data_dir_uid_gid ./data "$TARGET_NONROOT_UID" "$TARGET_NONROOT_GID" || check_rc=$?
+      case "$check_rc" in
+        0)
+          ;;
+        1)
+          warn "目标镜像 ${target_image} 以非 root 身份 (${TARGET_NONROOT_UID_GID}) 运行，但 ./data 仍包含非 ${TARGET_NONROOT_UID_GID} 属主的历史文件。"
+          warn "为保护现有服务与数据，脚本不会自动修改 ./data 属主。"
+          if [ "$(ask "确认停止 artex 并将 ./data 属主迁移为 ${TARGET_NONROOT_UID_GID}（保留原权限、自动备份并校验）? (y/n)" n)" = y ]; then
+            run_data_uid_migration
+            migrated=1
+          else
+            restore_env
+            info "如需手动迁移，请依次执行："
+            info "  docker compose stop artex"
+            info "  sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data"
+            info "  docker compose up -d artex"
+            die "未确认迁移 ./data 属主，已中止升级，原服务仍在运行且 ./data 未被修改（也可在确认后运行 ./update.sh --migrate-data-uid）"
+          fi
+          ;;
+        *)
           restore_env
-          info "如需手动迁移，请依次执行："
-          info "  docker compose stop artex"
-          info "  sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data"
-          info "  docker compose up -d artex"
-          die "未确认迁移 ./data 属主，已中止升级，原服务仍在运行且 ./data 未被修改（也可在确认后运行 ./update.sh --migrate-data-uid）"
-        fi
-      fi
+          die "检查 ./data 属主失败（无法确认目录内是否仍有非 ${TARGET_NONROOT_UID_GID} 属主文件），已中止升级，原服务与设置均保持不变。${DATA_UID_CHECK_ERR:+错误详情：${DATA_UID_CHECK_ERR}。}请以具有完整读取权限的用户（如 sudo）重试"
+          ;;
+      esac
     elif [ "$target_uid_gid" != "0:0" ]; then
       local target_uid="${target_uid_gid%%:*}"
       local target_gid="${target_uid_gid##*:}"
-      local need_other_migrate=""
-      need_other_migrate="$(find ./data \( ! -uid "$target_uid" -o ! -gid "$target_gid" \) -print -quit 2>/dev/null || true)"
-      if [ -n "$need_other_migrate" ]; then
-        restore_env
-        die "目标镜像 ${target_image} 的运行身份为 ${target_uid_gid}，与 ./data 现有属主不匹配且非本仓库非 root 目标 ${TARGET_NONROOT_UID_GID}；已中止升级，原服务仍在运行且 ./data 未被修改"
-      fi
+      local check_rc=0
+      check_data_dir_uid_gid ./data "$target_uid" "$target_gid" || check_rc=$?
+      case "$check_rc" in
+        0)
+          ;;
+        1)
+          restore_env
+          die "目标镜像 ${target_image} 的运行身份为 ${target_uid_gid}，与 ./data 现有属主不匹配且非本仓库非 root 目标 ${TARGET_NONROOT_UID_GID}；已中止升级，原服务仍在运行且 ./data 未被修改"
+          ;;
+        *)
+          restore_env
+          die "检查 ./data 属主失败（无法确认目录内是否全部匹配目标运行身份 ${target_uid_gid}），已中止升级，原服务与设置均保持不变。${DATA_UID_CHECK_ERR:+错误详情：${DATA_UID_CHECK_ERR}。}请以具有完整读取权限的用户（如 sudo）重试"
+          ;;
+      esac
     fi
   fi
 

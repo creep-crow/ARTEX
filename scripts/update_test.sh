@@ -17,6 +17,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -x "${REPO_ROOT}/scripts/migrate-data-uid.sh" ] || { echo "[x] 未找到可执行脚本: ${REPO_ROOT}/scripts/migrate-data-uid.sh" >&2; exit 1; }
 
 WORK_DIR="$(mktemp -d)"
+chmod 755 "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 fail() {
@@ -392,5 +393,132 @@ assert_eq "用例 9：jwt.key 权限应保持 0600" "0600" "$(printf '%04o' "$((
 assert_eq "用例 9：jwt.key SHA-256 应完全不变" "$JWT_SHA_BEFORE" "$(sha256sum "${CASE9}/data/jwt.key" | awk '{print $1}')"
 assert_eq "用例 9：服务状态应为 running-new" "running-new" "$(cat "${CASE9}/service.state")"
 pass "用例 9：目标镜像确认为 10001:10001 且交互明确输入 y 时按序停服迁移并启动"
+
+# ── 用例 10：--migrate-data-uid 下 ./data 含 10001:10001 0700 不可进入子目录（内含 0:0 密钥）时，检查失败应中止并保留原服务与 .env ─
+CASE10="${WORK_DIR}/case10"
+setup_case_dir "$CASE10"
+rm -rf "${CASE10}/data"
+mkdir -p "${CASE10}/data/archives"
+printf '0123456789abcdef0123456789abcdef0123456789abcdef\n' > "${CASE10}/data/archives/jwt.key"
+chown -R 1000:1000 "$CASE10"
+chown 10001:10001 "${CASE10}/data" "${CASE10}/data/archives"
+chown 0:0 "${CASE10}/data/archives/jwt.key"
+chmod 755 "${CASE10}/data"
+chmod 700 "${CASE10}/data/archives"
+chmod 600 "${CASE10}/data/archives/jwt.key"
+SNAP_DATA_BEFORE="$(snapshot_tree "${CASE10}/data")"
+SNAP_ENV_BEFORE="$(cat "${CASE10}/.env")"
+set +e
+OUT="$(cd "$CASE10" && setpriv --reuid=1000 --regid=1000 --clear-groups \
+  env PATH="${CASE10}/mockbin:${PATH}" \
+  MOCK_DOCKER_LOG="${CASE10}/docker.log" \
+  MOCK_SERVICE_STATE="${CASE10}/service.state" \
+  MOCK_COMPOSE_IMAGE="creep-crow/artex" \
+  MOCK_IMAGE_USER="artex" \
+  MOCK_IMAGE_UID_GID="10001:10001" \
+  ./update.sh --migrate-data-uid <<< $'1\nv9.9.9-perm1\n' 2>&1)"
+RC=$?
+set -e
+[ "$RC" -ne 0 ] || fail "用例 10：find ./data 权限不足失败时应返回非零退出码"
+printf '%s\n' "$OUT" | grep -q '检查 ./data 属主失败' || fail "用例 10：应输出检查失败提示，实际输出：${OUT}"
+if printf '%s\n' "$OUT" | grep -q '无需迁移'; then
+  fail "用例 10：检查失败时绝不能误报无需迁移，实际输出：${OUT}"
+fi
+assert_eq "用例 10：服务状态应保持 running" "running" "$(cat "${CASE10}/service.state")"
+assert_log_not_contains "用例 10：不应停止旧服务" "${CASE10}/docker.log" '^compose stop'
+assert_log_not_contains "用例 10：不应重建启动服务" "${CASE10}/docker.log" '^compose up'
+assert_eq "用例 10：.env 应回滚为原值" "$SNAP_ENV_BEFORE" "$(cat "${CASE10}/.env")"
+assert_eq "用例 10：./data 必须完全不变" "$SNAP_DATA_BEFORE" "$(snapshot_tree "${CASE10}/data")"
+[ ! -e "${CASE10}/.artex-uid-migration" ] || fail "用例 10：不应生成 .artex-uid-migration"
+pass "用例 10：--migrate-data-uid 下 0700 子目录无法读取时中止，保留原服务、.env 与 ./data"
+
+# ── 用例 11：默认模式（10001:10001）下 ./data 本身为 10001:10001 0700（内含 0:0 密钥）导致检查失败时，应中止并保留原服务与 .env ─
+CASE11="${WORK_DIR}/case11"
+setup_case_dir "$CASE11"
+rm -rf "${CASE11}/data"
+mkdir -p "${CASE11}/data"
+printf '0123456789abcdef0123456789abcdef0123456789abcdef\n' > "${CASE11}/data/jwt.key"
+chown -R 1000:1000 "$CASE11"
+chown 10001:10001 "${CASE11}/data"
+chown 0:0 "${CASE11}/data/jwt.key"
+chmod 700 "${CASE11}/data"
+chmod 600 "${CASE11}/data/jwt.key"
+SNAP_DATA_BEFORE="$(snapshot_tree "${CASE11}/data")"
+SNAP_ENV_BEFORE="$(cat "${CASE11}/.env")"
+set +e
+OUT="$(cd "$CASE11" && setpriv --reuid=1000 --regid=1000 --clear-groups \
+  env PATH="${CASE11}/mockbin:${PATH}" \
+  MOCK_DOCKER_LOG="${CASE11}/docker.log" \
+  MOCK_SERVICE_STATE="${CASE11}/service.state" \
+  MOCK_COMPOSE_IMAGE="creep-crow/artex" \
+  MOCK_IMAGE_USER="artex" \
+  MOCK_IMAGE_UID_GID="10001:10001" \
+  ./update.sh <<< $'1\nv9.9.9-perm2\n' 2>&1)"
+RC=$?
+set -e
+[ "$RC" -ne 0 ] || fail "用例 11：默认模式下 find ./data 权限不足失败时应返回非零退出码"
+printf '%s\n' "$OUT" | grep -q '检查 ./data 属主失败' || fail "用例 11：应输出检查失败提示，实际输出：${OUT}"
+assert_eq "用例 11：服务状态应保持 running" "running" "$(cat "${CASE11}/service.state")"
+assert_log_not_contains "用例 11：不应停止旧服务" "${CASE11}/docker.log" '^compose stop'
+assert_log_not_contains "用例 11：不应重建启动服务" "${CASE11}/docker.log" '^compose up'
+assert_eq "用例 11：.env 应回滚为原值" "$SNAP_ENV_BEFORE" "$(cat "${CASE11}/.env")"
+assert_eq "用例 11：./data 必须完全不变" "$SNAP_DATA_BEFORE" "$(snapshot_tree "${CASE11}/data")"
+[ ! -e "${CASE11}/.artex-uid-migration" ] || fail "用例 11：不应生成 .artex-uid-migration"
+pass "用例 11：默认模式（10001:10001）下 0700 ./data 无法读取时中止，保留原服务、.env 与 ./data"
+
+# ── 用例 12：其他非 root 身份（1000:1000）下 ./data/restricted 为 1000:1000 0700（内含 0:0 密钥）导致检查失败时，应中止并保留原服务与 .env ─
+CASE12="${WORK_DIR}/case12"
+setup_case_dir "$CASE12"
+rm -rf "${CASE12}/data"
+mkdir -p "${CASE12}/data/restricted"
+printf '0123456789abcdef0123456789abcdef0123456789abcdef\n' > "${CASE12}/data/restricted/jwt.key"
+chown -R 2000:2000 "$CASE12"
+chown 1000:1000 "${CASE12}/data" "${CASE12}/data/restricted"
+chown 0:0 "${CASE12}/data/restricted/jwt.key"
+chmod 755 "${CASE12}/data"
+chmod 700 "${CASE12}/data/restricted"
+chmod 600 "${CASE12}/data/restricted/jwt.key"
+SNAP_DATA_BEFORE="$(snapshot_tree "${CASE12}/data")"
+SNAP_ENV_BEFORE="$(cat "${CASE12}/.env")"
+set +e
+OUT="$(cd "$CASE12" && setpriv --reuid=2000 --regid=2000 --clear-groups \
+  env PATH="${CASE12}/mockbin:${PATH}" \
+  MOCK_DOCKER_LOG="${CASE12}/docker.log" \
+  MOCK_SERVICE_STATE="${CASE12}/service.state" \
+  MOCK_COMPOSE_IMAGE="custom/artex" \
+  MOCK_IMAGE_USER="appuser" \
+  MOCK_IMAGE_UID_GID="1000:1000" \
+  ./update.sh <<< $'1\nv9.9.9-perm3\n' 2>&1)"
+RC=$?
+set -e
+[ "$RC" -ne 0 ] || fail "用例 12：其他非 root 身份下 find ./data 权限不足失败时应返回非零退出码"
+printf '%s\n' "$OUT" | grep -q '检查 ./data 属主失败' || fail "用例 12：应输出检查失败提示，实际输出：${OUT}"
+assert_eq "用例 12：服务状态应保持 running" "running" "$(cat "${CASE12}/service.state")"
+assert_log_not_contains "用例 12：不应停止旧服务" "${CASE12}/docker.log" '^compose stop'
+assert_log_not_contains "用例 12：不应重建启动服务" "${CASE12}/docker.log" '^compose up'
+assert_eq "用例 12：.env 应回滚为原值" "$SNAP_ENV_BEFORE" "$(cat "${CASE12}/.env")"
+assert_eq "用例 12：./data 必须完全不变" "$SNAP_DATA_BEFORE" "$(snapshot_tree "${CASE12}/data")"
+[ ! -e "${CASE12}/.artex-uid-migration" ] || fail "用例 12：不应生成 .artex-uid-migration"
+pass "用例 12：其他非 root 身份（1000:1000）下 0700 子目录无法读取时中止，保留原服务、.env 与 ./data"
+
+# ── 用例 13：正向对照——./data 完整可读且全部已归属 10001:10001 时，报告无需迁移并正常更新启动 ─
+CASE13="${WORK_DIR}/case13"
+setup_case_dir "$CASE13"
+chown -R 10001:10001 "${CASE13}/data"
+SNAP_DATA_BEFORE="$(snapshot_tree "${CASE13}/data")"
+OUT="$(cd "$CASE13" && PATH="${CASE13}/mockbin:${PATH}" \
+  MOCK_DOCKER_LOG="${CASE13}/docker.log" \
+  MOCK_SERVICE_STATE="${CASE13}/service.state" \
+  MOCK_COMPOSE_IMAGE="creep-crow/artex" \
+  MOCK_IMAGE_USER="artex" \
+  MOCK_IMAGE_UID_GID="10001:10001" \
+  ./update.sh --migrate-data-uid <<< $'1\n\n' 2>&1)"
+printf '%s\n' "$OUT" | grep -q '无需迁移' || fail "用例 13：完整扫描确认全部归属 10001:10001 时应报告无需迁移，实际输出：${OUT}"
+assert_log_not_contains "用例 13：无需迁移时不应 stop" "${CASE13}/docker.log" '^compose stop'
+assert_log_contains "用例 13：应正常启动新容器" "${CASE13}/docker.log" '^compose up -d artex$'
+assert_eq "用例 13：./data 必须完全不变" "$SNAP_DATA_BEFORE" "$(snapshot_tree "${CASE13}/data")"
+assert_eq "用例 13：服务状态应为 running-new" "running-new" "$(cat "${CASE13}/service.state")"
+[ ! -e "${CASE13}/.artex-uid-migration" ] || fail "用例 13：无需迁移时不应生成 .artex-uid-migration"
+pass "用例 13：./data 完整可读且全部已归属 10001:10001 时确认无需迁移并正常更新启动"
 
 echo "ALL UPDATE TESTS PASSED"
