@@ -2135,19 +2135,14 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-
 	stage, err := os.MkdirTemp("", "artex-finding-export-")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	defer os.RemoveAll(stage)
-	if err = s.evidenceStore().StageFindingsExport(r.Context(), fs, stage, format == "md-zip"); err != nil {
+	fs, err := s.evidenceStore().StageFindingsExportQuery(r.Context(), filter, ids, stage, format == "md-zip")
+	if err != nil {
 		evidenceError(w, err)
 		return
 	}
