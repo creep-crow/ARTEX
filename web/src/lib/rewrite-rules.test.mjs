@@ -1,5 +1,7 @@
 import {
   addDraftVisibilityRow,
+  applyRewriteRuleKeyChange,
+  applyRewriteRuleSectionChange,
   buildRewriteRuleUpdatePayload,
   createDraftVisibilityState,
   createRevealRequestGuard,
@@ -218,6 +220,137 @@ test("buildRewriteRuleUpdatePayload omits untouched redacted secrets on non-secr
   );
   assert.equal("replace_value" in renameToPlainPayload, true);
   assert.equal(renameToPlainPayload.replace_value, "");
+
+  // Defense-in-depth: even if an untouched loaded secret remained in form state,
+  // downgrading to a plain key strips it from the update payload.
+  const staleLoadedDowngrade = buildRewriteRuleUpdatePayload(
+    {
+      ...editing,
+      action: "replace",
+      match_key: "X-Plain-Header",
+      match_pattern: "dummy-loaded-old-pattern",
+      replace_value: "Bearer dummy-loaded-old-secret",
+    },
+    { ...editing, action: "replace", has_match_pattern: true, has_replace_value: true },
+    { matchPattern: false, replaceValue: false },
+  );
+  assert.equal(staleLoadedDowngrade.match_pattern, "");
+  assert.equal(staleLoadedDowngrade.replace_value, "");
+
+  // Typing a fresh plain value after renaming to a plain key is preserved.
+  const freshPlainValuePayload = buildRewriteRuleUpdatePayload(
+    { ...editing, match_key: "X-Plain-Header", replace_value: "plain-header-value-001" },
+    editing,
+    { matchPattern: false, replaceValue: true },
+  );
+  assert.equal(freshPlainValuePayload.replace_value, "plain-header-value-001");
+});
+
+test("clears loaded secrets when switching sensitive key to plain key (revealed and re-hidden)", () => {
+  const editingReplace = {
+    id: 77,
+    name: "Cookie Replace",
+    priority: 10,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "api.example.test",
+    methods: [],
+    section: "request_header",
+    action: "replace",
+    match_key: "Cookie",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "",
+    sensitive: true,
+    has_match_pattern: true,
+    has_replace_value: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+
+  // Case 1: Revealed (showSecret=true, secretLoaded=true) -> switch to plain header name.
+  const revealedState = {
+    form: {
+      ...editingReplace,
+      match_pattern: "dummy-old-cookie-placeholder",
+      replace_value: "dummy-new-cookie-placeholder",
+    },
+    showSecret: true,
+    revealing: false,
+    secretLoaded: true,
+    dirty: { matchPattern: false, replaceValue: false },
+  };
+  const afterRevealedSwitch = applyRewriteRuleKeyChange(revealedState, "X-Plain-Header");
+  assert.equal(afterRevealedSwitch.form.match_key, "X-Plain-Header");
+  assert.equal(afterRevealedSwitch.form.match_pattern, "");
+  assert.equal(afterRevealedSwitch.form.replace_value, "");
+  assert.equal(afterRevealedSwitch.showSecret, false);
+  assert.equal(afterRevealedSwitch.revealing, false);
+  assert.equal(afterRevealedSwitch.secretLoaded, false);
+  assert.deepEqual(afterRevealedSwitch.dirty, { matchPattern: false, replaceValue: false });
+  assert.equal(afterRevealedSwitch.invalidatedReveal, true);
+
+  const payloadAfterRevealed = buildRewriteRuleUpdatePayload(
+    afterRevealedSwitch.form,
+    editingReplace,
+    afterRevealedSwitch.dirty,
+  );
+  assert.equal(payloadAfterRevealed.match_key, "X-Plain-Header");
+  assert.equal(payloadAfterRevealed.match_pattern, "");
+  assert.equal(payloadAfterRevealed.replace_value, "");
+
+  // Case 2: Revealed then hidden again (showSecret=false, secretLoaded=true) -> switch to plain header name.
+  const reHiddenState = {
+    ...revealedState,
+    showSecret: false,
+  };
+  const afterReHiddenSwitch = applyRewriteRuleKeyChange(reHiddenState, "X-Plain-Header");
+  assert.equal(afterReHiddenSwitch.form.match_key, "X-Plain-Header");
+  assert.equal(afterReHiddenSwitch.form.match_pattern, "");
+  assert.equal(afterReHiddenSwitch.form.replace_value, "");
+  assert.equal(afterReHiddenSwitch.showSecret, false);
+  assert.equal(afterReHiddenSwitch.revealing, false);
+  assert.equal(afterReHiddenSwitch.secretLoaded, false);
+  assert.deepEqual(afterReHiddenSwitch.dirty, { matchPattern: false, replaceValue: false });
+  assert.equal(afterReHiddenSwitch.invalidatedReveal, true);
+
+  const payloadAfterReHidden = buildRewriteRuleUpdatePayload(
+    afterReHiddenSwitch.form,
+    editingReplace,
+    afterReHiddenSwitch.dirty,
+  );
+  assert.equal(payloadAfterReHidden.match_key, "X-Plain-Header");
+  assert.equal(payloadAfterReHidden.match_pattern, "");
+  assert.equal(payloadAfterReHidden.replace_value, "");
+
+  // Case 3: Switching section from sensitive header to body also clears loaded secrets.
+  const afterSectionSwitch = applyRewriteRuleSectionChange(reHiddenState, "request_body");
+  assert.equal(afterSectionSwitch.form.section, "request_body");
+  assert.equal(afterSectionSwitch.form.match_key, "");
+  assert.equal(afterSectionSwitch.form.match_pattern, "");
+  assert.equal(afterSectionSwitch.form.replace_value, "");
+  assert.equal(afterSectionSwitch.secretLoaded, false);
+  assert.equal(afterSectionSwitch.showSecret, false);
+  assert.equal(afterSectionSwitch.invalidatedReveal, true);
+
+  // Case 4: Editing between two non-sensitive keys preserves user's plain values.
+  const plainState = {
+    form: {
+      ...editingReplace,
+      match_key: "X-Plain-A",
+      match_pattern: "plain-old",
+      replace_value: "plain-new",
+    },
+    showSecret: false,
+    revealing: false,
+    secretLoaded: false,
+    dirty: { matchPattern: true, replaceValue: true },
+  };
+  const afterPlainRename = applyRewriteRuleKeyChange(plainState, "X-Plain-B");
+  assert.equal(afterPlainRename.form.match_key, "X-Plain-B");
+  assert.equal(afterPlainRename.form.match_pattern, "plain-old");
+  assert.equal(afterPlainRename.form.replace_value, "plain-new");
+  assert.deepEqual(afterPlainRename.dirty, { matchPattern: true, replaceValue: true });
 });
 
 test("RevealRequestGuard invalidates stale reveal responses across close, switch, and reopen", async () => {

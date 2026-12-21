@@ -12,6 +12,8 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  applyRewriteRuleKeyChange,
+  applyRewriteRuleSectionChange,
   buildRewriteRuleUpdatePayload,
   createRevealRequestGuard,
   inferScopeType,
@@ -215,10 +217,35 @@ export function RewriteRuleDrawer({
   };
 
   const handleSectionChange = (section: ProxyRewriteSection) => {
-    revealGuard.invalidate();
-    setRevealing(false);
-    setShowSecret(false);
-    setForm((p) => sanitizeRewriteRuleFields({ ...p, section }));
+    const transition = applyRewriteRuleSectionChange(
+      { form, showSecret, revealing, secretLoaded, dirty: dirtyRef.current },
+      section,
+    );
+    if (transition.invalidatedReveal) {
+      revealGuard.invalidate();
+    }
+    setRevealing(transition.revealing);
+    setShowSecret(transition.showSecret);
+    setSecretLoaded(transition.secretLoaded);
+    dirtyRef.current = transition.dirty;
+    setDirty(transition.dirty);
+    setForm(transition.form);
+  };
+
+  const handleMatchKeyChange = (nextKey: string) => {
+    const transition = applyRewriteRuleKeyChange(
+      { form, showSecret, revealing, secretLoaded, dirty: dirtyRef.current },
+      nextKey,
+    );
+    if (transition.invalidatedReveal) {
+      revealGuard.invalidate();
+    }
+    setRevealing(transition.revealing);
+    setShowSecret(transition.showSecret);
+    setSecretLoaded(transition.secretLoaded);
+    dirtyRef.current = transition.dirty;
+    setDirty(transition.dirty);
+    setForm(transition.form);
   };
 
   const handleActionChange = (action: ProxyRewriteAction) => {
@@ -227,6 +254,7 @@ export function RewriteRuleDrawer({
     setShowSecret(false);
     setForm((p) => sanitizeRewriteRuleFields({ ...p, action }));
     if (action === "remove") {
+      setSecretLoaded(false);
       updateDirty((d) => ({ ...d, replaceValue: true, matchPattern: isBody ? d.matchPattern : true }));
     } else if (action === "set" || action === "add") {
       updateDirty((d) => ({ ...d, matchPattern: true }));
@@ -373,15 +401,7 @@ export function RewriteRuleDrawer({
                 className="font-mono text-xs"
                 placeholder={isHeader ? "Authorization / Cookie / X-Bug-Bounty" : "debug / token"}
                 value={form.match_key}
-                onChange={(e) => {
-                  const nextKey = e.target.value;
-                  if (!isSensitiveRewriteKey(form.section, nextKey)) {
-                    revealGuard.invalidate();
-                    setRevealing(false);
-                    setShowSecret(false);
-                  }
-                  setForm((p) => ({ ...p, match_key: nextKey }));
-                }}
+                onChange={(e) => handleMatchKeyChange(e.target.value)}
               />
             </div>
           ) : null}

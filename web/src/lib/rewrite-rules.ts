@@ -180,6 +180,80 @@ export function sanitizeRewriteRuleFields<
   return next;
 }
 
+export interface RewriteRuleDirtyFlags {
+  matchPattern: boolean;
+  replaceValue: boolean;
+}
+
+export interface RewriteRuleSecretFormState {
+  form: ProxyRewriteRuleInput;
+  showSecret: boolean;
+  revealing: boolean;
+  secretLoaded: boolean;
+  dirty: RewriteRuleDirtyFlags;
+}
+
+export interface RewriteRuleSecretTransition extends RewriteRuleSecretFormState {
+  invalidatedReveal: boolean;
+}
+
+/**
+ * Transitions the drawer form when `match_key` changes.
+ * Switching from a sensitive field (or one with loaded secrets) to a plain field
+ * immediately clears loaded/entered secret values and resets reveal/dirty state
+ * so old credentials are never displayed in plain text or submitted.
+ */
+export function applyRewriteRuleKeyChange(
+  state: RewriteRuleSecretFormState,
+  nextKey: string,
+): RewriteRuleSecretTransition {
+  const wasSensitive = isSensitiveRewriteKey(state.form.section, state.form.match_key);
+  const nextSensitive = isSensitiveRewriteKey(state.form.section, nextKey);
+  if (!nextSensitive) {
+    const shouldClearSecret = wasSensitive || state.secretLoaded;
+    return {
+      form: shouldClearSecret
+        ? { ...state.form, match_key: nextKey, match_pattern: "", replace_value: "" }
+        : { ...state.form, match_key: nextKey },
+      showSecret: false,
+      revealing: false,
+      secretLoaded: false,
+      dirty: shouldClearSecret ? { matchPattern: false, replaceValue: false } : state.dirty,
+      invalidatedReveal: true,
+    };
+  }
+  return {
+    ...state,
+    form: { ...state.form, match_key: nextKey },
+    invalidatedReveal: false,
+  };
+}
+
+/**
+ * Transitions the drawer form when `section` changes.
+ * Clears unused fields and wipes loaded or sensitive values when leaving a
+ * sensitive field or changing sections after loading a stored secret.
+ */
+export function applyRewriteRuleSectionChange(
+  state: RewriteRuleSecretFormState,
+  nextSection: ProxyRewriteSection,
+): RewriteRuleSecretTransition {
+  const wasSensitive = isSensitiveRewriteKey(state.form.section, state.form.match_key);
+  const sanitized = sanitizeRewriteRuleFields({ ...state.form, section: nextSection });
+  const nextSensitive = isSensitiveRewriteKey(sanitized.section, sanitized.match_key);
+  const shouldClearSecret =
+    ((wasSensitive || state.secretLoaded) && !nextSensitive) ||
+    (state.secretLoaded && state.form.section !== nextSection);
+  return {
+    form: shouldClearSecret ? { ...sanitized, match_pattern: "", replace_value: "" } : sanitized,
+    showSecret: false,
+    revealing: false,
+    secretLoaded: false,
+    dirty: shouldClearSecret ? { matchPattern: false, replaceValue: false } : state.dirty,
+    invalidatedReveal: true,
+  };
+}
+
 /**
  * Builds the PUT payload when editing an existing rule. Untouched redacted
  * secret fields are omitted so the server preserves stored credentials when the
@@ -188,7 +262,7 @@ export function sanitizeRewriteRuleFields<
 export function buildRewriteRuleUpdatePayload(
   form: ProxyRewriteRuleInput,
   editing: ProxyRewriteRule | null,
-  dirty: { matchPattern: boolean; replaceValue: boolean },
+  dirty: RewriteRuleDirtyFlags,
   defaultPriority = 10,
 ): ProxyRewriteRuleUpdateInput {
   const sanitized = sanitizeRewriteRuleFields({
@@ -199,13 +273,16 @@ export function buildRewriteRuleUpdatePayload(
     priority: Number.isFinite(form.priority) && form.priority > 0 ? Math.floor(form.priority) : defaultPriority,
   });
 
-  if (
-    !editing ||
-    !isSensitiveRewriteRule(editing) ||
-    editing.section !== sanitized.section ||
-    !isSensitiveRewriteKey(sanitized.section, sanitized.match_key)
-  ) {
+  if (!editing || !isSensitiveRewriteRule(editing)) {
     return sanitized;
+  }
+
+  if (editing.section !== sanitized.section || !isSensitiveRewriteKey(sanitized.section, sanitized.match_key)) {
+    return {
+      ...sanitized,
+      match_pattern: dirty.matchPattern ? sanitized.match_pattern : "",
+      replace_value: dirty.replaceValue ? sanitized.replace_value : "",
+    };
   }
 
   const payload: ProxyRewriteRuleUpdateInput = { ...sanitized };
