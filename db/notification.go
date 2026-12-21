@@ -205,8 +205,9 @@ func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
-SET channel_name=$2, channel_kind=$3
-WHERE channel_id=$1 AND (channel_name='' OR channel_kind='' OR channel_name<>$2 OR channel_kind<>$3)`,
+SET channel_name = CASE WHEN channel_name = '' THEN $2 ELSE channel_name END,
+    channel_kind = CASE WHEN channel_kind = '' THEN $3 ELSE channel_kind END
+WHERE channel_id=$1 AND (channel_name='' OR channel_kind='')`,
 			id, name, kind); err != nil {
 			return err
 		}

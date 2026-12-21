@@ -825,6 +825,96 @@ func TestDeleteChannelPreservesAuditDeliveries(t *testing.T) {
 	}
 }
 
+func TestDeleteChannelPreservesSnapshotAcrossRename(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+
+	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
+	origName := "渠道A-" + t.Name()
+	origKind := notify.KindDingTalk
+	ch.Name = origName
+	if _, err := d.SaveNotificationChannel(ctx, ch); err != nil {
+		t.Fatalf("设置初始渠道名失败: %v", err)
+	}
+
+	evBefore := addTestEvent(t, d, notify.EventFindingCreated, 9110, notify.Snapshot{Severity: "high", Name: "改名前投递"})
+	evPartialMissing := addTestEvent(t, d, notify.EventFindingCreated, 9111, notify.Snapshot{Severity: "high", Name: "缺失部分快照"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var dlBeforeID, dlPartialID int64
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, evBefore, ch.ID).Scan(&dlBeforeID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, evPartialMissing, ch.ID).Scan(&dlPartialID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeliveriesSent(ctx, []int64{dlBeforeID}); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟历史行缺失 channel_kind 但保留了原 channel_name 的情况。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET channel_kind='' WHERE id=$1`, dlPartialID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 将渠道重命名为 B 并变更类型后再产生一条投递。
+	renamedName := "渠道B-" + t.Name()
+	renamedKind := notify.KindFeishu
+	ch.Name = renamedName
+	ch.Kind = renamedKind
+	if _, err := d.SaveNotificationChannel(ctx, ch); err != nil {
+		t.Fatalf("重命名渠道失败: %v", err)
+	}
+	evAfter := addTestEvent(t, d, notify.EventFindingCreated, 9112, notify.Snapshot{Severity: "medium", Name: "改名后投递"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var dlAfterID int64
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, evAfter, ch.ID).Scan(&dlAfterID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.DeleteNotificationChannel(ctx, ch.ID); err != nil {
+		t.Fatalf("删除渠道失败: %v", err)
+	}
+
+	list, _, err := d.ListNotificationDeliveries(ctx, NotificationDeliveryFilter{}, 1, 200)
+	if err != nil {
+		t.Fatalf("读取投递历史失败: %v", err)
+	}
+	byID := map[int64]*NotificationDelivery{}
+	for _, dl := range list {
+		byID[dl.ID] = dl
+	}
+
+	gotBefore := byID[dlBeforeID]
+	if gotBefore == nil {
+		t.Fatal("改名前投递记录应保留")
+	}
+	if gotBefore.ChannelID != nil || gotBefore.Channel != nil {
+		t.Fatalf("删除后 channel_id/Channel 应为 nil，得到 id=%v ch=%+v", gotBefore.ChannelID, gotBefore.Channel)
+	}
+	if gotBefore.ChannelName != origName || gotBefore.ChannelKind != origKind {
+		t.Fatalf("改名前投递应保留原始快照 (%q,%q)，得到 (%q,%q)", origName, origKind, gotBefore.ChannelName, gotBefore.ChannelKind)
+	}
+
+	gotPartial := byID[dlPartialID]
+	if gotPartial == nil {
+		t.Fatal("部分缺失快照的投递记录应保留")
+	}
+	if gotPartial.ChannelName != origName || gotPartial.ChannelKind != renamedKind {
+		t.Fatalf("部分缺失快照应保留非空 name 并补全空 kind: want=(%q,%q) got=(%q,%q)", origName, renamedKind, gotPartial.ChannelName, gotPartial.ChannelKind)
+	}
+
+	gotAfter := byID[dlAfterID]
+	if gotAfter == nil {
+		t.Fatal("改名后投递记录应保留")
+	}
+	if gotAfter.ChannelName != renamedName || gotAfter.ChannelKind != renamedKind {
+		t.Fatalf("改名后投递应记录新快照 (%q,%q)，得到 (%q,%q)", renamedName, renamedKind, gotAfter.ChannelName, gotAfter.ChannelKind)
+	}
+}
+
 func TestSchemaMigrationNotificationDeliveriesIdempotent(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
