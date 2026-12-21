@@ -30,7 +30,9 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	if t == nil {
 		return errors.New("流量录制存储不可用")
 	}
-	t.Flush()
+	if err := t.Flush(); err != nil {
+		return err
+	}
 	t.wmu.RLock()
 	defer t.wmu.RUnlock()
 	for _, id := range ids {
