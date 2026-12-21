@@ -80,7 +80,31 @@ type TaskArchive struct {
 	RequestedAt             time.Time       `json:"requested_at"`
 	CreatedAt               time.Time       `json:"created_at"`
 	UpdatedAt               time.Time       `json:"updated_at"`
-	Redacted                bool            `json:"redacted"`
+	Redacted                *bool           `json:"redacted"`
+	RedactionStatus         string          `json:"redaction_status"`
+}
+
+const (
+	TaskArchiveRedactionUnknown    = "unknown"
+	TaskArchiveRedactionRedacted   = "redacted"
+	TaskArchiveRedactionUnredacted = "unredacted"
+)
+
+func taskArchiveRedactionStatus(redacted *bool) string {
+	if redacted == nil {
+		return TaskArchiveRedactionUnknown
+	}
+	if *redacted {
+		return TaskArchiveRedactionRedacted
+	}
+	return TaskArchiveRedactionUnredacted
+}
+
+// IsRedactedConfirmed reports whether this archive is explicitly verified as
+// redacted. Pre-migration historical archives have Redacted==nil ("unknown")
+// and return false so callers never treat unverified bundles as redacted.
+func (a *TaskArchive) IsRedactedConfirmed() bool {
+	return a != nil && a.Redacted != nil && *a.Redacted
 }
 
 // TaskArchiveBlockers returns one live direct dependent for every source task
@@ -161,6 +185,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	if len(item.AggregateStats) == 0 {
 		item.AggregateStats = json.RawMessage("{}")
 	}
+	item.RedactionStatus = taskArchiveRedactionStatus(item.Redacted)
 	return &item, nil
 }
 

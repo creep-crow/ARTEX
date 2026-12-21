@@ -80,8 +80,8 @@ func (s *Server) resolveExportRedaction(r *http.Request, mode, reason string) (e
 		if !s.allowUnredactedExports {
 			return exportRedactionDecision{}, http.StatusForbidden, "unredacted export opt-out is disabled by server configuration"
 		}
-		actor, ok := verifyJWTSubject(extractToken(r), s.jwtKey)
-		if !ok || strings.TrimSpace(actor) == "" {
+		actor, ok := verifyAdminJWT(extractToken(r), s.jwtKey)
+		if !ok {
 			return exportRedactionDecision{}, http.StatusForbidden, "valid administrator session is required to disable redaction"
 		}
 		trimmedReason := strings.TrimSpace(reason)
@@ -90,12 +90,16 @@ func (s *Server) resolveExportRedaction(r *http.Request, mode, reason string) (e
 		}
 		return exportRedactionDecision{
 			Redacted: false,
-			Actor:    actor,
+			Actor:    actor.Actor,
 			Reason:   trimmedReason,
 		}, 0, ""
 	default:
 		return exportRedactionDecision{}, http.StatusBadRequest, fmt.Sprintf("bad redaction mode: %s", mode)
 	}
+}
+
+func sanitizeAuditReason(reason string) string {
+	return traffic.DefaultExportRedactor().RedactText(strings.TrimSpace(reason))
 }
 
 // recordUnredactedAudit writes a durable, fsynced JSONL audit record before
@@ -105,7 +109,7 @@ func (s *Server) recordUnredactedAudit(r *http.Request, dec exportRedactionDecis
 	if dec.Redacted {
 		return nil
 	}
-	safeReason := traffic.DefaultExportRedactor().RedactText(dec.Reason)
+	safeReason := sanitizeAuditReason(dec.Reason)
 	entry := ExportRedactionAuditEntry{
 		Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
 		Actor:      dec.Actor,

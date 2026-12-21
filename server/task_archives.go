@@ -214,7 +214,8 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compress", 50)
-	originalSize, compressedSize, checksum, err := writeTaskArchivePackageWithOptions(archivePath, fileStage.payload, snapshot, job.Redacted)
+	redactPackage := job.Redacted == nil || *job.Redacted
+	originalSize, compressedSize, checksum, err := writeTaskArchivePackageWithOptions(archivePath, fileStage.payload, snapshot, redactPackage)
 	if err != nil {
 		return err
 	}
@@ -534,10 +535,12 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		includeLLMRecords = *request.IncludeLLMRecords
 	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
+	audit := s.auditInput(r, reason)
+	audit.Reason = sanitizeAuditReason(audit.Reason)
 	item, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{
 		IncludeLLMRecords: includeLLMRecords,
 		Unredacted:        !dec.Redacted,
-	}, s.auditInput(r, reason))
+	}, audit)
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -633,6 +636,7 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	audit := s.auditInput(r, reason)
+	audit.Reason = sanitizeAuditReason(audit.Reason)
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
 		archive, err := s.m.pg.QueueTaskArchiveWithOptionsAudited(r.Context(), numeric, pgdb.TaskArchiveQueueOptions{

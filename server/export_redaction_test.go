@@ -13,9 +13,11 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func seedSyntheticFlow(t *testing.T, s *Server, id, method, rawURL, contentType, reqHead, respHead string, reqBody, respBody []byte) {
@@ -333,12 +335,276 @@ func TestExportRedactionAdminOptOutAndAudit(t *testing.T) {
 		t.Fatalf("authorized archive opt-out %s=%q, want false", HeaderArtexRedacted, got)
 	}
 	var queued struct {
-		Redacted bool `json:"redacted"`
+		Redacted        *bool  `json:"redacted"`
+		RedactionStatus string `json:"redaction_status"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil {
 		t.Fatal(err)
 	}
-	if queued.Redacted {
-		t.Fatalf("expected queued archive redacted=false on authorized opt-out")
+	if queued.Redacted == nil || *queued.Redacted || queued.RedactionStatus != db.TaskArchiveRedactionUnredacted {
+		t.Fatalf("expected queued archive redacted=false/unredacted on authorized opt-out, got %+v", queued)
+	}
+}
+
+func TestTaskArchiveAuditReasonRedactedInBothJSONLAndDB(t *testing.T) {
+	s, baseFinding, req := trafficEvidenceServer(t)
+	findingRow, err := s.m.pg.GetFinding(baseFinding.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task1, err := s.m.pg.GetTask(*findingRow.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task2, err := s.m.pg.CreateTask("synthetic batch task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task3, err := s.m.pg.CreateTask("synthetic default task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, id := range []int64{task2.ID, task3.ID} {
+			_, _ = s.m.pg.Exec(`DELETE FROM task_archives WHERE task_id=$1`, id)
+			_ = s.m.pg.DeleteTask(id)
+		}
+	})
+	for _, id := range []int64{task1.ID, task2.ID, task3.ID} {
+		if err := s.m.pg.SetPaused(id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s.allowUnredactedExports = true
+
+	singleSecret := "synthetic_single_archive_reason_token_111111"
+	batchSecret := "synthetic_batch_archive_reason_key_222222"
+	defaultSecret := "synthetic_default_archive_reason_cookie_333333"
+
+	// 1. Single archive path with redaction=off and synthetic sensitive marker in reason.
+	singleReason := fmt.Sprintf("INC-SINGLE Authorization: Bearer %s", singleSecret)
+	singleBody, _ := json.Marshal(map[string]any{
+		"redaction": "off",
+		"reason":    singleReason,
+	})
+	w := req(http.MethodPost, fmt.Sprintf("/api/tasks/%d/archive", task1.ID), string(singleBody))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("single archive opt-out status=%d body=%s", w.Code, w.Body.String())
+	}
+	var singleArchive db.TaskArchive
+	if err := json.Unmarshal(w.Body.Bytes(), &singleArchive); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Batch archive path with redaction=off and synthetic sensitive marker in reason.
+	batchReason := fmt.Sprintf("INC-BATCH api_key=%s", batchSecret)
+	batchBody, _ := json.Marshal(map[string]any{
+		"task_ids":  []string{fmt.Sprintf("%d", task2.ID)},
+		"redaction": "off",
+		"reason":    batchReason,
+	})
+	w = req(http.MethodPost, "/api/tasks/archive/batch", string(batchBody))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("batch archive opt-out status=%d body=%s", w.Code, w.Body.String())
+	}
+	var batchResp struct {
+		Items []archiveBatchItem `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &batchResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(batchResp.Items) != 1 || !batchResp.Items[0].OK {
+		t.Fatalf("unexpected batch archive response: %+v", batchResp)
+	}
+	batchArchiveID := batchResp.Items[0].Archive
+
+	// 3. Default redacted archive path with synthetic sensitive marker in reason (DB audit only).
+	defaultReason := fmt.Sprintf("INC-DEFAULT Cookie: session=%s", defaultSecret)
+	defaultBody, _ := json.Marshal(map[string]any{
+		"reason": defaultReason,
+	})
+	w = req(http.MethodPost, fmt.Sprintf("/api/tasks/%d/archive", task3.ID), string(defaultBody))
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("default archive status=%d body=%s", w.Code, w.Body.String())
+	}
+	var defaultArchive db.TaskArchive
+	if err := json.Unmarshal(w.Body.Bytes(), &defaultArchive); err != nil {
+		t.Fatal(err)
+	}
+
+	// Check JSONL audit log: neither singleSecret nor batchSecret nor defaultSecret may appear.
+	auditRaw, err := os.ReadFile(s.exportAuditLogPath())
+	if err != nil {
+		t.Fatalf("read JSONL audit log: %v", err)
+	}
+	jsonlText := string(auditRaw)
+	for _, secret := range []string{singleSecret, batchSecret, defaultSecret} {
+		if strings.Contains(jsonlText, secret) {
+			t.Fatalf("JSONL audit log leaked raw secret %q: %s", secret, jsonlText)
+		}
+	}
+	if !strings.Contains(jsonlText, "INC-SINGLE") || !strings.Contains(jsonlText, "INC-BATCH") || !strings.Contains(jsonlText, traffic.RedactedPlaceholder) {
+		t.Fatalf("JSONL audit log missing expected sanitized entries: %s", jsonlText)
+	}
+
+	// Check PostgreSQL governance_audit_events for all three archives.
+	for _, tc := range []struct {
+		name      string
+		archiveID int64
+		marker    string
+		secret    string
+	}{
+		{"single-unredacted", singleArchive.ID, "INC-SINGLE", singleSecret},
+		{"batch-unredacted", batchArchiveID, "INC-BATCH", batchSecret},
+		{"single-default", defaultArchive.ID, "INC-DEFAULT", defaultSecret},
+	} {
+		events, _, err := s.m.pg.ListGovernanceAuditEvents(context.Background(), 1, 20, db.GovernanceAuditFilter{
+			ResourceType: "task_archive",
+			ResourceID:   fmt.Sprintf("%d", tc.archiveID),
+			Action:       "archive.queued",
+		})
+		if err != nil {
+			t.Fatalf("%s: list governance audit events: %v", tc.name, err)
+		}
+		if len(events) == 0 {
+			t.Fatalf("%s: expected governance_audit_events entry for archive %d", tc.name, tc.archiveID)
+		}
+		gotReason := events[0].Reason
+		if strings.Contains(gotReason, tc.secret) {
+			t.Fatalf("%s: DB governance audit leaked raw secret %q in reason=%q", tc.name, tc.secret, gotReason)
+		}
+		if !strings.Contains(gotReason, tc.marker) || !strings.Contains(gotReason, traffic.RedactedPlaceholder) {
+			t.Fatalf("%s: DB governance audit reason missing sanitized marker/placeholder: %q", tc.name, gotReason)
+		}
+	}
+}
+
+func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
+	s, baseFinding, _ := trafficEvidenceServer(t)
+	findingRow, err := s.m.pg.GetFinding(baseFinding.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.m.pg.GetTask(*findingRow.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	secret := "synthetic_role_check_bearer_999888"
+	rec, err := s.evidenceStore().Record(context.Background(), db.RecordFindingInput{
+		TaskID:        task.ID,
+		ExplorationID: task.ExplorationID,
+		Worker:        "test",
+		VulnClass:     "Auth",
+		Name:          "Role Check Test",
+		Severity:      db.SeverityHigh,
+		Summary:       "Authorization: Bearer " + secret,
+		Evidence:      "Authorization: Bearer " + secret,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.allowUnredactedExports = true
+
+	nonAdminToken, err := signJWTWithActor(s.jwtKey, "analyst-user", "viewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "legacy-no-role",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}).SignedString(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminToken, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(tok, method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+
+	exportURL := fmt.Sprintf("/api/exploration/findings/export?format=md-single&scope=selected&ids=%d", rec.FindingID)
+	reportURL := fmt.Sprintf("/api/report?task=%d", task.ID)
+	archiveURL := fmt.Sprintf("/api/tasks/%d/archive", task.ID)
+	batchArchiveURL := "/api/tasks/archive/batch"
+
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"non-admin-viewer", nonAdminToken},
+		{"missing-role-claim", missingRoleToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Opt-out must fail closed with 403 across export, report, single archive, and batch archive.
+			for _, ep := range []struct {
+				method string
+				url    string
+				body   string
+			}{
+				{http.MethodGet, exportURL + "&redaction=off&reason=incident+review", ""},
+				{http.MethodGet, reportURL + "&redaction=off&reason=incident+review", ""},
+				{http.MethodPost, archiveURL, `{"redaction":"off","reason":"incident review"}`},
+				{http.MethodPost, batchArchiveURL, fmt.Sprintf(`{"task_ids":["%d"],"redaction":"off","reason":"incident review"}`, task.ID)},
+			} {
+				w := doReq(tc.token, ep.method, ep.url, ep.body)
+				if w.Code != http.StatusForbidden {
+					t.Fatalf("%s %s status=%d, want 403 (body=%s)", ep.method, ep.url, w.Code, w.Body.String())
+				}
+				if strings.Contains(w.Body.String(), secret) {
+					t.Fatalf("%s %s leaked raw secret in 403 response", ep.method, ep.url)
+				}
+			}
+
+			// Default requests without redaction=off stay redacted.
+			w := doReq(tc.token, http.MethodGet, exportURL, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("default export status=%d body=%s", w.Code, w.Body.String())
+			}
+			if got := w.Header().Get(HeaderArtexRedacted); got != "true" {
+				t.Fatalf("default export %s=%q, want true", HeaderArtexRedacted, got)
+			}
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatalf("default export leaked raw secret for %s", tc.name)
+			}
+			if !strings.Contains(w.Body.String(), traffic.RedactedPlaceholder) {
+				t.Fatalf("default export missing redaction placeholder for %s", tc.name)
+			}
+		})
+	}
+
+	// Ensure no unredacted audit log was created by rejected non-admin/missing-role requests.
+	if _, err := os.Stat(s.exportAuditLogPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected no unredacted audit log after rejected non-admin/missing-role attempts, got err=%v", err)
+	}
+
+	// Standard admin login token (role="admin") is permitted to opt out with reason.
+	w := doReq(adminToken, http.MethodGet, exportURL+"&redaction=off&reason=authorized+admin+review", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin opt-out status=%d body=%s", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get(HeaderArtexRedacted); got != "false" {
+		t.Fatalf("admin opt-out %s=%q, want false", HeaderArtexRedacted, got)
+	}
+	if !strings.Contains(w.Body.String(), secret) {
+		t.Fatalf("admin opt-out did not return raw secret")
 	}
 }
