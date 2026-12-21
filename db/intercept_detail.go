@@ -36,6 +36,9 @@ type InterceptAudit struct {
 	InitialReason          string                  `json:"initial_reason"`
 	EffectiveAction        string                  `json:"effective_action,omitempty"`
 	DecisionReason         string                  `json:"decision_reason,omitempty"`
+	DecidedBy              string                  `json:"decided_by,omitempty"`
+	ResolutionType         string                  `json:"resolution_type,omitempty"`
+	Rationale              string                  `json:"rationale,omitempty"`
 	ConversationID         *int64                  `json:"conversation_id,omitempty"`
 	ConvTitle              string                  `json:"conv_title,omitempty"`
 	ConvAgentKey           string                  `json:"conv_agent_key,omitempty"`
@@ -61,7 +64,8 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
-		&out.DecisionSource, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
+		&out.DecisionSource, &out.DecidedBy, &out.ResolutionType, &out.Rationale,
+		&out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -85,21 +89,55 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 
 // ResolveInterceptContext atomically settles a pending request using ctx.
 func (d *DB) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error) {
+	resolutionType := ""
+	switch status {
+	case "timeout":
+		resolutionType = ResolutionTimeout
+	case "allowed":
+		resolutionType = ResolutionHumanApproved
+	case "denied":
+		resolutionType = ResolutionHumanDenied
+	}
+	return d.ResolveInterceptAuditContext(ctx, id, status, action, reason, resolutionType, "", "")
+}
+
+// ResolveInterceptAudit atomically settles a pending request with explicit
+// resolution_type, decided_by, and rationale fields mirrored into audit JSONB.
+func (d *DB) ResolveInterceptAudit(id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
+	return d.ResolveInterceptAuditContext(context.Background(), id, status, action, reason, resolutionType, decidedBy, rationale)
+}
+
+// ResolveInterceptAuditContext atomically settles a pending request using ctx
+// with explicit resolution_type, decided_by, and rationale fields mirrored into audit JSONB.
+func (d *DB) ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
 	}
-	patch, err := json.Marshal(map[string]any{
-		"effective_action": action, "decision_reason": reason, "execution_status": execution,
-	})
+	patchMap := map[string]any{
+		"effective_action": action,
+		"decision_reason":  reason,
+		"execution_status": execution,
+	}
+	if resolutionType != "" {
+		patchMap["resolution_type"] = resolutionType
+	}
+	if decidedBy != "" {
+		patchMap["decided_by"] = decidedBy
+	}
+	if rationale != "" {
+		patchMap["rationale"] = rationale
+	}
+	patch, err := json.Marshal(patchMap)
 	if err != nil {
 		return false, err
 	}
-	r, err := d.ExecContext(ctx, `UPDATE intercept_pending SET status=$2, decided_at=NOW(),
+	r, err := d.ExecContext(ctx, `UPDATE intercept_pending
+		SET status=$2, decided_at=NOW(), resolution_type=$5, decided_by=$6, rationale=$7,
 		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status='pending'`, id, status, patch, action, resolutionType, decidedBy, rationale)
 	if err != nil {
 		return false, err
 	}

@@ -108,6 +108,7 @@ export interface TaskArchive {
   error?: string;
   warnings?: string[];
   format_version: number;
+  include_llm_records?: boolean;
   sha256?: string;
   original_size: number;
   compressed_size: number;
@@ -987,12 +988,48 @@ export interface ProxyRewriteRulesResp {
   active_rewrite_rules: number;
 }
 
+export interface TrafficFilterConfig {
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  resp_min?: string;
+  resp_max?: string;
+  mime_types?: string[];
+  hide_static?: boolean;
+  in_scope?: boolean;
+  scope_task_id?: number | null;
+  exclude_hosts?: string[];
+  exclude_paths?: string[];
+  exclude_status?: string[];
+  exclude_mimes?: string[];
+}
+
+export interface TrafficFilterPreset {
+  id: number;
+  key?: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  filters: TrafficFilterConfig;
+  created_at: string;
+  updated_at: string;
+}
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
   active_rewrite_rules?: number;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
+  llm_record_redact_patterns?: string; // 自定义审计脱敏正则（换行分隔）
+  llm_record_max_capture_bytes?: number; // HTTP 原文单次抓包字节上限
+  archive_include_llm_records?: boolean; // 任务归档是否显式导出脱敏后的 llm_records（默认 false）
+  llm_records_retention_days?: number; // llm_records 留存天数（0=不自动清理）
+  llm_usage_retention_days?: number; // llm_usage 留存天数（0=不自动清理）
+  server_logs_retention_days?: number; // server_logs 留存天数（0=不自动清理）
+  retention_prune_interval_minutes?: number; // 后台留存清理周期（分钟）
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
@@ -1387,8 +1424,19 @@ export interface AssetInterceptRule {
   updated_at: string;
 }
 
+export type InterceptResolutionType =
+  | "human_approved"
+  | "human_denied"
+  | "auto_allowed"
+  | "auto_denied"
+  | "timeout"
+  | "canceled";
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1433,6 +1481,11 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  resolution_type?: InterceptResolutionType;
+  tool_name?: string;
+  decided_by?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1580,6 +1633,9 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;
@@ -1693,4 +1749,53 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- Multi-format asset import (OpenAPI / Swagger / Postman / URL / CSV) ----
+
+export type AssetImportFormat = "auto" | "openapi" | "swagger" | "postman" | "urls" | "csv";
+
+export interface AssetImportParam {
+  location: string;
+  name: string;
+  type?: string;
+  value?: string;
+}
+
+export interface AssetImportItem {
+  type: "service" | "endpoint";
+  method?: string;
+  url: string;
+  page_title?: string;
+  params?: AssetImportParam[];
+  param_count: number;
+  status: "new" | "existing";
+}
+
+export interface AssetImportError {
+  location: string;
+  line?: number;
+  message: string;
+}
+
+export interface AssetImportResponse {
+  dry_run: boolean;
+  committed: boolean;
+  detected_format: string;
+  detected_label: string;
+  filename?: string;
+  services_total: number;
+  endpoints_total: number;
+  total_assets: number;
+  new_count: number;
+  existing_count: number;
+  error_count: number;
+  truncated: boolean;
+  total_before_cap: number;
+  imported_services?: number;
+  imported_endpoints?: number;
+  company_id?: number;
+  company_name?: string;
+  items: AssetImportItem[];
+  errors: AssetImportError[];
 }

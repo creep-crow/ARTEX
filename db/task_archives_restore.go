@@ -16,6 +16,16 @@ import (
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
 // as minimal ID stubs; all heavyweight task-owned rows move into the package.
+func snapshotIncludesLLMRecords(snapshot *TaskArchiveSnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	if snapshot.StreamedTables["llm_records"] != "" {
+		return true
+	}
+	return rawRowCount(snapshot.Tables["llm_records"]) > 0
+}
+
 func (d *DB) CompleteTaskArchive(
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
@@ -68,8 +78,10 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
-		return err
+	if snapshotIncludesLLMRecords(snapshot) {
+		if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID); err != nil {
 		return err
@@ -695,6 +707,15 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 			}
 			row["decision_source"] = source
 		}
+		if _, ok := row["decided_by"].(string); !ok {
+			row["decided_by"] = ""
+		}
+		if _, ok := row["resolution_type"].(string); !ok {
+			row["resolution_type"] = ""
+		}
+		if _, ok := row["rationale"].(string); !ok {
+			row["rationale"] = ""
+		}
 		if ruleID, _ := jsonInt64(row["rule_id"]); ruleID > 0 && !rowExists(tx, "intercept_rules", ruleID) {
 			row["rule_id"] = nil
 			ensureInterceptAuditMap(row)["original_rule_id"] = ruleID
@@ -713,11 +734,13 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 		}
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"
+			row["resolution_type"] = ResolutionTimeout
 			row["reason"] = "任务归档期间审批已超时"
 			row["decided_at"] = time.Now().UTC()
 			if audit, ok := row["audit"].(map[string]any); ok {
 				audit["effective_action"] = "deny"
 				audit["decision_reason"] = "任务归档期间审批已超时"
+				audit["resolution_type"] = ResolutionTimeout
 				audit["execution_status"] = "not_executed"
 			}
 		} else if audit, ok := row["audit"].(map[string]any); ok && audit["execution_status"] == "awaiting_result" {

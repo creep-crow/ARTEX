@@ -16,12 +16,14 @@ import {
   RadioTowerIcon,
   SearchIcon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
+import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -47,7 +49,26 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { ProxyRewriteRule, TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import {
+  buildExclusionChips,
+  DEFAULT_TRAFFIC_FILTER_STATE,
+  filterConfigToState,
+  hasAnyTrafficFilter,
+  normalizeTokenList,
+  parseTrafficFiltersFromSearch,
+  serializeTrafficFiltersToSearch,
+  stateToFilterConfig,
+  type TrafficFilterState,
+} from "@/lib/traffic-filters";
+import type {
+  ProxyRewriteRule,
+  Task,
+  TrafficDetail,
+  TrafficExchange,
+  TrafficFilterPreset,
+  TrafficHost,
+  TrafficResp,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function statusTone(status: number) {
@@ -97,11 +118,13 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
+  const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get("tab") === "rules") {
       setActiveTab("rules");
     }
+    setTabHydrated(true);
   }, []);
   const [rewriteRules, setRewriteRules] = React.useState<ProxyRewriteRule[]>([]);
   const [rulesLoading, setRulesLoading] = React.useState(false);
@@ -113,24 +136,51 @@ export default function TrafficPage() {
   const [linking, setLinking] = React.useState(false);
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
-  const [host, setHost] = React.useState(""); // raw host input
-  const [hostQ, setHostQ] = React.useState(""); // debounced → server
-  const [query, setQuery] = React.useState(""); // raw free-text input
-  const [queryQ, setQueryQ] = React.useState(""); // debounced → server
-  const [method, setMethod] = React.useState("all");
+
+  // Hydrate initial filter state + active preset ID from the URL so page
+  // reloads and shared links restore the exact view immediately.
+  const initialFromUrl = React.useMemo(() => {
+    if (typeof window === "undefined") {
+      return { filters: DEFAULT_TRAFFIC_FILTER_STATE, presetId: null as number | null };
+    }
+    return parseTrafficFiltersFromSearch(window.location.search);
+  }, []);
+
+  const [host, setHost] = React.useState(initialFromUrl.filters.host); // raw host input
+  const [hostQ, setHostQ] = React.useState(initialFromUrl.filters.host); // debounced → server
+  const [query, setQuery] = React.useState(initialFromUrl.filters.query); // raw free-text input
+  const [queryQ, setQueryQ] = React.useState(initialFromUrl.filters.query); // debounced → server
+  const [method, setMethod] = React.useState(initialFromUrl.filters.method);
 
   // Advanced filters (issue #177): response-body content, path, status class and
   // response-size range. Text inputs are debounced like host/query; the status
   // select applies immediately.
-  const [body, setBody] = React.useState("");
-  const [bodyQ, setBodyQ] = React.useState("");
-  const [path, setPath] = React.useState("");
-  const [pathQ, setPathQ] = React.useState("");
-  const [statusFilter, setStatusFilter] = React.useState("all");
-  const [respMin, setRespMin] = React.useState("");
-  const [respMinQ, setRespMinQ] = React.useState("");
-  const [respMax, setRespMax] = React.useState("");
-  const [respMaxQ, setRespMaxQ] = React.useState("");
+  const [body, setBody] = React.useState(initialFromUrl.filters.body);
+  const [bodyQ, setBodyQ] = React.useState(initialFromUrl.filters.body);
+  const [path, setPath] = React.useState(initialFromUrl.filters.path);
+  const [pathQ, setPathQ] = React.useState(initialFromUrl.filters.path);
+  const [statusFilter, setStatusFilter] = React.useState(initialFromUrl.filters.status);
+  const [respMin, setRespMin] = React.useState(initialFromUrl.filters.respMin);
+  const [respMinQ, setRespMinQ] = React.useState(initialFromUrl.filters.respMin);
+  const [respMax, setRespMax] = React.useState(initialFromUrl.filters.respMax);
+  const [respMaxQ, setRespMaxQ] = React.useState(initialFromUrl.filters.respMax);
+
+  // Structured exclusions, MIME filter, hide-static, and in-scope toggle.
+  const [mimeTypes, setMimeTypes] = React.useState<string[]>(initialFromUrl.filters.mimeTypes);
+  const [hideStatic, setHideStatic] = React.useState<boolean>(initialFromUrl.filters.hideStatic);
+  const [inScope, setInScope] = React.useState<boolean>(initialFromUrl.filters.inScope);
+  const [scopeTaskId, setScopeTaskId] = React.useState<string>(initialFromUrl.filters.scopeTaskId);
+  const [excludeHosts, setExcludeHosts] = React.useState<string[]>(initialFromUrl.filters.excludeHosts);
+  const [excludePaths, setExcludePaths] = React.useState<string[]>(initialFromUrl.filters.excludePaths);
+  const [excludeStatus, setExcludeStatus] = React.useState<string[]>(initialFromUrl.filters.excludeStatus);
+  const [excludeMimes, setExcludeMimes] = React.useState<string[]>(initialFromUrl.filters.excludeMimes);
+
+  // Server-persisted presets and live tasks for optional task-scope selection.
+  const [presets, setPresets] = React.useState<TrafficFilterPreset[]>([]);
+  const [activePresetId, setActivePresetId] = React.useState<number | null>(initialFromUrl.presetId);
+  const [tasks, setTasks] = React.useState<Task[]>([]);
+  const urlPresetAutoAppliedRef = React.useRef(false);
+
   const [sort, setSort] = useStoredSortPreference<SortField>(SORT_STORAGE_KEY, SORT_FIELDS, "ts", "desc");
 
   const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
@@ -148,7 +198,7 @@ export default function TrafficPage() {
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
 
-  // Debounce both filters so we don't refetch on every keystroke.
+  // Debounce text filters so we don't refetch on every keystroke.
   React.useEffect(() => {
     const t = setTimeout(() => setHostQ(host.trim()), 300);
     return () => clearTimeout(t);
@@ -174,24 +224,279 @@ export default function TrafficPage() {
     return () => clearTimeout(t);
   }, [respMax]);
 
-  const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
-  const resetAdvancedFilters = () => {
-    setBody("");
-    setBodyQ("");
-    setPath("");
-    setPathQ("");
-    setStatusFilter("all");
-    setRespMin("");
-    setRespMinQ("");
-    setRespMax("");
-    setRespMaxQ("");
-  };
+  const currentFilterState = React.useMemo<TrafficFilterState>(
+    () => ({
+      host: hostQ,
+      method,
+      query: queryQ,
+      body: bodyQ,
+      path: pathQ,
+      status: statusFilter,
+      respMin: respMinQ,
+      respMax: respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+    }),
+    [
+      hostQ,
+      method,
+      queryQ,
+      bodyQ,
+      pathQ,
+      statusFilter,
+      respMinQ,
+      respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+    ],
+  );
+
+  const activePreset = React.useMemo(
+    () => (activePresetId ? (presets.find((p) => p.id === activePresetId) ?? null) : null),
+    [presets, activePresetId],
+  );
+  const exclusionChips = React.useMemo(() => buildExclusionChips(currentFilterState), [currentFilterState]);
+  const hasAnyFilter = hasAnyTrafficFilter(currentFilterState) || activePresetId !== null;
+
+  const applyFilterState = React.useCallback((next: TrafficFilterState, presetId: number | null) => {
+    setHost(next.host);
+    setHostQ(next.host);
+    setMethod(next.method);
+    setQuery(next.query);
+    setQueryQ(next.query);
+    setBody(next.body);
+    setBodyQ(next.body);
+    setPath(next.path);
+    setPathQ(next.path);
+    setStatusFilter(next.status);
+    setRespMin(next.respMin);
+    setRespMinQ(next.respMin);
+    setRespMax(next.respMax);
+    setRespMaxQ(next.respMax);
+    setMimeTypes(next.mimeTypes);
+    setHideStatic(next.hideStatic);
+    setInScope(next.inScope);
+    setScopeTaskId(next.scopeTaskId);
+    setExcludeHosts(next.excludeHosts);
+    setExcludePaths(next.excludePaths);
+    setExcludeStatus(next.excludeStatus);
+    setExcludeMimes(next.excludeMimes);
+    setActivePresetId(presetId);
+  }, []);
+
+  const resetAllFilters = React.useCallback(() => {
+    applyFilterState(DEFAULT_TRAFFIC_FILTER_STATE, null);
+  }, [applyFilterState]);
+
+  // Load saved presets and live tasks on mount.
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .trafficPresets()
+      .then((r) => {
+        if (!alive) return;
+        setPresets(r.presets);
+        if (
+          !urlPresetAutoAppliedRef.current &&
+          initialFromUrl.presetId &&
+          !hasAnyTrafficFilter(initialFromUrl.filters)
+        ) {
+          const found = r.presets.find((p) => p.id === initialFromUrl.presetId);
+          if (found) {
+            urlPresetAutoAppliedRef.current = true;
+            applyFilterState(filterConfigToState(found.filters), found.id);
+          }
+        }
+      })
+      .catch(() => {
+        // Preset bar degrades gracefully if presets fail to load.
+      });
+    api
+      .tasks()
+      .then((r) => {
+        if (alive) setTasks(r.tasks);
+      })
+      .catch(() => {
+        // Optional task-scope selector degrades gracefully.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [applyFilterState, initialFromUrl]);
+
+  // Mirror active filters, exclusions, toggles, tab, and preset selection to URL
+  // query parameters via replaceState (no history spam).
+  React.useEffect(() => {
+    if (typeof window === "undefined" || !tabHydrated) return;
+    const params = new URLSearchParams(serializeTrafficFiltersToSearch(currentFilterState, activePresetId));
+    if (activeTab === "rules") {
+      params.set("tab", "rules");
+    }
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState(null, "", nextUrl);
+    }
+  }, [currentFilterState, activePresetId, activeTab, tabHydrated]);
+
+  const handleApplyPreset = React.useCallback(
+    (preset: TrafficFilterPreset) => {
+      applyFilterState(filterConfigToState(preset.filters), preset.id);
+      toast.success(`已应用预设「${preset.name}」`);
+    },
+    [applyFilterState],
+  );
+
+  const handleSavePreset = React.useCallback(
+    async (input: { name: string; description: string; overwriteId?: number }) => {
+      const filtersPayload = stateToFilterConfig({
+        ...currentFilterState,
+        host: host.trim(),
+        query: query.trim(),
+        body: body.trim(),
+        path: path.trim(),
+        respMin: respMin.trim(),
+        respMax: respMax.trim(),
+      });
+      try {
+        if (input.overwriteId) {
+          const updated = await api.updateTrafficPreset(input.overwriteId, {
+            name: input.name,
+            description: input.description,
+            filters: filtersPayload,
+          });
+          setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+          setActivePresetId(updated.id);
+          toast.success(`已更新预设「${updated.name}」`);
+        } else {
+          const created = await api.createTrafficPreset({
+            name: input.name,
+            description: input.description,
+            filters: filtersPayload,
+          });
+          setPresets((prev) => [...prev, created]);
+          setActivePresetId(created.id);
+          toast.success(`已保存预设「${created.name}」`);
+        }
+      } catch (e) {
+        toast.error(`保存预设失败：${(e as Error).message}`);
+        throw e;
+      }
+    },
+    [currentFilterState, host, query, body, path, respMin, respMax],
+  );
+
+  const handleRenamePreset = React.useCallback(async (preset: TrafficFilterPreset, nextName: string) => {
+    try {
+      const updated = await api.updateTrafficPreset(preset.id, { name: nextName });
+      setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      toast.success(`已重命名为「${updated.name}」`);
+    } catch (e) {
+      toast.error(`重命名失败：${(e as Error).message}`);
+      throw e;
+    }
+  }, []);
+
+  const handleDuplicatePreset = React.useCallback(
+    async (preset: TrafficFilterPreset) => {
+      const existingNames = new Set(presets.map((p) => p.name.toLowerCase()));
+      let candidate = `${preset.name} (副本)`;
+      for (let i = 2; existingNames.has(candidate.toLowerCase()); i += 1) {
+        candidate = `${preset.name} (副本 ${i})`;
+      }
+      try {
+        const created = await api.createTrafficPreset({
+          name: candidate,
+          description: preset.description,
+          filters: preset.filters,
+        });
+        setPresets((prev) => [...prev, created]);
+        applyFilterState(filterConfigToState(created.filters), created.id);
+        toast.success(`已复制预设为「${created.name}」`);
+      } catch (e) {
+        toast.error(`复制预设失败：${(e as Error).message}`);
+      }
+    },
+    [presets, applyFilterState],
+  );
+
+  const handleDeletePreset = React.useCallback(
+    async (preset: TrafficFilterPreset) => {
+      try {
+        await api.deleteTrafficPreset(preset.id);
+        setPresets((prev) => prev.filter((p) => p.id !== preset.id));
+        if (activePresetId === preset.id) setActivePresetId(null);
+        toast.success(`已删除预设「${preset.name}」`);
+      } catch (e) {
+        toast.error(`删除预设失败：${(e as Error).message}`);
+      }
+    },
+    [activePresetId],
+  );
+
+  const handleToggleMimeType = React.useCallback((mime: string) => {
+    setMimeTypes((prev) => {
+      const lower = mime.toLowerCase();
+      return prev.some((m) => m.toLowerCase() === lower)
+        ? prev.filter((m) => m.toLowerCase() !== lower)
+        : normalizeTokenList([...prev, mime]);
+    });
+  }, []);
+
+  const handleAddExclusion = React.useCallback((kind: "host" | "path" | "status" | "mime", value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (kind === "host") setExcludeHosts((prev) => normalizeTokenList([...prev, trimmed]));
+    else if (kind === "path") setExcludePaths((prev) => normalizeTokenList([...prev, trimmed]));
+    else if (kind === "status") setExcludeStatus((prev) => normalizeTokenList([...prev, trimmed.toLowerCase()]));
+    else setExcludeMimes((prev) => normalizeTokenList([...prev, trimmed.toLowerCase()]));
+  }, []);
+
+  const handleRemoveExclusion = React.useCallback((kind: "host" | "path" | "status" | "mime", value: string) => {
+    const lower = value.toLowerCase();
+    if (kind === "host") setExcludeHosts((prev) => prev.filter((x) => x.toLowerCase() !== lower));
+    else if (kind === "path") setExcludePaths((prev) => prev.filter((x) => x.toLowerCase() !== lower));
+    else if (kind === "status") setExcludeStatus((prev) => prev.filter((x) => x.toLowerCase() !== lower));
+    else setExcludeMimes((prev) => prev.filter((x) => x.toLowerCase() !== lower));
+  }, []);
 
   // Any filter/size/sort change resets to the first page.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  }, [
+    hostQ,
+    queryQ,
+    method,
+    size,
+    bodyQ,
+    pathQ,
+    statusFilter,
+    respMinQ,
+    respMaxQ,
+    mimeTypes,
+    hideStatic,
+    inScope,
+    scopeTaskId,
+    excludeHosts,
+    excludePaths,
+    excludeStatus,
+    excludeMimes,
+    sort,
+  ]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
@@ -206,6 +511,14 @@ export default function TrafficPage() {
           status: statusFilter,
           respMin: respMinQ,
           respMax: respMaxQ,
+          mimeTypes,
+          hideStatic,
+          inScope,
+          scopeTaskId,
+          excludeHosts,
+          excludePaths,
+          excludeStatus,
+          excludeMimes,
           sort: sort.field,
           order: sort.direction,
         })
@@ -233,7 +546,28 @@ export default function TrafficPage() {
       alive = false;
       clearInterval(t);
     };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+  }, [
+    page,
+    size,
+    hostQ,
+    method,
+    queryQ,
+    bodyQ,
+    pathQ,
+    statusFilter,
+    respMinQ,
+    respMaxQ,
+    mimeTypes,
+    hideStatic,
+    inScope,
+    scopeTaskId,
+    excludeHosts,
+    excludePaths,
+    excludeStatus,
+    excludeMimes,
+    sort,
+    reloadTick,
+  ]);
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -669,64 +1003,115 @@ export default function TrafficPage() {
             </div>
           </div>
 
-          {/* Advanced filters (issue #177): narrow 660k+ exchanges down to the one packet. */}
-          <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-2 py-1.5">
-            <span className="pl-1 text-xs font-medium text-muted-foreground">高级筛选</span>
-            <div className="relative w-56">
-              <Input
-                placeholder="响应内容（正文关键词，≥3字）"
-                value={body}
-                onChange={(e) => setBody(e.target.value)}
-                className="h-8"
-              />
+          {/* Preset & Scope strip */}
+          <TrafficFilterStrip
+            filters={currentFilterState}
+            presets={presets}
+            activePreset={activePreset}
+            tasks={tasks}
+            onApplyPreset={handleApplyPreset}
+            onClearPresetSelection={() => setActivePresetId(null)}
+            onSavePreset={handleSavePreset}
+            onRenamePreset={handleRenamePreset}
+            onDuplicatePreset={handleDuplicatePreset}
+            onDeletePreset={handleDeletePreset}
+            onToggleInScope={() => setInScope((prev) => !prev)}
+            onScopeTaskChange={setScopeTaskId}
+            onToggleHideStatic={() => setHideStatic((prev) => !prev)}
+            onToggleMimeType={handleToggleMimeType}
+            onClearMimeTypes={() => setMimeTypes([])}
+            onAddExclusion={handleAddExclusion}
+            onRemoveExclusion={handleRemoveExclusion}
+          />
+
+          {/* Advanced filters (issue #177) + active exclusion chips */}
+          <div className="space-y-2.5 rounded-xl border bg-muted/30 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="shrink-0 pl-0.5 text-xs font-medium text-muted-foreground">高级筛选</span>
+              <div className="relative min-w-[200px] flex-1">
+                <Input
+                  placeholder="响应内容（正文关键词，≥3字）"
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  className="h-8 bg-background"
+                />
+              </div>
+              <div className="relative w-52">
+                <Input
+                  placeholder="路径（如 /api/user/…）"
+                  value={path}
+                  onChange={(e) => setPath(e.target.value)}
+                  className="h-8 bg-background"
+                />
+              </div>
+              <Select value={statusFilter} onValueChange={setStatusFilter}>
+                <SelectTrigger size="sm" className="w-28 bg-background">
+                  <SelectValue placeholder="状态码" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部状态码</SelectItem>
+                  {STATUS_BUCKETS.map((s) => (
+                    <SelectItem key={s} value={s}>
+                      {s}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span>响应长度</span>
+                <Input
+                  type="number"
+                  min={0}
+                  placeholder="最小(B)"
+                  value={respMin}
+                  onChange={(e) => setRespMin(e.target.value)}
+                  className="h-8 w-24 bg-background"
+                />
+                <span>–</span>
+                <Input
+                  type="number"
+                  min={0}
+                  placeholder="最大(B)"
+                  value={respMax}
+                  onChange={(e) => setRespMax(e.target.value)}
+                  className="h-8 w-24 bg-background"
+                />
+              </div>
             </div>
-            <div className="relative w-52">
-              <Input
-                placeholder="路径（如 /api/user/…）"
-                value={path}
-                onChange={(e) => setPath(e.target.value)}
-                className="h-8"
-              />
-            </div>
-            <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger size="sm" className="w-28">
-                <SelectValue placeholder="状态码" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">全部状态码</SelectItem>
-                {STATUS_BUCKETS.map((s) => (
-                  <SelectItem key={s} value={s}>
-                    {s}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <div className="flex items-center gap-1 text-xs text-muted-foreground">
-              <span>响应长度</span>
-              <Input
-                type="number"
-                min={0}
-                placeholder="最小(B)"
-                value={respMin}
-                onChange={(e) => setRespMin(e.target.value)}
-                className="h-8 w-24"
-              />
-              <span>–</span>
-              <Input
-                type="number"
-                min={0}
-                placeholder="最大(B)"
-                value={respMax}
-                onChange={(e) => setRespMax(e.target.value)}
-                className="h-8 w-24"
-              />
-            </div>
-            {hasAdvancedFilter ? (
-              <Button variant="ghost" size="sm" className="h-8" onClick={resetAdvancedFilters}>
-                <FilterXIcon className="size-3.5" />
-                清除筛选
-              </Button>
-            ) : null}
+            {(exclusionChips.length > 0 || hasAnyFilter) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2">
+                <div className="flex flex-wrap items-center gap-1.5" data-testid="traffic-exclusion-chips">
+                  {exclusionChips.map((chip) => (
+                    <span
+                      key={`${chip.kind}:${chip.value}`}
+                      className="inline-flex items-center gap-1.5 rounded-md border bg-background px-2.5 py-1 text-xs text-foreground"
+                    >
+                      <span>{chip.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${chip.label}`}
+                        className="text-muted-foreground hover:text-foreground"
+                        onClick={() => handleRemoveExclusion(chip.kind, chip.value)}
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+                {hasAnyFilter ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="ml-auto h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={resetAllFilters}
+                    data-testid="traffic-clear-filters-btn"
+                  >
+                    <FilterXIcon className="size-3.5" />
+                    清除筛选
+                  </Button>
+                ) : null}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

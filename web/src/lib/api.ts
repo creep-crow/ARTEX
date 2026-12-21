@@ -12,6 +12,7 @@ import {
   isNotFoundError,
 } from "@/lib/api-error";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -22,6 +23,8 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetImportFormat,
+  AssetImportResponse,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -112,6 +115,8 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficFilterConfig,
+  TrafficFilterPreset,
   TrafficHost,
   TrafficResp,
   UpdateCheck,
@@ -268,10 +273,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
 }
 
 function interceptPageQuery(page: number, size: number, filter: InterceptApprovalFilter) {
-  const query = new URLSearchParams({ page: String(page), size: String(size) });
-  if (filter.status) query.set("status", filter.status);
-  if (filter.decision_source) query.set("decision_source", filter.decision_source);
-  return query.toString();
+  return buildInterceptFilterParams(filter, { page: String(page), size: String(size) }).toString();
 }
 
 export const api = {
@@ -372,9 +374,13 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
-  archiveTasks: (taskIds: string[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
+  archiveTask: (id: string, options?: { include_llm_records?: boolean }) =>
+    post<TaskArchive>(`/tasks/${id}/archive`, options),
+  archiveTasks: (taskIds: string[], options?: { include_llm_records?: boolean }) =>
+    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", {
+      task_ids: taskIds,
+      ...(options?.include_llm_records !== undefined ? { include_llm_records: options.include_llm_records } : {}),
+    }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
   restoreTaskArchives: (archiveIds: number[]) =>
     post<{ items: ArchiveBatchItem[] }>("/task-archives/restore/batch", { archive_ids: archiveIds }),
@@ -545,6 +551,120 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
+  importAssets: async (opts: {
+    file?: File | null;
+    content?: string;
+    url?: string;
+    filename?: string;
+    format?: AssetImportFormat;
+    baseUrl?: string;
+    companyId?: number;
+    dryRun: boolean;
+  }): Promise<AssetImportResponse> => {
+    if (MOCK) {
+      const base = opts.baseUrl?.trim() || "https://api.acme.com";
+      const cleanBase = base.replace(/\/+$/, "");
+      return {
+        dry_run: opts.dryRun,
+        committed: !opts.dryRun,
+        detected_format: opts.format && opts.format !== "auto" ? opts.format : "openapi",
+        detected_label:
+          opts.format === "swagger"
+            ? "Swagger 2.0"
+            : opts.format === "postman"
+              ? "Postman v2.1"
+              : opts.format === "urls"
+                ? "URL 列表"
+                : opts.format === "csv"
+                  ? "CSV 列表"
+                  : "OpenAPI 3.0",
+        filename: opts.file?.name ?? opts.filename ?? "acme-api-openapi.yaml",
+        services_total: 1,
+        endpoints_total: 4,
+        total_assets: 5,
+        new_count: 3,
+        existing_count: 2,
+        error_count: 0,
+        truncated: false,
+        total_before_cap: 5,
+        imported_services: opts.dryRun ? undefined : 1,
+        imported_endpoints: opts.dryRun ? undefined : 4,
+        company_id: opts.companyId,
+        items: [
+          { type: "service", url: cleanBase, param_count: 0, status: "existing" },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "query", name: "page", type: "integer" },
+              { location: "query", name: "status", type: "string" },
+            ],
+            param_count: 2,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "POST",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "body", name: "sku", type: "string" },
+              { location: "body", name: "quantity", type: "integer" },
+              { location: "body", name: "currency", type: "string" },
+              { location: "body", name: "coupon", type: "string" },
+            ],
+            param_count: 4,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/users/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "existing",
+          },
+          {
+            type: "endpoint",
+            method: "DELETE",
+            url: `${cleanBase}/v1/sessions/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "new",
+          },
+        ],
+        errors: [],
+      };
+    }
+
+    const token = getToken();
+    if (opts.file) {
+      const fd = new FormData();
+      fd.append("file", opts.file);
+      if (opts.format && opts.format !== "auto") fd.append("format", opts.format);
+      if (opts.baseUrl?.trim()) fd.append("base_url", opts.baseUrl.trim());
+      if (opts.companyId && opts.companyId > 0) fd.append("company_id", String(opts.companyId));
+      fd.append("dry_run", opts.dryRun ? "true" : "false");
+      const r = await fetch("/api/assets/import", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: fd,
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body?.error || `导入失败 (${r.status})`);
+      return body as AssetImportResponse;
+    }
+
+    return post<AssetImportResponse>("/assets/import", {
+      content: opts.content ?? "",
+      url: opts.url ?? "",
+      filename: opts.filename ?? "",
+      format: opts.format ?? "auto",
+      base_url: opts.baseUrl?.trim() ?? "",
+      company_id: opts.companyId ?? 0,
+      dry_run: opts.dryRun,
+    });
+  },
   // task-scoped view of the same endpoint — server-side paginated like `assets`
   taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(
@@ -849,23 +969,48 @@ export const api = {
       status?: string;
       respMin?: string;
       respMax?: string;
+      mimeTypes?: string[];
+      hideStatic?: boolean;
+      inScope?: boolean;
+      scopeTaskId?: string;
+      excludeHosts?: string[];
+      excludePaths?: string[];
+      excludeStatus?: string[];
+      excludeMimes?: string[];
       sort?: string;
       order?: string;
     } = {},
-  ) =>
-    get<TrafficResp>(
-      `/traffic?page=${page}&size=${size}` +
-        (host ? `&host=${encodeURIComponent(host)}` : "") +
-        (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
-        (q ? `&q=${encodeURIComponent(q)}` : "") +
-        (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
-        (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
-        (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
-        (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
-        (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
-        (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
-    ),
+  ) => {
+    const params = new URLSearchParams();
+    params.set("page", String(page));
+    params.set("size", String(size));
+    if (host) params.set("host", host);
+    if (method && method !== "all") params.set("method", method);
+    if (q) params.set("q", q);
+    if (opts.body) params.set("body", opts.body);
+    if (opts.path) params.set("path", opts.path);
+    if (opts.status && opts.status !== "all") params.set("status", opts.status);
+    if (opts.respMin) params.set("resp_min", opts.respMin);
+    if (opts.respMax) params.set("resp_max", opts.respMax);
+    for (const m of opts.mimeTypes ?? []) if (m.trim()) params.append("mime", m.trim());
+    if (opts.hideStatic) params.set("hide_static", "1");
+    if (opts.inScope) params.set("in_scope", "1");
+    if (opts.inScope && opts.scopeTaskId) params.set("scope_task_id", opts.scopeTaskId);
+    for (const eh of opts.excludeHosts ?? []) if (eh.trim()) params.append("exclude_host", eh.trim());
+    for (const ep of opts.excludePaths ?? []) if (ep.trim()) params.append("exclude_path", ep.trim());
+    for (const es of opts.excludeStatus ?? []) if (es.trim()) params.append("exclude_status", es.trim());
+    for (const em of opts.excludeMimes ?? []) if (em.trim()) params.append("exclude_mime", em.trim());
+    if (opts.sort) params.set("sort", opts.sort);
+    if (opts.order) params.set("order", opts.order);
+    return get<TrafficResp>(`/traffic?${params.toString()}`);
+  },
+  trafficPresets: () =>
+    get<{ presets: TrafficFilterPreset[] }>(`/traffic/presets`).then((r) => ({ presets: arr(r.presets) })),
+  createTrafficPreset: (body: { name: string; description?: string; filters: TrafficFilterConfig }) =>
+    post<TrafficFilterPreset>(`/traffic/presets`, body),
+  updateTrafficPreset: (id: number, body: { name?: string; description?: string; filters?: TrafficFilterConfig }) =>
+    patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
+  deleteTrafficPreset: (id: number) => del<{ deleted: number }>(`/traffic/presets/${id}`),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
@@ -1359,8 +1504,104 @@ export const api = {
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptDecide: (id: number, decision: "allowed" | "denied", rationale: string) =>
+    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision, rationale }),
+  interceptExport: async (
+    format: "csv" | "json",
+    filter: InterceptApprovalFilter = {},
+    taskId?: string,
+  ): Promise<Blob> => {
+    const query = buildInterceptFilterParams(filter, { format, task_id: taskId }).toString();
+    if (MOCK) {
+      const mockPath = taskId
+        ? `/intercept/task/${encodeURIComponent(taskId)}?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`
+        : `/intercept/history?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`;
+      const res = (await mockHandle("GET", mockPath)) as { items?: InterceptApprovalRow[] };
+      const rows = arr(res?.items);
+      if (format === "json") {
+        const records = rows.map((row) => ({
+          approval_id: row.id,
+          task_id: row.task_id ?? "",
+          conversation_id: row.conversation_id ?? null,
+          agent_name: row.agent_name,
+          tool_name: row.tool_name,
+          status: row.status,
+          decision_source:
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          resolution_type: row.resolution_type ?? "",
+          decided_by: row.decided_by ?? "",
+          decided_at: row.decided_at ?? null,
+          created_at: row.created_at,
+          reason: row.reason,
+          rationale: row.rationale ?? "",
+          rule_name: row.rule_name ?? "",
+        }));
+        return new Blob([JSON.stringify(records, null, 2)], { type: "application/json;charset=utf-8" });
+      }
+      const csvEscape = (v: string) => {
+        const safe = sanitizeCsvCell(v);
+        return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+      };
+      const header = [
+        "approval_id",
+        "task_id",
+        "conversation_id",
+        "agent_name",
+        "tool_name",
+        "status",
+        "decision_source",
+        "resolution_type",
+        "decided_by",
+        "decided_at",
+        "created_at",
+        "reason",
+        "rationale",
+        "rule_name",
+      ].join(",");
+      const lines = rows.map((row) =>
+        [
+          String(row.id),
+          csvEscape(row.task_id ?? ""),
+          row.conversation_id ? String(row.conversation_id) : "",
+          csvEscape(row.agent_name ?? ""),
+          csvEscape(row.tool_name ?? ""),
+          csvEscape(row.status),
+          csvEscape(
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          ),
+          csvEscape(row.resolution_type ?? ""),
+          csvEscape(row.decided_by ?? ""),
+          row.decided_at ?? "",
+          row.created_at ?? "",
+          csvEscape(row.reason ?? ""),
+          csvEscape(row.rationale ?? ""),
+          csvEscape(row.rule_name ?? ""),
+        ].join(","),
+      );
+      return new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    }
+    const token = getToken();
+    const r = await fetch(`/api/intercept/history/export?${query}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      let message = defaultMessageForStatus(r.status);
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) message = parsed.error;
+      } catch {
+        if (text.trim()) message = text.trim();
+      }
+      throw new ApiError({
+        message,
+        status: r.status,
+        path: `/intercept/history/export?${query}`,
+        method: "GET",
+      });
+    }
+    return r.blob();
+  },
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,

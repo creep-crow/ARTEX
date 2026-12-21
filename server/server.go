@@ -117,9 +117,10 @@ type Server struct {
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
-	archiveWake chan struct{}
-	archiveWG   sync.WaitGroup
-	side        *sideQuestionState
+	archiveWake   chan struct{}
+	archiveWG     sync.WaitGroup
+	retentionWake chan struct{}
+	side          *sideQuestionState
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -151,7 +152,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		retentionWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -227,6 +229,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
+		s.startRetentionPruner()
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
@@ -445,7 +448,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).
+			WithRedactor(s.m.LLMRedactor).
+			WithMaxCaptureBytes(s.m.LLMRecordMaxCaptureBytes)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -579,7 +584,9 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).
+			WithRedactor(s.m.LLMRedactor).
+			WithMaxCaptureBytes(s.m.LLMRecordMaxCaptureBytes)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	s.provCacheMu.Lock()
@@ -750,6 +757,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
+	mux.HandleFunc("POST /api/assets/import", s.importAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
 
 	// company system
@@ -801,6 +809,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
 	mux.HandleFunc("POST /api/traffic/export/har", s.exportTrafficHAR)
+	mux.HandleFunc("GET /api/traffic/presets", s.pgListTrafficPresets)
+	mux.HandleFunc("POST /api/traffic/presets", s.pgCreateTrafficPreset)
+	mux.HandleFunc("PATCH /api/traffic/presets/{id}", s.pgUpdateTrafficPreset)
+	mux.HandleFunc("DELETE /api/traffic/presets/{id}", s.pgDeleteTrafficPreset)
 	// 全局代理 Match & Replace 规则
 	mux.HandleFunc("GET /api/traffic/rewrite-rules", s.trafficListRewriteRules)
 	mux.HandleFunc("POST /api/traffic/rewrite-rules", s.trafficCreateRewriteRule)
@@ -943,6 +955,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
+	mux.HandleFunc("GET /api/intercept/history/export", s.interceptHistoryExport)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
@@ -3271,18 +3284,38 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
-	ex, matched, _ := tr.Page(traffic.PageQuery{
-		Host:    q.Get("host"),
-		Method:  q.Get("method"),
-		Query:   q.Get("q"),
-		Body:    q.Get("body"),
-		Path:    q.Get("path"),
-		Status:  q.Get("status"),
-		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:    q.Get("sort"),
-		Order:   q.Get("order"),
-	}, page, size)
+	inScope := parseQueryBool(q.Get("in_scope"))
+	pq := traffic.PageQuery{
+		Host:          q.Get("host"),
+		Method:        q.Get("method"),
+		Query:         q.Get("q"),
+		Body:          q.Get("body"),
+		Path:          q.Get("path"),
+		Status:        q.Get("status"),
+		RespMin:       int64(atoiDefault(q.Get("resp_min"), -1)),
+		RespMax:       int64(atoiDefault(q.Get("resp_max"), -1)),
+		MimeTypes:     parseQueryList(q["mime"]),
+		HideStatic:    parseQueryBool(q.Get("hide_static")),
+		ExcludeHosts:  parseQueryList(q["exclude_host"]),
+		ExcludePaths:  parseQueryList(q["exclude_path"]),
+		ExcludeStatus: parseQueryList(q["exclude_status"]),
+		ExcludeMimes:  parseQueryList(q["exclude_mime"]),
+		InScope:       inScope,
+		Sort:          q.Get("sort"),
+		Order:         q.Get("order"),
+	}
+	if inScope && s.m.pg != nil {
+		scopeTaskID := int64(atoiDefault(q.Get("scope_task_id"), 0))
+		rules, err := s.m.pg.ResolveTrafficScope(scopeTaskID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		pq.ScopeHosts = rules.Hosts
+		pq.ScopeDomains = rules.Domains
+		pq.ScopeCIDRs = rules.CIDRs
+	}
+	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
 	activeRewriteRules := 0
 	if s.m.pg != nil {
@@ -3462,21 +3495,29 @@ func (s *Server) settingsPayload() map[string]any {
 	if s.m.pg != nil {
 		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
 	}
+	retPolicy := s.m.RetentionPolicy()
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"active_rewrite_rules":     activeRewriteRules,
-		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         maskProxyURL(proxy),             // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             maskProxyURL(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":       strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                          // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                       // 同时运行任务上限(开启后默认5)
+		"traffic_capture":                  s.m.TrafficEnabled(),
+		"active_rewrite_rules":             activeRewriteRules,
+		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"llm_record":                       s.m.LLMRecordEnabled(),
+		"llm_record_redact_patterns":       s.m.LLMRecordRedactPatterns(),
+		"llm_record_max_capture_bytes":     s.m.LLMRecordMaxCaptureBytes(),
+		"archive_include_llm_records":      s.m.ArchiveIncludeLLMRecords(),
+		"llm_records_retention_days":       retPolicy.LLMRecordsTTLDays,
+		"llm_usage_retention_days":         retPolicy.LLMUsageTTLDays,
+		"server_logs_retention_days":       retPolicy.ServerLogsTTLDays,
+		"retention_prune_interval_minutes": s.m.RetentionPruneIntervalMinutes(),
+		"web_search_enabled":               on,
+		"web_search_backend":               backend,
+		"brave_key_set":                    strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":                   strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":                 maskProxyURL(proxy),             // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                     maskProxyURL(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"python_interpreter":               strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
+		"workers":                          s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled":         concOn,                          // 任务并发上限开关(默认关)
+		"task_concurrency_limit":           concLimit,                       // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -3534,9 +3575,16 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
-		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
-		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		TrafficCapture            *bool   `json:"traffic_capture"`
+		AgentTrafficBinding       *bool   `json:"agent_traffic_binding"`
+		LLMRecord                 *bool   `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		LLMRecordRedactPatterns   *string `json:"llm_record_redact_patterns"`
+		LLMRecordMaxCaptureBytes  *int    `json:"llm_record_max_capture_bytes"`
+		ArchiveIncludeLLMRecords  *bool   `json:"archive_include_llm_records"`
+		LLMRecordsRetentionDays   *int    `json:"llm_records_retention_days"`
+		LLMUsageRetentionDays     *int    `json:"llm_usage_retention_days"`
+		ServerLogsRetentionDays   *int    `json:"server_logs_retention_days"`
+		RetentionPruneIntervalMin *int    `json:"retention_prune_interval_minutes"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
@@ -3657,6 +3705,56 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+	}
+	if req.LLMRecordRedactPatterns != nil {
+		if err := s.m.SetLLMRecordRedactPatterns(*req.LLMRecordRedactPatterns); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.LLMRecordMaxCaptureBytes != nil {
+		if err := s.m.SetLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.ArchiveIncludeLLMRecords != nil {
+		if err := s.m.SetArchiveIncludeLLMRecords(*req.ArchiveIncludeLLMRecords); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	retentionUpdated := false
+	if req.LLMRecordsRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingLLMRecordsRetentionDays, *req.LLMRecordsRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.LLMUsageRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingLLMUsageRetentionDays, *req.LLMUsageRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.ServerLogsRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingServerLogsRetentionDays, *req.ServerLogsRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.RetentionPruneIntervalMin != nil {
+		if err := s.m.SetRetentionPruneIntervalMinutes(*req.RetentionPruneIntervalMin); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if retentionUpdated {
+		s.notifyRetentionPruner()
 	}
 	changed := false
 	if req.LLMPoolEnabled != nil {
