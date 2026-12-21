@@ -1175,7 +1175,11 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 // withCompanyScopeMutation transaction fails mid-way.
 func TestUpsertEntryPointsReturnValuesAndRollbackOnError(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
 
 	stamp := time.Now().UnixNano()
 	marker := fmt.Sprintf("tx-entry-%d", stamp)
@@ -1184,7 +1188,9 @@ func TestUpsertEntryPointsReturnValuesAndRollbackOnError(t *testing.T) {
 	abortTaskID := stamp + 2
 
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids) OR $2 = ANY(task_ids)`, okTaskID, abortTaskID)
+		if _, err := d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids) OR $2 = ANY(task_ids)`, okTaskID, abortTaskID); err != nil {
+			t.Errorf("cleanup test assets: %v", err)
+		}
 	})
 
 	t.Run("validation_errors_return_zero", func(t *testing.T) {
@@ -1359,7 +1365,11 @@ func TestUpsertEntryPointsReturnValuesAndRollbackOnError(t *testing.T) {
 // partial commits.
 func TestUpsertNestedSideEffectsRollbackOnMidwayFailure(t *testing.T) {
 	d, assets, _ := testSetup(t)
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
 
 	stamp := time.Now().UnixNano()
 	marker := fmt.Sprintf("txfail%d", stamp)
@@ -1396,8 +1406,12 @@ CREATE TRIGGER %s BEFORE INSERT ON assets FOR EACH ROW EXECUTE FUNCTION %s();`,
 		t.Fatalf("install test trigger: %v", err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON assets`, trigName))
-		_, _ = d.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName))
+		if _, err := d.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON assets`, trigName)); err != nil {
+			t.Errorf("cleanup trigger %s: %v", trigName, err)
+		}
+		if _, err := d.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName)); err != nil {
+			t.Errorf("cleanup function %s: %v", fnName, err)
+		}
 	})
 
 	cases := []struct {
@@ -1498,7 +1512,9 @@ CREATE TRIGGER %s BEFORE INSERT ON assets FOR EACH ROW EXECUTE FUNCTION %s();`,
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(func() {
-				_, _ = d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids)`, tc.taskID)
+				if _, err := d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids)`, tc.taskID); err != nil {
+					t.Errorf("cleanup test assets for task_id=%d: %v", tc.taskID, err)
+				}
 			})
 			id, err := tc.call(tc.taskID)
 			if err == nil || id != 0 {
