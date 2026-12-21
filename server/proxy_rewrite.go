@@ -120,6 +120,181 @@ func dbRewriteRuleToTraffic(r db.ProxyRewriteRule) traffic.RewriteRule {
 	}
 }
 
+func (s *Server) createRewriteRule(w http.ResponseWriter, r *http.Request, taskID *int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req proxyRewriteRuleReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	in, err := validateProxyRewriteRuleReq(&req)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var rule db.ProxyRewriteRule
+	if taskID == nil {
+		rule, err = pg.CreateGlobalProxyRewriteRule(in)
+	} else {
+		rule, err = pg.CreateTaskProxyRewriteRule(*taskID, in)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.m.ReloadProxyRewriteRules(); err != nil {
+		writeErr(w, 500, "规则已保存但重载代理失败："+err.Error())
+		return
+	}
+	writeJSON(w, 200, rule)
+}
+
+func (s *Server) updateRewriteRule(w http.ResponseWriter, r *http.Request, taskID *int64, ruleID int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req proxyRewriteRuleReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	in, err := validateProxyRewriteRuleReq(&req)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var rule db.ProxyRewriteRule
+	if taskID == nil {
+		rule, err = pg.UpdateGlobalProxyRewriteRule(ruleID, in)
+	} else {
+		rule, err = pg.UpdateTaskProxyRewriteRule(*taskID, ruleID, in)
+	}
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, 404, "rule not found")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.m.ReloadProxyRewriteRules(); err != nil {
+		writeErr(w, 500, "规则已更新但重载代理失败："+err.Error())
+		return
+	}
+	writeJSON(w, 200, rule)
+}
+
+func (s *Server) deleteRewriteRule(w http.ResponseWriter, r *http.Request, taskID *int64, ruleID int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var (
+		deleted bool
+		err     error
+	)
+	if taskID == nil {
+		deleted, err = pg.DeleteGlobalProxyRewriteRule(ruleID)
+	} else {
+		deleted, err = pg.DeleteTaskProxyRewriteRule(*taskID, ruleID)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !deleted {
+		writeErr(w, 404, "rule not found")
+		return
+	}
+	if err := s.m.ReloadProxyRewriteRules(); err != nil {
+		writeErr(w, 500, "规则已删除但重载代理失败："+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": true})
+}
+
+func (s *Server) toggleRewriteRule(w http.ResponseWriter, r *http.Request, taskID *int64, ruleID int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var (
+		updated bool
+		err     error
+	)
+	if taskID == nil {
+		updated, err = pg.ToggleGlobalProxyRewriteRule(ruleID, req.Enabled)
+	} else {
+		updated, err = pg.ToggleTaskProxyRewriteRule(*taskID, ruleID, req.Enabled)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !updated {
+		writeErr(w, 404, "rule not found")
+		return
+	}
+	if err := s.m.ReloadProxyRewriteRules(); err != nil {
+		writeErr(w, 500, "规则状态已更新但重载代理失败："+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+}
+
+func (s *Server) reorderRewriteRules(w http.ResponseWriter, r *http.Request, taskID *int64) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var err error
+	if taskID == nil {
+		err = pg.ReorderGlobalProxyRewriteRules(req.IDs)
+	} else {
+		err = pg.ReorderTaskProxyRewriteRules(*taskID, req.IDs)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.m.ReloadProxyRewriteRules(); err != nil {
+		writeErr(w, 500, "排序已保存但重载代理失败："+err.Error())
+		return
+	}
+	var rules []db.ProxyRewriteRule
+	if taskID == nil {
+		rules, err = pg.ListGlobalProxyRewriteRules()
+	} else {
+		rules, err = pg.ListTaskProxyRewriteRules(*taskID)
+	}
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if rules == nil {
+		rules = []db.ProxyRewriteRule{}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "rules": rules})
+}
+
 // ---- Global Match & Replace Rules (/api/traffic/rewrite-rules) ----
 
 func (s *Server) trafficListRewriteRules(w http.ResponseWriter, r *http.Request) {
@@ -144,156 +319,38 @@ func (s *Server) trafficListRewriteRules(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) trafficCreateRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req proxyRewriteRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	in, err := validateProxyRewriteRuleReq(&req)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.CreateGlobalProxyRewriteRule(in)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已保存但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
+	s.createRewriteRule(w, r, nil)
 }
 
 func (s *Server) trafficUpdateRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	id, ok := pathInt(r, "id")
 	if !ok || id <= 0 {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	var req proxyRewriteRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	in, err := validateProxyRewriteRuleReq(&req)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.UpdateGlobalProxyRewriteRule(id, in)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, 404, "rule not found")
-			return
-		}
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已更新但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
+	s.updateRewriteRule(w, r, nil, id)
 }
 
 func (s *Server) trafficDeleteRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	id, ok := pathInt(r, "id")
 	if !ok || id <= 0 {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	deleted, err := pg.DeleteGlobalProxyRewriteRule(id)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if !deleted {
-		writeErr(w, 404, "rule not found")
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已删除但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": true})
+	s.deleteRewriteRule(w, r, nil, id)
 }
 
 func (s *Server) trafficToggleRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	id, ok := pathInt(r, "id")
 	if !ok || id <= 0 {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	updated, err := pg.ToggleGlobalProxyRewriteRule(id, req.Enabled)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if !updated {
-		writeErr(w, 404, "rule not found")
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则状态已更新但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+	s.toggleRewriteRule(w, r, nil, id)
 }
 
 func (s *Server) trafficReorderRewriteRules(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req struct {
-		IDs []int64 `json:"ids"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := pg.ReorderGlobalProxyRewriteRules(req.IDs); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "排序已保存但重载代理失败："+err.Error())
-		return
-	}
-	rules, err := pg.ListGlobalProxyRewriteRules()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if rules == nil {
-		rules = []db.ProxyRewriteRule{}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "rules": rules})
+	s.reorderRewriteRules(w, r, nil)
 }
 
 // ---- Task-Scoped Match & Replace Rules (/api/tasks/{id}/rewrite-rules) ----
@@ -320,42 +377,15 @@ func (s *Server) taskListRewriteRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) taskCreateRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {
 		writeErr(w, 400, "bad task id")
 		return
 	}
-	var req proxyRewriteRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	in, err := validateProxyRewriteRuleReq(&req)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.CreateTaskProxyRewriteRule(taskID, in)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已保存但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
+	s.createRewriteRule(w, r, &taskID)
 }
 
 func (s *Server) taskUpdateRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {
 		writeErr(w, 400, "bad task id")
@@ -366,37 +396,10 @@ func (s *Server) taskUpdateRewriteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	var req proxyRewriteRuleReq
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	in, err := validateProxyRewriteRuleReq(&req)
-	if err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	rule, err := pg.UpdateTaskProxyRewriteRule(taskID, ruleID, in)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, 404, "rule not found")
-			return
-		}
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已更新但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, rule)
+	s.updateRewriteRule(w, r, &taskID, ruleID)
 }
 
 func (s *Server) taskDeleteRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {
 		writeErr(w, 400, "bad task id")
@@ -407,27 +410,10 @@ func (s *Server) taskDeleteRewriteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	deleted, err := pg.DeleteTaskProxyRewriteRule(taskID, ruleID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if !deleted {
-		writeErr(w, 404, "rule not found")
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则已删除但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"deleted": true})
+	s.deleteRewriteRule(w, r, &taskID, ruleID)
 }
 
 func (s *Server) taskToggleRewriteRule(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {
 		writeErr(w, 400, "bad task id")
@@ -438,61 +424,14 @@ func (s *Server) taskToggleRewriteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	var req struct {
-		Enabled bool `json:"enabled"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	updated, err := pg.ToggleTaskProxyRewriteRule(taskID, ruleID, req.Enabled)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if !updated {
-		writeErr(w, 404, "rule not found")
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "规则状态已更新但重载代理失败："+err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
+	s.toggleRewriteRule(w, r, &taskID, ruleID)
 }
 
 func (s *Server) taskReorderRewriteRules(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
 	taskID, ok := pathInt(r, "id")
 	if !ok || taskID <= 0 {
 		writeErr(w, 400, "bad task id")
 		return
 	}
-	var req struct {
-		IDs []int64 `json:"ids"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	if err := pg.ReorderTaskProxyRewriteRules(taskID, req.IDs); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if err := s.m.ReloadProxyRewriteRules(); err != nil {
-		writeErr(w, 500, "排序已保存但重载代理失败："+err.Error())
-		return
-	}
-	rules, err := pg.ListTaskProxyRewriteRules(taskID)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	if rules == nil {
-		rules = []db.ProxyRewriteRule{}
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "rules": rules})
+	s.reorderRewriteRules(w, r, &taskID)
 }

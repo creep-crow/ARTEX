@@ -1,6 +1,8 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"testing"
 )
 
@@ -159,5 +161,152 @@ func TestProxyRewriteRulesGlobalAndTaskScoped(t *testing.T) {
 		if r.ID == taskRules[0].ID {
 			t.Fatalf("paused task's rewrite rule should not be active")
 		}
+	}
+}
+
+func TestProxyRewriteRulesTaskScopedCRUDAndIsolation(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	// Register Close first so LIFO cleanups run deletes before Close.
+	t.Cleanup(func() { _ = d.Close() })
+
+	// Early return guards for non-positive task IDs.
+	for _, badID := range []int64{0, -1} {
+		rules, err := d.ListTaskProxyRewriteRules(badID)
+		if err != nil || rules != nil {
+			t.Fatalf("ListTaskProxyRewriteRules(%d) = (%v, %v), want (nil, nil)", badID, rules, err)
+		}
+		if err := d.ReorderTaskProxyRewriteRules(badID, []int64{1, 2}); err != nil {
+			t.Fatalf("ReorderTaskProxyRewriteRules(%d) err = %v, want nil", badID, err)
+		}
+	}
+
+	taskA, err := d.CreateTaskWithOptions("rewrite scope task A", "verify task A rewrite CRUD", TaskCreateOptions{})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions A: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, taskA.ID)
+		_, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, taskA.ExplorationID)
+	})
+
+	taskB, err := d.CreateTaskWithOptions("rewrite scope task B", "verify task B rewrite isolation", TaskCreateOptions{})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions B: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, taskB.ID)
+		_, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, taskB.ExplorationID)
+	})
+
+	baseInput := func(name string, prio int, val string) ProxyRewriteRuleInput {
+		return ProxyRewriteRuleInput{
+			Name:         name,
+			Priority:     prio,
+			Enabled:      true,
+			ScopeType:    "exact_host",
+			ScopePattern: "scope.acme.test",
+			Methods:      []string{"GET"},
+			Section:      "request_header",
+			Action:       "set",
+			MatchKey:     "X-Scope-Test",
+			MatchMode:    "string",
+			ReplaceValue: val,
+		}
+	}
+
+	gRule, err := d.CreateGlobalProxyRewriteRule(baseInput("Global Rule", 30, "global"))
+	if err != nil {
+		t.Fatalf("CreateGlobalProxyRewriteRule: %v", err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteGlobalProxyRewriteRule(gRule.ID) })
+	if gRule.TaskID != nil {
+		t.Fatalf("global rule TaskID = %v, want nil", gRule.TaskID)
+	}
+
+	a1, err := d.CreateTaskProxyRewriteRule(taskA.ID, baseInput("TaskA Rule 1", 10, "a1"))
+	if err != nil {
+		t.Fatalf("CreateTaskProxyRewriteRule a1: %v", err)
+	}
+	if a1.TaskID == nil || *a1.TaskID != taskA.ID {
+		t.Fatalf("a1 TaskID = %v, want %d", a1.TaskID, taskA.ID)
+	}
+	a2, err := d.CreateTaskProxyRewriteRule(taskA.ID, baseInput("TaskA Rule 2", 20, "a2"))
+	if err != nil {
+		t.Fatalf("CreateTaskProxyRewriteRule a2: %v", err)
+	}
+	b1, err := d.CreateTaskProxyRewriteRule(taskB.ID, baseInput("TaskB Rule 1", 40, "b1"))
+	if err != nil {
+		t.Fatalf("CreateTaskProxyRewriteRule b1: %v", err)
+	}
+
+	// Update within own scope succeeds.
+	updatedG, err := d.UpdateGlobalProxyRewriteRule(gRule.ID, baseInput("Global Updated", 35, "global-v2"))
+	if err != nil || updatedG.Name != "Global Updated" || updatedG.ReplaceValue != "global-v2" {
+		t.Fatalf("UpdateGlobalProxyRewriteRule: got (%+v, %v)", updatedG, err)
+	}
+	updatedA1, err := d.UpdateTaskProxyRewriteRule(taskA.ID, a1.ID, baseInput("TaskA Rule 1 Updated", 15, "a1-v2"))
+	if err != nil || updatedA1.Name != "TaskA Rule 1 Updated" || updatedA1.ReplaceValue != "a1-v2" {
+		t.Fatalf("UpdateTaskProxyRewriteRule: got (%+v, %v)", updatedA1, err)
+	}
+
+	// Cross-scope updates return sql.ErrNoRows and leave target rows intact.
+	if _, err := d.UpdateGlobalProxyRewriteRule(a1.ID, baseInput("Wrong", 1, "x")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("UpdateGlobalProxyRewriteRule on task rule err = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := d.UpdateTaskProxyRewriteRule(taskA.ID, gRule.ID, baseInput("Wrong", 1, "x")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("UpdateTaskProxyRewriteRule on global rule err = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := d.UpdateTaskProxyRewriteRule(taskA.ID, b1.ID, baseInput("Wrong", 1, "x")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("UpdateTaskProxyRewriteRule on taskB rule err = %v, want sql.ErrNoRows", err)
+	}
+
+	// Toggle within own scope succeeds; cross-scope toggles return false.
+	if ok, err := d.ToggleGlobalProxyRewriteRule(a1.ID, false); err != nil || ok {
+		t.Fatalf("ToggleGlobalProxyRewriteRule on task rule = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := d.ToggleTaskProxyRewriteRule(taskA.ID, gRule.ID, false); err != nil || ok {
+		t.Fatalf("ToggleTaskProxyRewriteRule on global rule = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := d.ToggleTaskProxyRewriteRule(taskA.ID, b1.ID, false); err != nil || ok {
+		t.Fatalf("ToggleTaskProxyRewriteRule on taskB rule = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := d.ToggleTaskProxyRewriteRule(taskA.ID, a1.ID, false); err != nil || !ok {
+		t.Fatalf("ToggleTaskProxyRewriteRule on a1 = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Reorder within taskA only changes taskA rules, leaving global and taskB priorities intact.
+	if err := d.ReorderTaskProxyRewriteRules(taskA.ID, []int64{a2.ID, a1.ID, gRule.ID, b1.ID}); err != nil {
+		t.Fatalf("ReorderTaskProxyRewriteRules: %v", err)
+	}
+	taskARules, err := d.ListTaskProxyRewriteRules(taskA.ID)
+	if err != nil {
+		t.Fatalf("ListTaskProxyRewriteRules(taskA): %v", err)
+	}
+	if len(taskARules) != 2 || taskARules[0].ID != a2.ID || taskARules[0].Priority != 10 || taskARules[1].ID != a1.ID || taskARules[1].Priority != 20 || taskARules[1].Enabled {
+		t.Fatalf("unexpected taskA rules after reorder/toggle: %+v", taskARules)
+	}
+	taskBRules, err := d.ListTaskProxyRewriteRules(taskB.ID)
+	if err != nil || len(taskBRules) != 1 || taskBRules[0].Priority != 40 || !taskBRules[0].Enabled {
+		t.Fatalf("taskB rule should be unaffected, got (%+v, %v)", taskBRules, err)
+	}
+
+	// Cross-scope deletes return false; in-scope delete returns true then false.
+	if deleted, err := d.DeleteGlobalProxyRewriteRule(a1.ID); err != nil || deleted {
+		t.Fatalf("DeleteGlobalProxyRewriteRule on task rule = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if deleted, err := d.DeleteTaskProxyRewriteRule(taskA.ID, gRule.ID); err != nil || deleted {
+		t.Fatalf("DeleteTaskProxyRewriteRule on global rule = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if deleted, err := d.DeleteTaskProxyRewriteRule(taskA.ID, b1.ID); err != nil || deleted {
+		t.Fatalf("DeleteTaskProxyRewriteRule on taskB rule = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if deleted, err := d.DeleteTaskProxyRewriteRule(taskA.ID, a1.ID); err != nil || !deleted {
+		t.Fatalf("DeleteTaskProxyRewriteRule(a1) = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if deleted, err := d.DeleteTaskProxyRewriteRule(taskA.ID, a1.ID); err != nil || deleted {
+		t.Fatalf("second DeleteTaskProxyRewriteRule(a1) = (%v, %v), want (false, nil)", deleted, err)
 	}
 }
