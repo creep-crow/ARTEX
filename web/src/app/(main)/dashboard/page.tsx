@@ -16,11 +16,15 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 
+import { QueryErrorState, StaleDataBanner } from "@/components/query-state";
+import { SectionErrorBoundary } from "@/components/section-error-boundary";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { Skeleton } from "@/components/ui/skeleton";
+import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
 import type {
   Activity,
@@ -127,132 +131,126 @@ function SectionTitle({
   );
 }
 
+const EMPTY_TASKS: Task[] = [];
+const EMPTY_FINDINGS: Finding[] = [];
+const EMPTY_PENDING: InterceptPending[] = [];
+const EMPTY_ACTIVITY: Activity[] = [];
+const EMPTY_CONV_TOKENS: ConvTokenSummary[] = [];
+const EMPTY_ASSET_COUNTS: Record<string, number> = {};
+const EMPTY_TRAFFIC: TrafficExchange[] = [];
+const EMPTY_LLM_PROFILES: LLMProfile[] = [];
+
+interface DashboardCoreData {
+  findings: Finding[];
+  stats: Stats;
+  settings: Settings;
+  pending: InterceptPending[];
+  activity: Activity[];
+  tokens: TokenTotal | null;
+  convTokens: ConvTokenSummary[];
+}
+
+interface DashboardSlowData {
+  traffic: TrafficExchange[];
+  assetCounts: Record<string, number>;
+  agents: Agent[];
+  mcpServers: MCPServer[];
+  skills: SkillItem[];
+  tools: Tool[];
+  llmProfiles: LLMProfile[];
+  usageStats: UsageStats;
+}
+
+function tasksEqual(prev: Task[], next: Task[]): boolean {
+  return JSON.stringify(prev) === JSON.stringify(next);
+}
+
 // ── page ─────────────────────────────────────────────────────────────────────
 
 export default function DashboardPage() {
-  // data state
-  const [tasks, setTasks] = React.useState<Task[]>([]);
-  const [findings, setFindings] = React.useState<Finding[]>([]);
-  const [stats, setStats] = React.useState<Stats | null>(null);
-  const [settings, setSettings] = React.useState<Settings | null>(null);
-  const [pending, setPending] = React.useState<InterceptPending[]>([]);
-  const [activity, setActivity] = React.useState<Activity[]>([]);
-  const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
-  const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
-  const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
-  const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
-  const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
-  const [agents, setAgents] = React.useState<Agent[]>([]);
-  const [mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
-  const [skills, setSkills] = React.useState<SkillItem[]>([]);
-  const [tools, setTools] = React.useState<Tool[]>([]);
-  const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
-
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    let signature = "";
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const tr = await api.tasks();
-        if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(tr.tasks);
-        }
-      } catch {
-        /* transient errors — next poll retries */
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const fetchTasks = React.useCallback(async () => {
+    const tr = await api.tasks();
+    return tr.tasks;
   }, []);
+  const tasksQuery = usePollingQuery(fetchTasks, {
+    intervalMs: 5000,
+    isEqual: tasksEqual,
+  });
 
   // The remaining fast sources stay batched so one poll causes a single render.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findings(),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
-        ]);
-        if (!alive) return;
-        setFindings(findings);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-      } catch {
-        // Preserve stale data and retry on the next interval.
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
+  const fetchCore = React.useCallback(async (): Promise<DashboardCoreData> => {
+    const [findings, stats, settings, pending, activity, tokens, convTokens] = await Promise.all([
+      api.findings(),
+      api.stats(),
+      api.settings(),
+      api.interceptPending(),
+      api.activity(undefined, { limit: 30 }),
+      api.tokenStats(),
+      api.conversationTokens(),
+    ]);
+    return {
+      findings,
+      stats,
+      settings,
+      pending,
+      activity: activity.items,
+      tokens: tokens.total ?? null,
+      convTokens,
     };
   }, []);
+  const coreQuery = usePollingQuery(fetchCore, { intervalMs: 5000 });
 
   // slow poll: traffic, assets, system-static (every 15s)
-  React.useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-        setUsageStats(usage);
-      } catch {
-        /* transient errors */
-      }
-    };
-    void load();
-    const t = setInterval(load, 15000);
-    return () => {
-      alive = false;
-      clearInterval(t);
+  const fetchSlow = React.useCallback(async (): Promise<DashboardSlowData> => {
+    const [traf, counts, agents, mcpServers, skills, tools, llmProfiles, usageStats] = await Promise.all([
+      api.traffic(0, 50),
+      api.assetCounts(),
+      api.agents(),
+      api.mcpServers(),
+      api.skills(),
+      api.tools(),
+      api.llmProfiles(),
+      api.usageStats(365),
+    ]);
+    return {
+      traffic: traf.exchanges ?? [],
+      assetCounts: counts ?? {},
+      agents,
+      mcpServers,
+      skills,
+      tools,
+      llmProfiles,
+      usageStats,
     };
   }, []);
+  const slowQuery = usePollingQuery(fetchSlow, { intervalMs: 15000 });
+
+  const tasks = tasksQuery.data ?? EMPTY_TASKS;
+  const findings = coreQuery.data?.findings ?? EMPTY_FINDINGS;
+  const stats = coreQuery.data?.stats ?? null;
+  const settings = coreQuery.data?.settings ?? null;
+  const pending = coreQuery.data?.pending ?? EMPTY_PENDING;
+  const activity = coreQuery.data?.activity ?? EMPTY_ACTIVITY;
+  const convTokens = coreQuery.data?.convTokens ?? EMPTY_CONV_TOKENS;
+  const traffic = slowQuery.data?.traffic ?? EMPTY_TRAFFIC;
+  const assetCounts = slowQuery.data?.assetCounts ?? EMPTY_ASSET_COUNTS;
+  const llmProfiles = slowQuery.data?.llmProfiles ?? EMPTY_LLM_PROFILES;
+  const usageStats = slowQuery.data?.usageStats ?? null;
+
+  const allInitialFailed =
+    tasksQuery.status === "error" && coreQuery.status === "error" && slowQuery.status === "error";
+  const anyInitialError = tasksQuery.error ?? coreQuery.error ?? slowQuery.error;
+  const anyRefreshError = tasksQuery.refreshError ?? coreQuery.refreshError ?? slowQuery.refreshError;
+  const bannerError = anyRefreshError ?? (!allInitialFailed ? anyInitialError : null);
+  const anyRefreshing = tasksQuery.isRefreshing || coreQuery.isRefreshing || slowQuery.isRefreshing;
+
+  const retryAll = React.useCallback(() => {
+    if (tasksQuery.status === "error" || tasksQuery.refreshError || allInitialFailed) tasksQuery.retry();
+    if (coreQuery.status === "error" || coreQuery.refreshError || allInitialFailed) coreQuery.retry();
+    if (slowQuery.status === "error" || slowQuery.refreshError || allInitialFailed) slowQuery.retry();
+  }, [allInitialFailed, coreQuery, slowQuery, tasksQuery]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -321,7 +319,6 @@ export default function DashboardPage() {
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
-  const enabledTools = tools.filter((t) => t.enabled);
   const pendingCount = pending.length;
 
   // ── token stats per LLM profile ──────────────────────────────────────────
@@ -491,6 +488,27 @@ export default function DashboardPage() {
 
   // ── render ────────────────────────────────────────────────────────────────
 
+  const tasksLoading = tasksQuery.status === "loading" && tasksQuery.data === null;
+  const tasksFailed = tasksQuery.status === "error" && tasksQuery.data === null;
+  const coreLoading = coreQuery.status === "loading" && coreQuery.data === null;
+  const coreFailed = coreQuery.status === "error" && coreQuery.data === null;
+  const slowLoading = slowQuery.status === "loading" && slowQuery.data === null;
+  const slowFailed = slowQuery.status === "error" && slowQuery.data === null;
+  const tokenLoading = tokenVersion === "new" ? slowLoading : tasksLoading && coreLoading;
+  const tokenFailed = tokenVersion === "new" ? slowFailed : tasksFailed && coreFailed;
+
+  if (allInitialFailed) {
+    return (
+      <div className="flex flex-1 flex-col gap-4 pb-6">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight">总览</h1>
+          <p className="text-xs text-muted-foreground">系统全局状态 · 实时刷新</p>
+        </div>
+        <QueryErrorState title="总览数据加载失败" error={anyInitialError} onRetry={retryAll} retrying={anyRefreshing} />
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-1 flex-col gap-4 pb-6">
       {/* ── Header ── */}
@@ -501,6 +519,15 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {Boolean(bannerError) && (
+        <StaleDataBanner
+          title={anyRefreshError ? "部分总览数据刷新失败，当前显示的是上次获取的数据" : "部分总览数据加载失败"}
+          error={bannerError}
+          onRetry={retryAll}
+          retrying={anyRefreshing}
+        />
+      )}
+
       {/* ── Row 1: 5 stat cards ── */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {/* 活跃任务 */}
@@ -509,22 +536,36 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <TargetIcon className="size-3" /> 活跃任务
             </div>
-            <div className="flex items-baseline gap-1.5">
-              <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
-            </div>
+            {tasksLoading ? (
+              <Skeleton className="mt-1 h-7 w-20" />
+            ) : tasksFailed ? (
+              <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
+            ) : (
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
+                <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              </div>
+            )}
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
-            {(tasksByStatus.running ?? 0) > 0 && (
-              <span className="text-blue-700 dark:text-blue-400">探索 {tasksByStatus.running}</span>
+            {tasksLoading ? (
+              <Skeleton className="h-3.5 w-24" />
+            ) : tasksFailed ? (
+              <span className="text-destructive">加载失败</span>
+            ) : (
+              <>
+                {(tasksByStatus.running ?? 0) > 0 && (
+                  <span className="text-blue-700 dark:text-blue-400">探索 {tasksByStatus.running}</span>
+                )}
+                {(tasksByStatus.paused ?? 0) > 0 && (
+                  <span className="text-amber-700 dark:text-amber-400">暂停 {tasksByStatus.paused}</span>
+                )}
+                {(tasksByStatus.done ?? 0) > 0 && (
+                  <span className="text-emerald-700 dark:text-emerald-400">完成 {tasksByStatus.done}</span>
+                )}
+                {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
+              </>
             )}
-            {(tasksByStatus.paused ?? 0) > 0 && (
-              <span className="text-amber-700 dark:text-amber-400">暂停 {tasksByStatus.paused}</span>
-            )}
-            {(tasksByStatus.done ?? 0) > 0 && (
-              <span className="text-emerald-700 dark:text-emerald-400">完成 {tasksByStatus.done}</span>
-            )}
-            {tasks.length === 0 && <span className="text-muted-foreground">暂无任务</span>}
           </CardContent>
         </Card>
 
@@ -534,13 +575,27 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <BugIcon className="size-3" /> 确认发现
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            {coreLoading ? (
+              <Skeleton className="mt-1 h-7 w-16" />
+            ) : coreFailed ? (
+              <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
+            ) : (
+              <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+            )}
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
-            <span className="text-rose-700 dark:text-rose-400">严重 {findingsBySev.critical}</span>
-            <span className="text-red-700 dark:text-red-400">高危 {findingsBySev.high}</span>
-            <span className="text-amber-700 dark:text-amber-400">中危 {findingsBySev.medium}</span>
-            <span className="text-slate-700 dark:text-slate-400">低危 {findingsBySev.low}</span>
+            {coreLoading ? (
+              <Skeleton className="h-3.5 w-32" />
+            ) : coreFailed ? (
+              <span className="text-destructive">加载失败</span>
+            ) : (
+              <>
+                <span className="text-rose-700 dark:text-rose-400">严重 {findingsBySev.critical}</span>
+                <span className="text-red-700 dark:text-red-400">高危 {findingsBySev.high}</span>
+                <span className="text-amber-700 dark:text-amber-400">中危 {findingsBySev.medium}</span>
+                <span className="text-slate-700 dark:text-slate-400">低危 {findingsBySev.low}</span>
+              </>
+            )}
           </CardContent>
         </Card>
 
@@ -550,9 +605,23 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <NetworkIcon className="size-3" /> 资产节点
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
+            {slowLoading ? (
+              <Skeleton className="mt-1 h-7 w-16" />
+            ) : slowFailed ? (
+              <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
+            ) : (
+              <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
+            )}
           </CardHeader>
-          <CardContent className="text-[10px] text-muted-foreground">跨任务共享</CardContent>
+          <CardContent className="text-[10px] text-muted-foreground">
+            {slowLoading ? (
+              <Skeleton className="h-3.5 w-16" />
+            ) : slowFailed ? (
+              <span className="text-destructive">加载失败</span>
+            ) : (
+              "跨任务共享"
+            )}
+          </CardContent>
         </Card>
 
         {/* 流量交互 */}
@@ -561,10 +630,20 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ActivityIcon className="size-3" /> 流量交互
             </div>
-            <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
+            {slowLoading ? (
+              <Skeleton className="mt-1 h-7 w-16" />
+            ) : slowFailed ? (
+              <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
+            ) : (
+              <div className="text-2xl font-semibold tabular-nums">{traffic.length}</div>
+            )}
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
-            {settings?.traffic_capture ? (
+            {slowLoading || coreLoading ? (
+              <Skeleton className="h-3.5 w-20" />
+            ) : slowFailed ? (
+              <span className="text-destructive">加载失败</span>
+            ) : settings?.traffic_capture ? (
               <>
                 <LiveDot />
                 <span>录制中</span>
@@ -581,13 +660,27 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ZapIcon className="size-3" /> Token 用量
             </div>
-            <div className="text-2xl font-semibold tabular-nums">
-              {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
-            </div>
+            {tokenLoading ? (
+              <Skeleton className="mt-1 h-7 w-20" />
+            ) : tokenFailed ? (
+              <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
+            ) : (
+              <div className="text-2xl font-semibold tabular-nums">
+                {fmtTokens(displayedTokens.input + displayedTokens.output) || "—"}
+              </div>
+            )}
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
-            入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
-            {fmtTokens(displayedTokens.output)}
+            {tokenLoading ? (
+              <Skeleton className="h-3.5 w-32" />
+            ) : tokenFailed ? (
+              <span className="text-destructive">加载失败</span>
+            ) : (
+              <>
+                入 {fmtTokens(displayedTokens.input)}（含缓存 {fmtTokens(displayedTokens.cacheRead)}）· 出{" "}
+                {fmtTokens(displayedTokens.output)}
+              </>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -800,55 +893,65 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            {dailyTokenData.length === 0 ? (
-              <div
-                className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
-                style={{ minHeight: 180 }}
-              >
-                暂无数据
-              </div>
-            ) : (
-              <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
-                <BarChart data={dailyTokenData} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={40}>
-                  <CartesianGrid vertical={false} />
-                  <XAxis
-                    dataKey="date"
-                    tickLine={false}
-                    axisLine={false}
-                    tick={{ fontSize: 10 }}
-                    tickMargin={6}
-                    interval="preserveStartEnd"
-                  />
-                  <YAxis
-                    tickFormatter={(v) => fmtTokens(Number(v))}
-                    tickLine={false}
-                    axisLine={false}
-                    tick={{ fontSize: 10 }}
-                    width={44}
-                  />
-                  <ChartTooltip
-                    cursor={false}
-                    content={
-                      <ChartTooltipContent
-                        indicator="line"
-                        formatter={(value, name) => (
-                          <div className="flex w-full items-center justify-between gap-4">
-                            <span>
-                              {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
-                                String(name)}
-                            </span>
-                            <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
-                          </div>
-                        )}
-                      />
-                    }
-                  />
-                  <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ChartContainer>
-            )}
+            <SectionErrorBoundary title="Token 消耗图表渲染失败">
+              {tokenLoading ? (
+                <div
+                  className="flex flex-1 flex-col gap-2 rounded-lg border bg-muted/10 p-4"
+                  style={{ minHeight: 180 }}
+                >
+                  <Skeleton className="h-4 w-28" />
+                  <Skeleton className="h-36 w-full" />
+                </div>
+              ) : dailyTokenData.length === 0 ? (
+                <div
+                  className="flex flex-1 items-center justify-center rounded-lg border bg-muted/10 text-xs text-muted-foreground"
+                  style={{ minHeight: 180 }}
+                >
+                  {tokenFailed ? "Token 数据加载失败" : "暂无数据"}
+                </div>
+              ) : (
+                <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
+                  <BarChart data={dailyTokenData} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={40}>
+                    <CartesianGrid vertical={false} />
+                    <XAxis
+                      dataKey="date"
+                      tickLine={false}
+                      axisLine={false}
+                      tick={{ fontSize: 10 }}
+                      tickMargin={6}
+                      interval="preserveStartEnd"
+                    />
+                    <YAxis
+                      tickFormatter={(v) => fmtTokens(Number(v))}
+                      tickLine={false}
+                      axisLine={false}
+                      tick={{ fontSize: 10 }}
+                      width={44}
+                    />
+                    <ChartTooltip
+                      cursor={false}
+                      content={
+                        <ChartTooltipContent
+                          indicator="line"
+                          formatter={(value, name) => (
+                            <div className="flex w-full items-center justify-between gap-4">
+                              <span>
+                                {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
+                                  String(name)}
+                              </span>
+                              <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
+                            </div>
+                          )}
+                        />
+                      }
+                    />
+                    <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
+                    <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
+                    <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ChartContainer>
+              )}
+            </SectionErrorBoundary>
           </div>
         </div>
       </Card>
@@ -888,7 +991,15 @@ export default function DashboardPage() {
           </div>
 
           <div className="divide-y">
-            {recentActivity.length === 0 ? (
+            {coreLoading ? (
+              <div className="space-y-2 py-2">
+                <Skeleton className="h-9 w-full" />
+                <Skeleton className="h-9 w-full" />
+                <Skeleton className="h-9 w-full" />
+              </div>
+            ) : coreFailed ? (
+              <div className="py-4 text-center text-xs text-destructive">活动流加载失败</div>
+            ) : recentActivity.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground">暂无活动记录</div>
             ) : (
               recentActivity.map((a) => (
@@ -933,7 +1044,15 @@ export default function DashboardPage() {
           </div>
 
           <div className="divide-y">
-            {recentFindings.length === 0 ? (
+            {coreLoading ? (
+              <div className="space-y-2 py-2">
+                <Skeleton className="h-10 w-full" />
+                <Skeleton className="h-10 w-full" />
+                <Skeleton className="h-10 w-full" />
+              </div>
+            ) : coreFailed ? (
+              <div className="py-4 text-center text-xs text-destructive">发现列表加载失败</div>
+            ) : recentFindings.length === 0 ? (
               <div className="py-4 text-center text-xs text-muted-foreground">暂无发现</div>
             ) : (
               recentFindings.map((f) => (
@@ -993,7 +1112,23 @@ export default function DashboardPage() {
             </tr>
           </thead>
           <tbody>
-            {sortedTasks.length === 0 ? (
+            {tasksLoading ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-4">
+                  <div className="space-y-2">
+                    <Skeleton className="h-7 w-full" />
+                    <Skeleton className="h-7 w-full" />
+                    <Skeleton className="h-7 w-full" />
+                  </div>
+                </td>
+              </tr>
+            ) : tasksFailed ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-6 text-center text-xs text-destructive">
+                  任务列表加载失败
+                </td>
+              </tr>
+            ) : sortedTasks.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-4 py-6 text-center text-xs text-muted-foreground">
                   暂无任务
