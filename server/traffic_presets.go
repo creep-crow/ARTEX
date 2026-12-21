@@ -17,6 +17,7 @@ const maxTrafficPresetRequestBytes = 128 << 10
 type trafficPresetRequest struct {
 	Name        *string                 `json:"name"`
 	Description *string                 `json:"description"`
+	Visibility  *string                 `json:"visibility"`
 	Filters     *db.TrafficFilterConfig `json:"filters"`
 }
 
@@ -78,6 +79,12 @@ func validateTrafficPresetRequest(req trafficPresetRequest) error {
 			return fmt.Errorf("description 最多 %d 个字符", db.MaxTrafficPresetDescRunes)
 		}
 	}
+	if req.Visibility != nil {
+		vis := strings.ToLower(strings.TrimSpace(*req.Visibility))
+		if vis != "" && vis != db.TrafficPresetVisibilityPrivate && vis != db.TrafficPresetVisibilityShared {
+			return fmt.Errorf("visibility 仅支持 private 或 shared")
+		}
+	}
 	return nil
 }
 
@@ -87,6 +94,8 @@ func writeTrafficPresetErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrTrafficFilterPresetBuiltin):
 		writeErr(w, http.StatusForbidden, "内置预设不可修改或删除，可复制后自定义")
+	case errors.Is(err, db.ErrTrafficFilterPresetForbidden):
+		writeErr(w, http.StatusForbidden, "无权修改或删除他人的共享预设")
 	case errors.Is(err, db.ErrTrafficFilterPresetNameConflict):
 		writeErr(w, http.StatusConflict, "预设名称已存在")
 	case errors.Is(err, db.ErrTrafficFilterPresetNotFound):
@@ -96,12 +105,12 @@ func writeTrafficPresetErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) pgListTrafficPresets(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) pgListTrafficPresets(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	presets, err := pg.ListTrafficFilterPresets()
+	presets, err := pg.ListTrafficFilterPresets(requestAuthSubject(r))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -129,6 +138,8 @@ func (s *Server) pgCreateTrafficPreset(w http.ResponseWriter, r *http.Request) {
 	preset, err := pg.CreateTrafficFilterPreset(db.TrafficFilterPresetInput{
 		Name:        stringValue(req.Name),
 		Description: stringValue(req.Description),
+		Owner:       requestAuthSubject(r),
+		Visibility:  stringValue(req.Visibility),
 		Filters:     filters,
 	})
 	if err != nil {
@@ -156,13 +167,14 @@ func (s *Server) pgUpdateTrafficPreset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Name == nil && req.Description == nil && req.Filters == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description 或 filters")
+	if req.Name == nil && req.Description == nil && req.Visibility == nil && req.Filters == nil {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、description、visibility 或 filters")
 		return
 	}
-	preset, err := pg.PatchTrafficFilterPreset(id, db.TrafficFilterPresetPatch{
+	preset, err := pg.PatchTrafficFilterPreset(id, requestAuthSubject(r), db.TrafficFilterPresetPatch{
 		Name:        req.Name,
 		Description: req.Description,
+		Visibility:  req.Visibility,
 		Filters:     req.Filters,
 	})
 	if err != nil {
@@ -182,7 +194,7 @@ func (s *Server) pgDeleteTrafficPreset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad traffic preset id")
 		return
 	}
-	deleted, err := pg.DeleteTrafficFilterPreset(id)
+	deleted, err := pg.DeleteTrafficFilterPreset(id, requestAuthSubject(r))
 	if err != nil {
 		writeTrafficPresetErr(w, err)
 		return

@@ -35,6 +35,7 @@ import type {
   TrafficEvidenceSnapshot,
   TrafficFilterConfig,
   TrafficFilterPreset,
+  TrafficFilterPresetVisibility,
 } from "../types";
 import * as D from "./data";
 
@@ -54,6 +55,7 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "隐藏静态资源",
     description: "隐藏图片、样式表、字体和音视频等静态资源",
     builtin: true,
+    visibility: "shared",
     filters: { hide_static: true },
     created_at: nowISO,
     updated_at: nowISO,
@@ -64,6 +66,7 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "JSON API 流量",
     description: "聚焦 JSON 接口响应并隐藏静态资源",
     builtin: true,
+    visibility: "shared",
     filters: { hide_static: true, mime_types: ["json"] },
     created_at: nowISO,
     updated_at: nowISO,
@@ -73,6 +76,8 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "目标 API 排查",
     description: "范围内接口排查视图",
     builtin: false,
+    owner: "ARTEX",
+    visibility: "private",
     filters: {
       in_scope: true,
       hide_static: true,
@@ -2371,11 +2376,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       throw new Error("预设名称已存在");
     }
     const ts = new Date().toISOString();
+    const rawVis = String(b.visibility ?? "private")
+      .trim()
+      .toLowerCase();
+    const visibility: TrafficFilterPresetVisibility = rawVis === "shared" ? "shared" : "private";
     const created: TrafficFilterPreset = {
       id: nextMockTrafficPresetId++,
       name,
       description: String(b.description ?? "").trim(),
       builtin: false,
+      owner: "ARTEX",
+      visibility,
       filters: (b.filters as TrafficFilterConfig) ?? {},
       created_at: ts,
       updated_at: ts,
@@ -2398,6 +2409,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         mockTrafficPresets[idx].name = nextName;
       }
       if (b.description !== undefined) mockTrafficPresets[idx].description = String(b.description).trim();
+      if (b.visibility !== undefined) {
+        const rawVis = String(b.visibility).trim().toLowerCase();
+        mockTrafficPresets[idx].visibility = rawVis === "shared" ? "shared" : "private";
+      }
       if (b.filters !== undefined) mockTrafficPresets[idx].filters = b.filters as TrafficFilterConfig;
       mockTrafficPresets[idx].updated_at = new Date().toISOString();
       return structuredClone(mockTrafficPresets[idx]);

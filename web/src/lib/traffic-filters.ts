@@ -130,13 +130,27 @@ export function parseTrafficFiltersFromSearch(search: string): {
   };
 }
 
-export function serializeTrafficFiltersToSearch(filters: TrafficFilterState, presetId: number | null): string {
+export interface SerializeTrafficFiltersOptions {
+  /**
+   * Sensitive free-text search inputs (`q` and `body`) are omitted from
+   * shareable URLs by default so copying or logging the address bar never leaks
+   * credentials, tokens, or PII. Pass `true` only when explicitly opting in.
+   */
+  includeSensitiveText?: boolean;
+}
+
+export function serializeTrafficFiltersToSearch(
+  filters: TrafficFilterState,
+  presetId: number | null,
+  options?: SerializeTrafficFiltersOptions,
+): string {
+  const includeSensitiveText = options?.includeSensitiveText === true;
   const params = new URLSearchParams();
   if (presetId && presetId > 0) params.set("preset", String(presetId));
   if (filters.host.trim()) params.set("host", filters.host.trim());
   if (filters.method && filters.method !== "all") params.set("method", filters.method);
-  if (filters.query.trim()) params.set("q", filters.query.trim());
-  if (filters.body.trim()) params.set("body", filters.body.trim());
+  if (includeSensitiveText && filters.query.trim()) params.set("q", filters.query.trim());
+  if (includeSensitiveText && filters.body.trim()) params.set("body", filters.body.trim());
   if (filters.path.trim()) params.set("path", filters.path.trim());
   if (filters.status && filters.status !== "all") params.set("status", filters.status);
   if (filters.respMin.trim()) params.set("resp_min", filters.respMin.trim());
@@ -150,6 +164,46 @@ export function serializeTrafficFiltersToSearch(filters: TrafficFilterState, pre
   for (const s of normalizeTokenList(filters.excludeStatus)) params.append("exclude_status", s);
   for (const m of normalizeTokenList(filters.excludeMimes)) params.append("exclude_mime", m);
   return params.toString();
+}
+
+export function hasSensitiveTrafficFilterText(state: TrafficFilterState): boolean {
+  return Boolean(state.query.trim() || state.body.trim());
+}
+
+/**
+ * Computes the next page filter state after deleting a saved preset.
+ * - If the deleted preset was active, all filters (including sensitive `query`
+ *   and `body` text) and `presetId` are reset to defaults so nothing from the
+ *   deleted preset remains in page inputs or the URL.
+ * - Even if the deleted preset was already deselected, any matching sensitive
+ *   `query` or `body` text originating from that preset is cleared.
+ */
+export function clearDeletedPresetFromState(
+  current: TrafficFilterState,
+  activePresetId: number | null,
+  deletedPreset: { id: number; filters?: TrafficFilterConfig | null },
+): { filters: TrafficFilterState; presetId: number | null } {
+  if (activePresetId === deletedPreset.id) {
+    return {
+      filters: { ...DEFAULT_TRAFFIC_FILTER_STATE },
+      presetId: null,
+    };
+  }
+  const deletedQ = (deletedPreset.filters?.q ?? "").trim();
+  const deletedBody = (deletedPreset.filters?.body ?? "").trim();
+  const clearQ = Boolean(deletedQ && current.query.trim() === deletedQ);
+  const clearBody = Boolean(deletedBody && current.body.trim() === deletedBody);
+  if (!clearQ && !clearBody) {
+    return { filters: current, presetId: activePresetId };
+  }
+  return {
+    filters: {
+      ...current,
+      query: clearQ ? "" : current.query,
+      body: clearBody ? "" : current.body,
+    },
+    presetId: activePresetId,
+  };
 }
 
 export function filterConfigToState(cfg?: TrafficFilterConfig | null): TrafficFilterState {

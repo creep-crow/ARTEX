@@ -110,6 +110,7 @@ import type {
   TrafficEvidenceRole,
   TrafficFilterConfig,
   TrafficFilterPreset,
+  TrafficFilterPresetVisibility,
   TrafficHost,
   TrafficResp,
   UpdateCheck,
@@ -868,10 +869,21 @@ export const api = {
   },
   trafficPresets: () =>
     get<{ presets: TrafficFilterPreset[] }>(`/traffic/presets`).then((r) => ({ presets: arr(r.presets) })),
-  createTrafficPreset: (body: { name: string; description?: string; filters: TrafficFilterConfig }) =>
-    post<TrafficFilterPreset>(`/traffic/presets`, body),
-  updateTrafficPreset: (id: number, body: { name?: string; description?: string; filters?: TrafficFilterConfig }) =>
-    patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
+  createTrafficPreset: (body: {
+    name: string;
+    description?: string;
+    visibility?: TrafficFilterPresetVisibility;
+    filters: TrafficFilterConfig;
+  }) => post<TrafficFilterPreset>(`/traffic/presets`, body),
+  updateTrafficPreset: (
+    id: number,
+    body: {
+      name?: string;
+      description?: string;
+      visibility?: TrafficFilterPresetVisibility;
+      filters?: TrafficFilterConfig;
+    },
+  ) => patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
   deleteTrafficPreset: (id: number) => del<{ deleted: number }>(`/traffic/presets/${id}`),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),

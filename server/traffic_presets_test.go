@@ -83,7 +83,10 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 		t.Fatalf("create status=%d body=%v", code, created)
 	}
 	id := int64(created["id"].(float64))
-	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id) })
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, "ARTEX") })
+	if created["visibility"] != "private" || created["owner"] != "ARTEX" {
+		t.Fatalf("expected default private visibility owned by ARTEX, got %v", created)
+	}
 
 	// Duplicate name -> 409.
 	if code, _ = do(http.MethodPost, "/api/traffic/presets", map[string]any{"name": " " + name + " "}); code != http.StatusConflict {
@@ -101,6 +104,114 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 	code, deleted := do(http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil)
 	if code != http.StatusOK || int64(deleted["deleted"].(float64)) != id {
 		t.Fatalf("delete status=%d body=%v", code, deleted)
+	}
+}
+
+func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	h := s.Handler()
+
+	aliceToken, err := signJWTForSubject("alice", s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobToken, err := signJWTForSubject("bob", s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doRaw := func(tok, method, path string, body any) (int, string, map[string]any) {
+		var data []byte
+		if body != nil {
+			data, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(data))
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		raw := rec.Body.String()
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, raw, out
+	}
+
+	const fakeQuery = "FAKE_API_KEY_ALICE_7741"
+	const fakeBody = "FAKE_BODY_SECRET_ALICE_5520"
+	name := fmt.Sprintf("Alice Secret Search %d", time.Now().UnixNano())
+
+	// 1. Alice creates a preset without specifying visibility -> defaults to private.
+	code, _, created := doRaw(aliceToken, http.MethodPost, "/api/traffic/presets", map[string]any{
+		"name":        name,
+		"description": "Contains fictional sensitive strings",
+		"filters": map[string]any{
+			"q":           fakeQuery,
+			"body":        fakeBody,
+			"hide_static": true,
+		},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create status=%d body=%v", code, created)
+	}
+	id := int64(created["id"].(float64))
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(id, "alice") })
+	if created["visibility"] != "private" || created["owner"] != "alice" {
+		t.Fatalf("unexpected owner/visibility: %v", created)
+	}
+
+	// 2. Alice sees her private preset; Bob must NOT see it or its sensitive strings.
+	code, aliceRaw, _ := doRaw(aliceToken, http.MethodGet, "/api/traffic/presets", nil)
+	if code != http.StatusOK || !bytes.Contains([]byte(aliceRaw), []byte(fakeQuery)) {
+		t.Fatalf("expected alice to see her private preset, code=%d", code)
+	}
+	code, bobRaw, _ := doRaw(bobToken, http.MethodGet, "/api/traffic/presets", nil)
+	if code != http.StatusOK {
+		t.Fatalf("bob list status=%d", code)
+	}
+	if bytes.Contains([]byte(bobRaw), []byte(fakeQuery)) || bytes.Contains([]byte(bobRaw), []byte(fakeBody)) || bytes.Contains([]byte(bobRaw), []byte(name)) {
+		t.Fatalf("bob must not see alice's private preset or sensitive strings: %s", bobRaw)
+	}
+
+	// 3. Bob cannot PATCH or DELETE Alice's private preset (404).
+	if code, _, _ = doRaw(bobToken, http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", id), map[string]any{"name": "hijack"}); code != http.StatusNotFound {
+		t.Fatalf("bob patch private status=%d, want 404", code)
+	}
+	if code, _, _ = doRaw(bobToken, http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil); code != http.StatusNotFound {
+		t.Fatalf("bob delete private status=%d, want 404", code)
+	}
+
+	// 4. Alice explicitly shares the preset -> Bob can now view it, but still gets 403 on PATCH/DELETE.
+	code, _, patched := doRaw(aliceToken, http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", id), map[string]any{"visibility": "shared"})
+	if code != http.StatusOK || patched["visibility"] != "shared" {
+		t.Fatalf("alice share status=%d body=%v", code, patched)
+	}
+	code, bobRaw, _ = doRaw(bobToken, http.MethodGet, "/api/traffic/presets", nil)
+	if code != http.StatusOK || !bytes.Contains([]byte(bobRaw), []byte(name)) {
+		t.Fatalf("expected bob to see shared preset, code=%d body=%s", code, bobRaw)
+	}
+	if code, _, _ = doRaw(bobToken, http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", id), map[string]any{"name": "hijack"}); code != http.StatusForbidden {
+		t.Fatalf("bob patch shared status=%d, want 403", code)
+	}
+	if code, _, _ = doRaw(bobToken, http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil); code != http.StatusForbidden {
+		t.Fatalf("bob delete shared status=%d, want 403", code)
+	}
+
+	// 5. Alice deletes the preset -> neither Alice nor Bob sees the preset or sensitive strings anymore.
+	if code, _, _ = doRaw(aliceToken, http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil); code != http.StatusOK {
+		t.Fatalf("alice delete status=%d, want 200", code)
+	}
+	_, aliceRaw, _ = doRaw(aliceToken, http.MethodGet, "/api/traffic/presets", nil)
+	_, bobRaw, _ = doRaw(bobToken, http.MethodGet, "/api/traffic/presets", nil)
+	if bytes.Contains([]byte(aliceRaw), []byte(fakeQuery)) || bytes.Contains([]byte(bobRaw), []byte(fakeQuery)) {
+		t.Fatalf("deleted preset sensitive text leaked after delete")
 	}
 }
 

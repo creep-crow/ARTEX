@@ -1419,12 +1419,23 @@ CREATE TABLE IF NOT EXISTS traffic_filter_presets (
     nkey        TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL DEFAULT '',
     builtin     BOOLEAN NOT NULL DEFAULT false,
+    owner       TEXT NOT NULL DEFAULT '',
+    visibility  TEXT NOT NULL DEFAULT 'private' CHECK (visibility IN ('private', 'shared')),
     filters     JSONB NOT NULL DEFAULT '{}',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE traffic_filter_presets ADD COLUMN IF NOT EXISTS owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE traffic_filter_presets ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private';
+ALTER TABLE traffic_filter_presets DROP CONSTRAINT IF EXISTS traffic_filter_presets_visibility_check;
+ALTER TABLE traffic_filter_presets ADD CONSTRAINT traffic_filter_presets_visibility_check
+    CHECK (visibility IN ('private', 'shared'));
+UPDATE traffic_filter_presets SET visibility = 'shared' WHERE builtin = true AND visibility <> 'shared';
+UPDATE traffic_filter_presets SET owner = 'ARTEX' WHERE builtin = false AND owner = '';
 CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_order
     ON traffic_filter_presets(builtin DESC, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_visibility_owner
+    ON traffic_filter_presets(visibility, owner);
 DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
 CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

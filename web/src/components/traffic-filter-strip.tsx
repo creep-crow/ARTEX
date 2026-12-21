@@ -32,11 +32,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   buildExclusionChips,
   countExclusions,
+  hasSensitiveTrafficFilterText,
   MIME_OPTIONS,
   mimeLabel,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
-import type { Task, TrafficFilterPreset } from "@/lib/types";
+import type { Task, TrafficFilterPreset, TrafficFilterPresetVisibility } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const QUICK_EXCLUDE_STATUS = ["304", "204", "404", "3xx", "4xx"];
@@ -49,7 +50,12 @@ export interface TrafficFilterStripProps {
   tasks: Task[];
   onApplyPreset: (preset: TrafficFilterPreset) => void;
   onClearPresetSelection: () => void;
-  onSavePreset: (input: { name: string; description: string; overwriteId?: number }) => Promise<void>;
+  onSavePreset: (input: {
+    name: string;
+    description: string;
+    visibility: TrafficFilterPresetVisibility;
+    overwriteId?: number;
+  }) => Promise<void>;
   onRenamePreset: (preset: TrafficFilterPreset, nextName: string) => Promise<void>;
   onDuplicatePreset: (preset: TrafficFilterPreset) => Promise<void>;
   onDeletePreset: (preset: TrafficFilterPreset) => Promise<void>;
@@ -89,6 +95,7 @@ export function TrafficFilterStrip({
   const [saveOpen, setSaveOpen] = React.useState(false);
   const [saveName, setSaveName] = React.useState("");
   const [saveDesc, setSaveDesc] = React.useState("");
+  const [saveVisibility, setSaveVisibility] = React.useState<TrafficFilterPresetVisibility>("private");
   const [saveOverwrite, setSaveOverwrite] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
@@ -112,6 +119,7 @@ export function TrafficFilterStrip({
     setSaveOverwrite(canOverwrite);
     setSaveName(canOverwrite && activePreset ? activePreset.name : "");
     setSaveDesc(canOverwrite && activePreset ? activePreset.description : "");
+    setSaveVisibility(canOverwrite && activePreset ? activePreset.visibility : "private");
     setSaveOpen(true);
   };
 
@@ -124,6 +132,7 @@ export function TrafficFilterStrip({
       await onSavePreset({
         name: trimmed,
         description: saveDesc.trim(),
+        visibility: saveVisibility,
         overwriteId: saveOverwrite && activePreset && !activePreset.builtin ? activePreset.id : undefined,
       });
       setSaveOpen(false);
@@ -264,7 +273,12 @@ export function TrafficFilterStrip({
                           >
                             <CheckIcon className={cn("size-3.5 shrink-0", isActive ? "opacity-100" : "opacity-0")} />
                             <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium">{preset.name}</div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-medium">{preset.name}</span>
+                                <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                                  {preset.visibility === "shared" ? "共享" : "私有"}
+                                </Badge>
+                              </div>
                               {preset.description && (
                                 <p className="truncate text-[11px] text-muted-foreground">{preset.description}</p>
                               )}
@@ -633,7 +647,7 @@ export function TrafficFilterStrip({
             <DialogHeader>
               <DialogTitle>保存流量筛选预设</DialogTitle>
               <DialogDescription>
-                将当前正向条件、排除规则、MIME 类型与范围开关保存到服务端，便于跨设备复用。
+                将当前筛选条件保存到服务端数据库；可分享网址默认不会包含搜索词与正文检索原文。
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3 py-4">
@@ -648,8 +662,10 @@ export function TrafficFilterStrip({
                       if (next) {
                         setSaveName(activePreset.name);
                         setSaveDesc(activePreset.description);
+                        setSaveVisibility(activePreset.visibility);
                       } else {
                         setSaveName(`${activePreset.name} (副本)`);
+                        setSaveVisibility("private");
                       }
                     }}
                   />
@@ -679,6 +695,40 @@ export function TrafficFilterStrip({
                   maxLength={500}
                 />
               </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="traffic-preset-visibility">共享范围</Label>
+                <Select
+                  value={saveVisibility}
+                  onValueChange={(v) => setSaveVisibility(v === "shared" ? "shared" : "private")}
+                >
+                  <SelectTrigger id="traffic-preset-visibility" data-testid="traffic-preset-visibility-select">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="private">仅自己可见（默认）</SelectItem>
+                    <SelectItem value="shared">工作区共享（实例内已登录用户可见）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-muted-foreground">
+                  {saveVisibility === "shared"
+                    ? "工作区共享预设对当前实例的其他已登录用户可见，仅创建者可修改或删除。"
+                    : "私有预设仅当前账号可见与管理，不会出现在其他用户的预设列表中。"}
+                </p>
+              </div>
+              {hasSensitiveTrafficFilterText(filters) && (
+                <div
+                  className={cn(
+                    "rounded-md border px-3 py-2 text-xs",
+                    saveVisibility === "shared"
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-border bg-muted/40 text-muted-foreground",
+                  )}
+                >
+                  {saveVisibility === "shared"
+                    ? "注意：当前筛选包含搜索词或正文检索文本，选择「工作区共享」后这些文本将对当前实例的其他已登录用户可见（不会写入页面网址）。"
+                    : "当前筛选包含搜索词或正文检索文本：保存后会写入服务端数据库（仅当前账号可见），且默认不会写入可分享的页面网址。"}
+                </div>
+              )}
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setSaveOpen(false)} disabled={saving}>
