@@ -32,27 +32,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { formatTimestamp, formatTokens } from "@/lib/format";
 import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
 
 function fmtLatency(ms: number) {
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function fmtTokens(n: number) {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
 }
 
 function tryFormatJSON(s: string): string {
@@ -421,7 +407,9 @@ export default function LLMRecordsPage() {
                       className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
                       onClick={() => setSelected(rec)}
                     >
-                      <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(rec.ts)}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground tabular-nums">
+                        {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
+                      </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
                         {rec.task_id ? `#${rec.task_id}` : "-"}
                       </TableCell>
@@ -443,7 +431,8 @@ export default function LLMRecordsPage() {
                       </TableCell>
                       <TableCell>
                         <span className="text-xs">
-                          {fmtTokens(rec.input_tokens)} / {fmtTokens(rec.output_tokens)}
+                          {formatTokens(rec.input_tokens, { maxUnit: "k", decimals: "fixed" })} /{" "}
+                          {formatTokens(rec.output_tokens, { maxUnit: "k", decimals: "fixed" })}
                         </span>
                       </TableCell>
                       <TableCell>
@@ -484,7 +473,9 @@ export default function LLMRecordsPage() {
                   任务 #{selected.task_id}
                 </Badge>
               )}
-              <span className="text-xs text-muted-foreground">{fmtTime(selected.ts)}</span>
+              <span className="text-xs text-muted-foreground">
+                {formatTimestamp(selected.ts, { style: "zh-short-sec" })}
+              </span>
               <span className={cn("text-xs", selected.latency_ms > 30000 && "text-amber-500")}>
                 {fmtLatency(selected.latency_ms)}
               </span>

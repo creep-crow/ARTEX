@@ -40,6 +40,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import { formatTimestamp } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
 import type {
@@ -60,7 +61,6 @@ import {
   type FindingReport,
   FindingsTable,
   findingRowKey,
-  fmtTime,
   isSameFinding,
   SEVERITIES,
   UNASSIGNED_TASK,
@@ -1066,7 +1066,7 @@ export default function FindingsPage() {
                           );
                         })}
                         <span className="text-xs tabular-nums text-muted-foreground">
-                          {fmtTime(group.last_found_at)}
+                          {formatTimestamp(group.last_found_at, { style: "zh-short" })}
                         </span>
                         {group.task_id !== null && (
                           <Button size="icon-sm" variant="ghost" asChild>

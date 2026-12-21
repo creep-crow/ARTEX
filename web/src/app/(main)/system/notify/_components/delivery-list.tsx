@@ -11,6 +11,7 @@ import { Card } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { formatTimestamp } from "@/lib/format";
 import { statusMeta, toneClasses } from "@/lib/status";
 import type { NotificationChannel, NotificationDelivery } from "@/lib/types";
 
@@ -122,7 +123,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
               rows.map((d) => (
                 <TableRow key={d.id}>
                   <TableCell className="text-muted-foreground text-xs whitespace-nowrap">
-                    {formatTime(d.created_at)}
+                    {formatTimestamp(d.created_at, { style: "zh-full-24h", emptyFallback: "", invalidFallback: "raw" })}
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
@@ -175,10 +176,4 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
       )}
     </div>
   );
-}
-
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("zh-CN", { hour12: false });
 }
