@@ -1572,7 +1572,67 @@ CREATE TRIGGER trg_proxy_rewrite_rules_upd BEFORE UPDATE ON proxy_rewrite_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
--- Q. 治理审计日志（Append-Only Governance Audit Events）
+-- Q. 多用户账户、会话与治理审计 (RBAC)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL,
+    email         TEXT NOT NULL,
+    display_name  TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL CHECK (role IN ('reviewer', 'operator', 'admin')),
+    password_hash TEXT NOT NULL,
+    is_active     BOOLEAN NOT NULL DEFAULT true,
+    token_version BIGINT NOT NULL DEFAULT 1,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    disabled_at   TIMESTAMPTZ,
+    last_login_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username_lower ON users(LOWER(username));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower    ON users(LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_users_role_active          ON users(role, is_active);
+DROP TRIGGER IF EXISTS trg_users_upd ON users;
+CREATE TRIGGER trg_users_upd BEFORE UPDATE ON users
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    revoked_at   TIMESTAMPTZ,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ,
+    user_agent   TEXT NOT NULL DEFAULT '',
+    ip_address   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user    ON user_sessions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS governance_audit_logs (
+    id            BIGSERIAL PRIMARY KEY,
+    actor_id      TEXT NOT NULL,
+    actor_email   TEXT NOT NULL DEFAULT '',
+    actor_role    TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id   TEXT NOT NULL DEFAULT '',
+    detail        JSONB NOT NULL DEFAULT '{}',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_created  ON governance_audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_actor    ON governance_audit_logs(actor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_resource ON governance_audit_logs(resource_type, resource_id);
+
+-- 补旧库: 提示词版本和审批决策的真实操作者归因字段。
+ALTER TABLE agent_prompts     ADD COLUMN IF NOT EXISTS updated_by_id         TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_prompts     ADD COLUMN IF NOT EXISTS updated_by_role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_id         TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_email      TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_justification TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- R. 治理审计日志（Append-Only Governance Audit Events）
 -- =====================================================================
 -- 记录所有安全策略规则与系统配置的变更事实。
 -- 与业务变更处于同一 SQL 事务内，审计写入失败则整笔事务回滚（fail-closed）。
@@ -1601,7 +1661,7 @@ CREATE INDEX IF NOT EXISTS idx_governance_audit_actor
 
 CREATE OR REPLACE FUNCTION reject_governance_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'governance_audit_events is append-only; % is not allowed', TG_OP;
+    RAISE EXCEPTION '% is append-only; % is not allowed', TG_TABLE_NAME, TG_OP;
 END;
 $$;
 DROP TRIGGER IF EXISTS trg_governance_audit_no_update ON governance_audit_events;
@@ -1611,4 +1671,12 @@ CREATE TRIGGER trg_governance_audit_no_update
 DROP TRIGGER IF EXISTS trg_governance_audit_no_delete ON governance_audit_events;
 CREATE TRIGGER trg_governance_audit_no_delete
     BEFORE DELETE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_logs_no_update ON governance_audit_logs;
+CREATE TRIGGER trg_governance_audit_logs_no_update
+    BEFORE UPDATE ON governance_audit_logs
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_logs_no_delete ON governance_audit_logs;
+CREATE TRIGGER trg_governance_audit_logs_no_delete
+    BEFORE DELETE ON governance_audit_logs
     FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();

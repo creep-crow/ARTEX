@@ -47,21 +47,25 @@ const (
 
 // InterceptPending is one row of intercept_pending.
 type InterceptPending struct {
-	ID             int64           `json:"id"`
-	RuleID         *int64          `json:"rule_id"`
-	ConversationID *int64          `json:"conversation_id"`
-	TaskID         *string         `json:"task_id"`
-	AgentName      string          `json:"agent_name"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	Status         string          `json:"status"`
-	DecisionSource string          `json:"decision_source"`
-	DecidedBy      string          `json:"decided_by"`
-	ResolutionType string          `json:"resolution_type"`
-	Rationale      string          `json:"rationale"`
-	Reason         string          `json:"reason"` // 规则 message 或模型判定理由(前缀 [模型])
-	DecidedAt      *time.Time      `json:"decided_at"`
-	CreatedAt      time.Time       `json:"created_at"`
+	ID                    int64           `json:"id"`
+	RuleID                *int64          `json:"rule_id"`
+	ConversationID        *int64          `json:"conversation_id"`
+	TaskID                *string         `json:"task_id"`
+	AgentName             string          `json:"agent_name"`
+	ToolName              string          `json:"tool_name"`
+	ToolInput             json.RawMessage `json:"tool_input"`
+	Status                string          `json:"status"`
+	DecisionSource        string          `json:"decision_source"`
+	DecidedBy             string          `json:"decided_by"`
+	ResolutionType        string          `json:"resolution_type"`
+	Rationale             string          `json:"rationale"`
+	Reason                string          `json:"reason"` // 规则 message 或模型判定理由(前缀 [模型])
+	DecidedByID           string          `json:"decided_by_id,omitempty"`
+	DecidedByEmail        string          `json:"decided_by_email,omitempty"`
+	DecidedByRole         string          `json:"decided_by_role,omitempty"`
+	DecisionJustification string          `json:"decision_justification,omitempty"`
+	DecidedAt             *time.Time      `json:"decided_at"`
+	CreatedAt             time.Time       `json:"created_at"`
 }
 
 const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, status, revoked_at, revoked_by, revocation_reason, created_at, updated_at`
@@ -256,12 +260,13 @@ func autoResolutionType(status string) string {
 	}
 }
 
-const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, decided_by, resolution_type, rationale`
+const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, COALESCE(decided_by_id,''), COALESCE(decided_by_email,''), COALESCE(decided_by_role,''), COALESCE(decision_justification,''), COALESCE(decided_by,''), COALESCE(resolution_type,''), COALESCE(rationale,'')`
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
 	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
-		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt,
-		&p.DecisionSource, &p.DecidedBy, &p.ResolutionType, &p.Rationale)
+		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource,
+		&p.DecidedByID, &p.DecidedByEmail, &p.DecidedByRole, &p.DecisionJustification,
+		&p.DecidedBy, &p.ResolutionType, &p.Rationale)
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
@@ -307,7 +312,8 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 	return rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
-		&r.DecisionSource, &r.DecidedBy, &r.ResolutionType, &r.Rationale,
+		&r.DecisionSource, &r.DecidedByID, &r.DecidedByEmail, &r.DecidedByRole, &r.DecisionJustification,
+		&r.DecidedBy, &r.ResolutionType, &r.Rationale,
 		&r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
 	)
 }
@@ -319,7 +325,8 @@ const approvalDecisionSource = `COALESCE(NULLIF(ip.decision_source,''), CASE
 
 const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
-       ip.decided_by, ip.resolution_type, ip.rationale,
+       COALESCE(ip.decided_by_id,''), COALESCE(ip.decided_by_email,''), COALESCE(ip.decided_by_role,''), COALESCE(ip.decision_justification,''),
+       COALESCE(ip.decided_by,''), COALESCE(ip.resolution_type,''), COALESCE(ip.rationale,''),
        COALESCE(NULLIF(c.title,''), NULLIF(ip.audit->>'conv_title',''), '') AS conv_title,
        COALESCE(NULLIF(c.agent_key,''), NULLIF(ip.audit->>'conv_agent_key',''), '') AS conv_agent_key,
        COALESCE(NULLIF(ir.name,''), NULLIF(ip.audit->>'rule_name',''), '') AS rule_name`

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -226,5 +227,132 @@ func TestLoadOrCreateJWTKeyGeneratesNewKeyWhenMissing(t *testing.T) {
 	}
 	if string(second) != string(first) {
 		t.Fatalf("subsequent load returned different key")
+	}
+}
+
+func TestAuthLogoutFailsClosedWhenDataSourceUnavailable(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	if err := m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	req := httptest.NewRequest("POST", "/api/auth/logout", nil)
+	req = req.WithContext(withActor(req.Context(), Actor{
+		ID:        "usr-1",
+		Username:  "alice",
+		Email:     "alice@example.invalid",
+		Role:      "admin",
+		SessionID: "ses-1",
+	}))
+	w := httptest.NewRecorder()
+	s.authLogout(w, req)
+
+	if w.Code != 503 {
+		t.Fatalf("status=%d want 503 when session revocation fails; body=%s", w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			t.Fatalf("must not clear %s cookie when server-side revocation fails: %+v", sessionCookieName, c)
+		}
+	}
+}
+
+func TestSessionCookieLogoutAndPasswordChangeRevocation(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	tok, user := testAuthToken(t, s, "admin")
+
+	// Set a real bcrypt password for change-password testing.
+	rec := doAuthJSON(t, h, tok, "PATCH", "/api/users/"+user.ID, map[string]any{
+		"password": "InitialPass!2026",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("set password status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Login over forwarded HTTPS -> Secure + HttpOnly + SameSite=Lax cookie.
+	loginReq := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"`+user.Email+`","password":"InitialPass!2026"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	if strings.Contains(loginRec.Body.String(), `"token"`) {
+		t.Fatalf("login response must not leak raw token in JSON: %s", loginRec.Body.String())
+	}
+	var loginCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			loginCookie = c
+			break
+		}
+	}
+	if loginCookie == nil || !loginCookie.HttpOnly || !loginCookie.Secure || loginCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected Secure HttpOnly SameSite=Lax cookie, got %+v", loginCookie)
+	}
+
+	// Logout revokes session and clears cookie; replay returns 401.
+	logoutReq := httptest.NewRequest("POST", "/api/auth/logout", nil)
+	logoutReq.AddCookie(loginCookie)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != 200 {
+		t.Fatalf("logout status=%d body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	var cleared bool
+	for _, c := range logoutRec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.MaxAge < 0 && c.HttpOnly {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("expected logout to clear %s cookie, got %+v", sessionCookieName, logoutRec.Result().Cookies())
+	}
+	replayReq := httptest.NewRequest("GET", "/api/auth/me", nil)
+	replayReq.AddCookie(loginCookie)
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != 401 {
+		t.Fatalf("replaying logged-out session returned %d, want 401", replayRec.Code)
+	}
+
+	// Login again, change password -> revokes all sessions and clears cookie.
+	loginReq2 := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"`+user.Email+`","password":"InitialPass!2026"}`))
+	loginReq2.Header.Set("Content-Type", "application/json")
+	loginRec2 := httptest.NewRecorder()
+	h.ServeHTTP(loginRec2, loginReq2)
+	if loginRec2.Code != 200 {
+		t.Fatalf("second login status=%d body=%s", loginRec2.Code, loginRec2.Body.String())
+	}
+	var cookie2 *http.Cookie
+	for _, c := range loginRec2.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			cookie2 = c
+			break
+		}
+	}
+	if cookie2 == nil {
+		t.Fatalf("second login missing cookie")
+	}
+	cpReq := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"InitialPass!2026","new_password":"RotatedPass!2026"}`))
+	cpReq.Header.Set("Content-Type", "application/json")
+	cpReq.AddCookie(cookie2)
+	cpRec := httptest.NewRecorder()
+	h.ServeHTTP(cpRec, cpReq)
+	if cpRec.Code != 200 {
+		t.Fatalf("change-password status=%d body=%s", cpRec.Code, cpRec.Body.String())
+	}
+	replayReq2 := httptest.NewRequest("GET", "/api/auth/me", nil)
+	replayReq2.AddCookie(cookie2)
+	replayRec2 := httptest.NewRecorder()
+	h.ServeHTTP(replayRec2, replayReq2)
+	if replayRec2.Code != 401 {
+		t.Fatalf("replaying session after password change returned %d, want 401", replayRec2.Code)
 	}
 }

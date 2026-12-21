@@ -305,7 +305,7 @@ func TestExportRedactionAdminOptOutAndAudit(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
 		t.Fatalf("unmarshal audit entry: %v", err)
 	}
-	if entry.Actor != "ARTEX" || entry.Operation != "findings_export" || entry.Format != "md-single" ||
+	if strings.TrimSpace(entry.Actor) == "" || strings.EqualFold(entry.Actor, "ARTEX") || entry.Operation != "findings_export" || entry.Format != "md-single" ||
 		entry.Scope != "selected" || entry.Redacted || entry.Timestamp == "" || !strings.Contains(entry.Reason, "INC-4242") {
 		t.Fatalf("unexpected audit entry: %+v", entry)
 	}
@@ -511,11 +511,23 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 
 	s.allowUnredactedExports = true
 
-	nonAdminToken, err := signJWTWithActor(s.jwtKey, "analyst-user", "viewer")
+	operatorToken, operatorUser := testAuthToken(t, s, db.RoleOperator)
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
+	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		Username:     "legacy-no-role",
+		Email:        "legacy-no-role@example.invalid",
+		TokenVersion: 1,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        "ses-missing-role",
+			Subject:   "usr-missing-role",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}).SignedString(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+	legacyNoRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   "legacy-no-role",
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
@@ -525,10 +537,7 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adminToken, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	adminToken, adminUser := testAuthToken(t, s, db.RoleAdmin)
 
 	doReq := func(tok, method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -546,15 +555,18 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 	archiveURL := fmt.Sprintf("/api/tasks/%d/archive", task.ID)
 	batchArchiveURL := "/api/tasks/archive/batch"
 
+	// 1. Authenticated non-admin users (operator, reviewer) must fail closed with 403
+	// across export, report, single archive, and batch archive when requesting redaction=off,
+	// while still receiving redacted default exports.
 	for _, tc := range []struct {
 		name  string
 		token string
+		user  *db.User
 	}{
-		{"non-admin-viewer", nonAdminToken},
-		{"missing-role-claim", missingRoleToken},
+		{"non-admin-operator", operatorToken, operatorUser},
+		{"non-admin-reviewer", reviewerToken, reviewerUser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Opt-out must fail closed with 403 across export, report, single archive, and batch archive.
 			for _, ep := range []struct {
 				method string
 				url    string
@@ -591,12 +603,69 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 		})
 	}
 
+	// 2. Tokens missing a role claim must fail closed both at the HTTP auth layer
+	// (401) and at the direct admin verification / resolveExportRedaction layer (403).
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{"missing-role-session-claim", missingRoleToken},
+		{"missing-role-legacy-claim", legacyNoRoleToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := verifyAdminJWT(tc.token, s.jwtKey); ok {
+				t.Fatalf("verifyAdminJWT unexpectedly accepted %s", tc.name)
+			}
+			for _, ep := range []struct {
+				method string
+				url    string
+				body   string
+			}{
+				{http.MethodGet, exportURL + "&redaction=off&reason=incident+review", ""},
+				{http.MethodGet, reportURL + "&redaction=off&reason=incident+review", ""},
+				{http.MethodPost, archiveURL, `{"redaction":"off","reason":"incident review"}`},
+				{http.MethodPost, batchArchiveURL, fmt.Sprintf(`{"task_ids":["%d"],"redaction":"off","reason":"incident review"}`, task.ID)},
+			} {
+				w := doReq(tc.token, ep.method, ep.url, ep.body)
+				if w.Code != http.StatusUnauthorized && w.Code != http.StatusForbidden {
+					t.Fatalf("%s %s status=%d, want 401 or 403 (body=%s)", ep.method, ep.url, w.Code, w.Body.String())
+				}
+				if strings.Contains(w.Body.String(), secret) {
+					t.Fatalf("%s %s leaked raw secret", ep.method, ep.url)
+				}
+			}
+
+			// Direct resolveExportRedaction check (bypassing requireAuth middleware) must fail closed with 403.
+			directReq := httptest.NewRequest(http.MethodGet, exportURL+"&redaction=off&reason=incident+review", nil)
+			directReq.Header.Set("Authorization", "Bearer "+tc.token)
+			if _, status, _ := s.resolveExportRedaction(directReq, "off", "incident review"); status != http.StatusForbidden {
+				t.Fatalf("direct resolveExportRedaction(%s) status=%d, want 403", tc.name, status)
+			}
+		})
+	}
+
+	// Direct resolveExportRedaction check with context Actor missing role or carrying non-admin role must fail closed with 403.
+	for _, tc := range []struct {
+		name  string
+		actor Actor
+	}{
+		{"context-actor-missing-role", Actor{ID: "usr-no-role", Email: "norole@example.invalid", Role: ""}},
+		{"context-actor-operator", Actor{ID: operatorUser.ID, Email: operatorUser.Email, Role: db.RoleOperator}},
+		{"context-actor-reviewer", Actor{ID: reviewerUser.ID, Email: reviewerUser.Email, Role: db.RoleReviewer}},
+	} {
+		directReq := httptest.NewRequest(http.MethodGet, exportURL+"&redaction=off&reason=incident+review", nil)
+		directReq = directReq.WithContext(withActor(directReq.Context(), tc.actor))
+		if _, status, _ := s.resolveExportRedaction(directReq, "off", "incident review"); status != http.StatusForbidden {
+			t.Fatalf("resolveExportRedaction(%s) status=%d, want 403", tc.name, status)
+		}
+	}
+
 	// Ensure no unredacted audit log was created by rejected non-admin/missing-role requests.
 	if _, err := os.Stat(s.exportAuditLogPath()); !os.IsNotExist(err) {
 		t.Fatalf("expected no unredacted audit log after rejected non-admin/missing-role attempts, got err=%v", err)
 	}
 
-	// Standard admin login token (role="admin") is permitted to opt out with reason.
+	// Verified admin session (role="admin") is permitted to opt out with reason, and records verified admin identity.
 	w := doReq(adminToken, http.MethodGet, exportURL+"&redaction=off&reason=authorized+admin+review", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("admin opt-out status=%d body=%s", w.Code, w.Body.String())
@@ -606,5 +675,12 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), secret) {
 		t.Fatalf("admin opt-out did not return raw secret")
+	}
+	auditRaw, err := os.ReadFile(s.exportAuditLogPath())
+	if err != nil {
+		t.Fatalf("read audit log after admin opt-out: %v", err)
+	}
+	if !strings.Contains(string(auditRaw), adminUser.Email) {
+		t.Fatalf("expected audit log to attribute admin %q, got: %s", adminUser.Email, string(auditRaw))
 	}
 }

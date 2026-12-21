@@ -26,10 +26,7 @@ func TestLLMPricingAndUsageStatsAPI(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatalf("sign jwt: %v", err)
-	}
+	tok := testAdminToken(t, s)
 
 	beforePricing := m.pg.ModelPricing()
 	t.Cleanup(func() {

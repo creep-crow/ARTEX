@@ -12,17 +12,44 @@ import (
 )
 
 func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAuditInput {
-	actor, ok := authActorFromContext(r.Context())
-	if !ok {
-		if tok := extractToken(r); tok != "" && len(s.jwtKey) > 0 {
-			if parsed, valid := parseJWT(tok, s.jwtKey); valid {
-				actor = parsed
-				ok = true
+	var actorLabel, actorRole string
+	if actor, ok := actorFromContext(r.Context()); ok {
+		actorLabel = actor.Label()
+		actorRole = actor.Role
+	} else if tok := extractToken(r); tok != "" && len(s.jwtKey) > 0 {
+		if claims, err := verifyJWT(tok, s.jwtKey); err == nil {
+			if s.m != nil && s.m.pg != nil {
+				if user, uerr := s.m.pg.GetUserByID(claims.Subject); uerr == nil && user != nil {
+					switch {
+					case user.Email != "":
+						actorLabel = user.Email
+					case user.Username != "":
+						actorLabel = user.Username
+					default:
+						actorLabel = user.ID
+					}
+					actorRole = user.Role
+				}
+			}
+			if actorLabel == "" {
+				if claims.Email != "" {
+					actorLabel = claims.Email
+				} else if claims.Username != "" {
+					actorLabel = claims.Username
+				} else {
+					actorLabel = claims.Subject
+				}
+			}
+			if actorRole == "" {
+				actorRole = claims.Role
 			}
 		}
 	}
-	if !ok {
-		actor = authActor{Actor: "ARTEX", Role: "admin"}
+	if actorLabel == "" {
+		actorLabel = "ARTEX"
+	}
+	if actorRole == "" {
+		actorRole = db.RoleAdmin
 	}
 	reason := strings.TrimSpace(bodyReason)
 	if reason == "" {
@@ -32,8 +59,8 @@ func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAud
 		reason = strings.TrimSpace(r.URL.Query().Get("reason"))
 	}
 	return db.GovernanceAuditInput{
-		Actor:     actor.Actor,
-		ActorRole: actor.Role,
+		Actor:     actorLabel,
+		ActorRole: actorRole,
 		Reason:    reason,
 	}
 }

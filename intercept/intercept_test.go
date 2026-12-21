@@ -115,6 +115,9 @@ func (f *fakeInterceptStore) AppendConvActivity(int64, db.Activity) (int64, erro
 func (f *fakeInterceptStore) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
 	return f.ResolveInterceptContext(context.Background(), id, status, action, reason)
 }
+func (f *fakeInterceptStore) ResolveInterceptWithActor(id int64, status, action, reason string, _ db.InterceptDecisionActor) (bool, error) {
+	return f.ResolveInterceptContext(context.Background(), id, status, action, reason)
+}
 func (f *fakeInterceptStore) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error) {
 	f.mu.Lock()
 	f.resolveCtxCalled = true

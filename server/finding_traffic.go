@@ -79,15 +79,15 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-func (s *Server) registerFindingTraffic(mux *http.ServeMux) {
+func (s *Server) registerFindingTraffic(rr *rbacRouter) {
 	base := "/api/exploration/findings/{id}/traffic"
-	mux.HandleFunc("GET "+base, s.getFindingTraffic)
-	mux.HandleFunc("POST "+base, s.bindFindingTraffic)
-	mux.HandleFunc("PATCH "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("DELETE "+base+"/{binding_id}", s.editFindingTraffic)
-	mux.HandleFunc("PUT "+base+"/order", s.editFindingTraffic)
-	mux.HandleFunc("GET "+base+"/{binding_id}", s.getFindingTrafficDetail)
-	mux.HandleFunc("GET "+base+"/{binding_id}/body", s.getFindingTrafficBody)
+	rr.Handle("GET "+base, rolesAll, s.getFindingTraffic)
+	rr.Handle("POST "+base, rolesOperatorAdmin, s.bindFindingTraffic)
+	rr.Handle("PATCH "+base+"/{binding_id}", rolesOperatorAdmin, s.editFindingTraffic)
+	rr.Handle("DELETE "+base+"/{binding_id}", rolesOperatorAdmin, s.editFindingTraffic)
+	rr.Handle("PUT "+base+"/order", rolesOperatorAdmin, s.editFindingTraffic)
+	rr.Handle("GET "+base+"/{binding_id}", rolesAll, s.getFindingTrafficDetail)
+	rr.Handle("GET "+base+"/{binding_id}/body", rolesAll, s.getFindingTrafficBody)
 }
 
 func evidenceError(w http.ResponseWriter, err error) {
