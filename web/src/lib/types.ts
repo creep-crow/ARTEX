@@ -948,6 +948,36 @@ export interface TrafficHost {
   count: number;
 }
 
+export interface TrafficFilterConfig {
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  resp_min?: string;
+  resp_max?: string;
+  mime_types?: string[];
+  hide_static?: boolean;
+  in_scope?: boolean;
+  scope_task_id?: number | null;
+  exclude_hosts?: string[];
+  exclude_paths?: string[];
+  exclude_status?: string[];
+  exclude_mimes?: string[];
+}
+
+export interface TrafficFilterPreset {
+  id: number;
+  key?: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  filters: TrafficFilterConfig;
+  created_at: string;
+  updated_at: string;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
