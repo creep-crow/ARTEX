@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestParseImportOpenAPI30YAML(t *testing.T) {
@@ -425,11 +428,11 @@ paths:
 
 	// 2. Commit mode creates service, endpoints, root_domain, subdomain linked to company.
 	committed := sendMultipart(specV1, false)
-	if !committed.Committed || committed.ImportedServices != 1 || committed.ImportedEndpoints != 2 {
+	if !committed.Committed || committed.CommitStatus != "success" || committed.ImportedServices != 1 || committed.ImportedEndpoints != 2 {
 		t.Fatalf("unexpected commit result: %+v", committed)
 	}
-	if committed.CompanyName != companyName {
-		t.Fatalf("company_name=%q want %q", committed.CompanyName, companyName)
+	if committed.CompanyName != companyName || !committed.CompanyLinked || committed.CompanyLinkError != "" {
+		t.Fatalf("company link fields: name=%q linked=%v err=%q", committed.CompanyName, committed.CompanyLinked, committed.CompanyLinkError)
 	}
 
 	// Verify company scope was updated and assets are linked to company.
@@ -468,4 +471,372 @@ paths:
 	if ssrfRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for SSRF URL, got %d body=%s", ssrfRec.Code, ssrfRec.Body.String())
 	}
+}
+
+func TestParseImportStripsCredentialsFromPreviewAndErrors(t *testing.T) {
+	secrets := []string{
+		"DUMMY_BEARER_TOKEN_001",
+		"DUMMY_COOKIE_VAL_002",
+		"DUMMY_API_KEY_003",
+		"DUMMY_URL_PASS_004",
+		"DUMMY_QUERY_SECRET_005",
+		"DUMMY_URL_LIST_SECRET_006",
+	}
+
+	postmanSpec := `{
+  "info": {
+    "_postman_id": "cred-test",
+    "name": "Cred Test Collection",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "baseUrl", "value": "https://admin:DUMMY_URL_PASS_004@api.credtest.example"},
+    {"key": "authToken", "value": "DUMMY_BEARER_TOKEN_001"},
+    {"key": "querySecret", "value": "DUMMY_QUERY_SECRET_005"}
+  ],
+  "item": [
+    {
+      "name": "Authenticated Endpoint",
+      "request": {
+        "method": "GET",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{authToken}}"},
+          {"key": "Cookie", "value": "session=DUMMY_COOKIE_VAL_002"},
+          {"key": "X-API-Key", "value": "DUMMY_API_KEY_003"}
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/v1/orders?limit=20&token={{querySecret}}",
+          "query": [
+            {"key": "limit", "value": "20"},
+            {"key": "token", "value": "{{querySecret}}"}
+          ]
+        }
+      }
+    },
+    {
+      "name": "Broken URL With Secret",
+      "request": {
+        "method": "GET",
+        "url": "not-a-url?token={{querySecret}}"
+      }
+    }
+  ]
+}`
+
+	res, err := parseImportContent([]byte(postmanSpec), "postman", "creds.json", "")
+	if err != nil {
+		t.Fatalf("parseImportContent postman failed: %v", err)
+	}
+	if len(res.Endpoints) != 1 {
+		t.Fatalf("endpoints=%d want 1", len(res.Endpoints))
+	}
+	if res.Endpoints[0].URL != "https://api.credtest.example/v1/orders" {
+		t.Fatalf("expected userinfo stripped from URL, got %q", res.Endpoints[0].URL)
+	}
+	if len(res.Errors) != 1 {
+		t.Fatalf("expected 1 parse error for broken URL, got %+v", res.Errors)
+	}
+
+	rawJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secrets {
+		if strings.Contains(string(rawJSON), secret) {
+			t.Fatalf("postman parse output leaked secret %q: %s", secret, string(rawJSON))
+		}
+	}
+
+	// Verify header/query parameter names are preserved as metadata.
+	seenParams := make(map[string]bool)
+	for _, p := range res.Endpoints[0].Params {
+		seenParams[p.Location+":"+p.Name] = true
+	}
+	for _, want := range []string{"header:Authorization", "header:Cookie", "header:X-API-Key", "query:limit", "query:token"} {
+		if !seenParams[want] {
+			t.Errorf("expected metadata param %q to be preserved, got %+v", want, res.Endpoints[0].Params)
+		}
+	}
+
+	// Verify invalid URL list lines also redact userinfo, query values, and Bearer tokens.
+	urlList := "ftp://user:DUMMY_URL_LIST_SECRET_006@bad.example/path?access_token=DUMMY_URL_LIST_SECRET_006\nBearer DUMMY_BEARER_TOKEN_001 https://bad.example/path\n"
+	urlRes, err := parseImportContent([]byte(urlList), "urls", "urls.txt", "")
+	if err != nil {
+		t.Fatalf("parseImportContent urls failed: %v", err)
+	}
+	urlJSON, err := json.Marshal(urlRes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range secrets {
+		if strings.Contains(string(urlJSON), secret) {
+			t.Fatalf("url list parse output leaked secret %q: %s", secret, string(urlJSON))
+		}
+	}
+}
+
+func TestImportAssetsPostmanCredentialsStrippedInHTTPPreviewAndDB(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	stamp := time.Now().UnixNano()
+	host := fmt.Sprintf("cred-%d.importtest.example", stamp)
+	t.Cleanup(func() {
+		_, _ = m.pg.Assets().DeleteByHost(host)
+		_, _ = m.pg.Assets().DeleteByHost("importtest.example")
+	})
+
+	secrets := []string{
+		"DUMMY_BEARER_TOKEN_101",
+		"DUMMY_COOKIE_VAL_102",
+		"DUMMY_API_KEY_103",
+		"DUMMY_URL_PASS_104",
+		"DUMMY_QUERY_SECRET_105",
+		"DUMMY_ERR_SECRET_106",
+	}
+
+	postmanSpec := fmt.Sprintf(`{
+  "info": {
+    "_postman_id": "http-cred-test",
+    "name": "HTTP Cred Test",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {"key": "token", "value": "DUMMY_BEARER_TOKEN_101"}
+  ],
+  "item": [
+    {
+      "name": "Get Orders",
+      "request": {
+        "method": "GET",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{token}}"},
+          {"key": "Cookie", "value": "sid=DUMMY_COOKIE_VAL_102"},
+          {"key": "X-API-Key", "value": "DUMMY_API_KEY_103"}
+        ],
+        "url": "https://admin:DUMMY_URL_PASS_104@%s/v1/orders?api_key=DUMMY_QUERY_SECRET_105"
+      }
+    },
+    {
+      "name": "Invalid Endpoint",
+      "request": {
+        "method": "GET",
+        "url": "ftp://user:DUMMY_ERR_SECRET_106@%s/bad?secret=DUMMY_ERR_SECRET_106"
+      }
+    }
+  ]
+}`, host, host)
+
+	s := &Server{m: m}
+	callImport := func(dryRun bool) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"content":  postmanSpec,
+			"filename": "collection.json",
+			"format":   "postman",
+			"dry_run":  dryRun,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/assets/import", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.importAssets(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("import dry_run=%v status=%d body=%s", dryRun, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	previewBody := callImport(true)
+	for _, secret := range secrets {
+		if strings.Contains(previewBody, secret) {
+			t.Fatalf("dry_run preview response leaked secret %q: %s", secret, previewBody)
+		}
+	}
+
+	commitBody := callImport(false)
+	for _, secret := range secrets {
+		if strings.Contains(commitBody, secret) {
+			t.Fatalf("commit response leaked secret %q: %s", secret, commitBody)
+		}
+	}
+
+	rows, err := m.pg.Query(`SELECT row_to_json(assets)::text FROM assets WHERE domain = $1`, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	rowCount := 0
+	for rows.Next() {
+		var rowJSON string
+		if err := rows.Scan(&rowJSON); err != nil {
+			t.Fatal(err)
+		}
+		rowCount++
+		for _, secret := range secrets {
+			if strings.Contains(rowJSON, secret) {
+				t.Fatalf("persisted DB record leaked secret %q: row=%s", secret, rowJSON)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if rowCount == 0 {
+		t.Fatalf("expected persisted assets for host %s", host)
+	}
+}
+
+func TestCommitImportAssetsExplicitCountsAndStatus(t *testing.T) {
+	makeParsed := func() *ImportParseResult {
+		return &ImportParseResult{
+			DetectedFormat: "openapi",
+			DetectedLabel:  "OpenAPI 3.0",
+			Services: []ImportService{
+				{URL: "https://svc1.example.com"},
+				{URL: "https://svc2.example.com"},
+			},
+			Endpoints: []ImportEndpoint{
+				{URL: "https://svc1.example.com/a", Method: "GET"},
+				{URL: "https://svc1.example.com/b", Method: "POST"},
+				{URL: "https://svc2.example.com/c", Method: "DELETE"},
+			},
+		}
+	}
+
+	t.Run("partial success: 2 services ok, 3 endpoints fail", func(t *testing.T) {
+		parsed := makeParsed()
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			Errors:         []ImportError{},
+		}
+		commitImportAssets(&resp, parsed, nil, importCommitter{
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 1, nil },
+			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 0, errors.New("db write error") },
+		})
+
+		if resp.Committed {
+			t.Fatalf("expected committed=false on partial failure, got true")
+		}
+		if resp.CommitStatus != "partial" {
+			t.Fatalf("commit_status=%q want partial", resp.CommitStatus)
+		}
+		if resp.ImportedServices != 2 || resp.ImportedEndpoints != 0 {
+			t.Fatalf("imported=(%d,%d) want (2,0)", resp.ImportedServices, resp.ImportedEndpoints)
+		}
+		if resp.FailedServices != 0 || resp.FailedEndpoints != 3 {
+			t.Fatalf("failed=(%d,%d) want (0,3)", resp.FailedServices, resp.FailedEndpoints)
+		}
+
+		// Verify imported_endpoints: 0 is explicitly present in JSON (not omitted by omitempty).
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		epVal, ok := m["imported_endpoints"]
+		if !ok || epVal != float64(0) {
+			t.Fatalf("expected explicit imported_endpoints=0 in JSON, got ok=%v val=%v json=%s", ok, epVal, string(raw))
+		}
+	})
+
+	t.Run("total failure: all services and endpoints fail", func(t *testing.T) {
+		parsed := makeParsed()
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			Errors:         []ImportError{},
+		}
+		commitImportAssets(&resp, parsed, nil, importCommitter{
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 0, errors.New("service write failed") },
+			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 0, errors.New("endpoint write failed") },
+		})
+
+		if resp.Committed {
+			t.Fatalf("expected committed=false when 0 assets written")
+		}
+		if resp.CommitStatus != "failed" {
+			t.Fatalf("commit_status=%q want failed", resp.CommitStatus)
+		}
+		if resp.ImportedServices != 0 || resp.ImportedEndpoints != 0 {
+			t.Fatalf("imported=(%d,%d) want (0,0)", resp.ImportedServices, resp.ImportedEndpoints)
+		}
+		if resp.FailedServices != 2 || resp.FailedEndpoints != 3 {
+			t.Fatalf("failed=(%d,%d) want (2,3)", resp.FailedServices, resp.FailedEndpoints)
+		}
+	})
+
+	t.Run("company scope linking failure reported accurately", func(t *testing.T) {
+		parsed := makeParsed()
+		cid := int64(42)
+		company := &db.Company{ID: cid, Name: "Acme Corp"}
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			CompanyID:      &cid,
+			CompanyName:    company.Name,
+			Errors:         []ImportError{},
+		}
+		commitImportAssets(&resp, parsed, company, importCommitter{
+			addCompanyScope: func(companyID int64, inputs []db.ScopeInput, reason string) (int, int, int, []string, error) {
+				return 0, 0, 0, nil, errors.New("scope limit exceeded")
+			},
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 1, nil },
+			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 1, nil },
+		})
+
+		if resp.CompanyLinked {
+			t.Fatalf("expected company_linked=false when AddScopeInputsChecked fails")
+		}
+		if resp.CompanyLinkError == "" {
+			t.Fatalf("expected non-empty company_link_error")
+		}
+		if resp.Committed || resp.CommitStatus != "partial" {
+			t.Fatalf("expected committed=false commit_status=partial, got committed=%v status=%q", resp.Committed, resp.CommitStatus)
+		}
+		if resp.ErrorCount != 1 {
+			t.Fatalf("expected 1 recorded error for company link failure, got %+v", resp.Errors)
+		}
+	})
+
+	t.Run("full success with company linking", func(t *testing.T) {
+		parsed := makeParsed()
+		cid := int64(42)
+		company := &db.Company{ID: cid, Name: "Acme Corp"}
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			CompanyID:      &cid,
+			CompanyName:    company.Name,
+			Errors:         []ImportError{},
+		}
+		commitImportAssets(&resp, parsed, company, importCommitter{
+			addCompanyScope: func(companyID int64, inputs []db.ScopeInput, reason string) (int, int, int, []string, error) {
+				return len(inputs), 0, 0, nil, nil
+			},
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 1, nil },
+			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 1, nil },
+		})
+
+		if !resp.Committed || resp.CommitStatus != "success" {
+			t.Fatalf("expected committed=true commit_status=success, got committed=%v status=%q", resp.Committed, resp.CommitStatus)
+		}
+		if !resp.CompanyLinked || resp.CompanyLinkError != "" {
+			t.Fatalf("expected company_linked=true with no error, got linked=%v err=%q", resp.CompanyLinked, resp.CompanyLinkError)
+		}
+	})
 }

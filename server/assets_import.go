@@ -27,6 +27,7 @@ type assetImportItem struct {
 type assetImportResponse struct {
 	DryRun            bool              `json:"dry_run"`
 	Committed         bool              `json:"committed"`
+	CommitStatus      string            `json:"commit_status,omitempty"` // "success" | "partial" | "failed"
 	DetectedFormat    string            `json:"detected_format"`
 	DetectedLabel     string            `json:"detected_label"`
 	Filename          string            `json:"filename,omitempty"`
@@ -38,10 +39,14 @@ type assetImportResponse struct {
 	ErrorCount        int               `json:"error_count"`
 	Truncated         bool              `json:"truncated"`
 	TotalBeforeCap    int               `json:"total_before_cap"`
-	ImportedServices  int               `json:"imported_services,omitempty"`
-	ImportedEndpoints int               `json:"imported_endpoints,omitempty"`
+	ImportedServices  int               `json:"imported_services"`
+	ImportedEndpoints int               `json:"imported_endpoints"`
+	FailedServices    int               `json:"failed_services"`
+	FailedEndpoints   int               `json:"failed_endpoints"`
 	CompanyID         *int64            `json:"company_id,omitempty"`
 	CompanyName       string            `json:"company_name,omitempty"`
+	CompanyLinked     bool              `json:"company_linked,omitempty"`
+	CompanyLinkError  string            `json:"company_link_error,omitempty"`
 	Items             []assetImportItem `json:"items"`
 	Errors            []ImportError     `json:"errors"`
 }
@@ -202,20 +207,62 @@ func (s *Server) importAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Commit mode: attach scope rules to selected company before upserting so all
-	// imported services, endpoints, root domains, and subdomains attribute cleanly.
+	commitImportAssets(&resp, parsed, company, importCommitter{
+		addCompanyScope:   cs.AddScopeInputsChecked,
+		upsertHTTPService: as.UpsertHTTPService,
+		upsertEndpoint:    as.UpsertEndpoint,
+	})
+	writeJSON(w, 200, resp)
+}
+
+type importCommitter struct {
+	addCompanyScope   func(companyID int64, inputs []db.ScopeInput, reason string) (added, skipped, invalid int, validationErrors []string, err error)
+	upsertHTTPService func(req db.UpsertHTTPServiceReq) (int64, error)
+	upsertEndpoint    func(req db.UpsertEndpointReq) (int64, error)
+}
+
+func commitImportAssets(resp *assetImportResponse, parsed *ImportParseResult, company *db.Company, c importCommitter) {
+	// Attach scope rules to selected company before upserting so all imported
+	// services, endpoints, root domains, and subdomains attribute cleanly.
 	if company != nil {
 		scopeHosts := collectImportScopeHosts(parsed.Services, parsed.Endpoints)
 		if len(scopeHosts) > 0 {
-			cs.AddScope(company.ID, scopeHosts, "import:"+parsed.DetectedFormat)
+			inputs := make([]db.ScopeInput, 0, len(scopeHosts))
+			for _, host := range scopeHosts {
+				inputs = append(inputs, db.ScopeInput{Value: host})
+			}
+			added, skipped, invalid, validationErrors, err := c.addCompanyScope(company.ID, inputs, "import:"+parsed.DetectedFormat)
+			switch {
+			case err != nil:
+				resp.CompanyLinked = false
+				resp.CompanyLinkError = err.Error()
+				resp.Errors = append(resp.Errors, ImportError{
+					Location: "企业关联(" + company.Name + ")",
+					Message:  "关联企业范围失败: " + err.Error(),
+				})
+			case invalid > 0 || len(validationErrors) > 0:
+				msg := strings.Join(validationErrors, "; ")
+				if msg == "" {
+					msg = fmt.Sprintf("%d 条企业范围规则无效", invalid)
+				}
+				resp.CompanyLinked = added+skipped > 0
+				resp.CompanyLinkError = msg
+				resp.Errors = append(resp.Errors, ImportError{
+					Location: "企业关联(" + company.Name + ")",
+					Message:  "关联企业范围存在无效项: " + msg,
+				})
+			default:
+				resp.CompanyLinked = added+skipped > 0
+			}
 		}
 	}
 
 	for _, sv := range parsed.Services {
-		if _, uerr := as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+		if _, uerr := c.upsertHTTPService(db.UpsertHTTPServiceReq{
 			URL:       sv.URL,
 			PageTitle: sv.PageTitle,
 		}); uerr != nil {
+			resp.FailedServices++
 			resp.Errors = append(resp.Errors, ImportError{
 				Location: sv.URL,
 				Message:  "写入服务失败: " + uerr.Error(),
@@ -226,11 +273,12 @@ func (s *Server) importAssets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, ep := range parsed.Endpoints {
-		if _, uerr := as.UpsertEndpoint(db.UpsertEndpointReq{
+		if _, uerr := c.upsertEndpoint(db.UpsertEndpointReq{
 			URL:    ep.URL,
 			Method: ep.Method,
 			Params: importParamsToMaps(ep.Params),
 		}); uerr != nil {
+			resp.FailedEndpoints++
 			resp.Errors = append(resp.Errors, ImportError{
 				Location: ep.Method + " " + ep.URL,
 				Message:  "写入接口失败: " + uerr.Error(),
@@ -240,9 +288,22 @@ func (s *Server) importAssets(w http.ResponseWriter, r *http.Request) {
 		resp.ImportedEndpoints++
 	}
 
-	resp.Committed = true
+	importedTotal := resp.ImportedServices + resp.ImportedEndpoints
+	failedWrites := resp.FailedServices + resp.FailedEndpoints
+	companyLinkFailed := company != nil && resp.CompanyLinkError != ""
+
+	switch {
+	case importedTotal == 0:
+		resp.Committed = false
+		resp.CommitStatus = "failed"
+	case failedWrites > 0 || companyLinkFailed:
+		resp.Committed = false
+		resp.CommitStatus = "partial"
+	default:
+		resp.Committed = true
+		resp.CommitStatus = "success"
+	}
 	resp.ErrorCount = len(resp.Errors)
-	writeJSON(w, 200, resp)
 }
 
 func decodeAssetImportInput(r *http.Request) (*assetImportInput, error) {
@@ -347,9 +408,6 @@ func importParamsToMaps(params []ImportParam) []map[string]any {
 		}
 		if p.Type != "" {
 			m["type"] = p.Type
-		}
-		if p.Value != "" {
-			m["value"] = p.Value
 		}
 		out = append(out, m)
 	}

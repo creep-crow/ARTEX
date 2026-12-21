@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -31,12 +32,11 @@ const (
 // allowPrivateFetchForTest is strictly for unit tests using httptest.NewServer on loopback.
 var allowPrivateFetchForTest bool
 
-// ImportParam describes one parsed endpoint parameter.
+// ImportParam describes one parsed endpoint parameter (metadata only, never runtime values).
 type ImportParam struct {
 	Location string `json:"location"`
 	Name     string `json:"name"`
 	Type     string `json:"type,omitempty"`
-	Value    string `json:"value,omitempty"`
 }
 
 // ImportService describes a parsed HTTP service origin.
@@ -137,14 +137,18 @@ func parseImportContent(raw []byte, format, filename, baseURL string) (*ImportPa
 func validateBaseURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, err
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return nil, fmt.Errorf("无效 URL %q: %w", redactURLForError(raw), ue.Err)
+		}
+		return nil, fmt.Errorf("无效 URL %q", redactURLForError(raw))
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("仅支持 http 或 https 协议: %s", raw)
+		return nil, fmt.Errorf("仅支持 http 或 https 协议: %s", redactURLForError(raw))
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("缺少主机名: %s", raw)
+		return nil, fmt.Errorf("缺少主机名: %s", redactURLForError(raw))
 	}
 	return u, nil
 }
@@ -352,9 +356,6 @@ func mergeImportParams(base, incoming []ImportParam) []ImportParam {
 		if idx, ok := seen[k]; ok {
 			if out[idx].Type == "" && p.Type != "" {
 				out[idx].Type = p.Type
-			}
-			if out[idx].Value == "" && p.Value != "" {
-				out[idx].Value = p.Value
 			}
 			return
 		}
@@ -789,7 +790,7 @@ func resolveSwaggerBaseURL(doc map[string]any, override string) (string, error) 
 		raw += basePath
 	}
 	if _, err := validateBaseURL(raw); err != nil {
-		return "", fmt.Errorf("Swagger host/basePath 无效 (%q)，请填写「基础 URL 覆盖」", raw)
+		return "", fmt.Errorf("Swagger host/basePath 无效 (%q)，请填写「基础 URL 覆盖」", redactURLForError(raw))
 	}
 	return raw, nil
 }
@@ -922,7 +923,7 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 		}
 		rawURL, params = extractPostmanURL(rm["url"], vars)
 
-		// Enabled request headers
+		// Enabled request headers (metadata only: strip values so Authorization/Cookie/API keys never leak)
 		for _, h := range asSlice(rm["header"]) {
 			hm := asMap(h)
 			if hm == nil || asBool(hm["disabled"]) {
@@ -936,7 +937,6 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 				Location: "header",
 				Name:     k,
 				Type:     "string",
-				Value:    substitutePostmanVars(asString(hm["value"]), vars),
 			})
 		}
 
@@ -1001,7 +1001,7 @@ func parsePostmanRequest(b *importBuilder, reqRaw any, vars map[string]string, b
 
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") || parsed.Hostname() == "" {
-		b.addError(loc, 0, fmt.Sprintf("无法解析请求 URL %q（如有未定义变量，请填写基础 URL 覆盖）", rawURL))
+		b.addError(loc, 0, fmt.Sprintf("无法解析请求 URL %q（如有未定义变量，请填写基础 URL 覆盖）", redactURLForError(rawURL)))
 		return
 	}
 
@@ -1120,7 +1120,7 @@ func parseURLList(data []byte, baseURLOverride string) (*ImportParseResult, erro
 			method = strings.ToUpper(fields[0])
 			target = fields[1]
 		} else if len(fields) > 1 {
-			b.addError(fmt.Sprintf("第 %d 行", lineNum), lineNum, fmt.Sprintf("URL 包含非法空白字符: %q", line))
+			b.addError(fmt.Sprintf("第 %d 行", lineNum), lineNum, fmt.Sprintf("URL 包含非法空白字符: %q", redactURLForError(line)))
 			continue
 		}
 		ingestURLEntry(b, target, method, baseURLOverride, fmt.Sprintf("第 %d 行", lineNum), lineNum)
@@ -1230,17 +1230,21 @@ func ingestURLEntry(b *importBuilder, rawURL, explicitMethod, baseURLOverride, l
 	}
 	u, err := url.Parse(target)
 	if err != nil {
-		b.addError(location, lineNum, fmt.Sprintf("无效 URL %q: %v", rawURL, err))
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			err = ue.Err
+		}
+		b.addError(location, lineNum, fmt.Sprintf("无效 URL %q: %v", redactURLForError(rawURL), err))
 		return
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		b.addError(location, lineNum, fmt.Sprintf("无效 URL 协议 %q（仅支持 http/https）", rawURL))
+		b.addError(location, lineNum, fmt.Sprintf("无效 URL 协议 %q（仅支持 http/https）", redactURLForError(rawURL)))
 		return
 	}
 	host := u.Hostname()
 	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		b.addError(location, lineNum, fmt.Sprintf("无效主机名: %q", rawURL))
+		b.addError(location, lineNum, fmt.Sprintf("无效主机名: %q", redactURLForError(rawURL)))
 		return
 	}
 
@@ -1418,9 +1422,63 @@ func extractOrigin(raw string) string {
 
 func stripQueryAndFragment(u *url.URL) string {
 	clone := *u
+	clone.User = nil
 	clone.RawQuery = ""
 	clone.Fragment = ""
 	return db.NormalizeURL(clone.String())
+}
+
+var authSchemeValueRe = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+\S+`)
+
+// redactURLForError strips URL userinfo, query string values, fragments, and
+// inline Bearer/Basic tokens before echoing a URL or line in an error message.
+func redactURLForError(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if u, err := url.Parse(s); err == nil && (u.Scheme != "" || u.Host != "" || u.RawQuery != "" || u.Fragment != "") {
+		clone := *u
+		hadUser := clone.User != nil
+		clone.User = nil
+		hasQuery := clone.RawQuery != ""
+		hasFragment := clone.Fragment != ""
+		clone.RawQuery = ""
+		clone.Fragment = ""
+		out := clone.String()
+		if hadUser {
+			if idx := strings.Index(out, "://"); idx >= 0 {
+				out = out[:idx+3] + "[REDACTED]@" + out[idx+3:]
+			}
+		}
+		if hasQuery {
+			out += "?[REDACTED]"
+		}
+		if hasFragment {
+			out += "#[REDACTED]"
+		}
+		return authSchemeValueRe.ReplaceAllString(out, "$1 [REDACTED]")
+	}
+	if idx := strings.Index(s, "#"); idx >= 0 {
+		s = s[:idx] + "#[REDACTED]"
+	}
+	if idx := strings.Index(s, "?"); idx >= 0 {
+		s = s[:idx] + "?[REDACTED]"
+	}
+	if schemeIdx := strings.Index(s, "://"); schemeIdx >= 0 {
+		afterScheme := s[schemeIdx+3:]
+		slashIdx := strings.Index(afterScheme, "/")
+		authority := afterScheme
+		rest := ""
+		if slashIdx >= 0 {
+			authority = afterScheme[:slashIdx]
+			rest = afterScheme[slashIdx:]
+		}
+		if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
+			s = s[:schemeIdx+3] + "[REDACTED]@" + authority[atIdx+1:] + rest
+		}
+	}
+	return authSchemeValueRe.ReplaceAllString(s, "$1 [REDACTED]")
 }
 
 func joinBaseAndPath(baseRaw, relPath string) (string, error) {
