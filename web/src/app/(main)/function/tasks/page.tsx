@@ -129,6 +129,7 @@ import {
   type CreateTaskFieldErrors,
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
+  isCurrentDraftSession,
   validateCreateTaskFields,
 } from "@/lib/create-task-form";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
@@ -3048,10 +3049,36 @@ function CreateTaskSheet({
   const [uploadCount, setUploadCount] = React.useState(0);
   const [fieldErrors, setFieldErrors] = React.useState<CreateTaskFieldErrors>({});
   const draftIdRef = React.useRef<string>("");
+  const draftSessionRef = React.useRef(0);
+  const inFlightUploadsRef = React.useRef(0);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const descriptionRef = React.useRef<HTMLTextAreaElement>(null);
   const goalRef = React.useRef<HTMLTextAreaElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+
+  function resetDraft() {
+    draftSessionRef.current += 1;
+    inFlightUploadsRef.current = 0;
+    draftIdRef.current = "";
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    setName("");
+    setCategoryID(undefined);
+    setDescription("");
+    setGoal("");
+    setFieldErrors({});
+    setSelectedTemplateID(null);
+    setSourceTaskIDs([]);
+    setCompanyIDs([]);
+    setLLMProfileIDs([]);
+    setTimeoutMin("");
+    setHeartbeatMin("10");
+    setSeedFirstIntent(false);
+    setCoverageEnabled(true);
+    setInterceptRules([]);
+    setRewriteRules([]);
+    setUploading(false);
+    setUploadCount(0);
+  }
 
   const scopeOverrideCount = countScopeSafetyOverrides({
     companyIDs,
@@ -3083,22 +3110,32 @@ function CreateTaskSheet({
   // absolute paths to the description for automatic reading by the test engine.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
+    const selectedFiles = Array.from(files);
+    if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
     // crypto.randomUUID 仅在安全上下文可用(https/localhost);经 IP+http 访问时降级。
     if (!draftIdRef.current) {
       draftIdRef.current =
         globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
+    const session = draftSessionRef.current;
+    inFlightUploadsRef.current += 1;
     setUploading(true);
     try {
-      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
+      const r = await api.chatUpload("staging", draftIdRef.current, selectedFiles);
+      if (!isCurrentDraftSession(draftSessionRef.current, session)) return;
       setDescription((prev) => appendTaskUploads(prev, r.attachments, formatBytes));
       setFieldErrors((prev) => (prev.description ? { ...prev, description: undefined } : prev));
       setUploadCount((n) => n + r.attachments.length);
     } catch (e) {
+      if (!isCurrentDraftSession(draftSessionRef.current, session)) return;
       toast.error("上传失败：" + (e as Error).message);
     } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        inFlightUploadsRef.current = Math.max(0, inFlightUploadsRef.current - 1);
+        if (inFlightUploadsRef.current === 0) {
+          setUploading(false);
+        }
+      }
     }
   }
 
@@ -3147,23 +3184,7 @@ function CreateTaskSheet({
           .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
-      setName("");
-      setCategoryID(undefined);
-      setDescription("");
-      setGoal("");
-      setFieldErrors({});
-      setSelectedTemplateID(null);
-      setSourceTaskIDs([]);
-      setCompanyIDs([]);
-      setLLMProfileIDs([]);
-      setTimeoutMin("");
-      setHeartbeatMin("10");
-      setSeedFirstIntent(false);
-      setCoverageEnabled(true);
-      setInterceptRules([]);
-      setRewriteRules([]);
-      setUploadCount(0);
-      draftIdRef.current = "";
+      resetDraft();
       setOpen(false);
       onCreated();
     } catch (e) {
@@ -3179,7 +3200,7 @@ function CreateTaskSheet({
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);
         if (!nextOpen) {
-          setFieldErrors({});
+          resetDraft();
         }
       }}
     >
@@ -3210,6 +3231,10 @@ function CreateTaskSheet({
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
+                draftSessionRef.current += 1;
+                inFlightUploadsRef.current = 0;
+                draftIdRef.current = "";
+                setUploading(false);
                 setDescription(template.description);
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
@@ -3480,7 +3505,9 @@ function CreateTaskSheet({
 
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <SheetClose asChild>
-            <Button variant="outline">取消</Button>
+            <Button type="button" variant="outline">
+              取消
+            </Button>
           </SheetClose>
           <Button onClick={createTask} disabled={creating || uploading}>
             {creating && <Spinner data-icon="inline-start" />}

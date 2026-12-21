@@ -2,6 +2,7 @@ import {
   appendTaskUploads,
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
+  isCurrentDraftSession,
   UPLOAD_MARKER,
   validateCreateTaskFields,
 } from "./create-task-form.ts";
@@ -88,4 +89,9 @@ test("countExecutionModelOverrides ignores defaults and counts active overrides"
     }),
     6,
   );
+});
+
+test("isCurrentDraftSession rejects stale uploads after draft reset or cancel", () => {
+  assert.equal(isCurrentDraftSession(1, 1), true);
+  assert.equal(isCurrentDraftSession(2, 1), false);
 });

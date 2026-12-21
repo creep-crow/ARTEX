@@ -31,6 +31,10 @@ export function appendTaskUploads(desc: string, atts: ChatAttachment[], formatSi
   return `${head}${UPLOAD_MARKER} 测试引擎将按路径自动读取以下附件：\n${bullets}\n`;
 }
 
+export function isCurrentDraftSession(activeSession: number, requestSession: number): boolean {
+  return activeSession === requestSession;
+}
+
 export function countScopeSafetyOverrides(params: {
   companyIDs: readonly number[];
   sourceTaskIDs: readonly string[];
