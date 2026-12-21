@@ -1497,6 +1497,7 @@ export interface GovernanceAuditFilter {
   actor?: string;
   from?: string;
   to?: string;
+  to_before?: string;
 }
 
 export interface GovernanceAuditPage {
@@ -1840,12 +1841,12 @@ export interface InterceptExecution {
 // ---- Multi-format asset import (OpenAPI / Swagger / Postman / URL / CSV) ----
 
 export type AssetImportFormat = "auto" | "openapi" | "swagger" | "postman" | "urls" | "csv";
+export type AssetImportCommitStatus = "success" | "partial" | "failed";
 
 export interface AssetImportParam {
   location: string;
   name: string;
   type?: string;
-  value?: string;
 }
 
 export interface AssetImportItem {
@@ -1867,6 +1868,7 @@ export interface AssetImportError {
 export interface AssetImportResponse {
   dry_run: boolean;
   committed: boolean;
+  commit_status?: AssetImportCommitStatus;
   detected_format: string;
   detected_label: string;
   filename?: string;
@@ -1880,8 +1882,15 @@ export interface AssetImportResponse {
   total_before_cap: number;
   imported_services?: number;
   imported_endpoints?: number;
+  failed_services?: number;
+  failed_endpoints?: number;
   company_id?: number;
   company_name?: string;
+  company_scope_saved?: boolean;
+  company_linked?: boolean;
+  company_linked_assets?: number;
+  company_unchanged_assets?: number;
+  company_link_error?: string;
   items: AssetImportItem[];
   errors: AssetImportError[];
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -3710,6 +3711,59 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.LLMRecord != nil {
 		updates[settingLLMRecord] = strconv.FormatBool(*req.LLMRecord)
 	}
+	var compiledRedactor *redact.Redactor
+	if req.LLMRecordRedactPatterns != nil {
+		r, err := redact.New(redact.ParsePatterns(*req.LLMRecordRedactPatterns))
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		compiledRedactor = r
+		updates[settingLLMRecordRedactPatterns] = *req.LLMRecordRedactPatterns
+	}
+	if req.LLMRecordMaxCaptureBytes != nil {
+		if *req.LLMRecordMaxCaptureBytes < minLLMRecordMaxCaptureBytes {
+			writeErr(w, 400, fmt.Sprintf("llm_record_max_capture_bytes 必须 >= %d", minLLMRecordMaxCaptureBytes))
+			return
+		}
+		updates[settingLLMRecordMaxCaptureBytes] = strconv.Itoa(*req.LLMRecordMaxCaptureBytes)
+	}
+	if req.ArchiveIncludeLLMRecords != nil {
+		updates[settingArchiveIncludeLLMRecords] = strconv.FormatBool(*req.ArchiveIncludeLLMRecords)
+	}
+	retentionUpdated := false
+	if req.LLMRecordsRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.LLMRecordsRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingLLMRecordsRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingLLMRecordsRetentionDays] = strconv.Itoa(*req.LLMRecordsRetentionDays)
+		retentionUpdated = true
+	}
+	if req.LLMUsageRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.LLMUsageRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingLLMUsageRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingLLMUsageRetentionDays] = strconv.Itoa(*req.LLMUsageRetentionDays)
+		retentionUpdated = true
+	}
+	if req.ServerLogsRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.ServerLogsRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingServerLogsRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingServerLogsRetentionDays] = strconv.Itoa(*req.ServerLogsRetentionDays)
+		retentionUpdated = true
+	}
+	if req.RetentionPruneIntervalMin != nil {
+		if *req.RetentionPruneIntervalMin < 1 || *req.RetentionPruneIntervalMin > 24*60 {
+			writeErr(w, 400, "retention_prune_interval_minutes 需在 1 到 1440 分钟之间")
+			return
+		}
+		updates[settingRetentionPruneInterval] = strconv.Itoa(*req.RetentionPruneIntervalMin)
+		retentionUpdated = true
+	}
 	if req.LLMPoolEnabled != nil {
 		updates[settingLLMPoolOn] = strconv.FormatBool(*req.LLMPoolEnabled)
 	}
@@ -3744,6 +3798,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.WebSearchBackend != nil {
 			backend = *req.WebSearchBackend
 		}
+		backend = strings.TrimSpace(backend)
+		if backend == "" {
+			backend = defaultWebSearchBackend
+		}
 		wsOn, wsBackend = on, backend
 		updates[settingWebSearchOn] = strconv.FormatBool(wsOn)
 		updates[settingWebSearchBackend] = wsBackend
@@ -3768,77 +3826,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Now apply in-memory runtime side effects after the audited DB transaction committed.
-	if req.NoaCompaction != nil {
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.Workers != nil {
-		if err := s.m.SetWorkers(*req.Workers); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		if err := s.m.SetConcurrency(concOn, concLimit); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
 		go s.reconcileConcurrency()
 	}
 	if req.LLMRecord != nil {
-		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyLLMRecordEnabled(*req.LLMRecord)
 	}
 	if req.LLMRecordRedactPatterns != nil {
-		if err := s.m.SetLLMRecordRedactPatterns(*req.LLMRecordRedactPatterns); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
+		s.m.applyLLMRecordRedactPatterns(compiledRedactor, *req.LLMRecordRedactPatterns)
 	}
 	if req.LLMRecordMaxCaptureBytes != nil {
-		if err := s.m.SetLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
-	if req.ArchiveIncludeLLMRecords != nil {
-		if err := s.m.SetArchiveIncludeLLMRecords(*req.ArchiveIncludeLLMRecords); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	retentionUpdated := false
-	if req.LLMRecordsRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingLLMRecordsRetentionDays, *req.LLMRecordsRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.LLMUsageRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingLLMUsageRetentionDays, *req.LLMUsageRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.ServerLogsRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingServerLogsRetentionDays, *req.ServerLogsRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.RetentionPruneIntervalMin != nil {
-		if err := s.m.SetRetentionPruneIntervalMinutes(*req.RetentionPruneIntervalMin); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
+		s.m.applyLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes)
 	}
 	if retentionUpdated {
 		s.notifyRetentionPruner()
@@ -3854,25 +3852,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.invalidateProfileAgents()
 	}
 	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyTrafficEnabled(*req.TrafficCapture)
 		changed = true
 	}
 	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(resolvedGlobal); err != nil {
+		if err := s.m.applyGlobalProxy(resolvedGlobal); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
 		changed = true
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		if err := s.m.SetWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy)
 		changed = true
 	}
 	if changed {

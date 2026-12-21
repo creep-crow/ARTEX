@@ -126,6 +126,8 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 	if toRaw == "" {
 		toRaw = q.Get("end_time")
 	}
+	toBeforeRaw := q.Get("to_before")
+
 	fromTime, err := parseAuditTimeParam(fromRaw)
 	if err != nil {
 		writeErr(w, 400, "from: "+err.Error())
@@ -136,10 +138,20 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 400, "to: "+err.Error())
 		return
 	}
-	// When caller passes a date-only `to` (YYYY-MM-DD), make it inclusive through end of day.
+	toBeforeTime, err := parseAuditTimeParam(toBeforeRaw)
+	if err != nil {
+		writeErr(w, 400, "to_before: "+err.Error())
+		return
+	}
+	// When caller passes a date-only `to` (YYYY-MM-DD), convert to a half-open
+	// [from, nextDayStart) upper bound so microsecond TIMESTAMPTZ rounding never
+	// leaks into the next day.
 	if toTime != nil && len(strings.TrimSpace(toRaw)) == len("2006-01-02") {
-		endOfDay := toTime.Add(24*time.Hour - time.Nanosecond)
-		toTime = &endOfDay
+		nextDay := toTime.AddDate(0, 0, 1)
+		if toBeforeTime == nil || nextDay.Before(*toBeforeTime) {
+			toBeforeTime = &nextDay
+		}
+		toTime = nil
 	}
 
 	filter := db.GovernanceAuditFilter{
@@ -149,6 +161,7 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 		Actor:        q.Get("actor"),
 		From:         fromTime,
 		To:           toTime,
+		ToBefore:     toBeforeTime,
 	}
 	events, total, err := pg.ListGovernanceAuditEvents(r.Context(), page, size, filter)
 	if err != nil {

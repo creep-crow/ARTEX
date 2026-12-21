@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -35,6 +36,7 @@ type EditState = {
 };
 
 export default function WorkspacePage() {
+  const confirm = useConfirm();
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -93,16 +95,24 @@ export default function WorkspacePage() {
       });
   };
 
-  const del = (e: WorkspaceEntry) => {
-    if (!window.confirm(`确认删除 ${e.dir ? "目录" : "文件"} “${e.name}”？${e.dir ? "（含其下所有内容）" : ""}`))
-      return;
-    api
-      .workspaceDelete(e.path)
-      .then(() => {
-        toast.success("已删除");
-        load(path);
-      })
-      .catch((err) => toast.error(`删除失败：${(err as Error).message}`));
+  const del = async (e: WorkspaceEntry) => {
+    await confirm({
+      title: `删除${e.dir ? "目录" : "文件"}「${e.name}」？`,
+      description: e.dir
+        ? "将递归删除该目录及其下的全部子目录和文件。此操作不可撤销。"
+        : "删除后该文件将从工作空间永久移除。此操作不可撤销。",
+      confirmLabel: "确认删除",
+      variant: "destructive",
+      onConfirm: async () => {
+        try {
+          await api.workspaceDelete(e.path);
+          toast.success("已删除");
+          load(path);
+        } catch (err) {
+          toast.error(`删除失败：${(err as Error).message}`);
+        }
+      },
+    });
   };
 
   const doUpload = (files: FileList | null) => {
@@ -233,7 +243,7 @@ export default function WorkspacePage() {
                         size="icon"
                         className="text-destructive size-7"
                         title="删除"
-                        onClick={() => del(e)}
+                        onClick={() => void del(e)}
                       >
                         <Trash2Icon className="size-3.5" />
                       </Button>

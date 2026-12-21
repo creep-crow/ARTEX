@@ -1929,9 +1929,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
-		if stored != nil {
-			p.Proxy = resolveProxyURL(p.Proxy, stored.Proxy)
+		if stored == nil {
+			writeErr(w, 404, "模型配置不存在")
+			return
 		}
+		p.Proxy = resolveProxyURL(p.Proxy, stored.Proxy)
 	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
@@ -1944,6 +1946,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := pg.SaveProfileAudited(r.Context(), &p, s.auditInput(r, body.Reason))
 	if err != nil {
+		if errors.Is(err, db.ErrLLMProfileNotFound) {
+			writeErr(w, 404, "模型配置不存在")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}

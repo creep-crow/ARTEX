@@ -498,6 +498,11 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	if err := m.pg.SetBool(settingTrafficCapture, on); err != nil {
 		return err
 	}
+	m.applyTrafficEnabled(on)
+	return nil
+}
+
+func (m *Manager) applyTrafficEnabled(on bool) {
 	m.mu.Lock()
 	m.trafficOn = on
 	m.mu.Unlock()
@@ -506,7 +511,6 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
 	// which re-spawns the MCP with the new args/env.
 	m.syncBrowserMCPProxy()
-	return nil
 }
 
 // LLMRecordEnabled reports whether LLM request/response recording is on
@@ -524,10 +528,14 @@ func (m *Manager) SetLLMRecordEnabled(on bool) error {
 	if err := m.pg.SetBool(settingLLMRecord, on); err != nil {
 		return err
 	}
+	m.applyLLMRecordEnabled(on)
+	return nil
+}
+
+func (m *Manager) applyLLMRecordEnabled(on bool) {
 	m.mu.Lock()
 	m.llmRecOn = on
 	m.mu.Unlock()
-	return nil
 }
 
 // LLMRedactor returns the active deterministic redactor (built-in rules plus
@@ -558,11 +566,15 @@ func (m *Manager) SetLLMRecordRedactPatterns(raw string) error {
 	if err := m.pg.SetSetting(settingLLMRecordRedactPatterns, raw); err != nil {
 		return err
 	}
+	m.applyLLMRecordRedactPatterns(r, raw)
+	return nil
+}
+
+func (m *Manager) applyLLMRecordRedactPatterns(r *redact.Redactor, raw string) {
 	m.mu.Lock()
 	m.llmRedactor = r
 	m.llmRedactP = raw
 	m.mu.Unlock()
-	return nil
 }
 
 // LLMRecordMaxCaptureBytes returns the configured per-attempt wire capture byte cap.
@@ -583,10 +595,14 @@ func (m *Manager) SetLLMRecordMaxCaptureBytes(limit int) error {
 	if err := m.pg.SetSetting(settingLLMRecordMaxCaptureBytes, strconv.Itoa(limit)); err != nil {
 		return err
 	}
+	m.applyLLMRecordMaxCaptureBytes(limit)
+	return nil
+}
+
+func (m *Manager) applyLLMRecordMaxCaptureBytes(limit int) {
 	m.mu.Lock()
 	m.llmCapBytes = limit
 	m.mu.Unlock()
-	return nil
 }
 
 // ArchiveIncludeLLMRecords reports whether task archives opt in to exporting
@@ -814,36 +830,43 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	if err := m.pg.SetSetting(settingWebSearchBackend, backend); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.webSearchOn = on
-	m.webSearchBackend = backend
-	m.mu.Unlock()
 	if braveKey != nil {
 		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
 			return err
 		}
-		m.mu.Lock()
-		m.braveKey = *braveKey
-		m.mu.Unlock()
 	}
 	if tavilyKey != nil {
 		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
 			return err
 		}
-		m.mu.Lock()
-		m.tavilyKey = *tavilyKey
-		m.mu.Unlock()
 	}
 	if proxy != nil {
-		p := strings.TrimSpace(*proxy)
-		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
+		if err := m.pg.SetSetting(settingWebSearchProxy, strings.TrimSpace(*proxy)); err != nil {
 			return err
 		}
-		m.mu.Lock()
-		m.webSearchProxy = p
-		m.mu.Unlock()
 	}
+	m.applyWebSearch(on, backend, braveKey, tavilyKey, proxy)
 	return nil
+}
+
+func (m *Manager) applyWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) {
+	backend = strings.TrimSpace(backend)
+	if backend == "" {
+		backend = defaultWebSearchBackend
+	}
+	m.mu.Lock()
+	m.webSearchOn = on
+	m.webSearchBackend = backend
+	if braveKey != nil {
+		m.braveKey = *braveKey
+	}
+	if tavilyKey != nil {
+		m.tavilyKey = *tavilyKey
+	}
+	if proxy != nil {
+		m.webSearchProxy = strings.TrimSpace(*proxy)
+	}
+	m.mu.Unlock()
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
@@ -1023,6 +1046,10 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
 		return err
 	}
+	return m.applyGlobalProxy(raw)
+}
+
+func (m *Manager) applyGlobalProxy(raw string) error {
 	m.mu.Lock()
 	m.globalProxy = raw
 	m.mu.Unlock()

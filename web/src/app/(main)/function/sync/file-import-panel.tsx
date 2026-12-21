@@ -16,6 +16,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { summarizeAssetImportCommit } from "@/lib/asset-import-result";
 import type { AssetImportFormat, AssetImportResponse, Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -131,9 +132,14 @@ export function FileImportPanel() {
             toast.success(`解析完成：${res.services_total} 个服务，${res.endpoints_total} 个接口`);
           }
         } else {
-          toast.success(
-            `已入库 ${res.imported_services ?? res.services_total} 个服务、${res.imported_endpoints ?? res.endpoints_total} 个接口`,
-          );
+          const summary = summarizeAssetImportCommit(res);
+          if (summary.status === "failed") {
+            toast.error(summary.toastText);
+          } else if (summary.status === "partial") {
+            toast.warning(summary.toastText);
+          } else {
+            toast.success(summary.toastText);
+          }
         }
       } catch (e) {
         toast.error(`${dryRun ? "解析" : "入库"}失败：${(e as Error).message}`);
@@ -176,6 +182,7 @@ export function FileImportPanel() {
   const busy = parsing || committing;
   const visibleItems = preview ? preview.items.slice(0, visibleLimit) : [];
   const hasMoreItems = preview ? preview.items.length > visibleLimit : false;
+  const commitSummary = preview && !preview.dry_run ? summarizeAssetImportCommit(preview) : null;
 
   return (
     <div className="max-w-5xl space-y-5">
@@ -446,19 +453,31 @@ export function FileImportPanel() {
           </CardHeader>
 
           <CardContent className="p-0">
-            {preview.committed && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-emerald-50/70 px-5 py-3 text-emerald-800 text-sm dark:bg-emerald-950/30 dark:text-emerald-200">
+            {commitSummary && (
+              <div
+                className={cn(
+                  "flex flex-wrap items-center justify-between gap-2 border-b px-5 py-3 text-sm",
+                  commitSummary.status === "success" &&
+                    "bg-emerald-50/70 text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200",
+                  commitSummary.status === "partial" &&
+                    "bg-amber-50/70 text-amber-800 dark:bg-amber-950/30 dark:text-amber-200",
+                  commitSummary.status === "failed" &&
+                    "bg-rose-50/70 text-rose-800 dark:bg-rose-950/30 dark:text-rose-200",
+                )}
+              >
                 <div className="flex items-center gap-2">
-                  <CheckCircle2Icon className="size-4 shrink-0" />
-                  <span>
-                    已成功入库 {preview.imported_services ?? preview.services_total} 个服务、
-                    {preview.imported_endpoints ?? preview.endpoints_total} 个接口
-                    {preview.company_name ? `，并关联企业「${preview.company_name}」` : ""}。
-                  </span>
+                  {commitSummary.status === "success" ? (
+                    <CheckCircle2Icon className="size-4 shrink-0" />
+                  ) : (
+                    <AlertCircleIcon className="size-4 shrink-0" />
+                  )}
+                  <span>{commitSummary.bannerText}</span>
                 </div>
-                <Button variant="outline" size="sm" asChild>
-                  <Link href="/function/assets">前往资产页查看</Link>
-                </Button>
+                {commitSummary.showAssetsLink && (
+                  <Button variant="outline" size="sm" asChild>
+                    <Link href="/function/assets">前往资产页查看</Link>
+                  </Button>
+                )}
               </div>
             )}
 
@@ -475,7 +494,9 @@ export function FileImportPanel() {
               <div className="border-b bg-rose-50/60 px-5 py-3 text-xs dark:bg-rose-950/20">
                 <div className="mb-1.5 flex items-center gap-1.5 font-medium text-rose-700 dark:text-rose-300">
                   <AlertCircleIcon className="size-3.5" />
-                  解析错误（{preview.errors.length} 条，有效条目仍可继续导入）
+                  {preview.dry_run
+                    ? `解析错误（${preview.errors.length} 条，有效条目仍可继续导入）`
+                    : `错误详情（${preview.errors.length} 条）`}
                 </div>
                 <ul className="max-h-36 space-y-1 overflow-y-auto text-rose-700/90 dark:text-rose-300/90">
                   {preview.errors.slice(0, 30).map((err) => (

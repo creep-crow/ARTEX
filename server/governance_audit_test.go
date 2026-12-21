@@ -256,3 +256,249 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 		t.Fatalf("expected 200 when revoking builtin asset rule with reason, got %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	// Snapshot and restore touched settings keys so tests leave no leaked DB state.
+	touchedKeys := []string{
+		settingNotifyEnabled,
+		settingLLMRecordsRetentionDays,
+		settingArchiveIncludeLLMRecords,
+		settingLLMRecordRedactPatterns,
+	}
+	orig := map[string]*string{}
+	for _, k := range touchedKeys {
+		v, ok, err := d.GetSetting(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			val := v
+			orig[k] = &val
+		} else {
+			orig[k] = nil
+		}
+	}
+	t.Cleanup(func() {
+		for _, k := range touchedKeys {
+			if orig[k] == nil {
+				_, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, k)
+			} else {
+				_ = d.SetSetting(k, *orig[k])
+			}
+		}
+	})
+
+	if err := d.SetSetting(settingNotifyEnabled, "false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetSetting(settingLLMRecordsRetentionDays, "14"); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m, jwtKey: []byte("settings-audit-test-key")}
+	h := s.Handler()
+
+	tag := fmt.Sprintf("settings-%d", time.Now().UnixNano())
+	actor := "admin.settings." + tag + "@example.invalid"
+	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			body, err = json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Mixed request with valid notify_enabled + invalid retention days must fail with 400
+	// and leave ALL settings unchanged with zero audit events written.
+	rec := doJSON(http.MethodPut, "/api/settings", map[string]any{
+		"notify_enabled":             true,
+		"llm_records_retention_days": -5,
+		"reason":                     "mixed invalid retention test",
+	})
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for invalid retention days, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got, _, _ := d.GetSetting(settingNotifyEnabled); got != "false" {
+		t.Fatalf("expected notify_enabled unchanged ('false'), got %q", got)
+	}
+	if got, _, _ := d.GetSetting(settingLLMRecordsRetentionDays); got != "14" {
+		t.Fatalf("expected llm_records_retention_days unchanged ('14'), got %q", got)
+	}
+	events, total, err := d.ListGovernanceAuditEvents(t.Context(), 1, 10, db.GovernanceAuditFilter{
+		ResourceType: "settings",
+		Actor:        actor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 0 || len(events) != 0 {
+		t.Fatalf("expected 0 audit events after rejected mixed settings request, got total=%d", total)
+	}
+
+	// 2. Retention-only update must persist and record governance audit with accurate before/after snapshots.
+	rec = doJSON(http.MethodPut, "/api/settings", map[string]any{
+		"llm_records_retention_days": 30,
+		"reason":                     "extend retention to 30 days",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 for retention-only update, got %d %s", rec.Code, rec.Body.String())
+	}
+	if got, _, _ := d.GetSetting(settingLLMRecordsRetentionDays); got != "30" {
+		t.Fatalf("expected llm_records_retention_days updated to '30', got %q", got)
+	}
+	events, total, err = d.ListGovernanceAuditEvents(t.Context(), 1, 10, db.GovernanceAuditFilter{
+		ResourceType: "settings",
+		Actor:        actor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || len(events) != 1 {
+		t.Fatalf("expected 1 audit event for retention-only update, got total=%d", total)
+	}
+	var beforeSnap, afterSnap map[string]string
+	if err := json.Unmarshal(events[0].BeforeSnapshot, &beforeSnap); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(events[0].AfterSnapshot, &afterSnap); err != nil {
+		t.Fatal(err)
+	}
+	if beforeSnap[settingLLMRecordsRetentionDays] != "14" || afterSnap[settingLLMRecordsRetentionDays] != "30" {
+		t.Fatalf("unexpected retention audit snapshots: before=%s after=%s", string(events[0].BeforeSnapshot), string(events[0].AfterSnapshot))
+	}
+
+	// 3. Updating a missing LLM profile via HTTP must return 404 and write no audit event.
+	rec = doJSON(http.MethodPost, "/api/llm/profiles", map[string]any{
+		"id":       987654322,
+		"name":     "Ghost HTTP " + tag,
+		"format":   "openai",
+		"base_url": "https://api.example.invalid/v1",
+		"model":    "gpt-4o-mini",
+		"reason":   "stale window save",
+	})
+	if rec.Code != 404 {
+		t.Fatalf("expected 404 for missing LLM profile update, got %d %s", rec.Code, rec.Body.String())
+	}
+	profEvents, profTotal, err := d.ListGovernanceAuditEvents(t.Context(), 1, 10, db.GovernanceAuditFilter{
+		ResourceType: "llm_profile",
+		ResourceID:   "987654322",
+		Actor:        actor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profTotal != 0 || len(profEvents) != 0 {
+		t.Fatalf("expected 0 audit events for 404 profile update, got total=%d", profTotal)
+	}
+}
+
+func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m, jwtKey: []byte("audit-tz-test-key")}
+	h := s.Handler()
+
+	tag := fmt.Sprintf("tz-%d", time.Now().UnixNano())
+	actor := "tz.auditor." + tag + "@example.invalid"
+	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cst := time.FixedZone("Asia/Shanghai", 8*3600)
+	samples := []struct {
+		id string
+		ts time.Time
+	}{
+		{"before-midnight", time.Date(2026, 12, 20, 23, 59, 59, 0, cst)},
+		{"start-midnight", time.Date(2026, 12, 21, 0, 0, 0, 0, cst)},
+		{"beijing-0100", time.Date(2026, 12, 21, 1, 0, 0, 0, cst)},
+		{"next-midnight", time.Date(2026, 12, 22, 0, 0, 0, 0, cst)},
+		{"next-0100", time.Date(2026, 12, 22, 1, 0, 0, 0, cst)},
+	}
+	for _, sample := range samples {
+		tx, err := d.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.InsertGovernanceAuditEventTx(t.Context(), tx, db.GovernanceAuditEvent{
+			ResourceType: "settings",
+			ResourceID:   sample.id + "-" + tag,
+			Action:       "config.updated",
+			Actor:        actor,
+			ActorRole:    "admin",
+			DecidedAt:    sample.ts,
+			Reason:       sample.id,
+		}); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Half-open [2026-12-21T00:00:00+08:00, 2026-12-22T00:00:00+08:00)
+	fromParam := time.Date(2026, 12, 21, 0, 0, 0, 0, cst).UTC().Format(time.RFC3339)
+	toBeforeParam := time.Date(2026, 12, 22, 0, 0, 0, 0, cst).UTC().Format(time.RFC3339)
+	req := httptest.NewRequest(http.MethodGet,
+		fmt.Sprintf("/api/governance/audit-events?actor=%s&from=%s&to_before=%s", actor, fromParam, toBeforeParam), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Events []db.GovernanceAuditEvent `json:"events"`
+		Total  int                       `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 2 || len(resp.Events) != 2 {
+		t.Fatalf("expected exactly 2 Beijing 2026-12-21 events, got total=%d events=%+v", resp.Total, resp.Events)
+	}
+	gotReasons := map[string]bool{}
+	for _, ev := range resp.Events {
+		gotReasons[ev.Reason] = true
+	}
+	if !gotReasons["start-midnight"] || !gotReasons["beijing-0100"] {
+		t.Fatalf("expected start-midnight and beijing-0100, got %+v", gotReasons)
+	}
+}

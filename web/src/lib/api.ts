@@ -593,6 +593,7 @@ export const api = {
       return {
         dry_run: opts.dryRun,
         committed: !opts.dryRun,
+        commit_status: opts.dryRun ? undefined : "success",
         detected_format: opts.format && opts.format !== "auto" ? opts.format : "openapi",
         detected_label:
           opts.format === "swagger"
@@ -613,9 +614,14 @@ export const api = {
         error_count: 0,
         truncated: false,
         total_before_cap: 5,
-        imported_services: opts.dryRun ? undefined : 1,
-        imported_endpoints: opts.dryRun ? undefined : 4,
-        company_id: opts.companyId,
+        imported_services: opts.dryRun ? 0 : 1,
+        imported_endpoints: opts.dryRun ? 0 : 4,
+        failed_services: 0,
+        failed_endpoints: 0,
+        company_id: opts.companyId && opts.companyId > 0 ? opts.companyId : undefined,
+        company_scope_saved: !opts.dryRun && Boolean(opts.companyId && opts.companyId > 0),
+        company_linked: !opts.dryRun && Boolean(opts.companyId && opts.companyId > 0),
+        company_linked_assets: !opts.dryRun && opts.companyId && opts.companyId > 0 ? 5 : 0,
         items: [
           { type: "service", url: cleanBase, param_count: 0, status: "existing" },
           {
@@ -1564,6 +1570,7 @@ export const api = {
     if (filter.actor) sp.set("actor", filter.actor);
     if (filter.from) sp.set("from", filter.from);
     if (filter.to) sp.set("to", filter.to);
+    if (filter.to_before) sp.set("to_before", filter.to_before);
     return get<import("@/lib/types").GovernanceAuditPage>(`/governance/audit-events?${sp}`).then((r) => ({
       events: arr(r.events),
       total: r.total ?? 0,
