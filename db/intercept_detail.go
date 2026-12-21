@@ -19,29 +19,34 @@ type InterceptContextEntry struct {
 // InterceptAudit is captured at review time. It is deliberately excluded from
 // polling/list responses; old rows have no audit instead of reconstructed data.
 type InterceptAudit struct {
-	RunID            string                  `json:"run_id,omitempty"`
-	ToolUseID        string                  `json:"tool_use_id,omitempty"`
-	Correlation      string                  `json:"correlation"` // exact | ambiguous | unavailable
-	InputDigest      string                  `json:"input_digest"`
-	UserMessage      string                  `json:"user_message"`
-	UserTruncated    bool                    `json:"user_truncated,omitempty"`
-	Context          []InterceptContextEntry `json:"context"`
-	ContextTruncated bool                    `json:"context_truncated,omitempty"`
-	CapturedAt       time.Time               `json:"captured_at"`
-	ModelFallback    bool                    `json:"model_fallback,omitempty"`
-	ModelInput       json.RawMessage         `json:"model_input,omitempty"`
-	ModelInputDigest string                  `json:"model_input_digest,omitempty"`
-	InitialAction    string                  `json:"initial_action"`
-	InitialReason    string                  `json:"initial_reason"`
-	EffectiveAction  string                  `json:"effective_action,omitempty"`
-	DecisionReason   string                  `json:"decision_reason,omitempty"`
-	RuleName         string                  `json:"rule_name,omitempty"`
-	ConfigDigest     string                  `json:"config_digest,omitempty"`
-	ProfileID        int64                   `json:"profile_id,omitempty"`
-	ExecutionStatus  string                  `json:"execution_status"`
-	Output           string                  `json:"output,omitempty"`
-	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
-	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
+	RunID                 string                  `json:"run_id,omitempty"`
+	ToolUseID             string                  `json:"tool_use_id,omitempty"`
+	Correlation           string                  `json:"correlation"` // exact | ambiguous | unavailable
+	InputDigest           string                  `json:"input_digest"`
+	UserMessage           string                  `json:"user_message"`
+	UserTruncated         bool                    `json:"user_truncated,omitempty"`
+	Context               []InterceptContextEntry `json:"context"`
+	ContextTruncated      bool                    `json:"context_truncated,omitempty"`
+	CapturedAt            time.Time               `json:"captured_at"`
+	ModelFallback         bool                    `json:"model_fallback,omitempty"`
+	ModelInput            json.RawMessage         `json:"model_input,omitempty"`
+	ModelInputDigest      string                  `json:"model_input_digest,omitempty"`
+	InitialAction         string                  `json:"initial_action"`
+	InitialReason         string                  `json:"initial_reason"`
+	EffectiveAction       string                  `json:"effective_action,omitempty"`
+	DecisionReason        string                  `json:"decision_reason,omitempty"`
+	DecidedByID           string                  `json:"decided_by_id,omitempty"`
+	DecidedByEmail        string                  `json:"decided_by_email,omitempty"`
+	DecidedByRole         string                  `json:"decided_by_role,omitempty"`
+	DecidedAt             *time.Time              `json:"decided_at,omitempty"`
+	DecisionJustification string                  `json:"decision_justification,omitempty"`
+	RuleName              string                  `json:"rule_name,omitempty"`
+	ConfigDigest          string                  `json:"config_digest,omitempty"`
+	ProfileID             int64                   `json:"profile_id,omitempty"`
+	ExecutionStatus       string                  `json:"execution_status"`
+	Output                string                  `json:"output,omitempty"`
+	OutputTruncated       bool                    `json:"output_truncated,omitempty"`
+	ExecutionEndedAt      *time.Time              `json:"execution_ended_at,omitempty"`
 }
 
 type InterceptDetail struct {
@@ -55,7 +60,8 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
-		&out.DecisionSource, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
+		&out.DecisionSource, &out.DecidedByID, &out.DecidedByEmail, &out.DecidedByRole, &out.DecisionJustification,
+		&out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -71,24 +77,62 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	return &out, nil
 }
 
+// InterceptDecisionActor carries verified actor attribution for a human approval decision.
+type InterceptDecisionActor struct {
+	ID            string
+	Email         string
+	Role          string
+	Justification string
+}
+
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
+	return d.ResolveInterceptWithActor(id, status, action, reason, InterceptDecisionActor{})
+}
+
+// ResolveInterceptWithActor atomically settles a pending request and persists
+// the verified actor identifier, email, role, timestamp, and justification.
+func (d *DB) ResolveInterceptWithActor(id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
 	}
-	patch, err := json.Marshal(map[string]any{
-		"effective_action": action, "decision_reason": reason, "execution_status": execution,
-	})
+	decidedAt := time.Now().UTC()
+	patchMap := map[string]any{
+		"effective_action": action,
+		"decision_reason":  reason,
+		"execution_status": execution,
+		"decided_at":       decidedAt,
+	}
+	if actor.ID != "" {
+		patchMap["decided_by_id"] = actor.ID
+	}
+	if actor.Email != "" {
+		patchMap["decided_by_email"] = actor.Email
+	}
+	if actor.Role != "" {
+		patchMap["decided_by_role"] = actor.Role
+	}
+	if actor.Justification != "" {
+		patchMap["decision_justification"] = actor.Justification
+	}
+	patch, err := json.Marshal(patchMap)
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW(),
-		audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
+	r, err := d.Exec(`UPDATE intercept_pending
+		SET status=$2,
+		    decided_at=$5,
+		    decided_by_id=$6,
+		    decided_by_email=$7,
+		    decided_by_role=$8,
+		    decision_justification=$9,
+		    audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
         CASE WHEN $4='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact'
         THEN '{"execution_status":"unknown"}'::jsonb ELSE '{}'::jsonb END END
-        WHERE id=$1 AND status='pending'`, id, status, patch, action)
+        WHERE id=$1 AND status='pending'`,
+		id, status, patch, action, decidedAt, actor.ID, actor.Email, actor.Role, actor.Justification)
 	if err != nil {
 		return false, err
 	}

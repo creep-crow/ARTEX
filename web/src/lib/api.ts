@@ -25,6 +25,8 @@ import type {
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
+  AuthSessionResponse,
+  AuthStatusResponse,
   BatchCategoryItem,
   BatchControlItem,
   BatchFindingDeleteResponse,
@@ -56,6 +58,7 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  GovernanceAuditEntry,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -112,6 +115,8 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  UserAccount,
+  UserRole,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -275,11 +280,46 @@ export const api = {
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
 
   // ---- auth ----
-  authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
-  initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  authStatus: () => get<AuthStatusResponse>("/auth/status"),
+  authMe: () => get<{ user: UserAccount }>("/auth/me"),
+  login: (username: string, password: string) => post<AuthSessionResponse>("/auth/login", { username, password }),
+  logout: () => post<{ ok: boolean }>("/auth/logout", {}),
+  initAdmin: (input: { username: string; email: string; display_name?: string; password: string }) =>
+    post<AuthSessionResponse>("/auth/init", input),
+  migrateAdmin: (input: {
+    username: string;
+    email: string;
+    display_name?: string;
+    current_password: string;
+    new_password?: string;
+  }) => post<AuthSessionResponse>("/auth/migrate", input),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+
+  // ---- users (admin only) ----
+  listUsers: () => get<{ users: UserAccount[] }>("/users").then((r) => arr(r.users)),
+  createUser: (input: {
+    username: string;
+    email: string;
+    display_name?: string;
+    role: UserRole;
+    password: string;
+    is_active?: boolean;
+  }) => post<{ user: UserAccount }>("/users", input).then((r) => r.user),
+  updateUser: (
+    id: string,
+    input: {
+      display_name?: string;
+      email?: string;
+      role?: UserRole;
+      is_active?: boolean;
+      password?: string;
+    },
+  ) => patch<{ user: UserAccount }>(`/users/${encodeURIComponent(id)}`, input).then((r) => r.user),
+  deleteUser: (id: string) => del<{ deleted: string }>(`/users/${encodeURIComponent(id)}`),
+  revokeUserSessions: (id: string) => post<{ ok: boolean }>(`/users/${encodeURIComponent(id)}/revoke-sessions`, {}),
+  governanceAuditLogs: (limit = 100) =>
+    get<{ entries: GovernanceAuditEntry[] }>(`/audit/governance?limit=${limit}`).then((r) => arr(r.entries)),
 
   // ---- tasks ----
   tasks: () =>
@@ -1321,8 +1361,11 @@ export const api = {
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptDecide: (id: number, decision: "allowed" | "denied", justification?: string) =>
+    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, {
+      decision,
+      ...(justification ? { justification } : {}),
+    }),
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,

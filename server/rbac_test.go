@@ -1,0 +1,366 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
+)
+
+func newRBACTestServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
+	td := t.TempDir()
+	m, err := NewManager(td, "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s := New(ctx, m, td, td, td)
+	return s, s.Handler()
+}
+
+func doAuthJSON(t *testing.T, h http.Handler, token, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
+	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), allowStatelessTestAuth: true}
+	rr := s.buildAPIRouter()
+	policies := rr.RoutePolicies()
+	if len(policies) < 259 {
+		t.Fatalf("expected at least 259 protected routes with explicit policies, got %d", len(policies))
+	}
+	for pattern, roles := range policies {
+		if len(roles) == 0 {
+			t.Fatalf("route %q has empty role policy", pattern)
+		}
+		for _, r := range roles {
+			if !db.ValidRole(r) {
+				t.Fatalf("route %q has invalid role %q", pattern, r)
+			}
+		}
+	}
+}
+
+func TestDenyByDefaultRejectsRouteWithoutRolePolicy(t *testing.T) {
+	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), allowStatelessTestAuth: true}
+	rr := s.buildAPIRouter()
+	// Register a route directly on mux WITHOUT calling rr.Handle or rr.Public.
+	rr.mux.HandleFunc("GET /api/unregistered-policy-probe", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"leaked": true})
+	})
+	h := s.requireAuth(rr)
+	adminTok := testAdminToken(t, s)
+
+	rec := doAuthJSON(t, h, adminTok, "GET", "/api/unregistered-policy-probe", nil)
+	if rec.Code != 403 {
+		t.Fatalf("unprotected route without explicit policy returned %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLegacyARTEXTokenRejected(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   "ARTEX",
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	}).SignedString(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := doAuthJSON(t, h, legacyTok, "GET", "/api/tasks", nil)
+	if rec.Code != 401 {
+		t.Fatalf("legacy ARTEX JWT returned %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLegacyMigrationAndMultiUserLoginFlow(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	pg := s.m.pg
+	cleanup := func() {
+		_, _ = pg.Exec(`DELETE FROM user_sessions`)
+		_, _ = pg.Exec(`DELETE FROM users`)
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+
+	// Seed legacy auth.password_hash
+	legacyHash, err := bcrypt.GenerateFromPassword([]byte("LegacyPass!2026"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.SetSetting(authPassKey, string(legacyHash)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Status reports needs_migration=true
+	rec := doAuthJSON(t, h, "", "GET", "/api/auth/status", nil)
+	if rec.Code != 200 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var st struct {
+		Initialized    bool `json:"initialized"`
+		NeedsMigration bool `json:"needs_migration"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &st)
+	if st.Initialized || !st.NeedsMigration {
+		t.Fatalf("status=%+v, want initialized=false needs_migration=true", st)
+	}
+
+	// /api/auth/init must be rejected (cannot overwrite legacy credential)
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/init", map[string]any{
+		"username": "attacker",
+		"email":    "attacker@example.invalid",
+		"password": "NewPassword123!",
+	})
+	if rec.Code != 403 {
+		t.Fatalf("init during legacy migration returned %d, want 403", rec.Code)
+	}
+
+	// /api/auth/login with legacy ARTEX must be rejected
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/login", map[string]any{
+		"username": "ARTEX",
+		"password": "LegacyPass!2026",
+	})
+	if rec.Code != 403 {
+		t.Fatalf("login before migration returned %d, want 403", rec.Code)
+	}
+
+	// Migrate cleanly preserving existing password
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/migrate", map[string]any{
+		"username":         "lead.admin",
+		"email":            "lead.admin@example.invalid",
+		"display_name":     "Lead Admin",
+		"current_password": "LegacyPass!2026",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("migrate status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// After migration, legacy ARTEX login is rejected with 401
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/login", map[string]any{
+		"username": "ARTEX",
+		"password": "LegacyPass!2026",
+	})
+	if rec.Code != 401 {
+		t.Fatalf("post-migration ARTEX login returned %d, want 401", rec.Code)
+	}
+
+	// Login with email and original password succeeds
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/login", map[string]any{
+		"username": "lead.admin@example.invalid",
+		"password": "LegacyPass!2026",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("email login status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var loginResp struct {
+		Token string  `json:"token"`
+		User  db.User `json:"user"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+	if loginResp.Token == "" || loginResp.User.Role != db.RoleAdmin || loginResp.User.Email != "lead.admin@example.invalid" {
+		t.Fatalf("unexpected login response: %+v", loginResp)
+	}
+
+	// /api/auth/me returns authoritative identity
+	rec = doAuthJSON(t, h, loginResp.Token, "GET", "/api/auth/me", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "lead.admin@example.invalid") {
+		t.Fatalf("auth/me status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRBACLeastPrivilegeEnforcement(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	reviewerTok, _ := testAuthToken(t, s, db.RoleReviewer)
+	operatorTok, _ := testAuthToken(t, s, db.RoleOperator)
+	adminTok, _ := testAuthToken(t, s, db.RoleAdmin)
+
+	adminOnlyRoutes := []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/users", nil},
+		{"POST", "/api/users", map[string]any{"username": "x", "email": "x@example.invalid", "role": "reviewer", "password": "password123"}},
+		{"PUT", "/api/settings", map[string]any{"llm_record": false}},
+		{"POST", "/api/intercept/rules", map[string]any{"name": "r1"}},
+		{"DELETE", "/api/intercept/rules/999999", nil},
+		{"DELETE", "/api/asset-intercept/rules/999999", nil},
+		{"DELETE", "/api/tasks/1/intercept-rules/999999", nil},
+		{"PUT", "/api/agents/worker/prompt", map[string]any{"template": "hi"}},
+	}
+
+	for _, tc := range adminOnlyRoutes {
+		if rec := doAuthJSON(t, h, reviewerTok, tc.method, tc.path, tc.body); rec.Code != 403 {
+			t.Errorf("reviewer %s %s = %d, want 403; body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if rec := doAuthJSON(t, h, operatorTok, tc.method, tc.path, tc.body); rec.Code != 403 {
+			t.Errorf("operator %s %s = %d, want 403; body=%s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Reviewer cannot mutate tasks or triage findings, but can read findings & audit history
+	if rec := doAuthJSON(t, h, reviewerTok, "POST", "/api/tasks", map[string]any{"goal": "test"}); rec.Code != 403 {
+		t.Errorf("reviewer POST /api/tasks = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "PATCH", "/api/exploration/findings/1", map[string]any{"status": "confirmed"}); rec.Code != 403 {
+		t.Errorf("reviewer PATCH finding = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/exploration/findings", nil); rec.Code == 403 || rec.Code == 401 {
+		t.Errorf("reviewer GET findings = %d, want allowed", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, reviewerTok, "GET", "/api/audit/governance", nil); rec.Code != 200 {
+		t.Errorf("reviewer GET /api/audit/governance = %d, want 200", rec.Code)
+	}
+
+	// Operator cannot self-approve pending intercepts (separation of duties)
+	if rec := doAuthJSON(t, h, operatorTok, "POST", "/api/intercept/pending/999999/decide", map[string]any{"decision": "allowed"}); rec.Code != 403 {
+		t.Errorf("operator POST decide = %d, want 403", rec.Code)
+	}
+
+	// Admin can access user listing
+	if rec := doAuthJSON(t, h, adminTok, "GET", "/api/users", nil); rec.Code != 200 {
+		t.Errorf("admin GET /api/users = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSyntheticReviewerApprovalAttributionAndPromptAttribution(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	pg := s.m.pg
+	adminTok, adminUser := testAuthToken(t, s, db.RoleAdmin)
+
+	// Create synthetic reviewer matching Scenario 2 & Acceptance Criterion 5
+	const synthID = "usr-synth-reviewer-01"
+	const synthEmail = "reviewer.alice@example.invalid"
+	_, _ = pg.Exec(`DELETE FROM users WHERE id=$1 OR LOWER(email)=LOWER($2)`, synthID, synthEmail)
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM users WHERE id=$1`, synthID) })
+
+	rec := doAuthJSON(t, h, adminTok, "POST", "/api/users", map[string]any{
+		"id":           synthID,
+		"username":     "reviewer.alice",
+		"email":        synthEmail,
+		"display_name": "Alice Reviewer",
+		"role":         db.RoleReviewer,
+		"password":     "ReviewerPass!2026",
+	})
+	if rec.Code != 201 {
+		t.Fatalf("create synthetic reviewer status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Sign in as synthetic reviewer using email
+	rec = doAuthJSON(t, h, "", "POST", "/api/auth/login", map[string]any{
+		"username": synthEmail,
+		"password": "ReviewerPass!2026",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("reviewer login status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var loginResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+
+	// Create a pending approval and have reviewer.alice deny it with justification
+	pendingID, err := pg.CreateInterceptPending(0, 0, "apr-synth-20261221-0001", "worker", "Bash", []byte(`{"cmd":"echo test"}`), "manual review required", &db.InterceptAudit{
+		InitialAction:   "ask",
+		UserMessage:     "review request apr-synth-20261221-0001",
+		ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM intercept_pending WHERE id=$1`, pendingID) })
+
+	const justification = "Denied apr-synth-20261221-0001: exceeds approved review scope"
+	rec = doAuthJSON(t, h, loginResp.Token, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), map[string]any{
+		"decision":      "denied",
+		"justification": justification,
+	})
+	if rec.Code != 200 {
+		t.Fatalf("reviewer decide status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	detail, err := pg.GetInterceptDetail(pendingID)
+	if err != nil || detail == nil {
+		t.Fatalf("GetInterceptDetail: detail=%v err=%v", detail, err)
+	}
+	if detail.Status != "denied" || detail.DecidedByID != synthID || detail.DecidedByEmail != synthEmail || detail.DecidedByRole != db.RoleReviewer || detail.DecisionJustification != justification || detail.DecidedAt == nil {
+		t.Fatalf("unexpected approval attribution: status=%q id=%q email=%q role=%q just=%q at=%v",
+			detail.Status, detail.DecidedByID, detail.DecidedByEmail, detail.DecidedByRole, detail.DecisionJustification, detail.DecidedAt)
+	}
+	if detail.Audit == nil || detail.Audit.DecidedByID != synthID || detail.Audit.DecidedByEmail != synthEmail || detail.Audit.DecidedByRole != db.RoleReviewer {
+		t.Fatalf("unexpected audit json attribution: %+v", detail.Audit)
+	}
+
+	// Deactivate synthetic reviewer -> active token immediately invalidated, historical attribution preserved
+	inactive := false
+	rec = doAuthJSON(t, h, adminTok, "PATCH", "/api/users/"+synthID, map[string]any{"is_active": inactive})
+	if rec.Code != 200 {
+		t.Fatalf("deactivate reviewer status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doAuthJSON(t, h, loginResp.Token, "GET", "/api/auth/me", nil)
+	if rec.Code != 401 {
+		t.Fatalf("deactivated reviewer token returned %d, want 401", rec.Code)
+	}
+	// Historical attribution still intact
+	detailAfter, err := pg.GetInterceptDetail(pendingID)
+	if err != nil || detailAfter == nil || detailAfter.DecidedByID != synthID || detailAfter.DecidedByEmail != synthEmail {
+		t.Fatalf("historical attribution lost after deactivation: %+v", detailAfter)
+	}
+
+	// Prompt update persists verified admin actor ID and role (never "ui")
+	ag, err := pg.GetAgentByKey("worker")
+	if err != nil || ag == nil {
+		t.Fatalf("GetAgentByKey(worker): %v %v", ag, err)
+	}
+	oldPrompt, _ := pg.CurrentPrompt(ag.ID)
+	t.Cleanup(func() {
+		if oldPrompt != "" {
+			_, _ = pg.SavePrompt(ag.ID, oldPrompt, "restore", "test")
+		}
+	})
+	rec = doAuthJSON(t, h, adminTok, "PUT", "/api/agents/worker/prompt", map[string]any{
+		"template": "Updated prompt body for attribution test",
+		"note":     "rbac attribution check",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("PUT prompt status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	versions, err := pg.ListPromptVersions(ag.ID)
+	if err != nil || len(versions) == 0 {
+		t.Fatalf("ListPromptVersions: %v len=%d", err, len(versions))
+	}
+	latest := versions[0]
+	if latest.UpdatedBy == "ui" || latest.UpdatedByID != adminUser.ID || latest.UpdatedByRole != db.RoleAdmin {
+		t.Fatalf("prompt attribution mismatch: by=%q id=%q role=%q want id=%q role=%q",
+			latest.UpdatedBy, latest.UpdatedByID, latest.UpdatedByRole, adminUser.ID, db.RoleAdmin)
+	}
+}

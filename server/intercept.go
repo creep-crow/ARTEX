@@ -131,6 +131,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.create", "intercept_rule", strconv.FormatInt(rule.ID, 10), map[string]any{"name": rule.Name, "action": rule.Action})
 	writeJSON(w, 200, rule)
 }
 
@@ -159,6 +160,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.update", "intercept_rule", strconv.FormatInt(rule.ID, 10), map[string]any{"name": rule.Name, "action": rule.Action})
 	writeJSON(w, 200, rule)
 }
 
@@ -177,6 +179,7 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.m.interceptor.Invalidate()
+	s.recordAudit(r, "policy.delete", "intercept_rule", strconv.FormatInt(id, 10), nil)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -357,7 +360,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Decision string `json:"decision"` // "allowed" | "denied"
+		Decision      string `json:"decision"`      // "allowed" | "denied"
+		Justification string `json:"justification"` // optional human rationale
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -367,7 +371,18 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	justification := strings.TrimSpace(req.Justification)
+	if err := s.m.interceptor.DecideWithActor(id, req.Decision == "allowed", intercept.DecideActor{
+		ID:            actor.ID,
+		Email:         actor.Email,
+		Role:          actor.Role,
+		Justification: justification,
+	}); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -375,7 +390,18 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true})
+	s.recordAudit(r, "approval."+req.Decision, "intercept_pending", strconv.FormatInt(id, 10), map[string]any{
+		"decision":      req.Decision,
+		"justification": justification,
+	})
+	writeJSON(w, 200, map[string]any{
+		"ok":                     true,
+		"decision":               req.Decision,
+		"decided_by_id":          actor.ID,
+		"decided_by_email":       actor.Email,
+		"decided_by_role":        actor.Role,
+		"decision_justification": justification,
+	})
 }
 
 // --- tool-config (全局工具拦截范围) ---

@@ -34,6 +34,17 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const variant = isSynced ? sidebarVariant : props.variant;
   const collapsible = isSynced ? sidebarCollapsible : props.collapsible;
 
+  const visibleSidebarItems = sidebarItems.map((group) => ({
+    ...group,
+    items: group.items.map((item) => {
+      if (!("subItems" in item) || !item.subItems) return item;
+      return {
+        ...item,
+        subItems: item.subItems.filter((sub) => sub.id !== "users" || currentUser.role === "admin"),
+      };
+    }),
+  }));
+
   return (
     <Sidebar {...props} variant={variant} collapsible={collapsible}>
       <SidebarHeader>
@@ -51,7 +62,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       </SidebarHeader>
       <SidebarContent>
         <nav aria-label="主导航">
-          <NavMain items={sidebarItems} />
+          <NavMain items={visibleSidebarItems} />
         </nav>
       </SidebarContent>
       <SidebarFooter>

@@ -666,8 +666,21 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
+// DecideActor identifies the authenticated human actor who decided a pending approval.
+type DecideActor struct {
+	ID            string
+	Email         string
+	Role          string
+	Justification string
+}
+
+// Decide resolves a pending request. Called by internal callers or legacy tests.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+	return i.DecideWithActor(pendingID, allowed, DecideActor{})
+}
+
+// DecideWithActor resolves a pending request and records verified actor attribution.
+func (i *Interceptor) DecideWithActor(pendingID int64, allowed bool, actor DecideActor) error {
 	status := "denied"
 	if allowed {
 		status = "allowed"
@@ -676,7 +689,15 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if allowed {
 		action, reason = "allow", "人工允许执行"
 	}
-	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
+	if strings.TrimSpace(actor.Justification) != "" {
+		reason = strings.TrimSpace(actor.Justification)
+	}
+	resolved, err := i.db.ResolveInterceptWithActor(pendingID, status, action, reason, db.InterceptDecisionActor{
+		ID:            actor.ID,
+		Email:         actor.Email,
+		Role:          actor.Role,
+		Justification: strings.TrimSpace(actor.Justification),
+	})
 	if err != nil {
 		return err
 	}

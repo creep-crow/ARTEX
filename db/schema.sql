@@ -1384,3 +1384,64 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- =====================================================================
+-- P. 多用户账户、会话与治理审计 (RBAC)
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS users (
+    id            TEXT PRIMARY KEY,
+    username      TEXT NOT NULL,
+    email         TEXT NOT NULL,
+    display_name  TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL CHECK (role IN ('reviewer', 'operator', 'admin')),
+    password_hash TEXT NOT NULL,
+    is_active     BOOLEAN NOT NULL DEFAULT true,
+    token_version BIGINT NOT NULL DEFAULT 1,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    disabled_at   TIMESTAMPTZ,
+    last_login_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_username_lower ON users(LOWER(username));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower    ON users(LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_users_role_active          ON users(role, is_active);
+DROP TRIGGER IF EXISTS trg_users_upd ON users;
+CREATE TRIGGER trg_users_upd BEFORE UPDATE ON users
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+    id           TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    revoked_at   TIMESTAMPTZ,
+    expires_at   TIMESTAMPTZ NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ,
+    user_agent   TEXT NOT NULL DEFAULT '',
+    ip_address   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user    ON user_sessions(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS governance_audit_logs (
+    id            BIGSERIAL PRIMARY KEY,
+    actor_id      TEXT NOT NULL,
+    actor_email   TEXT NOT NULL DEFAULT '',
+    actor_role    TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id   TEXT NOT NULL DEFAULT '',
+    detail        JSONB NOT NULL DEFAULT '{}',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_created  ON governance_audit_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_actor    ON governance_audit_logs(actor_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_gov_audit_resource ON governance_audit_logs(resource_type, resource_id);
+
+-- 补旧库: 提示词版本和审批决策的真实操作者归因字段。
+ALTER TABLE agent_prompts     ADD COLUMN IF NOT EXISTS updated_by_id         TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_prompts     ADD COLUMN IF NOT EXISTS updated_by_role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_id         TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_email      TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by_role       TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_justification TEXT NOT NULL DEFAULT '';
+

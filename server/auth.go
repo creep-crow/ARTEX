@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -12,7 +13,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -35,6 +38,15 @@ const (
 // 掉已有的管理员密码。
 const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
 
+// authClaims is the JWT payload issued for an individual user session.
+type authClaims struct {
+	Username     string `json:"username"`
+	Email        string `json:"email"`
+	Role         string `json:"role"`
+	TokenVersion int64  `json:"ver"`
+	jwt.RegisteredClaims
+}
+
 // validatePassword 返回空串表示通过，否则返回可直接展示给用户的中文原因。
 func validatePassword(pw string) string {
 	if utf8.RuneCountInString(pw) < minPasswordRunes {
@@ -42,6 +54,35 @@ func validatePassword(pw string) string {
 	}
 	if len(pw) > maxPasswordBytes {
 		return fmt.Sprintf("密码长度不能超过 %d 字节", maxPasswordBytes)
+	}
+	return ""
+}
+
+func validateUsername(username string) string {
+	u := strings.TrimSpace(username)
+	if u == "" {
+		return "用户名不能为空"
+	}
+	if utf8.RuneCountInString(u) < 2 || utf8.RuneCountInString(u) > 64 {
+		return "用户名长度需在 2 到 64 个字符之间"
+	}
+	if strings.EqualFold(u, "ARTEX") {
+		return "不能使用已废弃的共享用户名 ARTEX，请使用个人用户名"
+	}
+	if strings.ContainsAny(u, " \t\r\n") {
+		return "用户名不能包含空白字符"
+	}
+	return ""
+}
+
+func validateEmail(email string) string {
+	e := strings.TrimSpace(email)
+	if e == "" {
+		return "邮箱不能为空"
+	}
+	at := strings.IndexByte(e, '@')
+	if at <= 0 || at == len(e)-1 || strings.ContainsAny(e, " \t\r\n") || !strings.Contains(e[at+1:], ".") {
+		return "请输入有效的邮箱地址"
 	}
 	return ""
 }
@@ -106,24 +147,47 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX.
-func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(key)
+// signJWT issues a 7-day HS256 token bound to a specific user and session.
+func signJWT(key []byte, user *db.User, sessionID string) (string, error) {
+	if user == nil || user.ID == "" || sessionID == "" {
+		return "", fmt.Errorf("invalid user or session for jwt")
+	}
+	now := time.Now()
+	claims := authClaims{
+		Username:     user.Username,
+		Email:        user.Email,
+		Role:         user.Role,
+		TokenVersion: user.TokenVersion,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        sessionID,
+			Subject:   user.ID,
+			ExpiresAt: jwt.NewNumericDate(now.Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(now),
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+// verifyJWT parses and validates an HS256 token and returns its claims.
+// Legacy shared "ARTEX" tokens or tokens missing session/user claims are rejected.
+func verifyJWT(tokenStr string, key []byte) (*authClaims, error) {
+	claims := &authClaims{}
+	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return nil, fmt.Errorf("invalid token")
+	}
+	if claims.Subject == "" || strings.EqualFold(claims.Subject, "ARTEX") {
+		return nil, fmt.Errorf("legacy or empty subject")
+	}
+	if claims.ID == "" || claims.TokenVersion <= 0 || !db.ValidRole(claims.Role) {
+		return nil, fmt.Errorf("incomplete session claims")
+	}
+	return claims, nil
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -138,105 +202,404 @@ func extractToken(r *http.Request) string {
 	return r.URL.Query().Get("token")
 }
 
-// requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
-func (s *Server) requireAuth(h http.Handler) http.Handler {
+// requireAuth wraps rr with JWT verification, live PostgreSQL user/session checks,
+// actor context propagation, and deny-by-default RBAC enforcement.
+func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
-			h.ServeHTTP(w, r)
+		_, pattern := rr.mux.Handler(r)
+		if rr.IsPublic(pattern) {
+			rr.mux.ServeHTTP(w, r)
 			return
 		}
+
 		tok := extractToken(r)
 		if tok == "" {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
+		claims, err := verifyJWT(tok, s.jwtKey)
+		if err != nil {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
-		h.ServeHTTP(w, r)
+
+		var actor Actor
+		if s.m != nil && s.m.pg != nil {
+			user, err := s.m.pg.GetUserByID(claims.Subject)
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if user == nil || !user.IsActive || user.TokenVersion != claims.TokenVersion {
+				writeErr(w, 401, "账户已停用或凭证已失效")
+				return
+			}
+			sess, err := s.m.pg.GetActiveSession(claims.ID, user.ID)
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if sess == nil {
+				writeErr(w, 401, "会话已失效，请重新登录")
+				return
+			}
+			actor = Actor{
+				ID:          user.ID,
+				Username:    user.Username,
+				Email:       user.Email,
+				DisplayName: user.DisplayName,
+				Role:        user.Role,
+				SessionID:   sess.ID,
+			}
+		} else if s.allowStatelessTestAuth {
+			actor = Actor{
+				ID:          claims.Subject,
+				Username:    claims.Username,
+				Email:       claims.Email,
+				DisplayName: claims.Username,
+				Role:        claims.Role,
+				SessionID:   claims.ID,
+			}
+		} else {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+
+		// Deny by default: any matched protected /api/ route MUST declare an explicit role policy.
+		if pattern != "" {
+			allowed, ok := rr.routePolicies[pattern]
+			if !ok || len(allowed) == 0 {
+				writeErr(w, 403, "路由未配置访问权限策略")
+				return
+			}
+			if !allowed[actor.Role] {
+				writeErr(w, 403, "权限不足")
+				return
+			}
+		}
+
+		rr.mux.ServeHTTP(w, r.WithContext(withActor(r.Context(), actor)))
 	})
 }
 
-// GET /api/auth/status — reports whether the admin password has been initialised.
-// 读失败必须回 503 而不是 initialized:false：前端在 initialized:false 时会把用户
-// 送到 /setup 去设置密码（login/page.tsx），把数据库故障包装成 200 等于把用户往
-// 覆盖已有密码的路上推。
+func (s *Server) issueSessionToken(pg *db.DB, user *db.User, r *http.Request) (string, error) {
+	sessionID := "ses-" + uuid.NewString()
+	expiresAt := time.Now().UTC().Add(jwtTTL)
+	if _, err := pg.CreateUserSession(sessionID, user.ID, expiresAt, r.UserAgent(), r.RemoteAddr); err != nil {
+		return "", err
+	}
+	return signJWT(s.jwtKey, user, sessionID)
+}
+
+func (s *Server) recordAudit(r *http.Request, action, resourceType, resourceID string, detail any) {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		return
+	}
+	if err := s.m.pg.RecordGovernanceAudit(actor.ID, actor.Email, actor.Role, action, resourceType, resourceID, detail); err != nil {
+		log.Printf("[audit] record %s %s/%s: %v", action, resourceType, resourceID, err)
+	}
+}
+
+// GET /api/auth/status — reports whether multi-user auth is initialised and
+// whether a legacy settings.auth.password_hash requires migration.
+// 读失败必须回 503 而不是 initialized:false：避免数据库故障时将用户导向覆盖密码。
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	hash, _, err := pg.GetSetting(authPassKey)
+	initialized, needsMigration, err := pg.AuthInitState()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
+	writeJSON(w, 200, map[string]any{
+		"initialized":     initialized,
+		"needs_migration": needsMigration,
+	})
 }
 
-// POST /api/auth/init — sets the password for the first time; rejected if already set.
+// POST /api/auth/init — creates the initial named administrator account on a
+// fresh installation. Rejected if any user already exists or if a legacy
+// auth.password_hash awaits migration.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	existing, _, err := pg.GetSetting(authPassKey)
+	initialized, needsMigration, err := pg.AuthInitState()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if existing != "" {
-		writeErr(w, 403, "密码已设置")
+	if initialized {
+		writeErr(w, 403, "系统已完成初始化")
 		return
 	}
-	var req struct {
-		Password string `json:"password"`
+	if needsMigration {
+		writeErr(w, 403, db.ErrLegacyMigrationReq.Error())
+		return
 	}
-	if err := decode(r, &req); err != nil || req.Password == "" {
-		writeErr(w, 400, "密码不能为空")
+
+	var req struct {
+		Username    string `json:"username"`
+		Email       string `json:"email"`
+		DisplayName string `json:"display_name"`
+		Password    string `json:"password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if msg := validateUsername(req.Username); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if msg := validateEmail(req.Email); msg != "" {
+		writeErr(w, 400, msg)
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
 		writeErr(w, 400, msg)
 		return
 	}
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	// 用 INSERT ... ON CONFLICT DO NOTHING 而不是 upsert：上面那次 GetSetting 只是
-	// 快速失败路径，真正"仅首次可设"的保证落在主键约束上。bcrypt 要跑几十毫秒，
-	// 这期间别的请求完全可能先把密码设好，而读检查本身也可能因故障而失效。
-	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
+	user, err := pg.BootstrapInitialAdmin("", strings.TrimSpace(req.Username), strings.TrimSpace(req.Email), strings.TrimSpace(req.DisplayName), string(hash))
 	if err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+		switch {
+		case errors.Is(err, db.ErrAlreadyInitialized), errors.Is(err, db.ErrLegacyMigrationReq):
+			writeErr(w, 403, err.Error())
+		case errors.Is(err, db.ErrUserConflict):
+			writeErr(w, 409, err.Error())
+		default:
+			writeErr(w, 500, "保存失败: "+err.Error())
+		}
 		return
 	}
-	if !inserted {
-		writeErr(w, 403, "密码已设置")
-		return
-	}
-	tok, err := signJWT(s.jwtKey)
+	tok, err := s.issueSessionToken(pg, user, r)
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"token": tok})
+	_ = pg.TouchUserLogin(user.ID)
+	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.init", "user", user.ID, map[string]any{"username": user.Username})
+	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
 }
 
-// POST /api/auth/change-password — changes the admin password. Requires a valid
-// token (this route is under /api/auth/* which requireAuth exempts, so the token
-// is validated here) AND the current password.
+// POST /api/auth/migrate — one-time migration converting a legacy
+// settings.auth.password_hash installation into a named administrator account
+// without overwriting existing credentials (unless new_password is supplied).
+func (s *Server) authMigrate(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	initialized, needsMigration, err := pg.AuthInitState()
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if initialized {
+		writeErr(w, 403, "系统已完成初始化")
+		return
+	}
+	if !needsMigration {
+		writeErr(w, 400, db.ErrMigrationNotNeeded.Error())
+		return
+	}
+
+	var req struct {
+		Username        string `json:"username"`
+		Email           string `json:"email"`
+		DisplayName     string `json:"display_name"`
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if msg := validateUsername(req.Username); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if msg := validateEmail(req.Email); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if req.CurrentPassword == "" {
+		writeErr(w, 400, "请输入旧版管理员密码以验证身份")
+		return
+	}
+	var newHash string
+	if req.NewPassword != "" {
+		if msg := validatePassword(req.NewPassword); msg != "" {
+			writeErr(w, 400, msg)
+			return
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+		if err != nil {
+			writeErr(w, 500, "密码加密失败")
+			return
+		}
+		newHash = string(h)
+	}
+
+	user, err := pg.MigrateLegacyAdmin(
+		"",
+		strings.TrimSpace(req.Username),
+		strings.TrimSpace(req.Email),
+		strings.TrimSpace(req.DisplayName),
+		req.CurrentPassword,
+		newHash,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrInvalidCredentials):
+			writeErr(w, 401, "旧版管理员密码错误")
+		case errors.Is(err, db.ErrAlreadyInitialized):
+			writeErr(w, 403, err.Error())
+		case errors.Is(err, db.ErrMigrationNotNeeded):
+			writeErr(w, 400, err.Error())
+		case errors.Is(err, db.ErrUserConflict):
+			writeErr(w, 409, err.Error())
+		default:
+			writeErr(w, 500, "迁移失败: "+err.Error())
+		}
+		return
+	}
+
+	tok, err := s.issueSessionToken(pg, user, r)
+	if err != nil {
+		writeErr(w, 500, "token 生成失败")
+		return
+	}
+	_ = pg.TouchUserLogin(user.ID)
+	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.migrate", "user", user.ID, map[string]any{"username": user.Username})
+	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
+}
+
+// POST /api/auth/login — validates per-user username/email and password and
+// returns a session-bound JWT plus the authoritative user profile.
+func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	initialized, needsMigration, err := pg.AuthInitState()
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if !initialized {
+		if needsMigration {
+			writeErr(w, 403, db.ErrLegacyMigrationReq.Error())
+			return
+		}
+		writeErr(w, 403, "系统尚未初始化，请先创建管理员账户")
+		return
+	}
+
+	identifier := strings.TrimSpace(req.Username)
+	if identifier == "" || req.Password == "" || strings.EqualFold(identifier, "ARTEX") {
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	user, err := pg.GetUserByLogin(identifier)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if user == nil || !user.IsActive {
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	tok, err := s.issueSessionToken(pg, user, r)
+	if err != nil {
+		writeErr(w, 500, "token 生成失败")
+		return
+	}
+	_ = pg.TouchUserLogin(user.ID)
+	writeJSON(w, 200, map[string]any{"token": tok, "user": user})
+}
+
+// GET /api/auth/me — returns the authoritative authenticated user profile.
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	if s.m != nil && s.m.pg != nil {
+		user, err := s.m.pg.GetUserByID(actor.ID)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if user == nil || !user.IsActive {
+			writeErr(w, 401, "账户已停用或不存在")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"user": user})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"user": map[string]any{
+			"id":           actor.ID,
+			"username":     actor.Username,
+			"email":        actor.Email,
+			"display_name": actor.DisplayName,
+			"role":         actor.Role,
+			"is_active":    true,
+		},
+	})
+}
+
+// POST /api/auth/logout — revokes the caller's current session immediately.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	if s.m != nil && s.m.pg != nil && actor.SessionID != "" {
+		if err := s.m.pg.RevokeSession(actor.SessionID); err != nil {
+			writeErr(w, 500, "注销失败: "+err.Error())
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// POST /api/auth/change-password — changes the authenticated user's own password.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
 		writeErr(w, 401, "未授权")
 		return
 	}
@@ -256,16 +619,16 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
+	user, err := pg.GetUserByID(actor.ID)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
+	if user == nil || !user.IsActive {
+		writeErr(w, 401, "账户已停用或不存在")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.OldPassword)); err != nil {
 		writeErr(w, 401, "当前密码错误")
 		return
 	}
@@ -274,48 +637,10 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
+	if err := pg.UpdateUserPassword(user.ID, string(newHash)); err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	s.recordAudit(r, "user.change_password", "user", user.ID, map[string]any{"username": user.Username})
 	writeJSON(w, 200, map[string]any{"ok": true})
-}
-
-// POST /api/auth/login — validates username/password and returns a JWT.
-func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
-		return
-	}
-	if req.Username != "ARTEX" {
-		writeErr(w, 401, "用户名或密码错误")
-		return
-	}
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
-		writeErr(w, 401, "用户名或密码错误")
-		return
-	}
-	tok, err := signJWT(s.jwtKey)
-	if err != nil {
-		writeErr(w, 500, "token 生成失败")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"token": tok})
 }
