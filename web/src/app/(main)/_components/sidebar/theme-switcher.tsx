@@ -8,6 +8,12 @@ import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 const THEME_CYCLE = ["light", "dark", "system"] as const;
 
+const THEME_LABELS: Record<(typeof THEME_CYCLE)[number], string> = {
+  light: "浅色模式",
+  dark: "深色模式",
+  system: "跟随系统",
+};
+
 export function ThemeSwitcher() {
   const themeMode = usePreferencesStore((s) => s.themeMode);
   const setThemeMode = usePreferencesStore((s) => s.setThemeMode);
@@ -20,8 +26,17 @@ export function ThemeSwitcher() {
     void persistPreference("theme_mode", nextTheme);
   };
 
+  const currentThemeLabel = THEME_LABELS[themeMode] ?? themeMode;
+
   return (
-    <Button size="icon" onClick={cycleTheme} aria-label={`Current theme: ${themeMode}. Click to cycle themes`}>
+    <Button
+      variant="ghost"
+      size="icon"
+      className="text-muted-foreground"
+      onClick={cycleTheme}
+      title={`当前主题：${currentThemeLabel}（点击切换）`}
+      aria-label={`当前主题：${currentThemeLabel}，点击切换主题`}
+    >
       {/* SYSTEM */}
       <Monitor className="hidden [html[data-theme-mode=system]_&]:block" />
 
