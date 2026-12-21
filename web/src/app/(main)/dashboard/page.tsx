@@ -26,18 +26,19 @@ import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import { DASHBOARD_RECENT_FINDINGS_LIMIT, mapDashboardFindingStats, tasksEqual } from "@/lib/dashboard-utils";
 import { formatTokens } from "@/lib/format";
 import type {
   Activity,
   ConvTokenSummary,
   Finding,
+  FindingStats,
   InterceptPending,
   LLMProfile,
   Settings,
   Stats,
   Task,
   TrafficExchange,
-  UsageStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -131,7 +132,8 @@ const EMPTY_TRAFFIC: TrafficExchange[] = [];
 const EMPTY_LLM_PROFILES: LLMProfile[] = [];
 
 interface DashboardCoreData {
-  findings: Finding[];
+  findingStats: FindingStats;
+  recentFindings: Finding[];
   stats: Stats;
   settings: Settings;
   pending: InterceptPending[];
@@ -140,12 +142,7 @@ interface DashboardCoreData {
 
 interface DashboardSlowData {
   traffic: TrafficExchange[];
-  assetCounts: Record<string, number>;
   llmProfiles: LLMProfile[];
-}
-
-function tasksEqual(prev: Task[], next: Task[]): boolean {
-  return JSON.stringify(prev) === JSON.stringify(next);
 }
 
 // ── page ─────────────────────────────────────────────────────────────────────
@@ -167,15 +164,17 @@ export default function DashboardPage() {
 
   // The remaining fast sources stay batched so one poll causes a single render.
   const fetchCore = React.useCallback(async (): Promise<DashboardCoreData> => {
-    const [findings, stats, settings, pending, activity] = await Promise.all([
-      api.findings(),
+    const [findingStats, findingsPage, stats, settings, pending, activity] = await Promise.all([
+      api.findingStats(),
+      api.findingsPage({ page: 1, pageSize: DASHBOARD_RECENT_FINDINGS_LIMIT, sort: "time" }),
       api.stats(),
       api.settings(),
       api.interceptPending(),
       api.activity(undefined, { limit: 30 }),
     ]);
     return {
-      findings,
+      findingStats,
+      recentFindings: findingsPage.items ?? [],
       stats,
       settings,
       pending,
@@ -184,25 +183,24 @@ export default function DashboardPage() {
   }, []);
   const coreQuery = usePollingQuery(fetchCore, { intervalMs: 5000 });
 
-  // slow poll: traffic, assets, LLM profiles (every 15s)
+  // slow poll: traffic and LLM profiles (every 15s)
   const fetchSlow = React.useCallback(async (): Promise<DashboardSlowData> => {
-    const [traf, counts, llmProfiles] = await Promise.all([api.traffic(0, 50), api.assetCounts(), api.llmProfiles()]);
+    const [traf, llmProfiles] = await Promise.all([api.traffic(0, 50), api.llmProfiles()]);
     return {
       traffic: traf.exchanges ?? [],
-      assetCounts: counts ?? {},
       llmProfiles,
     };
   }, []);
   const slowQuery = usePollingQuery(fetchSlow, { intervalMs: 15000 });
 
   // Poll only the token source required by the active tokenVersion.
-  const fetchConvTokens = React.useCallback((): Promise<ConvTokenSummary[]> => api.conversationTokens(), []);
+  const fetchConvTokens = React.useCallback(() => api.conversationTokens(), []);
   const convTokensQuery = usePollingQuery(fetchConvTokens, {
     intervalMs: 5000,
     enabled: tokenVersion === "old",
   });
 
-  const fetchUsageStats = React.useCallback((): Promise<UsageStats> => api.usageStats(365), []);
+  const fetchUsageStats = React.useCallback(() => api.usageStats(365), []);
   const usageStatsQuery = usePollingQuery(fetchUsageStats, {
     intervalMs: 15000,
     enabled: tokenVersion === "new",
@@ -211,14 +209,14 @@ export default function DashboardPage() {
   const activeTokenQuery = tokenVersion === "new" ? usageStatsQuery : convTokensQuery;
 
   const tasks = tasksQuery.data ?? EMPTY_TASKS;
-  const findings = coreQuery.data?.findings ?? EMPTY_FINDINGS;
+  const recentFindings = coreQuery.data?.recentFindings ?? EMPTY_FINDINGS;
   const stats = coreQuery.data?.stats ?? null;
   const settings = coreQuery.data?.settings ?? null;
   const pending = coreQuery.data?.pending ?? EMPTY_PENDING;
   const activity = coreQuery.data?.activity ?? EMPTY_ACTIVITY;
   const convTokens = convTokensQuery.data ?? EMPTY_CONV_TOKENS;
   const traffic = slowQuery.data?.traffic ?? EMPTY_TRAFFIC;
-  const assetCounts = slowQuery.data?.assetCounts ?? EMPTY_ASSET_COUNTS;
+  const assetCounts = stats?.asset_counts ?? EMPTY_ASSET_COUNTS;
   const llmProfiles = slowQuery.data?.llmProfiles ?? EMPTY_LLM_PROFILES;
   const usageStats = usageStatsQuery.data ?? null;
 
@@ -251,13 +249,11 @@ export default function DashboardPage() {
     return m;
   }, [tasks]);
 
-  const findingsBySev = React.useMemo(() => {
-    const m = { critical: 0, high: 0, medium: 0, low: 0 };
-    for (const f of findings) {
-      if (f.severity in m) m[f.severity as keyof typeof m]++;
-    }
-    return m;
-  }, [findings]);
+  const findingSummary = React.useMemo(
+    () => mapDashboardFindingStats(coreQuery.data?.findingStats),
+    [coreQuery.data?.findingStats],
+  );
+  const findingsBySev = findingSummary.bySeverity;
 
   const sortedTasks = React.useMemo(
     () =>
@@ -265,11 +261,6 @@ export default function DashboardPage() {
         .sort((a, b) => (b.last_activity_unix ?? b.created_unix ?? 0) - (a.last_activity_unix ?? a.created_unix ?? 0))
         .slice(0, 5),
     [tasks],
-  );
-
-  const recentFindings = React.useMemo(
-    () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
-    [findings],
   );
 
   const recentActivity = React.useMemo(
@@ -306,7 +297,10 @@ export default function DashboardPage() {
   }, [traffic]);
 
   const trafficMax = Math.max(...trafficByCodes.map((x) => x.n), 1);
-  const recentTraffic = [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5);
+  const recentTraffic = React.useMemo(
+    () => [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5),
+    [traffic],
+  );
 
   // system
   const activeProfile = llmProfiles.find((p) => p.is_default);
@@ -573,7 +567,7 @@ export default function DashboardPage() {
             ) : coreFailed ? (
               <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
             ) : (
-              <div className="text-2xl font-semibold tabular-nums">{findings.length}</div>
+              <div className="text-2xl font-semibold tabular-nums">{findingSummary.total}</div>
             )}
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2.5 text-[10px]">
@@ -598,18 +592,18 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <NetworkIcon className="size-3" /> 资产节点
             </div>
-            {slowLoading ? (
+            {coreLoading ? (
               <Skeleton className="mt-1 h-7 w-16" />
-            ) : slowFailed ? (
+            ) : coreFailed ? (
               <div className="text-2xl font-semibold text-muted-foreground tabular-nums">—</div>
             ) : (
               <div className="text-2xl font-semibold tabular-nums">{totalAssets}</div>
             )}
           </CardHeader>
           <CardContent className="text-[10px] text-muted-foreground">
-            {slowLoading ? (
+            {coreLoading ? (
               <Skeleton className="h-3.5 w-16" />
-            ) : slowFailed ? (
+            ) : coreFailed ? (
               <span className="text-destructive">加载失败</span>
             ) : (
               "跨任务共享"
