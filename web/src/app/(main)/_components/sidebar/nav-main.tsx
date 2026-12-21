@@ -5,9 +5,8 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { ChevronRight, MailIcon, PlusCircleIcon } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -30,6 +29,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 import { api } from "@/lib/api";
+import { getActiveSubItemUrl, isNestedPathMatch, normalizePathname } from "@/lib/navigation-utils";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -45,14 +45,16 @@ interface NavMainProps {
 interface NavItemProps {
   readonly item: NavMainItem;
   readonly isItemActive: (item: NavMainItem) => boolean;
-  readonly isSubItemActive: (url: string) => boolean;
+  readonly isSubItemActive: (item: NavMainParentItem, url: string) => boolean;
   readonly isSubmenuOpen: (item: NavMainParentItem) => boolean;
+  readonly interceptPendingCount: number;
 }
 
 interface NavLinkItemProps {
   readonly item: NavMainLinkItem;
   readonly isActive: boolean;
   readonly showIconFallback: boolean;
+  readonly interceptPendingCount: number;
 }
 
 interface NavLinkIconProps {
@@ -64,6 +66,7 @@ interface NavDropdownItemProps {
   readonly item: NavMainParentItem;
   readonly isActive: boolean;
   readonly isSubItemActive: (url: string) => boolean;
+  readonly interceptPendingCount: number;
 }
 
 interface NavCollapsibleItemProps {
@@ -71,6 +74,7 @@ interface NavCollapsibleItemProps {
   readonly isActive: boolean;
   readonly defaultOpen: boolean;
   readonly isSubItemActive: (url: string) => boolean;
+  readonly interceptPendingCount: number;
 }
 
 function CollapsedIconFallback({ title }: { title: string }) {
@@ -85,31 +89,51 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
   return Boolean(item.subItems?.length);
 }
 
+function useInterceptPendingCount() {
+  const [count, setCount] = React.useState(0);
+  React.useEffect(() => {
+    let live = true;
+    async function poll() {
+      try {
+        const list = await api.interceptPending();
+        if (live) setCount(list.length);
+      } catch {
+        /* ignore */
+      }
+    }
+    void poll();
+    const t = setInterval(poll, 5000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, []);
+  return count;
+}
+
 export function NavMain({ items }: NavMainProps) {
   const rawPath = usePathname();
-  // 路由段含中文，pathname 可能是百分号编码，解码后再与导航 url 比较，保证高亮命中。
-  const path = (() => {
-    try {
-      return decodeURIComponent(rawPath);
-    } catch {
-      return rawPath;
-    }
-  })();
+  const path = normalizePathname(rawPath);
+  const interceptPendingCount = useInterceptPendingCount();
 
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
-      return item.subItems.some((sub) => path.startsWith(sub.url));
+      return item.subItems.some((sub) => isNestedPathMatch(path, sub.url));
     }
 
-    return path === item.url;
+    return isNestedPathMatch(path, item.url);
   };
 
-  const isSubItemActive = (url: string) => {
-    return path === url;
+  const isSubItemActive = (item: NavMainParentItem, url: string) => {
+    const activeUrl = getActiveSubItemUrl(
+      path,
+      item.subItems.map((sub) => sub.url),
+    );
+    return activeUrl === url;
   };
 
   const isSubmenuOpen = (item: NavMainParentItem) => {
-    return item.subItems.some((sub) => path.startsWith(sub.url));
+    return item.subItems.some((sub) => isNestedPathMatch(path, sub.url));
   };
 
   return (
@@ -130,6 +154,7 @@ export function NavMain({ items }: NavMainProps) {
                   isItemActive={isItemActive}
                   isSubItemActive={isSubItemActive}
                   isSubmenuOpen={isSubmenuOpen}
+                  interceptPendingCount={interceptPendingCount}
                 />
               ))}
             </SidebarMenu>
@@ -140,16 +165,30 @@ export function NavMain({ items }: NavMainProps) {
   );
 }
 
-function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItemProps) {
+function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen, interceptPendingCount }: NavItemProps) {
   const { state, isMobile } = useSidebar();
   const isCollapsedDesktop = state === "collapsed" && !isMobile;
 
   if (!hasSubItems(item)) {
-    return <NavLinkItem item={item} isActive={isItemActive(item)} showIconFallback={isCollapsedDesktop} />;
+    return (
+      <NavLinkItem
+        item={item}
+        isActive={isItemActive(item)}
+        showIconFallback={isCollapsedDesktop}
+        interceptPendingCount={interceptPendingCount}
+      />
+    );
   }
 
   if (isCollapsedDesktop) {
-    return <NavDropdownItem item={item} isActive={isItemActive(item)} isSubItemActive={isSubItemActive} />;
+    return (
+      <NavDropdownItem
+        item={item}
+        isActive={isItemActive(item)}
+        isSubItemActive={(url) => isSubItemActive(item, url)}
+        interceptPendingCount={interceptPendingCount}
+      />
+    );
   }
 
   return (
@@ -157,41 +196,41 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
       item={item}
       isActive={isItemActive(item)}
       defaultOpen={isSubmenuOpen(item)}
-      isSubItemActive={isSubItemActive}
+      isSubItemActive={(url) => isSubItemActive(item, url)}
+      interceptPendingCount={interceptPendingCount}
     />
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
-function InterceptPendingBadge() {
-  const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch {
-        /* ignore */
-      }
-    }
-    void poll();
-    const t = setInterval(poll, 5000);
-    return () => {
-      live = false;
-      clearInterval(t);
-    };
-  }, []);
+// InterceptPendingBadge renders a count badge when there are unresolved approval requests.
+function InterceptPendingBadge({ count, variant = "menu" }: { count: number; variant?: "menu" | "inline" | "icon" }) {
   if (count === 0) return null;
+  const label = count > 99 ? "99+" : String(count);
+
+  if (variant === "icon") {
+    return (
+      <span className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[9px] text-white leading-none shadow-sm ring-1 ring-background">
+        {label}
+      </span>
+    );
+  }
+
+  if (variant === "inline") {
+    return (
+      <span className="ml-auto inline-flex h-4.5 min-w-[18px] shrink-0 items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none shadow-sm ring-1 ring-amber-400/40">
+        {label}
+      </span>
+    );
+  }
+
   return (
-    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
-      {count > 99 ? "99+" : count}
+    <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none shadow-sm ring-1 ring-amber-400/40">
+      {label}
     </SidebarMenuBadge>
   );
 }
 
-function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
+function NavLinkItem({ item, isActive, showIconFallback, interceptPendingCount }: NavLinkItemProps) {
   return (
     <SidebarMenuItem>
       <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
@@ -205,7 +244,11 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
           <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
-      {item.id === "approvals" ? <InterceptPendingBadge /> : <NavItemBadge badge={item.badge} />}
+      {item.id === "approvals" ? (
+        <InterceptPendingBadge count={interceptPendingCount} />
+      ) : (
+        <NavItemBadge badge={item.badge} />
+      )}
     </SidebarMenuItem>
   );
 }
@@ -224,8 +267,9 @@ function NavLinkIcon({ item, showFallback }: NavLinkIconProps) {
   return null;
 }
 
-function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemProps) {
+function NavDropdownItem({ item, isActive, isSubItemActive, interceptPendingCount }: NavDropdownItemProps) {
   const Icon = item.icon;
+  const hasApprovals = item.subItems.some((sub) => sub.id === "approvals");
 
   return (
     <SidebarMenuItem>
@@ -253,7 +297,10 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
                     className="flex items-center gap-2"
                   >
                     {SubIcon && <SubIcon />}
-                    <span>{subItem.title}</span>
+                    <span className="truncate">{subItem.title}</span>
+                    {subItem.id === "approvals" && (
+                      <InterceptPendingBadge count={interceptPendingCount} variant="inline" />
+                    )}
                   </Link>
                 </DropdownMenuItem>
               );
@@ -261,21 +308,43 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
           </DropdownMenuGroup>
         </DropdownMenuContent>
       </DropdownMenu>
+      {hasApprovals && <InterceptPendingBadge count={interceptPendingCount} variant="icon" />}
     </SidebarMenuItem>
   );
 }
 
-function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: NavCollapsibleItemProps) {
+function NavCollapsibleItem({
+  item,
+  isActive,
+  defaultOpen,
+  isSubItemActive,
+  interceptPendingCount,
+}: NavCollapsibleItemProps) {
   const Icon = item.icon;
+  const [open, setOpen] = React.useState(defaultOpen);
+  const hasApprovals = item.subItems.some((sub) => sub.id === "approvals");
+  const showCollapsedParentBadge = hasApprovals && !open && interceptPendingCount > 0;
+
+  React.useEffect(() => {
+    if (isActive) {
+      setOpen(true);
+    }
+  }, [isActive]);
 
   return (
-    <Collapsible asChild defaultOpen={defaultOpen} className="group/collapsible">
+    <Collapsible asChild open={open} onOpenChange={setOpen} className="group/collapsible">
       <SidebarMenuItem>
         <CollapsibleTrigger asChild>
           <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
             {Icon && <Icon />}
             <span>{item.title}</span>
-            <ChevronRight className="ml-auto transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90" />
+            {showCollapsedParentBadge && <InterceptPendingBadge count={interceptPendingCount} variant="inline" />}
+            <ChevronRight
+              className={cn(
+                "transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90",
+                !showCollapsedParentBadge && "ml-auto",
+              )}
+            />
           </SidebarMenuButton>
         </CollapsibleTrigger>
         <NavItemBadge badge={item.badge} />
@@ -299,7 +368,10 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >
                       {SubIcon && <SubIcon />}
-                      <span>{subItem.title}</span>
+                      <span className="truncate">{subItem.title}</span>
+                      {subItem.id === "approvals" && (
+                        <InterceptPendingBadge count={interceptPendingCount} variant="inline" />
+                      )}
                     </Link>
                   </SidebarMenuSubButton>
                 </SidebarMenuSubItem>
