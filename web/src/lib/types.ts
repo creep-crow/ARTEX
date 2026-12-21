@@ -1269,6 +1269,8 @@ export type InterceptAction = "allow" | "deny" | "ask";
 export type InterceptMatchTarget = "tool_name" | "tool_input";
 export type InterceptMatchType = "string" | "regex";
 
+export type RuleLifecycleStatus = "active" | "revoked";
+
 export interface InterceptRule {
   id: number;
   name: string;
@@ -1282,6 +1284,10 @@ export interface InterceptRule {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  status?: RuleLifecycleStatus;
+  revoked_at?: string;
+  revoked_by?: string;
+  revocation_reason?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1316,8 +1322,43 @@ export interface AssetInterceptRule {
   pattern: string;
   note: string;
   builtin: boolean;
+  status?: RuleLifecycleStatus;
+  revoked_at?: string;
+  revoked_by?: string;
+  revocation_reason?: string;
   created_at: string;
   updated_at: string;
+}
+
+// ---- Governance Audit Log（不可变策略变更审计日志） ----
+export interface GovernanceAuditEvent {
+  id: number;
+  event_id: string;
+  resource_type: string;
+  resource_id: string;
+  action: string;
+  actor: string;
+  actor_role: string;
+  decided_at: string;
+  reason: string;
+  before_snapshot: unknown;
+  after_snapshot: unknown;
+}
+
+export interface GovernanceAuditFilter {
+  resource_type?: string;
+  resource_id?: string;
+  action?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface GovernanceAuditPage {
+  events: GovernanceAuditEvent[];
+  total: number;
+  page: number;
+  page_size: number;
 }
 
 export interface InterceptPending {
