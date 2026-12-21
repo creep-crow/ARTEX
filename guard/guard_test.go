@@ -82,10 +82,12 @@ func TestApplyInterceptFailClosedOnLogError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	g := NewWithInterceptor(ic)
+	store := newMemAuditStore()
+	g := NewWithOptions(Options{Interceptor: ic, Store: store})
 
-	// Allow decision must fail closed (block) when audit persistence fails.
-	allowInput, _ := json.Marshal(map[string]string{"command": "echo ALLOW_FAIL_CLOSED_SENTINEL"})
+	// Allow decision must fail closed (block) when audit persistence fails,
+	// while preserving Guard's AuditStore persistence and default secret redaction.
+	allowInput, _ := json.Marshal(map[string]string{"command": "echo ALLOW_FAIL_CLOSED_SENTINEL TOKEN=super_secret_allow_123"})
 	blocked, msg, _ := g.Hooks().PreToolUse(context.Background(), "Bash", allowInput)
 	if !blocked {
 		t.Fatal("expected allow decision to fail closed and block when audit log persistence fails")
@@ -95,13 +97,34 @@ func TestApplyInterceptFailClosedOnLogError(t *testing.T) {
 	}
 
 	// Deny decision must remain blocked even when audit persistence fails.
-	denyInput, _ := json.Marshal(map[string]string{"command": "echo DENY_FAIL_CLOSED_SENTINEL"})
+	denyInput, _ := json.Marshal(map[string]string{"command": "echo DENY_FAIL_CLOSED_SENTINEL TOKEN=super_secret_deny_456"})
 	blocked, msg, _ = g.Hooks().PreToolUse(context.Background(), "Bash", denyInput)
 	if !blocked {
 		t.Fatal("expected deny decision to remain blocked when audit log persistence fails")
 	}
 	if !strings.Contains(msg, "deny sentinel") {
 		t.Fatalf("expected deny rule message, got %q", msg)
+	}
+
+	// Verify AuditStore persisted both calls and block records with default secret redaction.
+	entries, _, err := g.AuditPage(10, 0)
+	if err != nil {
+		t.Fatalf("AuditPage: %v", err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 audit entries (allow+block for each call), got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Action != "allow" || strings.Contains(entries[0].Command, "super_secret_allow_123") || !strings.Contains(entries[0].Command, "TOKEN=[REDACTED]") {
+		t.Fatalf("expected redacted allow audit entry, got %+v", entries[0])
+	}
+	if entries[1].Action != "block" || !strings.Contains(entries[1].Reason, "审批审计日志写入失败") {
+		t.Fatalf("expected fail-closed block audit entry, got %+v", entries[1])
+	}
+	if entries[2].Action != "allow" || strings.Contains(entries[2].Command, "super_secret_deny_456") || !strings.Contains(entries[2].Command, "TOKEN=[REDACTED]") {
+		t.Fatalf("expected redacted deny-path audit entry, got %+v", entries[2])
+	}
+	if entries[3].Action != "block" || !strings.Contains(entries[3].Reason, "deny sentinel") {
+		t.Fatalf("expected deny block audit entry, got %+v", entries[3])
 	}
 }
 

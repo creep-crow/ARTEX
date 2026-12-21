@@ -138,7 +138,16 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="text-sm">{d.channel_name}</TableCell>
+                  <TableCell className="text-sm">
+                    <div className="flex items-center gap-1.5">
+                      <span>{d.channel_name}</span>
+                      {d.channel_id == null && (
+                        <Badge variant="outline" className="text-muted-foreground shrink-0 text-xs">
+                          已删除
+                        </Badge>
+                      )}
+                    </div>
+                  </TableCell>
                   <TableCell>
                     <Badge variant="outline" className={toneClasses[statusMeta("delivery", d.state).tone]}>
                       {statusMeta("delivery", d.state).label}
@@ -147,8 +156,8 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
                   <TableCell className="text-muted-foreground text-sm">{d.attempts}</TableCell>
                   <TableCell className="text-muted-foreground max-w-md text-xs break-all">{d.last_error}</TableCell>
                   <TableCell>
-                    {/* 只有失败/跳过的才给重发入口：已送达的重发会造成重复推送。 */}
-                    {(d.state === "failed" || d.state === "skipped") && (
+                    {/* 只有失败/跳过且渠道仍存在时才给重发入口：已送达的重发会造成重复推送，已删渠道无法投递。 */}
+                    {(d.state === "failed" || d.state === "skipped") && d.channel_id != null && (
                       <Button size="sm" variant="outline" onClick={() => retry(d.id)}>
                         <RotateCcwIcon /> 重发
                       </Button>

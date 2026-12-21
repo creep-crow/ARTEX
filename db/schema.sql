@@ -1385,11 +1385,14 @@ CREATE INDEX IF NOT EXISTS idx_notification_events_pending
 -- 投递任务：一条事件 × 一个启用渠道 = 一行。fan-out 在事务外做，所以渠道
 -- 后开不会补历史(与 agent_triggers 的「迟开 trigger 不补历史」语义一致，
 -- 避免启用渠道时一次性刷屏历史积压)。
--- channel_id 级联删除：渠道配置都没了，其投递历史无意义。
+-- channel_id 设为可空并 ON DELETE SET NULL：删除渠道立即移除敏感配置，
+-- 同时保留投递审计历史，并通过 channel_name / channel_kind 快照保持可读。
 CREATE TABLE IF NOT EXISTS notification_deliveries (
     id          BIGSERIAL PRIMARY KEY,
     event_id    BIGINT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
-    channel_id  BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    channel_id  BIGINT REFERENCES notification_channels(id) ON DELETE SET NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    channel_kind TEXT NOT NULL DEFAULT '',
     -- pending 待发 / sent 已发 / failed 重试耗尽(可手动重发) / skipped 渠道停用或批次取消
     -- pending 待发 / sending 已被某 dispatcher 领取(租约未到期) / sent 已发 /
     -- failed 重试耗尽或永久失败(可手动重发) / skipped 渠道停用。取值不加 CHECK，
@@ -1406,6 +1409,44 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     sent_at     TIMESTAMPTZ
 );
+-- 补旧库：先新增并回填渠道快照列，再放开 channel_id 可空并切换为 ON DELETE SET NULL。
+ALTER TABLE notification_deliveries ADD COLUMN IF NOT EXISTS channel_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE notification_deliveries ADD COLUMN IF NOT EXISTS channel_kind TEXT NOT NULL DEFAULT '';
+UPDATE notification_deliveries d
+SET channel_name = CASE WHEN d.channel_name = '' THEN c.name ELSE d.channel_name END,
+    channel_kind = CASE WHEN d.channel_kind = '' THEN c.kind ELSE d.channel_kind END
+FROM notification_channels c
+WHERE c.id = d.channel_id
+  AND (d.channel_name = '' OR d.channel_kind = '');
+DO $$
+DECLARE
+    cname text;
+    replaced boolean := false;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'notification_deliveries'::regclass
+          AND attname = 'channel_id'
+          AND attnotnull
+    ) THEN
+        ALTER TABLE notification_deliveries ALTER COLUMN channel_id DROP NOT NULL;
+    END IF;
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'notification_deliveries'::regclass
+          AND contype = 'f'
+          AND confrelid = 'notification_channels'::regclass
+          AND confdeltype <> 'n'
+    LOOP
+        EXECUTE 'ALTER TABLE notification_deliveries DROP CONSTRAINT ' || quote_ident(cname);
+        replaced := true;
+    END LOOP;
+    IF replaced THEN
+        ALTER TABLE notification_deliveries
+            ADD CONSTRAINT notification_deliveries_channel_id_fkey
+            FOREIGN KEY (channel_id) REFERENCES notification_channels(id) ON DELETE SET NULL;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due
     ON notification_deliveries(next_attempt_at) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_history
