@@ -325,3 +325,88 @@ test("usePollingQuery preserves overlap prevention, resetKey reload, retry, and 
     env.restore();
   }
 });
+
+test("switching views between mutually exclusive token queries fetches once without duplicating or re-fetching sibling queries", async () => {
+  const env = createFakeBrowserEnv(false);
+  let coreCalls = 0;
+  let oldTokenCalls = 0;
+  let newTokenCalls = 0;
+
+  try {
+    const fetchCore = async () => {
+      coreCalls += 1;
+      return { core: coreCalls };
+    };
+    const fetchOldTokens = async () => {
+      oldTokenCalls += 1;
+      return { old: oldTokenCalls };
+    };
+    const fetchNewTokens = async () => {
+      newTokenCalls += 1;
+      return { new: newTokenCalls };
+    };
+
+    let view = "old";
+    const hook = mountHook(() => {
+      const core = usePollingQuery(fetchCore, { intervalMs: 5000 });
+      const oldTokens = usePollingQuery(fetchOldTokens, { intervalMs: 5000, enabled: view === "old" });
+      const newTokens = usePollingQuery(fetchNewTokens, { intervalMs: 15000, enabled: view === "new" });
+      return { core, oldTokens, newTokens };
+    });
+    await flushMicrotasks();
+
+    assert.equal(coreCalls, 1);
+    assert.equal(oldTokenCalls, 1);
+    assert.equal(newTokenCalls, 0);
+    assert.equal(env.activeTimerCount, 2);
+
+    // Switch to "new" view: fetches newTokens exactly once, does not re-fetch core or oldTokens.
+    view = "new";
+    hook.rerender();
+    await flushMicrotasks();
+    assert.equal(coreCalls, 1);
+    assert.equal(oldTokenCalls, 1);
+    assert.equal(newTokenCalls, 1);
+    assert.equal(env.activeTimerCount, 2);
+
+    // Ticks and visibility catch-up only poll active queries (core + newTokens), never oldTokens.
+    env.tickAll();
+    await flushMicrotasks();
+    assert.equal(coreCalls, 2);
+    assert.equal(oldTokenCalls, 1);
+    assert.equal(newTokenCalls, 2);
+
+    env.doc.setHidden(true);
+    env.tickAll();
+    await flushMicrotasks();
+    assert.equal(coreCalls, 2);
+    assert.equal(oldTokenCalls, 1);
+    assert.equal(newTokenCalls, 2);
+
+    env.doc.setHidden(false);
+    await flushMicrotasks();
+    assert.equal(coreCalls, 3);
+    assert.equal(oldTokenCalls, 1);
+    assert.equal(newTokenCalls, 3);
+
+    // Switch back to "old" view: fetches oldTokens once, stops newTokens, does not re-fetch core.
+    view = "old";
+    hook.rerender();
+    await flushMicrotasks();
+    assert.equal(coreCalls, 3);
+    assert.equal(oldTokenCalls, 2);
+    assert.equal(newTokenCalls, 3);
+
+    env.tickAll();
+    await flushMicrotasks();
+    assert.equal(coreCalls, 4);
+    assert.equal(oldTokenCalls, 3);
+    assert.equal(newTokenCalls, 3);
+
+    hook.unmount();
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+  } finally {
+    env.restore();
+  }
+});
