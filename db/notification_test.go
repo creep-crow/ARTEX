@@ -738,39 +738,141 @@ func TestSaveNotificationChannelKeepsExplicitZeroRate(t *testing.T) {
 	}
 }
 
-// TestDeleteChannelCascadesDeliveries 锁住外键行为：渠道删除后其投递历史一并消失
-// （配置都没了，历史无从解读），但事件本身要留下——它可能还被别的渠道引用。
-func TestDeleteChannelCascadesDeliveries(t *testing.T) {
+// TestDeleteChannelPreservesAuditDeliveries 锁住外键与事务行为：渠道删除立即清除
+// 敏感配置，未完成投递置 skipped，已发送历史通过 ON DELETE SET NULL 与渠道快照列
+// 保留可读，且事件本身不被删除；对已删渠道的历史投递手动重发会被明确拒绝。
+func TestDeleteChannelPreservesAuditDeliveries(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
 	ch := newTestChannel(t, d, notify.KindDingTalk, NotifyModeRealtime, `{}`)
-	ev := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high"})
+	evSent := addTestEvent(t, d, notify.EventFindingCreated, 9101, notify.Snapshot{Severity: "high", Name: "已送达漏洞"})
+	evPending := addTestEvent(t, d, notify.EventFindingCreated, 9102, notify.Snapshot{Severity: "high", Name: "待发漏洞"})
 	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
 		t.Fatal(err)
 	}
-	var before int
-	if err := d.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, ch.ID).Scan(&before); err != nil {
+	var sentID, pendingID int64
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, evSent, ch.ID).Scan(&sentID); err != nil {
 		t.Fatal(err)
 	}
-	if before == 0 {
-		t.Fatal("前置条件不成立：未产生投递")
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, evPending, ch.ID).Scan(&pendingID); err != nil {
+		t.Fatal(err)
 	}
+	if err := d.MarkDeliveriesSent(ctx, []int64{sentID}); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := d.DeleteNotificationChannel(ctx, ch.ID); err != nil {
 		t.Fatal(err)
 	}
-	var after int
-	if err := d.QueryRow(`SELECT count(*) FROM notification_deliveries WHERE channel_id=$1`, ch.ID).Scan(&after); err != nil {
+
+	// 渠道行及敏感 config 必须立即消失。
+	var chExists bool
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM notification_channels WHERE id=$1)`, ch.ID).Scan(&chExists); err != nil {
 		t.Fatal(err)
 	}
-	if after != 0 {
-		t.Fatalf("渠道删除后其投递应级联删除，仍有 %d 条", after)
+	if chExists {
+		t.Fatal("渠道删除后 notification_channels 行不应残留")
 	}
+
+	// 历史投递必须保留，且通过 ListNotificationDeliveries 可读。
+	list, _, err := d.ListNotificationDeliveries(ctx, NotificationDeliveryFilter{}, 1, 200)
+	if err != nil {
+		t.Fatalf("ListNotificationDeliveries 失败: %v", err)
+	}
+	byID := map[int64]*NotificationDelivery{}
+	for _, dl := range list {
+		byID[dl.ID] = dl
+	}
+	gotSent := byID[sentID]
+	if gotSent == nil {
+		t.Fatal("已发送投递应保留并可查出")
+	}
+	if gotSent.ChannelID != nil || gotSent.Channel != nil {
+		t.Fatalf("已删渠道的投递 channel_id/Channel 应为 nil，得到 id=%v ch=%+v", gotSent.ChannelID, gotSent.Channel)
+	}
+	if gotSent.State != NotifyStateSent || gotSent.ChannelName != ch.Name || gotSent.ChannelKind != ch.Kind {
+		t.Fatalf("已发送投递快照不符: state=%s name=%q kind=%q", gotSent.State, gotSent.ChannelName, gotSent.ChannelKind)
+	}
+	gotPending := byID[pendingID]
+	if gotPending == nil {
+		t.Fatal("原 pending 投递应保留为 skipped")
+	}
+	if gotPending.ChannelID != nil || gotPending.State != NotifyStateSkipped {
+		t.Fatalf("原 pending 投递应为 skipped 且 channel_id=nil，得到 state=%s id=%v", gotPending.State, gotPending.ChannelID)
+	}
+	if gotPending.ChannelName != ch.Name || gotPending.ChannelKind != ch.Kind {
+		t.Fatalf("skipped 投递快照不符: name=%q kind=%q", gotPending.ChannelName, gotPending.ChannelKind)
+	}
+
+	// 对 channel_id=NULL 的投递手动重发必须报错且不得改回 pending。
+	if err := d.RetryNotificationDelivery(ctx, pendingID); err == nil {
+		t.Fatal("已删渠道的投递不应允许手动重发")
+	}
+	var stateAfterRetry string
+	if err := d.QueryRow(`SELECT state FROM notification_deliveries WHERE id=$1`, pendingID).Scan(&stateAfterRetry); err != nil {
+		t.Fatal(err)
+	}
+	if stateAfterRetry != NotifyStateSkipped {
+		t.Fatalf("被拒绝的重发不应修改状态，得到 %s", stateAfterRetry)
+	}
+
 	var evExists bool
-	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM notification_events WHERE id=$1)`, ev).Scan(&evExists); err != nil {
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM notification_events WHERE id=$1)`, evSent).Scan(&evExists); err != nil {
 		t.Fatal(err)
 	}
 	if !evExists {
 		t.Fatal("删渠道不应连带删除事件本身")
+	}
+}
+
+func TestSchemaMigrationNotificationDeliveriesIdempotent(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	ch := newTestChannel(t, d, notify.KindFeishu, NotifyModeRealtime, `{}`)
+	ev := addTestEvent(t, d, notify.EventFindingCreated, 9103, notify.Snapshot{Severity: "medium", Name: "迁移回填测试"})
+	if _, _, err := d.FanOutPendingEvents(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	var dlID int64
+	if err := d.QueryRow(`SELECT id FROM notification_deliveries WHERE event_id=$1 AND channel_id=$2`, ev, ch.ID).Scan(&dlID); err != nil {
+		t.Fatal(err)
+	}
+	// 清空快照列以模拟旧库升级前状态，再重跑 schemaSQL 验证幂等回填。
+	if _, err := d.Exec(`UPDATE notification_deliveries SET channel_name='', channel_kind='' WHERE id=$1`, dlID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(schemaSQL); err != nil {
+		t.Fatalf("重跑 schemaSQL 失败: %v", err)
+	}
+	if _, err := d.Exec(schemaSQL); err != nil {
+		t.Fatalf("第二次重跑 schemaSQL 失败: %v", err)
+	}
+	var gotName, gotKind string
+	if err := d.QueryRow(`SELECT channel_name, channel_kind FROM notification_deliveries WHERE id=$1`, dlID).Scan(&gotName, &gotKind); err != nil {
+		t.Fatal(err)
+	}
+	if gotName != ch.Name || gotKind != ch.Kind {
+		t.Fatalf("回填快照不符: got=(%q,%q) want=(%q,%q)", gotName, gotKind, ch.Name, ch.Kind)
+	}
+	var channelIDNotNull bool
+	if err := d.QueryRow(`SELECT attnotnull FROM pg_attribute WHERE attrelid='notification_deliveries'::regclass AND attname='channel_id'`).Scan(&channelIDNotNull); err != nil {
+		t.Fatal(err)
+	}
+	if channelIDNotNull {
+		t.Fatal("notification_deliveries.channel_id 应为可空")
+	}
+	var deliveryDelType, interceptDelType string
+	if err := d.QueryRow(`SELECT confdeltype::text FROM pg_constraint WHERE conrelid='notification_deliveries'::regclass AND contype='f' AND confrelid='notification_channels'::regclass`).Scan(&deliveryDelType); err != nil {
+		t.Fatal(err)
+	}
+	if deliveryDelType != "n" {
+		t.Fatalf("notification_deliveries.channel_id FK 应为 ON DELETE SET NULL (n)，得到 %q", deliveryDelType)
+	}
+	if err := d.QueryRow(`SELECT confdeltype::text FROM pg_constraint WHERE conrelid='intercept_pending'::regclass AND contype='f' AND confrelid='conversations'::regclass`).Scan(&interceptDelType); err != nil {
+		t.Fatal(err)
+	}
+	if interceptDelType != "n" {
+		t.Fatalf("intercept_pending.conversation_id FK 应为 ON DELETE SET NULL (n)，得到 %q", interceptDelType)
 	}
 }
 
