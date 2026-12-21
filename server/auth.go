@@ -32,6 +32,7 @@ const (
 	sessionCookieName = "artex_token"
 	sessionTTL        = 7 * 24 * time.Hour
 	authSubject       = "ARTEX"
+	defaultAuthRole   = "admin"
 	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
@@ -60,6 +61,7 @@ const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
 // an in-memory session store while production always uses *db.DB.
 type authSessionStore interface {
 	CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
+	CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
 	ValidateAuthSession(tokenHash string) (*db.AuthSession, error)
 	RevokeAuthSessionByHash(tokenHash, reason string) (*db.AuthSession, error)
 	RevokeAllAuthSessions(reason string) ([]db.AuthSession, error)
@@ -218,6 +220,45 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
+// authActor represents the authenticated principal derived from a validated
+// PostgreSQL session.
+type authActor struct {
+	Actor string
+	Role  string
+}
+
+type authActorCtxKey struct{}
+
+func withAuthActor(ctx context.Context, actor authActor) context.Context {
+	return context.WithValue(ctx, authActorCtxKey{}, actor)
+}
+
+func authActorFromContext(ctx context.Context) (authActor, bool) {
+	if ctx == nil {
+		return authActor{}, false
+	}
+	a, ok := ctx.Value(authActorCtxKey{}).(authActor)
+	if !ok || strings.TrimSpace(a.Actor) == "" {
+		return authActor{}, false
+	}
+	return a, true
+}
+
+func authActorFromSession(sess *db.AuthSession) authActor {
+	if sess == nil {
+		return authActor{Actor: authSubject, Role: defaultAuthRole}
+	}
+	subject := strings.TrimSpace(sess.Subject)
+	if subject == "" {
+		subject = authSubject
+	}
+	role := strings.TrimSpace(sess.Role)
+	if role == "" {
+		role = defaultAuthRole
+	}
+	return authActor{Actor: subject, Role: role}
+}
+
 func generateOpaqueToken() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
@@ -233,8 +274,13 @@ func authSubjectFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	sub, _ := ctx.Value(authSubjectKey{}).(string)
-	return sub
+	if sub, ok := ctx.Value(authSubjectKey{}).(string); ok && strings.TrimSpace(sub) != "" {
+		return sub
+	}
+	if actor, ok := authActorFromContext(ctx); ok {
+		return actor.Actor
+	}
+	return ""
 }
 
 func generateSessionID() (string, error) {
@@ -570,7 +616,9 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*d
 	return sess, transport, true
 }
 
-// requireAuth wraps h with PostgreSQL session validation.
+// requireAuth wraps h with PostgreSQL session validation and injects the
+// authenticated actor identity into the request context for downstream
+// governance and intercept audit logging.
 // /api/auth/* and /api/health are exempt (authenticated /api/auth/* endpoints
 // validate the session inside their handlers).
 func (s *Server) requireAuth(h http.Handler) http.Handler {
@@ -584,7 +632,9 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		if !ok {
 			return
 		}
-		ctx := context.WithValue(r.Context(), authSubjectKey{}, sess.Subject)
+		actor := authActorFromSession(sess)
+		ctx := withAuthActor(r.Context(), actor)
+		ctx = context.WithValue(ctx, authSubjectKey{}, actor.Actor)
 		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

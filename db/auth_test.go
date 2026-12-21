@@ -20,7 +20,7 @@ func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	sessID1 := "test-ses-1-" + suffix
@@ -119,7 +119,7 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	revokedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	ev := AuthAuditEvent{
@@ -190,7 +190,7 @@ func TestUpdatePasswordAndRevokeAllSessionsRollbackOnRevokeFailure(t *testing.T)
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	settingKey := "test.auth.password_hash." + suffix
@@ -280,6 +280,7 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 		"guard_attributions",
 		"traffic_filter_presets",
 		"proxy_rewrite_rules",
+		"governance_audit_events",
 		"auth_sessions",
 		"auth_audit_events",
 	} {
@@ -297,6 +298,10 @@ func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing
 		"idx_traffic_filter_presets_order",
 		"idx_proxy_rewrite_rules_scope",
 		"idx_proxy_rewrite_rules_enabled",
+		"idx_governance_audit_decided_at",
+		"idx_governance_audit_resource",
+		"idx_governance_audit_action",
+		"idx_governance_audit_actor",
 		"idx_auth_sessions_active",
 		"idx_auth_sessions_subject_active",
 		"idx_auth_sessions_expires_at",

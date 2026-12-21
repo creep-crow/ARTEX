@@ -2,9 +2,19 @@
 
 import * as React from "react";
 
-import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
+import {
+  ArchiveXIcon,
+  BotIcon,
+  HistoryIcon,
+  ListFilterIcon,
+  PencilIcon,
+  PlusIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { PolicyAuditLogPanel } from "@/components/governance/policy-audit-log";
+import { ChangeReasonDialog } from "@/components/governance/reason-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -119,6 +129,7 @@ type RuleForm = {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  reason: string;
 };
 
 const defaultForm = (): RuleForm => ({
@@ -133,6 +144,7 @@ const defaultForm = (): RuleForm => ({
   timeout_enabled: true,
   timeout_seconds: 60,
   timeout_action: "deny",
+  reason: "",
 });
 
 // ---- small components ----
@@ -176,6 +188,7 @@ function JudgeCard() {
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [usage, setUsage] = React.useState<JudgeUsage | null>(null);
+  const [pendingJudgeAction, setPendingJudgeAction] = React.useState<"save" | "restore" | null>(null);
 
   // 审批用量统计:失败不打断配置页,仅在开启时拉取。
   const loadUsage = React.useCallback(async () => {
@@ -212,29 +225,23 @@ function JudgeCard() {
     setCfg((c) => ({ ...c, ...p }));
   }
 
-  async function save() {
+  async function confirmJudgeAction(reason: string) {
+    if (!pendingJudgeAction) return;
     setSaving(true);
     try {
-      await api.interceptSetJudgeConfig(cfg);
-      toast.success("模型兜底配置已保存");
-      await load(); // 回读:提示词若清空则回填内置模板
+      if (pendingJudgeAction === "save") {
+        await api.interceptSetJudgeConfig({ ...cfg, reason });
+        toast.success("模型兜底配置已保存并写入审计日志");
+        await load();
+      } else {
+        await api.interceptSetJudgeConfig({ ...cfg, prompt: "", reason });
+        const j = await api.interceptGetJudgeConfig();
+        setCfg(j);
+        toast.success("已恢复内置默认模板并写入审计日志");
+      }
+      setPendingJudgeAction(null);
     } catch (e) {
-      toast.error("保存失败: " + (e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function restorePrompt() {
-    // 清空提示词并保存 → 服务端下次返回内置模板全文,回填到输入框。
-    setSaving(true);
-    try {
-      await api.interceptSetJudgeConfig({ ...cfg, prompt: "" });
-      const j = await api.interceptGetJudgeConfig();
-      setCfg(j);
-      toast.success("已恢复内置默认模板");
-    } catch (e) {
-      toast.error("恢复失败: " + (e as Error).message);
+      toast.error("操作失败: " + (e as Error).message);
     } finally {
       setSaving(false);
     }
@@ -309,7 +316,13 @@ function JudgeCard() {
                   <p className="text-sm font-medium">审批提示词</p>
                   <p className="text-xs text-muted-foreground">模型据此判定 ALLOW / ASK / DENY，可直接编辑</p>
                 </div>
-                <Button variant="ghost" size="sm" className="h-7 text-xs" onClick={restorePrompt} disabled={saving}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setPendingJudgeAction("restore")}
+                  disabled={saving}
+                >
                   恢复默认模板
                 </Button>
               </div>
@@ -412,10 +425,20 @@ function JudgeCard() {
       )}
 
       <div className="flex justify-end">
-        <Button size="sm" onClick={save} disabled={saving || loading}>
+        <Button size="sm" onClick={() => setPendingJudgeAction("save")} disabled={saving || loading}>
           {saving ? "保存中…" : "保存配置"}
         </Button>
       </div>
+
+      <ChangeReasonDialog
+        open={!!pendingJudgeAction}
+        onOpenChange={(o) => !o && setPendingJudgeAction(null)}
+        title={pendingJudgeAction === "restore" ? "恢复模型兜底默认提示词模板" : "保存模型兜底审批配置"}
+        description="修改全局模型兜底审批策略会影响所有未命中显式规则的工具调用判定，必须填写变更原因并写入不可变策略审计日志。"
+        confirmLabel={pendingJudgeAction === "restore" ? "确认恢复" : "确认保存"}
+        submitting={saving}
+        onConfirm={confirmJudgeAction}
+      />
     </div>
   );
 }
@@ -438,7 +461,14 @@ export default function InterceptPage() {
   const [enabledTools, setEnabledTools] = React.useState<Set<string>>(new Set());
   const [scopeLoading, setScopeLoading] = React.useState(false);
   const [scopeSaving, setScopeSaving] = React.useState(false);
+  const [scopeReason, setScopeReason] = React.useState("");
   const [scopeTools, setScopeTools] = React.useState<string[]>([]); // 页头信息条:当前进入拦截的工具
+
+  // ---- revoke / toggle reason dialog ----
+  const [pendingRuleAction, setPendingRuleAction] = React.useState<
+    { type: "revoke"; rule: InterceptRule } | { type: "toggle"; rule: InterceptRule; nextEnabled: boolean } | null
+  >(null);
+  const [ruleActionSubmitting, setRuleActionSubmitting] = React.useState(false);
 
   // ---- data ----
 
@@ -499,6 +529,7 @@ export default function InterceptPage() {
   }
 
   function openEdit(rule: InterceptRule) {
+    if (rule.status === "revoked") return;
     setEditing(rule);
     setForm({
       name: rule.name,
@@ -512,6 +543,7 @@ export default function InterceptPage() {
       timeout_enabled: rule.timeout_enabled,
       timeout_seconds: rule.timeout_seconds,
       timeout_action: rule.timeout_action,
+      reason: "",
     });
     setRegexErr("");
     setOpen(true);
@@ -530,14 +562,19 @@ export default function InterceptPage() {
       toast.error("正则表达式语法无效");
       return;
     }
+    if (!form.reason.trim()) {
+      toast.error("请填写本次策略变更的原因");
+      return;
+    }
     setSaving(true);
     try {
+      const payload = { ...form, reason: form.reason.trim() };
       if (editing) {
-        await api.updateInterceptRule(editing.id, form);
-        toast.success("规则已更新");
+        await api.updateInterceptRule(editing.id, payload);
+        toast.success("规则已更新并写入审计日志");
       } else {
-        await api.createInterceptRule(form);
-        toast.success("规则已创建");
+        await api.createInterceptRule(payload);
+        toast.success("规则已创建并写入审计日志");
       }
       setOpen(false);
       await load();
@@ -548,28 +585,30 @@ export default function InterceptPage() {
     }
   }
 
-  async function handleDelete(id: number) {
+  async function handleConfirmRuleAction(reason: string) {
+    if (!pendingRuleAction) return;
+    setRuleActionSubmitting(true);
     try {
-      await api.deleteInterceptRule(id);
-      toast.success("规则已删除");
+      if (pendingRuleAction.type === "revoke") {
+        await api.revokeInterceptRule(pendingRuleAction.rule.id, reason);
+        toast.success("规则已软删除撤销并写入审计日志");
+      } else {
+        await api.toggleInterceptRule(pendingRuleAction.rule.id, pendingRuleAction.nextEnabled, reason);
+        toast.success(pendingRuleAction.nextEnabled ? "规则已启用并记录审计" : "规则已停用并记录审计");
+      }
+      setPendingRuleAction(null);
       await load();
     } catch (e) {
       toast.error((e as Error).message);
-    }
-  }
-
-  async function handleToggle(rule: InterceptRule) {
-    try {
-      await api.toggleInterceptRule(rule.id, !rule.enabled);
-      await load();
-    } catch (e) {
-      toast.error((e as Error).message);
+    } finally {
+      setRuleActionSubmitting(false);
     }
   }
 
   // ---- scope handlers ----
 
   async function openScope() {
+    setScopeReason("");
     setScopeOpen(true);
     setScopeLoading(true);
     try {
@@ -593,10 +632,14 @@ export default function InterceptPage() {
   }
 
   async function saveScope() {
+    if (!scopeReason.trim()) {
+      toast.error("请填写调整拦截范围的变更原因");
+      return;
+    }
     setScopeSaving(true);
     try {
-      await api.interceptSetToolConfig([...enabledTools]);
-      toast.success("拦截范围已保存");
+      await api.interceptSetToolConfig([...enabledTools], scopeReason.trim());
+      toast.success("拦截范围已保存并写入审计日志");
       setScopeTools([...enabledTools]);
       setScopeOpen(false);
     } catch (e) {
@@ -660,6 +703,10 @@ export default function InterceptPage() {
         <TabsList>
           <TabsTrigger value="rules">拦截规则</TabsTrigger>
           <TabsTrigger value="judge">模型配置</TabsTrigger>
+          <TabsTrigger value="audit" className="gap-1.5">
+            <HistoryIcon className="h-3.5 w-3.5" />
+            策略审计日志
+          </TabsTrigger>
         </TabsList>
 
         {/* ---- tab: 拦截规则 ---- */}
@@ -695,55 +742,103 @@ export default function InterceptPage() {
                       <TableHead className="w-[80px]">类型</TableHead>
                       <TableHead>模式</TableHead>
                       <TableHead className="w-[72px]">策略</TableHead>
+                      <TableHead className="w-[82px] text-center">状态</TableHead>
                       <TableHead className="w-[64px] text-center">启用</TableHead>
                       <TableHead className="w-[80px]" />
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {rules.map((rule) => (
-                      <TableRow key={rule.id} className={!rule.enabled ? "opacity-40" : ""}>
-                        <TableCell>
-                          <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
-                        </TableCell>
-                        <TableCell className="font-medium text-sm">{rule.name}</TableCell>
-                        <TableCell>
-                          <span className="text-xs text-muted-foreground">
-                            {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <span className="text-xs text-muted-foreground">
-                            {rule.match_type === "regex" ? "正则" : "字符串"}
-                          </span>
-                        </TableCell>
-                        <TableCell className="max-w-[220px]">
-                          <code className="block truncate rounded bg-muted px-1.5 py-0.5 text-xs font-mono">
-                            {rule.pattern}
-                          </code>
-                        </TableCell>
-                        <TableCell>
-                          <ActionBadge action={rule.action} />
-                        </TableCell>
-                        <TableCell className="text-center">
-                          <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
-                        </TableCell>
-                        <TableCell>
-                          <div className="flex items-center justify-end gap-0.5">
-                            <Button size="icon" variant="ghost" className="h-7 w-7" onClick={() => openEdit(rule)}>
-                              <PencilIcon className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              className="h-7 w-7 text-destructive hover:text-destructive"
-                              onClick={() => handleDelete(rule.id)}
-                            >
-                              <Trash2Icon className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    ))}
+                    {rules.map((rule) => {
+                      const isRevoked = rule.status === "revoked";
+                      return (
+                        <TableRow
+                          key={rule.id}
+                          className={isRevoked ? "opacity-55 bg-muted/20" : !rule.enabled ? "opacity-45" : ""}
+                        >
+                          <TableCell>
+                            <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
+                          </TableCell>
+                          <TableCell className="font-medium text-sm">
+                            <div className="flex flex-col gap-0.5">
+                              <span className={isRevoked ? "line-through text-muted-foreground" : ""}>{rule.name}</span>
+                              {isRevoked && (
+                                <span
+                                  className="text-[11px] font-normal text-destructive/80 truncate max-w-[220px]"
+                                  title={rule.revocation_reason}
+                                >
+                                  已由 {rule.revoked_by || "管理员"} 撤销：{rule.revocation_reason || "无原因"}
+                                </span>
+                              )}
+                            </div>
+                          </TableCell>
+                          <TableCell>
+                            <span className="text-xs text-muted-foreground">
+                              {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
+                            </span>
+                          </TableCell>
+                          <TableCell>
+                            <span className="text-xs text-muted-foreground">
+                              {rule.match_type === "regex" ? "正则" : "字符串"}
+                            </span>
+                          </TableCell>
+                          <TableCell className="max-w-[220px]">
+                            <code className="block truncate rounded bg-muted px-1.5 py-0.5 text-xs font-mono">
+                              {rule.pattern}
+                            </code>
+                          </TableCell>
+                          <TableCell>
+                            <ActionBadge action={rule.action} />
+                          </TableCell>
+                          <TableCell className="text-center">
+                            {isRevoked ? (
+                              <Badge variant="outline" className="border-destructive/60 text-destructive text-[10px]">
+                                已撤销
+                              </Badge>
+                            ) : (
+                              <Badge
+                                variant="outline"
+                                className="border-emerald-400/70 text-emerald-700 dark:text-emerald-400 text-[10px]"
+                              >
+                                生效中
+                              </Badge>
+                            )}
+                          </TableCell>
+                          <TableCell className="text-center">
+                            <Switch
+                              checked={rule.enabled && !isRevoked}
+                              disabled={isRevoked}
+                              onCheckedChange={(next) =>
+                                setPendingRuleAction({ type: "toggle", rule, nextEnabled: next })
+                              }
+                            />
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center justify-end gap-0.5">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                disabled={isRevoked}
+                                title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
+                                onClick={() => openEdit(rule)}
+                              >
+                                <PencilIcon className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-destructive hover:text-destructive"
+                                disabled={isRevoked}
+                                title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
+                                onClick={() => setPendingRuleAction({ type: "revoke", rule })}
+                              >
+                                <ArchiveXIcon className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
                   </TableBody>
                 </Table>
               )}
@@ -754,6 +849,11 @@ export default function InterceptPage() {
         {/* ---- tab: 模型配置 ---- */}
         <TabsContent value="judge" className="mt-4">
           <JudgeCard />
+        </TabsContent>
+
+        {/* ---- tab: 策略审计日志（只读不可变） ---- */}
+        <TabsContent value="audit" className="mt-4">
+          <PolicyAuditLogPanel />
         </TabsContent>
       </Tabs>
 
@@ -900,13 +1000,26 @@ export default function InterceptPage() {
                 启用此规则
               </Label>
             </div>
+
+            <Field label="变更原因（必填）">
+              <Textarea
+                placeholder={editing ? "例如：调整规则优先级以优先拦截高危删除命令" : "例如：新增高危命令拦截规则"}
+                value={form.reason}
+                onChange={(e) => set({ reason: e.target.value })}
+                rows={2}
+                className="resize-none"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                将与操作者和变更前后快照一同原子写入不可变策略审计日志
+              </p>
+            </Field>
           </div>
 
           <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
             <Button variant="outline" onClick={() => setOpen(false)}>
               取消
             </Button>
-            <Button onClick={handleSave} disabled={saving || !!regexErr}>
+            <Button onClick={handleSave} disabled={saving || !!regexErr || !form.reason.trim()}>
               {saving ? "保存中…" : "保存"}
             </Button>
           </SheetFooter>
@@ -968,16 +1081,58 @@ export default function InterceptPage() {
             )}
           </div>
 
-          <div className="shrink-0 border-t px-6 py-3 flex justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
-              取消
-            </Button>
-            <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading}>
-              {scopeSaving ? "保存中…" : "保存"}
-            </Button>
+          <div className="shrink-0 border-t px-6 py-3 space-y-3">
+            <div className="space-y-1">
+              <Label htmlFor="scope-change-reason" className="text-xs font-medium">
+                变更原因 <span className="text-destructive">*</span>
+              </Label>
+              <Input
+                id="scope-change-reason"
+                className="h-8 text-xs"
+                placeholder="请说明调整全局工具拦截范围的原因"
+                value={scopeReason}
+                onChange={(e) => setScopeReason(e.target.value)}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
+                取消
+              </Button>
+              <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading || !scopeReason.trim()}>
+                {scopeSaving ? "保存中…" : "保存"}
+              </Button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* ---- revoke / toggle reason dialog ---- */}
+      <ChangeReasonDialog
+        open={!!pendingRuleAction}
+        onOpenChange={(o) => !o && setPendingRuleAction(null)}
+        title={
+          pendingRuleAction?.type === "revoke"
+            ? `撤销拦截规则「${pendingRuleAction.rule.name}」`
+            : pendingRuleAction
+              ? `${pendingRuleAction.nextEnabled ? "启用" : "停用"}拦截规则「${pendingRuleAction.rule.name}」`
+              : ""
+        }
+        description={
+          pendingRuleAction?.type === "revoke"
+            ? "撤销操作采用软删除（status=revoked），历史审批记录的 rule_id 外键与规则快照将永久保留以供合规追溯，撤销后规则不再参与匹配。"
+            : "变更规则启停状态必须填写变更原因，系统会将此次操作原子写入不可变策略审计日志。"
+        }
+        confirmLabel={
+          pendingRuleAction?.type === "revoke"
+            ? "确认撤销规则"
+            : pendingRuleAction?.nextEnabled
+              ? "确认启用"
+              : "确认停用"
+        }
+        destructive={pendingRuleAction?.type === "revoke"}
+        submitting={ruleActionSubmitting}
+        onConfirm={handleConfirmRuleAction}
+      />
     </div>
   );
 }

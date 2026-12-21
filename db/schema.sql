@@ -1045,9 +1045,17 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     timeout_enabled BOOLEAN NOT NULL DEFAULT true,
     timeout_seconds INTEGER NOT NULL DEFAULT 60,
     timeout_action  TEXT    NOT NULL DEFAULT 'deny',
+    status          TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at      TIMESTAMPTZ,
+    revoked_by      TEXT    NOT NULL DEFAULT '',
+    revocation_reason TEXT  NOT NULL DEFAULT '',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1287,9 +1295,17 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     pattern     TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
     builtin     BOOLEAN NOT NULL DEFAULT false,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at  TIMESTAMPTZ,
+    revoked_by  TEXT NOT NULL DEFAULT '',
+    revocation_reason TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_asset_intercept_enabled ON asset_intercept_rules(enabled);
 DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
 CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
@@ -1314,12 +1330,20 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
                     'cidr')),
     pattern     TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at  TIMESTAMPTZ,
+    revoked_by  TEXT NOT NULL DEFAULT '',
+    revocation_reason TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
 -- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)。
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1544,6 +1568,48 @@ CREATE TRIGGER trg_proxy_rewrite_rules_upd BEFORE UPDATE ON proxy_rewrite_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
+-- Q. 治理审计日志（Append-Only Governance Audit Events）
+-- =====================================================================
+-- 记录所有安全策略规则与系统配置的变更事实。
+-- 与业务变更处于同一 SQL 事务内，审计写入失败则整笔事务回滚（fail-closed）。
+-- 数据库级触发器禁止任何 UPDATE / DELETE，确保审计日志不可篡改。
+CREATE TABLE IF NOT EXISTS governance_audit_events (
+    id              BIGSERIAL PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    resource_type   TEXT NOT NULL,
+    resource_id     TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    actor           TEXT NOT NULL,
+    actor_role      TEXT NOT NULL DEFAULT 'admin',
+    decided_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reason          TEXT NOT NULL DEFAULT '',
+    before_snapshot JSONB,
+    after_snapshot  JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_decided_at
+    ON governance_audit_events(decided_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_resource
+    ON governance_audit_events(resource_type, resource_id, decided_at DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_action
+    ON governance_audit_events(action, decided_at DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_actor
+    ON governance_audit_events(actor, decided_at DESC);
+
+CREATE OR REPLACE FUNCTION reject_governance_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'governance_audit_events is append-only; % is not allowed', TG_OP;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_governance_audit_no_update ON governance_audit_events;
+CREATE TRIGGER trg_governance_audit_no_update
+    BEFORE UPDATE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_no_delete ON governance_audit_events;
+CREATE TRIGGER trg_governance_audit_no_delete
+    BEFORE DELETE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+
+-- =====================================================================
 -- Auth: server-side opaque sessions & structured auth audit events
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -1551,12 +1617,14 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     session_id      TEXT NOT NULL UNIQUE,
     token_hash      TEXT NOT NULL UNIQUE,
     subject         TEXT NOT NULL,
+    role            TEXT NOT NULL DEFAULT 'admin',
     source_ip       TEXT NOT NULL DEFAULT '',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at      TIMESTAMPTZ NOT NULL,
     revoked_at      TIMESTAMPTZ,
     revoked_reason  TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE auth_sessions ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'admin';
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_active
     ON auth_sessions(token_hash) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_subject_active

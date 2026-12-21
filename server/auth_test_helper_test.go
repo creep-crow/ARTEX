@@ -19,9 +19,16 @@ func issueTestSessionToken(t *testing.T, s *Server) string {
 // subject (e.g. a synthetic reviewer identity in audit tests).
 func issueTestSessionTokenForSubject(t *testing.T, s *Server, subject string) string {
 	t.Helper()
+	return issueTestSessionTokenForActor(t, s, subject, defaultAuthRole)
+}
+
+// issueTestSessionTokenForActor creates a session token bound to a specific
+// subject and role in PostgreSQL (or the injected authStore).
+func issueTestSessionTokenForActor(t *testing.T, s *Server, subject, role string) string {
+	t.Helper()
 	store := s.sessionStore()
 	if store == nil {
-		t.Fatal("issueTestSessionTokenForSubject: server has no session store")
+		t.Fatal("issueTestSessionTokenForActor: server has no session store")
 	}
 	rawToken, err := generateOpaqueToken()
 	if err != nil {
@@ -32,8 +39,8 @@ func issueTestSessionTokenForSubject(t *testing.T, s *Server, subject string) st
 		t.Fatalf("generateSessionID: %v", err)
 	}
 	tokenHash := hashSessionToken(rawToken)
-	if _, err := store.CreateAuthSession(sessionID, tokenHash, subject, "127.0.0.1", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("CreateAuthSession: %v", err)
+	if _, err := store.CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, "127.0.0.1", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CreateAuthSessionWithRole: %v", err)
 	}
 	if s.m != nil && s.m.pg != nil && s.authStore == nil {
 		pg := s.m.pg
@@ -57,13 +64,21 @@ func newMemoryAuthStore() *memoryAuthStore {
 }
 
 func (m *memoryAuthStore) CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*db.AuthSession, error) {
+	return m.CreateAuthSessionWithRole(sessionID, tokenHash, subject, defaultAuthRole, sourceIP, expiresAt)
+}
+
+func (m *memoryAuthStore) CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*db.AuthSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if role == "" {
+		role = defaultAuthRole
+	}
 	s := &db.AuthSession{
 		ID:        int64(len(m.sessions) + 1),
 		SessionID: sessionID,
 		TokenHash: tokenHash,
 		Subject:   subject,
+		Role:      role,
 		SourceIP:  sourceIP,
 		CreatedAt: time.Now().UTC(),
 		ExpiresAt: expiresAt.UTC(),

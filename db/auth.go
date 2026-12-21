@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -13,6 +14,7 @@ type AuthSession struct {
 	SessionID     string     `json:"session_id"`
 	TokenHash     string     `json:"-"`
 	Subject       string     `json:"subject"`
+	Role          string     `json:"role,omitempty"`
 	SourceIP      string     `json:"source_ip"`
 	CreatedAt     time.Time  `json:"created_at"`
 	ExpiresAt     time.Time  `json:"expires_at"`
@@ -36,15 +38,26 @@ type AuthAuditEvent struct {
 	CreatedAt time.Time  `json:"created_at,omitempty"`
 }
 
-// CreateAuthSession persists a new session row keyed by its SHA-256 token hash.
+// CreateAuthSession persists a new session row keyed by its SHA-256 token hash
+// with the default admin role.
 func (d *DB) CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*AuthSession, error) {
+	return d.CreateAuthSessionWithRole(sessionID, tokenHash, subject, "admin", sourceIP, expiresAt)
+}
+
+// CreateAuthSessionWithRole persists a new session row keyed by its SHA-256
+// token hash with an explicit actor role.
+func (d *DB) CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*AuthSession, error) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = "admin"
+	}
 	var s AuthSession
 	err := d.QueryRow(`
-INSERT INTO auth_sessions (session_id, token_hash, subject, source_ip, expires_at)
-VALUES ($1, $2, $3, $4, $5)
-RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at`,
-		sessionID, tokenHash, subject, sourceIP, expiresAt.UTC(),
-	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt)
+INSERT INTO auth_sessions (session_id, token_hash, subject, role, source_ip, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, session_id, token_hash, subject, role, source_ip, created_at, expires_at`,
+		sessionID, tokenHash, subject, role, sourceIP, expiresAt.UTC(),
+	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.Role, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -56,13 +69,13 @@ RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at
 func (d *DB) ValidateAuthSession(tokenHash string) (*AuthSession, error) {
 	var s AuthSession
 	err := d.QueryRow(`
-SELECT id, session_id, token_hash, subject, source_ip, created_at, expires_at
+SELECT id, session_id, token_hash, subject, role, source_ip, created_at, expires_at
 FROM auth_sessions
 WHERE token_hash = $1
   AND revoked_at IS NULL
   AND expires_at > now()`,
 		tokenHash,
-	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt)
+	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.Role, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -81,9 +94,9 @@ func (d *DB) RevokeAuthSessionByHash(tokenHash, reason string) (*AuthSession, er
 UPDATE auth_sessions
 SET revoked_at = now(), revoked_reason = $2
 WHERE token_hash = $1 AND revoked_at IS NULL
-RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
+RETURNING id, session_id, token_hash, subject, role, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
 		tokenHash, reason,
-	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason)
+	).Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.Role, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -101,7 +114,7 @@ func (d *DB) RevokeAllAuthSessions(reason string) ([]AuthSession, error) {
 UPDATE auth_sessions
 SET revoked_at = now(), revoked_reason = $1
 WHERE revoked_at IS NULL
-RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
+RETURNING id, session_id, token_hash, subject, role, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
 		reason,
 	)
 	if err != nil {
@@ -113,7 +126,7 @@ RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at
 	for rows.Next() {
 		var s AuthSession
 		var revokedAt time.Time
-		if err := rows.Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason); err != nil {
+		if err := rows.Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.Role, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason); err != nil {
 			return nil, err
 		}
 		t := revokedAt
@@ -148,7 +161,7 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
 UPDATE auth_sessions
 SET revoked_at = now(), revoked_reason = $1
 WHERE revoked_at IS NULL
-RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
+RETURNING id, session_id, token_hash, subject, role, source_ip, created_at, expires_at, revoked_at, revoked_reason`,
 		reason,
 	)
 	if err != nil {
@@ -159,7 +172,7 @@ RETURNING id, session_id, token_hash, subject, source_ip, created_at, expires_at
 	for rows.Next() {
 		var s AuthSession
 		var revokedAt time.Time
-		if err := rows.Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason); err != nil {
+		if err := rows.Scan(&s.ID, &s.SessionID, &s.TokenHash, &s.Subject, &s.Role, &s.SourceIP, &s.CreatedAt, &s.ExpiresAt, &revokedAt, &s.RevokedReason); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}

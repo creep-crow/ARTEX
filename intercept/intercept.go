@@ -217,7 +217,7 @@ func (i *Interceptor) loadLocked() error {
 	}
 	var out []compiledRule
 	for _, r := range rules {
-		if !r.Enabled {
+		if !r.Enabled || r.Status == db.RuleStatusRevoked {
 			continue
 		}
 		cr := compiledRule{InterceptRule: r}
@@ -318,11 +318,61 @@ func (i *Interceptor) GetEnabledTools() ([]string, error) {
 // SetEnabledTools persists the list of tool names that should enter the intercept
 // rule system, then invalidates the cache so the next call picks up the new list.
 func (i *Interceptor) SetEnabledTools(tools []string) error {
+	return i.SetEnabledToolsAudited(context.Background(), tools, db.GovernanceAuditInput{})
+}
+
+// SetEnabledToolsAudited persists intercept_enabled_tools and appends a
+// config.updated audit event in one SQL transaction.
+func (i *Interceptor) SetEnabledToolsAudited(ctx context.Context, tools []string, audit db.GovernanceAuditInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	beforeTools, err := i.GetEnabledTools()
+	if err != nil {
+		return err
+	}
 	b, err := json.Marshal(tools)
 	if err != nil {
 		return err
 	}
-	if err := i.store.SetSetting("intercept_enabled_tools", string(b)); err != nil {
+	if d, ok := i.store.(*db.DB); ok {
+		beforeSnap, err := json.Marshal(map[string]any{"enabled_tools": beforeTools})
+		if err != nil {
+			return err
+		}
+		afterSnap, err := json.Marshal(map[string]any{"enabled_tools": tools})
+		if err != nil {
+			return err
+		}
+
+		tx, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+			"intercept_enabled_tools", string(b)); err != nil {
+			return err
+		}
+		if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, db.GovernanceAuditEvent{
+			ResourceType:   "intercept_tool_config",
+			ResourceID:     "global",
+			Action:         "config.updated",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: json.RawMessage(beforeSnap),
+			AfterSnapshot:  json.RawMessage(afterSnap),
+		}); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	} else if err := i.store.SetSetting("intercept_enabled_tools", string(b)); err != nil {
 		return err
 	}
 	i.Invalidate()
@@ -436,17 +486,84 @@ func (i *Interceptor) GetJudgeConfig() JudgeConfig { return i.judgeConfig() }
 // SetJudgeConfig persists the judge configuration. An empty Prompt clears the
 // override (the built-in template is used again).
 func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
+	return i.SetJudgeConfigAudited(context.Background(), c, db.GovernanceAuditInput{})
+}
+
+// SetJudgeConfigAudited persists all judge configuration settings and appends a
+// config.updated audit event atomically in one SQL transaction.
+func (i *Interceptor) SetJudgeConfigAudited(ctx context.Context, c JudgeConfig, audit db.GovernanceAuditInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	beforeCfg := i.judgeConfig()
+
+	// Store the prompt only when it differs from the built-in template, so version
+	// updates to DefaultJudgePrompt flow through for users who never customized it.
+	promptToStore := ""
+	effectivePrompt := DefaultJudgePrompt
+	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+		promptToStore = c.Prompt
+		effectivePrompt = c.Prompt
+	}
+	if d, ok := i.store.(*db.DB); ok {
+		afterCfg := c
+		afterCfg.Prompt = effectivePrompt
+
+		beforeSnap, err := json.Marshal(beforeCfg)
+		if err != nil {
+			return err
+		}
+		afterSnap, err := json.Marshal(afterCfg)
+		if err != nil {
+			return err
+		}
+
+		tx, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		enabledStr := "false"
+		if c.Enabled {
+			enabledStr = "true"
+		}
+		pairs := [][2]string{
+			{settingJudgeEnabled, enabledStr},
+			{settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)},
+			{settingJudgePrompt, promptToStore},
+			{settingJudgeTimeoutSecs, strconv.Itoa(c.TimeoutSeconds)},
+			{settingJudgeFailAction, c.FailAction},
+			{settingJudgeAskTimeoutSecs, strconv.Itoa(c.AskTimeoutSeconds)},
+			{settingJudgeAskTimeoutAction, c.AskTimeoutAction},
+		}
+		for _, kv := range pairs {
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, kv[0], kv[1]); err != nil {
+				return err
+			}
+		}
+		if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, db.GovernanceAuditEvent{
+			ResourceType:   "intercept_judge_config",
+			ResourceID:     "global",
+			Action:         "config.updated",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: json.RawMessage(beforeSnap),
+			AfterSnapshot:  json.RawMessage(afterSnap),
+		}); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
 	if err := i.store.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
 	}
 	if err := i.store.SetSetting(settingJudgeProfileID, strconv.FormatInt(c.ProfileID, 10)); err != nil {
 		return err
-	}
-	// Store the prompt only when it differs from the built-in template, so version
-	// updates to DefaultJudgePrompt flow through for users who never customized it.
-	promptToStore := ""
-	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
-		promptToStore = c.Prompt
 	}
 	if err := i.store.SetSetting(settingJudgePrompt, promptToStore); err != nil {
 		return err
