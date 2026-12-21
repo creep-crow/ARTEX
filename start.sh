@@ -23,6 +23,64 @@ cd "$(dirname "$0")" || exit 1
 BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] 找不到可执行文件 $BIN" >&2; exit 1; }
 
+# 解析数据目录（与 cmd/artex/main.go 默认值一致：可执行文件同级 ./data，可被 -data/--data 覆盖）
+resolve_data_dir() {
+	dir="./data"
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-data|--data)
+				if [ $# -ge 2 ]; then
+					dir="$2"
+					shift 2
+					continue
+				fi
+				;;
+			-data=*|--data=*)
+				dir="${1#*=}"
+				;;
+		esac
+		shift
+	done
+	printf '%s' "$dir"
+}
+
+# 启动前权限预检：若数据目录已存在（例如 Docker 挂载了旧版 root 创建的 ./data），
+# 在进入守护循环前快速失败并给出明确的迁移命令，避免无限崩溃重试或静默丢失旧 jwt.key。
+preflight_data_dir() {
+	data_dir="$1"
+	[ -e "$data_dir" ] || return 0
+
+	uid_gid="$(id -u):$(id -g)"
+	if [ ! -d "$data_dir" ] || [ ! -r "$data_dir" ] || [ ! -w "$data_dir" ] || [ ! -x "$data_dir" ]; then
+		echo "[artex] 数据目录 $data_dir 当前对用户 ($uid_gid) 不可读写。" >&2
+		echo "[artex] 若刚从旧版 root 容器升级到非 root (UID/GID 10001)，请在宿主机停止容器后执行：" >&2
+		echo "[artex]   sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data" >&2
+		echo "[artex] （该脚本会保留原文件权限、自动备份并校验 SHA-256，切勿使用 chmod 777 放宽权限）" >&2
+		exit 1
+	fi
+
+	if [ -e "$data_dir/jwt.key" ] && [ ! -r "$data_dir/jwt.key" ]; then
+		echo "[artex] 密钥文件 $data_dir/jwt.key 当前对用户 ($uid_gid) 不可读，已中止启动以防覆盖旧密钥。" >&2
+		echo "[artex] 请在宿主机停止容器后执行属主迁移（保留 0600 权限）：" >&2
+		echo "[artex]   sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data" >&2
+		exit 1
+	fi
+
+	for sub in tasks transcripts traffic archives; do
+		sub_path="$data_dir/$sub"
+		if [ -d "$sub_path" ]; then
+			if [ ! -r "$sub_path" ] || [ ! -w "$sub_path" ] || [ ! -x "$sub_path" ]; then
+				echo "[artex] 数据子目录 $sub_path 当前对用户 ($uid_gid) 不可读写。" >&2
+				echo "[artex] 请在宿主机停止容器后执行属主迁移：" >&2
+				echo "[artex]   sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data" >&2
+				exit 1
+			fi
+		fi
+	done
+}
+
+preflight_data_dir "$(resolve_data_dir "$@")"
+
 RESTART_CODE=75
 MAX_DELAY=60
 

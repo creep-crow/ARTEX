@@ -3,6 +3,9 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -80,5 +83,58 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestLoadOrCreateJWTKeyFailsClosedWhenLegacyKeyUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0000 permission enforcement requires non-root POSIX environment")
+	}
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+	origKey := "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(legacyPath, []byte(origKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(legacyPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(legacyPath, 0o600) })
+
+	if _, err := loadOrCreateJWTKey(keyDir, dataDir); err == nil {
+		t.Fatalf("expected error when legacy %s is unreadable, got nil", legacyPath)
+	}
+	if _, err := os.Stat(filepath.Join(keyDir, jwtKeyFilename)); !os.IsNotExist(err) {
+		t.Fatalf("must not generate a replacement key when legacy key is unreadable")
+	}
+}
+
+func TestLoadOrCreateJWTKeyMigratesReadableLegacyKeyPreservingMode(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+	origKey := "0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(legacyPath, []byte(origKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		t.Fatalf("loadOrCreateJWTKey() error = %v", err)
+	}
+	if string(got) != origKey {
+		t.Fatalf("migrated key = %q, want %q", string(got), origKey)
+	}
+	newPath := filepath.Join(keyDir, jwtKeyFilename)
+	info, err := os.Stat(newPath)
+	if err != nil {
+		t.Fatalf("stat migrated key: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("migrated key mode = %04o, want 0600", info.Mode().Perm())
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy key %s to be removed after migration", legacyPath)
 	}
 }

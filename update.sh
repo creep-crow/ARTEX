@@ -38,6 +38,24 @@ update_docker(){
     ok "已将 ARTEX_TAG 设为 ${tag}"
   fi
 
+  # 检查宿主机 ./data 绑定挂载的属主兼容性（新镜像以非 root UID/GID 10001 运行）。
+  # 若检测到非 10001:10001 属主，先停止 artex 再使用迁移脚本在保留原权限与自动备份前提下迁移。
+  if [ -d ./data ] && [ -x ./scripts/migrate-data-uid.sh ]; then
+    local need_migrate=""
+    need_migrate="$(find ./data \( ! -uid 10001 -o ! -gid 10001 \) -print -quit 2>/dev/null || true)"
+    if [ -n "$need_migrate" ]; then
+      warn "检测到 ./data 存在非 UID/GID 10001 的历史文件（如旧版 root 容器创建的目录或 jwt.key）。"
+      info "停止 artex 容器并执行数据卷属主迁移（保留原权限、自动备份并校验 SHA-256）…"
+      docker compose stop artex || true
+      if [ "$(id -u)" -eq 0 ]; then
+        ./scripts/migrate-data-uid.sh migrate --data-dir ./data
+      else
+        command -v sudo >/dev/null 2>&1 || die "迁移 ./data 属主需要 root 权限，请以 root 或 sudo 运行 ./scripts/migrate-data-uid.sh migrate --data-dir ./data"
+        sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data
+      fi
+    fi
+  fi
+
   # 只动 artex：postgres 是固定的 16-alpine，不需要跟着升级（拉它纯属浪费带宽，
   # 且大版本变动还会有兼容风险）。artex 声明了 depends_on postgres，所以带服务名
   # up 时若 pg 没起会自动拉起，已在跑的则原样保留、不重建。
@@ -47,6 +65,7 @@ update_docker(){
   docker compose up -d artex
   ok "更新完成 → http://localhost:8787"
   info "查看日志：docker compose logs -f artex"
+  info "若升级后需要回退数据卷属主或恢复备份：sudo ./scripts/migrate-data-uid.sh rollback --data-dir ./data"
   info "清理旧镜像（可选）：docker image prune -f"
 }
 

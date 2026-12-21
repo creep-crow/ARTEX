@@ -57,16 +57,27 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	// one-time migration out of the old in-workspace location.
 	if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if data, rerr := os.ReadFile(legacy); rerr == nil {
-				if werr := os.WriteFile(path, data, 0o600); werr == nil {
-					_ = os.Remove(legacy)
-					log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
+			if _, serr := os.Stat(legacy); serr == nil {
+				data, rerr := os.ReadFile(legacy)
+				if rerr != nil {
+					return nil, fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", legacy, rerr)
 				}
+				if werr := os.WriteFile(path, data, 0o600); werr != nil {
+					return nil, fmt.Errorf("migrate legacy jwt key to %s: %w", path, werr)
+				}
+				_ = os.Remove(legacy)
+				log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
+			} else if !os.IsNotExist(serr) {
+				return nil, fmt.Errorf("stat legacy jwt key %s: %w", legacy, serr)
 			}
 		}
 	}
-	if data, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(data))) >= 32 {
+	data, err := os.ReadFile(path)
+	if err == nil && len(strings.TrimSpace(string(data))) >= 32 {
 		return []byte(strings.TrimSpace(string(data))), nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read jwt key %s: %w", path, err)
 	}
 	buf := make([]byte, 32)
 	for i := range buf {

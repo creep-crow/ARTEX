@@ -182,6 +182,49 @@ docker compose up -d artex     # 换新镜像重启 → 自动迁移 schema
 docker image prune -f          # 清理旧镜像（可选）
 ```
 
+#### 从旧版 root 容器升级到非 root 镜像（UID/GID `10001:10001`）
+
+加固后的 Docker 镜像默认以非 root 用户 `artex`（`UID 10001 / GID 10001`）运行。由于 `docker-compose.yml` 将宿主机 `./data` 覆盖挂载到 `/app/data`，镜像构建期的 `chown` 对宿主机已有数据无效；旧版容器以 `root` 创建的目录与敏感密钥文件（如 `0600` 的 `jwt.key`、`0700/0600` 的归档与 CA 密钥）可能无法被 `10001` 读写。
+
+请**不要**使用 `chmod -R 777` 等方式放宽敏感文件权限，应使用 `scripts/migrate-data-uid.sh` 在保留原有数据与精确权限位的前提下完成迁移、完整性校验与失败回退：
+
+```bash
+# 1) 停止旧容器，避免写入竞争
+docker compose stop artex
+
+# 2) （可选）预览待变更条目，不修改磁盘
+./scripts/migrate-data-uid.sh migrate --data-dir ./data --dry-run
+
+# 3) 执行迁移：自动创建 0700/0600 备份与 SHA-256 清单 → chown -h 10001:10001（不修改任何权限位）→ 自动校验
+#    若任一步骤失败，脚本会自动回滚到原始属主并复验完整性
+sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data
+
+# 4) 拉取并启动新镜像
+docker compose pull artex
+docker compose up -d artex
+
+# 5) 随时复验数据完整性、权限位严格性与 UID 10001 访问可用性
+sudo ./scripts/migrate-data-uid.sh verify --data-dir ./data
+```
+
+**失败回退（Rollback）**：
+
+```bash
+# 停止容器
+docker compose stop artex
+
+# 仅恢复原始属主并复验 SHA-256 与权限位
+sudo ./scripts/migrate-data-uid.sh rollback --data-dir ./data
+
+# 若新容器已修改过数据，需从已校验的备份归档完整恢复文件、属主与权限：
+sudo ./scripts/migrate-data-uid.sh rollback --data-dir ./data --restore-files
+
+# 将 .env 中的 ARTEX_TAG 改回旧版本后重新启动
+docker compose up -d artex
+```
+
+> 使用 `./update.sh` 选择 Docker 更新时，脚本会自动检测 `./data` 中是否存在非 `10001:10001` 的文件，并在拉起新容器前自动停止旧容器、调用上述迁移与校验流程。
+
 ### 方式四：预编译二进制（Releases）
 
 到 [Releases](https://github.com/Autumn-27/ARTEX/releases) 下载新版本 zip，停掉旧进程后覆盖 `artex` 与 `skills/`（保留你的 `config.json` 与 `data/`），重启即可：
