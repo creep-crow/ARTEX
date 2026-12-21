@@ -541,3 +541,146 @@ func TestGovernanceAuditStrictURLAndArrayRedaction(t *testing.T) {
 		t.Fatalf("expected malformed after base_url omitted as [REDACTED] and sanitized proxy, got %s", afterStr)
 	}
 }
+
+func TestTaskInterceptRuleAuditedLifecycleAndRollback(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+	tag := fmt.Sprintf("task-rule-%d", time.Now().UnixNano())
+	audit := GovernanceAuditInput{
+		Actor:     "  sec-" + tag + "  ",
+		ActorRole: "  security_admin  ",
+		Reason:    "  task rule governance test  ",
+	}
+
+	tk, err := d.CreateTask("task-"+tag, "target-"+tag, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(tk.ID); err != nil {
+			t.Errorf("cleanup DeleteTask(%d): %v", tk.ID, err)
+		}
+	})
+
+	store := d.Assets()
+
+	// 1. Create succeeds and writes a rule.created audit event.
+	rule, err := store.CreateTaskInterceptRuleAudited(ctx, tk.ID, "block", "exact_domain", tag+".example.invalid", "baseline", true, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resID := taskRuleResourceID(tk.ID, rule.ID)
+	events, total, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "task_intercept_rule",
+		ResourceID:   resID,
+		Action:       "rule.created",
+	})
+	if err != nil || total != 1 || len(events) != 1 {
+		t.Fatalf("expected 1 rule.created audit event, total=%d len=%d err=%v", total, len(events), err)
+	}
+	if events[0].Actor != "sec-"+tag || events[0].ActorRole != "security_admin" || events[0].Reason != "task rule governance test" {
+		t.Fatalf("expected normalized audit fields, got %+v", events[0])
+	}
+
+	// 2. Missing rule ID or mismatched task ID returns ErrRuleNotFound.
+	missingID := int64(987654321)
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, missingID, "allow", "exact_domain", "missing.invalid", "note", true, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on update, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, missingID, false, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on toggle, got %v", err)
+	}
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, missingID, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on revoke, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID+999999, rule.ID, false, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound for mismatched task ID, got %v", err)
+	}
+
+	// 3. Fail-closed rollback when audit write fails for all four operations.
+	boom := errors.New("simulated task rule audit failure")
+	d.SetAuditWriteHook(func(_ *sql.Tx, _ GovernanceAuditEvent) error { return boom })
+	t.Cleanup(func() { d.SetAuditWriteHook(nil) })
+
+	if _, err := store.CreateTaskInterceptRuleAudited(ctx, tk.ID, "block", "exact_domain", "rollback-"+tag+".invalid", "should rollback", true, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule create, got %v", err)
+	}
+	var rolledBackCount int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM task_intercept_rules WHERE task_id = $1 AND pattern = $2`, tk.ID, "rollback-"+tag+".invalid").Scan(&rolledBackCount); err != nil {
+		t.Fatal(err)
+	}
+	if rolledBackCount != 0 {
+		t.Fatalf("expected rolled-back task rule not to exist, count=%d", rolledBackCount)
+	}
+
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "allow", "exact_domain", "mutated-"+tag+".invalid", "mutated", false, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule update, got %v", err)
+	}
+	var persistedPattern string
+	if err := d.QueryRow(`SELECT pattern FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedPattern); err != nil {
+		t.Fatal(err)
+	}
+	if persistedPattern != tag+".example.invalid" {
+		t.Fatalf("expected pattern unchanged after failed update, got %q", persistedPattern)
+	}
+
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, false, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule toggle, got %v", err)
+	}
+	var persistedEnabled bool
+	if err := d.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if !persistedEnabled {
+		t.Fatal("expected task rule to remain enabled after failed toggle")
+	}
+
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule revoke, got %v", err)
+	}
+	var persistedStatus string
+	var persistedRevokedAt *time.Time
+	if err := d.QueryRow(`SELECT status, revoked_at FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedStatus, &persistedRevokedAt); err != nil {
+		t.Fatal(err)
+	}
+	if persistedStatus != RuleStatusActive || persistedRevokedAt != nil {
+		t.Fatalf("expected task rule to remain active after failed revoke, got status=%q revoked_at=%v", persistedStatus, persistedRevokedAt)
+	}
+
+	// 4. Clear hook and verify update, toggle, revoke, and ErrRuleRevoked guards.
+	d.SetAuditWriteHook(nil)
+
+	updated, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "allow", "exact_domain", "updated-"+tag+".invalid", "updated note", true, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Action != "allow" || updated.Pattern != "updated-"+tag+".invalid" {
+		t.Fatalf("unexpected updated task rule: %+v", updated)
+	}
+
+	toggled, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, false, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toggled.Enabled {
+		t.Fatalf("expected toggled task rule to be disabled: %+v", toggled)
+	}
+
+	revoked, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revoked.Status != RuleStatusRevoked || revoked.Enabled || revoked.RevokedAt == nil || revoked.RevokedBy != "sec-"+tag || revoked.RevocationReason != "task rule governance test" {
+		t.Fatalf("unexpected revoked task rule: %+v", revoked)
+	}
+
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "block", "exact_domain", "after-revoke.invalid", "note", true, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on update after revoke, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, true, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on toggle after revoke, got %v", err)
+	}
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on second revoke, got %v", err)
+	}
+}
