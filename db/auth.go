@@ -6,8 +6,8 @@ import (
 )
 
 // AuthAuditEvent represents a structured authentication/session audit record.
-// Raw session tokens, plaintext passwords, and password hashes must never be
-// written into any field of this struct.
+// Raw session tokens, plaintext passwords, password hashes, and unverified
+// login input must never be written into any field of this struct.
 type AuthAuditEvent struct {
 	ID        int64      `json:"id,omitempty"`
 	Event     string     `json:"event"`

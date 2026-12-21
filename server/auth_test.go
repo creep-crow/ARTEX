@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -707,6 +709,9 @@ func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
 	foundRateLimit := false
 	for _, ev := range events {
 		if ev.Event == "auth.login.rate_limited" && ev.Reason == "rate_limit_exceeded" && ev.SourceIP == "198.51.100.10" {
+			if ev.Actor != unauthenticatedAuditActor || ev.Subject != "" {
+				t.Fatalf("rate-limited event must be unauthenticated with empty subject, got %+v", ev)
+			}
 			foundRateLimit = true
 		}
 	}
@@ -1559,5 +1564,153 @@ func TestMultiAccountLogoutAndSessionRevocationIsolation(t *testing.T) {
 	h.ServeHTTP(disabledLoginRec, disabledLoginReq)
 	if disabledLoginRec.Code != http.StatusUnauthorized {
 		t.Fatalf("disabled alice login status=%d want 401; body=%s", disabledLoginRec.Code, disabledLoginRec.Body.String())
+	}
+}
+
+func TestAuthLoginFailedAuditPrivacyAndAttribution(t *testing.T) {
+	s, h := setupAuthTestServer(t, "AdminPlaceholder!2026")
+
+	// Create a synthetic known account to verify wrong-password attribution and privacy.
+	knownHash, err := bcrypt.GenerateFromPassword([]byte("KnownAlicePass!2026"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
+	}
+	knownUser, err := s.m.pg.CreateUser(
+		"",
+		"placeholder_alice",
+		"placeholder.alice@example.invalid",
+		"Placeholder Alice",
+		db.RoleOperator,
+		string(knownHash),
+		true,
+	)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+	})
+
+	// 1. Unknown account: simulate a user accidentally typing sensitive placeholder text
+	//    into the login identifier field.
+	const unknownRawInput = "FAKE-SENSITIVE-SECRET-INPUT-9999"
+	const unknownPassword = "fake-wrong-password-1"
+	unknownPayload, err := json.Marshal(map[string]string{
+		"username": unknownRawInput,
+		"password": unknownPassword,
+	})
+	if err != nil {
+		t.Fatalf("marshal unknown login payload: %v", err)
+	}
+	unknownReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(unknownPayload))
+	unknownReq.Header.Set("Content-Type", "application/json")
+	unknownReq.RemoteAddr = "198.51.100.21:42001"
+	unknownRec := httptest.NewRecorder()
+	h.ServeHTTP(unknownRec, unknownReq)
+	if unknownRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown account login status=%d want 401; body=%s", unknownRec.Code, unknownRec.Body.String())
+	}
+
+	// 2. Known account with wrong password: pass synthetic email with extra whitespace/casing.
+	const knownRawInput = "  PLACEHOLDER.ALICE@EXAMPLE.INVALID  "
+	const wrongPassword = "fake-wrong-password-2"
+	knownPayload, err := json.Marshal(map[string]string{
+		"username": knownRawInput,
+		"password": wrongPassword,
+	})
+	if err != nil {
+		t.Fatalf("marshal known login payload: %v", err)
+	}
+	knownReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(knownPayload))
+	knownReq.Header.Set("Content-Type", "application/json")
+	knownReq.RemoteAddr = "198.51.100.22:42002"
+	knownRec := httptest.NewRecorder()
+	h.ServeHTTP(knownRec, knownReq)
+	if knownRec.Code != http.StatusUnauthorized {
+		t.Fatalf("known account wrong-password login status=%d want 401; body=%s", knownRec.Code, knownRec.Body.String())
+	}
+
+	events, err := s.m.pg.ListAuthAuditEvents(20)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+
+	var unknownEv, knownEv *db.AuthAuditEvent
+	for i := range events {
+		ev := &events[i]
+		if ev.Event != "auth.login.failed" {
+			continue
+		}
+		switch ev.SourceIP {
+		case "198.51.100.21":
+			unknownEv = ev
+		case "198.51.100.22":
+			knownEv = ev
+		}
+	}
+
+	if unknownEv == nil {
+		t.Fatalf("expected auth.login.failed event for unknown account (198.51.100.21), got %+v", events)
+	}
+	if unknownEv.Actor != unauthenticatedAuditActor {
+		t.Fatalf("unknown account failed login actor=%q want %q", unknownEv.Actor, unauthenticatedAuditActor)
+	}
+	if unknownEv.Subject != "" {
+		t.Fatalf("unknown account failed login subject=%q want empty string", unknownEv.Subject)
+	}
+	if unknownEv.Reason != "invalid_credentials" {
+		t.Fatalf("unknown account failed login reason=%q want invalid_credentials", unknownEv.Reason)
+	}
+
+	if knownEv == nil {
+		t.Fatalf("expected auth.login.failed event for known account (198.51.100.22), got %+v", events)
+	}
+	if knownEv.Actor != unauthenticatedAuditActor {
+		t.Fatalf("known account wrong-password actor=%q want %q (must not attribute to account holder)", knownEv.Actor, unauthenticatedAuditActor)
+	}
+	if knownEv.Actor == knownUser.Email || knownEv.Actor == knownUser.Username || knownEv.Actor == knownUser.ID {
+		t.Fatalf("known account wrong-password event must not be attributed to account holder: %+v", knownEv)
+	}
+	if knownEv.Subject != knownUser.ID {
+		t.Fatalf("known account wrong-password subject=%q want internal user ID %q", knownEv.Subject, knownUser.ID)
+	}
+	if knownEv.Reason != "invalid_credentials" {
+		t.Fatalf("known account wrong-password reason=%q want invalid_credentials", knownEv.Reason)
+	}
+
+	// Assert neither process logs nor persisted database rows contain raw login inputs,
+	// account email/username, or passwords.
+	forbiddenSubstrings := []string{
+		unknownRawInput,
+		strings.TrimSpace(knownRawInput),
+		knownUser.Email,
+		knownUser.Username,
+		unknownPassword,
+		wrongPassword,
+	}
+
+	capturedLogs := logBuf.String()
+	if !strings.Contains(capturedLogs, `"event":"auth.login.failed"`) {
+		t.Fatalf("expected structured auth.login.failed log entries, got %q", capturedLogs)
+	}
+	for _, secret := range forbiddenSubstrings {
+		if strings.Contains(capturedLogs, secret) {
+			t.Fatalf("process log leaked forbidden value %q: %s", secret, capturedLogs)
+		}
+	}
+
+	dbBytes, err := json.Marshal(events)
+	if err != nil {
+		t.Fatalf("marshal db events: %v", err)
+	}
+	dbDump := string(dbBytes)
+	for _, secret := range forbiddenSubstrings {
+		if strings.Contains(dbDump, secret) {
+			t.Fatalf("auth_audit_events database rows leaked forbidden value %q: %s", secret, dbDump)
+		}
 	}
 }

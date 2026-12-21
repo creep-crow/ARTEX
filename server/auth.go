@@ -26,14 +26,15 @@ import (
 )
 
 const (
-	jwtKeyFilename    = "jwt.key"
-	minJWTKeyLen      = 32
-	authPassKey       = "auth.password_hash"
-	sessionCookieName = "artex_token"
-	sessionTTL        = 7 * 24 * time.Hour
-	authSubject       = "ARTEX"
-	defaultAuthRole   = db.RoleAdmin
-	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	jwtKeyFilename            = "jwt.key"
+	minJWTKeyLen              = 32
+	authPassKey               = "auth.password_hash"
+	sessionCookieName         = "artex_token"
+	sessionTTL                = 7 * 24 * time.Hour
+	authSubject               = "ARTEX"
+	unauthenticatedAuditActor = "unauthenticated"
+	defaultAuthRole           = db.RoleAdmin
+	keyChars                  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -489,7 +490,7 @@ func (s *Server) extractToken(r *http.Request) (token string, transport string, 
 
 // recordAuthAudit writes a structured JSON audit record to server logs and
 // persists it to auth_audit_events (or the injected test store). Raw session
-// tokens, passwords, and password hashes are never included.
+// tokens, passwords, password hashes, and unverified login input are never included.
 func (s *Server) recordAuthAudit(ev db.AuthAuditEvent) {
 	payload := map[string]any{
 		"event":      ev.Event,
@@ -882,7 +883,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.login.rate_limited",
-			Actor:     ip,
+			Actor:     unauthenticatedAuditActor,
 			Reason:    "rate_limit_exceeded",
 			SourceIP:  ip,
 			Transport: s.cookieTransport(r),
@@ -918,8 +919,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		limiter.recordFailure(ip, time.Now())
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.login.failed",
-			Actor:     identifier,
-			Subject:   identifier,
+			Actor:     unauthenticatedAuditActor,
 			Reason:    "invalid_credentials",
 			SourceIP:  ip,
 			Transport: s.cookieTransport(r),
@@ -934,10 +934,14 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if user == nil || !user.IsActive {
 		limiter.recordFailure(ip, time.Now())
+		subject := ""
+		if user != nil {
+			subject = user.ID
+		}
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.login.failed",
-			Actor:     identifier,
-			Subject:   identifier,
+			Actor:     unauthenticatedAuditActor,
+			Subject:   subject,
 			Reason:    "invalid_credentials",
 			SourceIP:  ip,
 			Transport: s.cookieTransport(r),
@@ -947,11 +951,10 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
 		limiter.recordFailure(ip, time.Now())
-		sub := userAuditSubject(user)
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.login.failed",
-			Actor:     sub,
-			Subject:   sub,
+			Actor:     unauthenticatedAuditActor,
+			Subject:   user.ID,
 			Reason:    "invalid_credentials",
 			SourceIP:  ip,
 			Transport: s.cookieTransport(r),
