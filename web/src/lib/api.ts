@@ -91,8 +91,11 @@ import type {
   PromptVar,
   PromptVersion,
   ProxyRewriteRule,
+  ProxyRewriteRuleDeleteResp,
   ProxyRewriteRuleInput,
+  ProxyRewriteRuleRevealResp,
   ProxyRewriteRulesResp,
+  ProxyRewriteRuleUpdateInput,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -481,12 +484,14 @@ export const api = {
     get<{ rules: ProxyRewriteRule[] | null }>(`/tasks/${id}/rewrite-rules`).then((r) => arr(r.rules)),
   createTaskRewriteRule: (id: string, rule: ProxyRewriteRuleInput) =>
     post<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules`, rule),
-  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleInput) =>
+  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleUpdateInput) =>
     put<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules/${ruleId}`, rule),
   deleteTaskRewriteRule: (id: string, ruleId: number) =>
-    del<{ deleted: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}`),
+    del<ProxyRewriteRuleDeleteResp>(`/tasks/${id}/rewrite-rules/${ruleId}`),
   toggleTaskRewriteRule: (id: string, ruleId: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
+  revealTaskRewriteRule: (id: string, ruleId: number) =>
+    post<ProxyRewriteRuleRevealResp>(`/tasks/${id}/rewrite-rules/${ruleId}/reveal`),
   reorderTaskRewriteRules: (id: string, ids: number[]) =>
     post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
 
@@ -1036,11 +1041,12 @@ export const api = {
       rules: arr(r.rules),
     })),
   createTrafficRewriteRule: (rule: ProxyRewriteRuleInput) => post<ProxyRewriteRule>(`/traffic/rewrite-rules`, rule),
-  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleInput) =>
+  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleUpdateInput) =>
     put<ProxyRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
-  deleteTrafficRewriteRule: (id: number) => del<{ deleted: boolean }>(`/traffic/rewrite-rules/${id}`),
+  deleteTrafficRewriteRule: (id: number) => del<ProxyRewriteRuleDeleteResp>(`/traffic/rewrite-rules/${id}`),
   toggleTrafficRewriteRule: (id: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+  revealTrafficRewriteRule: (id: number) => post<ProxyRewriteRuleRevealResp>(`/traffic/rewrite-rules/${id}/reveal`),
   reorderTrafficRewriteRules: (ids: number[]) =>
     post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/traffic/rewrite-rules/reorder`, { ids }),
   trafficBlob: async (hash: string): Promise<Uint8Array | null> => {

@@ -128,6 +128,7 @@ import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { sanitizeRewriteRuleFields } from "@/lib/rewrite-rules";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AssetInterceptRuleInput,
@@ -3200,12 +3201,14 @@ function CreateTaskSheet({
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
         rewriteRules: rewriteRules
-          .map((r) => ({
-            ...r,
-            name: r.name.trim(),
-            scope_pattern: r.scope_pattern.trim(),
-            match_key: r.match_key.trim(),
-          }))
+          .map((r) =>
+            sanitizeRewriteRuleFields({
+              ...r,
+              name: r.name.trim(),
+              scope_pattern: r.scope_pattern.trim(),
+              match_key: r.match_key.trim(),
+            }),
+          )
           .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
@@ -3234,8 +3237,16 @@ function CreateTaskSheet({
     }
   }
 
+  function handleSheetOpenChange(nextOpen: boolean) {
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      // Clear abandoned sensitive rewrite-rule drafts whenever the drawer is cancelled or closed.
+      setRewriteRules([]);
+    }
+  }
+
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open} onOpenChange={handleSheetOpenChange}>
       <SheetTrigger asChild>
         <Button size="sm" variant={llmConfigured === false ? "outline" : "default"}>
           <PlusIcon /> 新建任务

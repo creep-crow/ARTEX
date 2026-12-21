@@ -8,6 +8,7 @@ import {
   isCompanyScopeKind,
   normalizeCompanyScopeValue,
 } from "../company-scope";
+import { formatRewriteMatchSummary, isSensitiveRewriteRule, sanitizeRewriteRuleFields } from "../rewrite-rules";
 import { redactBody, redactUrl } from "../traffic-utils";
 import type {
   Activity,
@@ -2682,17 +2683,31 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
+  const redactMockRewriteRule = (r: ProxyRewriteRule): ProxyRewriteRule => {
+    const sensitive = isSensitiveRewriteRule(r);
+    return {
+      ...r,
+      sensitive,
+      has_match_pattern: Boolean(r.match_pattern),
+      has_replace_value: Boolean(r.replace_value),
+      match_pattern: sensitive ? "" : r.match_pattern,
+      replace_value: sensitive ? "" : r.replace_value,
+      masked_summary: sensitive ? formatRewriteMatchSummary(r, false) : undefined,
+    };
+  };
   if (path === "/traffic/rewrite-rules" && m === "GET") {
     const active = mockGlobalRewriteRules.filter((r) => r.enabled).length;
     return {
-      rules: [...mockGlobalRewriteRules].sort((a, b2) => a.priority - b2.priority || a.id - b2.id),
+      rules: [...mockGlobalRewriteRules]
+        .sort((a, b2) => a.priority - b2.priority || a.id - b2.id)
+        .map(redactMockRewriteRule),
       traffic_capture: mockSettings.traffic_capture,
       active_rewrite_rules: active,
     };
   }
   if (path === "/traffic/rewrite-rules" && m === "POST") {
     const now = new Date().toISOString();
-    const created: ProxyRewriteRule = {
+    const created: ProxyRewriteRule = sanitizeRewriteRuleFields({
       id: ++mockRewriteNextId,
       name: String(b.name ?? ""),
       priority: Number(b.priority ?? 100),
@@ -2708,9 +2723,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       replace_value: String(b.replace_value ?? ""),
       created_at: now,
       updated_at: now,
-    };
+    });
     mockGlobalRewriteRules.push(created);
-    return created;
+    return redactMockRewriteRule(created);
   }
   if (path === "/traffic/rewrite-rules/reorder" && m === "POST") {
     const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
@@ -2719,7 +2734,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (rule) rule.priority = (idx + 1) * 10;
     });
     mockGlobalRewriteRules.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
-    return { ok: true, rules: mockGlobalRewriteRules };
+    return { ok: true, rules: mockGlobalRewriteRules.map(redactMockRewriteRule) };
   }
   if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "toggle" && m === "POST") {
     const id = Number(seg[2]);
@@ -2727,17 +2742,41 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (rule) rule.enabled = Boolean(b.enabled);
     return { ok: true, enabled: Boolean(b.enabled) };
   }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "reveal" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+    if (!rule) return { error: "not found" };
+    return { id: rule.id, match_pattern: rule.match_pattern, replace_value: rule.replace_value };
+  }
   if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "PUT") {
     const id = Number(seg[2]);
     const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
     if (idx >= 0) {
-      mockGlobalRewriteRules[idx] = {
-        ...mockGlobalRewriteRules[idx],
+      const existing = mockGlobalRewriteRules[idx];
+      const nextSection = String(b.section ?? existing.section) as ProxyRewriteRule["section"];
+      const nextAction = String(b.action ?? existing.action) as ProxyRewriteRule["action"];
+      const updated = sanitizeRewriteRuleFields({
+        ...existing,
         ...b,
+        section: nextSection,
+        action: nextAction,
+        match_pattern:
+          b.match_pattern !== undefined
+            ? String(b.match_pattern)
+            : nextSection === existing.section
+              ? existing.match_pattern
+              : "",
+        replace_value:
+          b.replace_value !== undefined
+            ? String(b.replace_value)
+            : nextSection === existing.section
+              ? existing.replace_value
+              : "",
         id,
         updated_at: new Date().toISOString(),
-      };
-      return mockGlobalRewriteRules[idx];
+      });
+      mockGlobalRewriteRules[idx] = updated;
+      return redactMockRewriteRule(updated);
     }
     return { error: "not found" };
   }
@@ -2752,11 +2791,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (!mockTaskRewriteRules.has(taskId)) mockTaskRewriteRules.set(taskId, []);
     const list = mockTaskRewriteRules.get(taskId)!;
     if (seg.length === 3 && m === "GET") {
-      return { rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id) };
+      return {
+        rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id).map(redactMockRewriteRule),
+      };
     }
     if (seg.length === 3 && m === "POST") {
       const now = new Date().toISOString();
-      const created: ProxyRewriteRule = {
+      const created: ProxyRewriteRule = sanitizeRewriteRuleFields({
         id: ++mockRewriteNextId,
         task_id: taskId,
         name: String(b.name ?? ""),
@@ -2773,9 +2814,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         replace_value: String(b.replace_value ?? ""),
         created_at: now,
         updated_at: now,
-      };
+      });
       list.push(created);
-      return created;
+      return redactMockRewriteRule(created);
     }
     if (seg.length === 4 && seg[3] === "reorder" && m === "POST") {
       const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
@@ -2784,7 +2825,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         if (rule) rule.priority = (idx + 1) * 10;
       });
       list.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
-      return { ok: true, rules: list };
+      return { ok: true, rules: list.map(redactMockRewriteRule) };
     }
     if (seg.length === 5 && seg[4] === "toggle" && m === "POST") {
       const rid = Number(seg[3]);
@@ -2792,12 +2833,42 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (rule) rule.enabled = Boolean(b.enabled);
       return { ok: true, enabled: Boolean(b.enabled) };
     }
+    if (seg.length === 5 && seg[4] === "reveal" && m === "POST") {
+      const rid = Number(seg[3]);
+      const rule = list.find((r) => r.id === rid);
+      if (!rule) return { error: "not found" };
+      return { id: rule.id, match_pattern: rule.match_pattern, replace_value: rule.replace_value };
+    }
     if (seg.length === 4 && m === "PUT") {
       const rid = Number(seg[3]);
       const idx = list.findIndex((r) => r.id === rid);
       if (idx >= 0) {
-        list[idx] = { ...list[idx], ...b, id: rid, task_id: taskId, updated_at: new Date().toISOString() };
-        return list[idx];
+        const existing = list[idx];
+        const nextSection = String(b.section ?? existing.section) as ProxyRewriteRule["section"];
+        const nextAction = String(b.action ?? existing.action) as ProxyRewriteRule["action"];
+        const updated = sanitizeRewriteRuleFields({
+          ...existing,
+          ...b,
+          section: nextSection,
+          action: nextAction,
+          match_pattern:
+            b.match_pattern !== undefined
+              ? String(b.match_pattern)
+              : nextSection === existing.section
+                ? existing.match_pattern
+                : "",
+          replace_value:
+            b.replace_value !== undefined
+              ? String(b.replace_value)
+              : nextSection === existing.section
+                ? existing.replace_value
+                : "",
+          id: rid,
+          task_id: taskId,
+          updated_at: new Date().toISOString(),
+        });
+        list[idx] = updated;
+        return redactMockRewriteRule(updated);
       }
       return { error: "not found" };
     }
