@@ -1,7 +1,10 @@
 package db
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -131,7 +134,7 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), d.marshalInterceptAudit(ruleID, convID, audits)).Scan(&id)
 	return id, err
 }
 
@@ -167,7 +170,7 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), d.marshalInterceptAudit(ruleID, convID, audits)).Scan(&id)
 	return id, err
 }
 
@@ -232,9 +235,9 @@ const approvalDecisionSource = `COALESCE(NULLIF(ip.decision_source,''), CASE
 
 const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, ip.agent_name,
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
-       COALESCE(c.title,'') AS conv_title,
-       COALESCE(c.agent_key,'') AS conv_agent_key,
-       COALESCE(ir.name,'') AS rule_name`
+       COALESCE(NULLIF(c.title,''), NULLIF(ip.audit->>'conv_title',''), '') AS conv_title,
+       COALESCE(NULLIF(c.agent_key,''), NULLIF(ip.audit->>'conv_agent_key',''), '') AS conv_agent_key,
+       COALESCE(NULLIF(ir.name,''), NULLIF(ip.audit->>'rule_name',''), '') AS rule_name`
 
 const approvalRowJoins = `
 FROM intercept_pending ip
@@ -254,15 +257,58 @@ func interceptSource(ruleID int64, reason string) string {
 	return "unknown"
 }
 
-func firstAudit(audits []*InterceptAudit) any {
+func (d *DB) marshalInterceptAudit(ruleID, convID int64, audits []*InterceptAudit) any {
 	if len(audits) == 0 || audits[0] == nil {
 		return nil
 	}
-	raw, err := json.Marshal(audits[0])
+	a := *audits[0]
+	if convID != 0 {
+		if a.ConversationID == nil {
+			cid := convID
+			a.ConversationID = &cid
+		}
+		if a.ConvTitle == "" || a.ConvAgentKey == "" {
+			var title, agentKey string
+			if err := d.QueryRow(`SELECT COALESCE(title,''), COALESCE(agent_key,'') FROM conversations WHERE id=$1`, convID).Scan(&title, &agentKey); err == nil {
+				if a.ConvTitle == "" {
+					a.ConvTitle = title
+				}
+				if a.ConvAgentKey == "" {
+					a.ConvAgentKey = agentKey
+				}
+			}
+		}
+	}
+	if ruleID != 0 && (a.RuleName == "" || a.ConfigDigest == "") {
+		if r, err := scanInterceptRule(d.QueryRow(`SELECT `+interceptRuleCols+` FROM intercept_rules WHERE id=$1`, ruleID)); err == nil {
+			if a.RuleName == "" {
+				a.RuleName = r.Name
+			}
+			if a.ConfigDigest == "" {
+				if rawRule, mErr := json.Marshal(r); mErr == nil {
+					a.ConfigDigest = digestCanonicalJSON(rawRule)
+				}
+			}
+		}
+	}
+	raw, err := json.Marshal(&a)
 	if err != nil {
 		return nil
 	}
 	return raw
+}
+
+func digestCanonicalJSON(input []byte) string {
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(input))
+	dec.UseNumber()
+	if dec.Decode(&value) == nil {
+		if canonical, err := json.Marshal(value); err == nil {
+			input = canonical
+		}
+	}
+	h := sha256.Sum256(input)
+	return hex.EncodeToString(h[:])
 }
 
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
