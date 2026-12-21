@@ -1340,7 +1340,6 @@ export const api = {
           conversation_id: row.conversation_id ?? null,
           agent_name: row.agent_name,
           tool_name: row.tool_name,
-          tool_input: row.tool_input,
           status: row.status,
           decision_source:
             row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
@@ -1364,7 +1363,6 @@ export const api = {
         "conversation_id",
         "agent_name",
         "tool_name",
-        "tool_input",
         "status",
         "decision_source",
         "resolution_type",
@@ -1382,7 +1380,6 @@ export const api = {
           row.conversation_id ? String(row.conversation_id) : "",
           csvEscape(row.agent_name ?? ""),
           csvEscape(row.tool_name ?? ""),
-          csvEscape(JSON.stringify(row.tool_input ?? {})),
           csvEscape(row.status),
           csvEscape(
             row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),

@@ -191,6 +191,9 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 			t.Fatalf("json export missing field %q: %+v", field, item)
 		}
 	}
+	if _, hasToolInput := item["tool_input"]; hasToolInput {
+		t.Fatalf("json export unexpectedly included raw tool_input: %+v", item)
+	}
 	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != "synthetic-reviewer-01" || item["rationale"] != wantRationale {
 		t.Fatalf("json export record mismatch: %+v", item)
 	}
@@ -214,6 +217,9 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	for i, col := range records[0] {
 		headerIdx[col] = i
 	}
+	if _, hasToolInput := headerIdx["tool_input"]; hasToolInput {
+		t.Fatalf("csv header unexpectedly included tool_input: %v", records[0])
+	}
 	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "rationale"} {
 		if _, ok := headerIdx[reqCol]; !ok {
 			t.Fatalf("csv header missing %q: %v", reqCol, records[0])
@@ -230,6 +236,119 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	}
 	if !foundFormula {
 		t.Fatal("formula test row missing from CSV export")
+	}
+}
+
+func TestInterceptExportOmitsRawToolInputSecrets(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	h := s.Handler()
+
+	reviewerToken, err := signJWTWithSubject(s.jwtKey, "synthetic-auditor-02")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scope := "approval-export-secret-omit-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	rule, err := d.CreateInterceptRule("secret redaction fixture", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	// Synthetic sensitive values stored inside raw tool_input (including tokens,
+	// passwords, DSN credentials, and arbitrary secret fields).
+	syntheticSecrets := []string{
+		"synth_bearer_tok_9f8e7d6c5b4a3210",
+		"SynthPass#2031!Secret",
+		"sk-synth-live-0123456789abcdef012345",
+		"synth_pg_pw_4321",
+		"synth_custom_cookie_val_7788",
+	}
+	rawInput, err := json.Marshal(map[string]any{
+		"command": fmt.Sprintf(
+			"curl -H 'Authorization: Bearer %s' --password %s postgres://admin:%s@127.0.0.1:5432/app",
+			syntheticSecrets[0], syntheticSecrets[1], syntheticSecrets[3],
+		),
+		"api_key":     syntheticSecrets[2],
+		"custom_note": syntheticSecrets[4],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pendingID, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", rawInput, "rule ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decideBody, _ := json.Marshal(map[string]any{
+		"decision":  "denied",
+		"rationale": "Denied command containing synthetic credentials",
+	})
+	decideReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), bytes.NewReader(decideBody))
+	decideReq.Header.Set("Content-Type", "application/json")
+	decideReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	decideRec := httptest.NewRecorder()
+	h.ServeHTTP(decideRec, decideReq)
+	if decideRec.Code != 200 {
+		t.Fatalf("decide failed: %d (%s)", decideRec.Code, decideRec.Body.String())
+	}
+
+	for _, format := range []string{"json", "csv"} {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/intercept/history/export?format=%s&task_id=%s", format, scope), nil)
+		req.Header.Set("Authorization", "Bearer "+reviewerToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("%s export failed: %d (%s)", format, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		for _, secret := range syntheticSecrets {
+			if strings.Contains(body, secret) {
+				t.Fatalf("%s export leaked synthetic secret %q in body:\n%s", format, secret, body)
+			}
+		}
+
+		if format == "json" {
+			var exported []map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &exported); err != nil {
+				t.Fatalf("decode json export: %v", err)
+			}
+			if len(exported) != 1 {
+				t.Fatalf("json export count=%d want 1", len(exported))
+			}
+			if _, ok := exported[0]["tool_input"]; ok {
+				t.Fatalf("json export unexpectedly included tool_input: %+v", exported[0])
+			}
+			if int64(exported[0]["approval_id"].(float64)) != pendingID {
+				t.Fatalf("json export approval_id=%v want %d", exported[0]["approval_id"], pendingID)
+			}
+		} else {
+			rows, err := csv.NewReader(bytes.NewReader(rec.Body.Bytes())).ReadAll()
+			if err != nil {
+				t.Fatalf("parse csv export: %v", err)
+			}
+			if len(rows) != 2 {
+				t.Fatalf("csv export row count=%d want 2", len(rows))
+			}
+			for _, col := range rows[0] {
+				if col == "tool_input" {
+					t.Fatalf("csv export header unexpectedly included tool_input: %v", rows[0])
+				}
+			}
+		}
 	}
 }
 

@@ -445,22 +445,24 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// interceptExportRecord is the default audit export projection. Raw tool_input
+// is intentionally omitted so credentials, tokens, or passwords inside tool
+// arguments are not exposed when audit files are shared.
 type interceptExportRecord struct {
-	ApprovalID     int64           `json:"approval_id"`
-	TaskID         string          `json:"task_id,omitempty"`
-	ConversationID *int64          `json:"conversation_id,omitempty"`
-	AgentName      string          `json:"agent_name"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	Status         string          `json:"status"`
-	DecisionSource string          `json:"decision_source"`
-	ResolutionType string          `json:"resolution_type"`
-	DecidedBy      string          `json:"decided_by"`
-	DecidedAt      *time.Time      `json:"decided_at"`
-	CreatedAt      time.Time       `json:"created_at"`
-	Reason         string          `json:"reason"`
-	Rationale      string          `json:"rationale"`
-	RuleName       string          `json:"rule_name,omitempty"`
+	ApprovalID     int64      `json:"approval_id"`
+	TaskID         string     `json:"task_id,omitempty"`
+	ConversationID *int64     `json:"conversation_id,omitempty"`
+	AgentName      string     `json:"agent_name"`
+	ToolName       string     `json:"tool_name"`
+	Status         string     `json:"status"`
+	DecisionSource string     `json:"decision_source"`
+	ResolutionType string     `json:"resolution_type"`
+	DecidedBy      string     `json:"decided_by"`
+	DecidedAt      *time.Time `json:"decided_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	Reason         string     `json:"reason"`
+	Rationale      string     `json:"rationale"`
+	RuleName       string     `json:"rule_name,omitempty"`
 }
 
 // sanitizeCSVCell neutralizes spreadsheet formula injection prefixes (=, +, -, @, tab, CR).
@@ -513,6 +515,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 	}
 
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	if format == "json" {
 		records := make([]interceptExportRecord, 0, len(rows))
 		for _, row := range rows {
@@ -526,7 +529,6 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 				ConversationID: row.ConversationID,
 				AgentName:      row.AgentName,
 				ToolName:       row.ToolName,
-				ToolInput:      row.ToolInput,
 				Status:         row.Status,
 				DecisionSource: row.DecisionSource,
 				ResolutionType: row.ResolutionType,
@@ -553,7 +555,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 	cw := csv.NewWriter(w)
 	_ = cw.Write([]string{
 		"approval_id", "task_id", "conversation_id", "agent_name", "tool_name",
-		"tool_input", "status", "decision_source", "resolution_type",
+		"status", "decision_source", "resolution_type",
 		"decided_by", "decided_at", "created_at", "reason", "rationale", "rule_name",
 	})
 	for _, row := range rows {
@@ -575,7 +577,6 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			convID,
 			sanitizeCSVCell(row.AgentName),
 			sanitizeCSVCell(row.ToolName),
-			sanitizeCSVCell(string(row.ToolInput)),
 			sanitizeCSVCell(row.Status),
 			sanitizeCSVCell(row.DecisionSource),
 			sanitizeCSVCell(row.ResolutionType),
