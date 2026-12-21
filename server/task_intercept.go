@@ -16,6 +16,7 @@ type taskInterceptRuleReq struct {
 	Kind    string `json:"kind"`
 	Pattern string `json:"pattern"`
 	Note    string `json:"note"`
+	Reason  string `json:"reason"`
 }
 
 // validateTaskInterceptRuleReq 归一并校验；复用全局规则的 kind/pattern 校验器。
@@ -96,9 +97,9 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.Assets().CreateTaskInterceptRule(taskID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.Assets().CreateTaskInterceptRuleAudited(r.Context(), taskID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, rule)
@@ -128,15 +129,23 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.Assets().UpdateTaskInterceptRule(taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled)
+	rule, err := pg.Assets().UpdateTaskInterceptRuleAudited(r.Context(), taskID, ruleID, req.Action, req.Kind, req.Pattern, req.Note, req.Enabled, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, rule)
 }
 
 func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	s.taskInterceptRevokeRuleWithRequirement(w, r, false)
+}
+
+func (s *Server) taskInterceptRevokeRule(w http.ResponseWriter, r *http.Request) {
+	s.taskInterceptRevokeRuleWithRequirement(w, r, true)
+}
+
+func (s *Server) taskInterceptRevokeRuleWithRequirement(w http.ResponseWriter, r *http.Request, requireReason bool) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -151,12 +160,25 @@ func (s *Server) taskInterceptDeleteRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	deleted, err := pg.Assets().DeleteTaskInterceptRule(taskID, ruleID)
+	bodyReason, err := decodeOptionalReason(r)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 400, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"deleted": deleted})
+	audit := s.auditInput(r, bodyReason)
+	if requireReason && audit.Reason == "" {
+		writeErr(w, 400, "撤销规则必须填写变更原因")
+		return
+	}
+	if audit.Reason == "" {
+		audit.Reason = "revoked"
+	}
+	rule, err := pg.Assets().RevokeTaskInterceptRuleAudited(r.Context(), taskID, ruleID, audit)
+	if err != nil {
+		writeGovernanceErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": true, "revoked": true, "rule": rule})
 }
 
 func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request) {
@@ -175,14 +197,15 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool   `json:"enabled"`
+		Reason  string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
+	if _, err := pg.Assets().ToggleTaskInterceptRuleAudited(r.Context(), taskID, ruleID, req.Enabled, s.auditInput(r, req.Reason)); err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})

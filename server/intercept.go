@@ -128,9 +128,9 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.CreateInterceptRuleAudited(r.Context(), req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -157,9 +157,9 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.UpdateInterceptRuleAudited(r.Context(), id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -168,6 +168,14 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	s.interceptRevokeRuleWithRequirement(w, r, false)
+}
+
+func (s *Server) interceptRevokeRule(w http.ResponseWriter, r *http.Request) {
+	s.interceptRevokeRuleWithRequirement(w, r, true)
+}
+
+func (s *Server) interceptRevokeRuleWithRequirement(w http.ResponseWriter, r *http.Request, requireReason bool) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -177,13 +185,27 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	if err := pg.DeleteInterceptRule(id); err != nil {
-		writeErr(w, 500, err.Error())
+	bodyReason, err := decodeOptionalReason(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	audit := s.auditInput(r, bodyReason)
+	if requireReason && audit.Reason == "" {
+		writeErr(w, 400, "撤销规则必须填写变更原因")
+		return
+	}
+	if audit.Reason == "" {
+		audit.Reason = "revoked"
+	}
+	rule, err := pg.RevokeInterceptRuleAudited(r.Context(), id, audit)
+	if err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
 	s.recordAudit(r, "policy.delete", "intercept_rule", strconv.FormatInt(id, 10), nil)
-	writeJSON(w, 200, map[string]any{"deleted": id})
+	writeJSON(w, 200, map[string]any{"deleted": id, "revoked": true, "rule": rule})
 }
 
 func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
@@ -197,14 +219,15 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool   `json:"enabled"`
+		Reason  string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.ToggleInterceptRule(id, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
+	if _, err := pg.ToggleInterceptRuleAudited(r.Context(), id, req.Enabled, s.auditInput(r, req.Reason)); err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -651,6 +674,7 @@ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) 
 func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EnabledTools []string `json:"enabled_tools"`
+		Reason       string   `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -659,7 +683,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 	if req.EnabledTools == nil {
 		req.EnabledTools = []string{}
 	}
-	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
+	if err := s.m.interceptor.SetEnabledToolsAudited(r.Context(), req.EnabledTools, s.auditInput(r, req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -676,7 +700,10 @@ func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request)
 
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	var req intercept.JudgeConfig
+	var req struct {
+		intercept.JudgeConfig
+		Reason string `json:"reason"`
+	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -693,7 +720,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
 		return
 	}
-	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+	if err := s.m.interceptor.SetJudgeConfigAudited(r.Context(), req.JudgeConfig, s.auditInput(r, req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -731,6 +758,7 @@ type interceptRuleReq struct {
 	TimeoutEnabled bool   `json:"timeout_enabled"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	TimeoutAction  string `json:"timeout_action"`
+	Reason         string `json:"reason"`
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {

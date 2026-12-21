@@ -47,6 +47,146 @@ const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
+const mockInterceptRules = D.interceptRules.map((r) => ({
+  ...structuredClone(r),
+  status: "active" as "active" | "revoked",
+  revoked_at: undefined as string | undefined,
+  revoked_by: undefined as string | undefined,
+  revocation_reason: undefined as string | undefined,
+}));
+const mockAssetInterceptRules = [
+  {
+    id: 1,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".gov",
+    note: "内置：禁止对政府域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 2,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".gov.cn",
+    note: "内置：禁止对政府域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 3,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".edu",
+    note: "内置：禁止对教育域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 4,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".edu.cn",
+    note: "内置：禁止对教育域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 5,
+    enabled: false,
+    kind: "cidr",
+    pattern: "10.250.0.0/16",
+    note: "旧隔离网段（已撤销示例）",
+    builtin: false,
+    status: "revoked" as "active" | "revoked",
+    revoked_at: "2026-04-12T08:15:00Z",
+    revoked_by: "sec.admin@corp.internal",
+    revocation_reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    created_at: "2026-04-02T00:00:00Z",
+    updated_at: "2026-04-12T08:15:00Z",
+  },
+];
+const mockGovernanceAuditEvents: Array<{
+  id: number;
+  event_id: string;
+  resource_type: string;
+  resource_id: string;
+  action: string;
+  actor: string;
+  actor_role: string;
+  decided_at: string;
+  reason: string;
+  before_snapshot: unknown;
+  after_snapshot: unknown;
+}> = [
+  {
+    id: 103,
+    event_id: "evt-gov-20260412-03",
+    resource_type: "asset_intercept_rule",
+    resource_id: "5",
+    action: "rule.revoked",
+    actor: "sec.admin@corp.internal",
+    actor_role: "security_admin",
+    decided_at: "2026-04-12T08:15:00Z",
+    reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    before_snapshot: { id: 5, kind: "cidr", pattern: "10.250.0.0/16", enabled: true, status: "active" },
+    after_snapshot: {
+      id: 5,
+      kind: "cidr",
+      pattern: "10.250.0.0/16",
+      enabled: false,
+      status: "revoked",
+      revoked_by: "sec.admin@corp.internal",
+      revocation_reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    },
+  },
+  {
+    id: 102,
+    event_id: "evt-gov-20260411-02",
+    resource_type: "intercept_rule",
+    resource_id: "1",
+    action: "rule.updated",
+    actor: "ARTEX",
+    actor_role: "admin",
+    decided_at: "2026-04-11T14:32:10Z",
+    reason: "收紧高危破坏性命令拦截优先级至 100",
+    before_snapshot: { id: 1, name: "禁止高危删除", priority: 50, action: "deny", enabled: true, status: "active" },
+    after_snapshot: { id: 1, name: "禁止高危删除", priority: 100, action: "deny", enabled: true, status: "active" },
+  },
+  {
+    id: 101,
+    event_id: "evt-gov-20260410-01",
+    resource_type: "settings",
+    resource_id: "global",
+    action: "config.updated",
+    actor: "ARTEX",
+    actor_role: "admin",
+    decided_at: "2026-04-10T09:05:00Z",
+    reason: "更新全局出站代理配置（凭据已脱敏）",
+    before_snapshot: { global_proxy: "" },
+    after_snapshot: { global_proxy: "http://[REDACTED]:[REDACTED]@proxy.corp.internal:8080" },
+  },
+];
 
 const nowISO = new Date().toISOString();
 const mockTrafficPresets: TrafficFilterPreset[] = [
@@ -3085,10 +3225,171 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── visibility ──
   if (seg[0] === "visibility" && m === "GET") return { agents: [] };
 
+  // ── governance audit log ──
+  if (path === "/governance/audit-events" && m === "GET") {
+    const rt = q.get("resource_type") || "";
+    const rid = q.get("resource_id") || "";
+    const act = q.get("action") || "";
+    const actor = (q.get("actor") || "").toLowerCase();
+    const filtered = mockGovernanceAuditEvents.filter(
+      (ev) =>
+        (!rt || ev.resource_type === rt) &&
+        (!rid || ev.resource_id === rid) &&
+        (!act || ev.action === act) &&
+        (!actor || ev.actor.toLowerCase().includes(actor)),
+    );
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
+    const offset = (page - 1) * size;
+    return {
+      events: filtered.slice(offset, offset + size),
+      total: filtered.length,
+      page,
+      page_size: size,
+    };
+  }
+
+  // ── asset intercept rules ──
+  if (path === "/asset-intercept/rules" && m === "GET") return { rules: mockAssetInterceptRules };
+  if (path === "/asset-intercept/rules" && m === "POST") {
+    const nextId = Math.max(0, ...mockAssetInterceptRules.map((r) => r.id)) + 1;
+    const now = new Date().toISOString();
+    const created = {
+      id: nextId,
+      enabled: b.enabled !== undefined ? Boolean(b.enabled) : true,
+      kind: String(b.kind ?? "fuzzy_domain"),
+      pattern: String(b.pattern ?? ""),
+      note: String(b.note ?? ""),
+      builtin: false,
+      status: "active" as const,
+      revoked_at: undefined,
+      revoked_by: undefined,
+      revocation_reason: undefined,
+      created_at: now,
+      updated_at: now,
+    };
+    mockAssetInterceptRules.push(created);
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(nextId),
+      action: "rule.created",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: String(b.reason ?? ""),
+      before_snapshot: null,
+      after_snapshot: created,
+    });
+    return created;
+  }
+  if (seg[0] === "asset-intercept" && seg[1] === "rules" && seg[3] === "revoke" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockAssetInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (!String(b.reason ?? "").trim()) throw new Error("撤销规则必须填写变更原因");
+    const before = structuredClone(rule);
+    const now = new Date().toISOString();
+    rule.status = "revoked";
+    rule.enabled = false;
+    rule.revoked_at = now;
+    rule.revoked_by = "ARTEX";
+    rule.revocation_reason = String(b.reason).trim();
+    rule.updated_at = now;
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(id),
+      action: "rule.revoked",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: rule.revocation_reason,
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { deleted: id, revoked: true, rule };
+  }
+  if (seg[0] === "asset-intercept" && seg[1] === "rules" && seg[3] === "toggle" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockAssetInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (rule.builtin && !b.enabled && !String(b.reason ?? "").trim()) {
+      throw new Error("停用内置保护规则必须填写变更原因");
+    }
+    const before = structuredClone(rule);
+    rule.enabled = !!b.enabled;
+    rule.updated_at = new Date().toISOString();
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(id),
+      action: "rule.toggled",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: rule.updated_at,
+      reason: String(b.reason ?? "").trim(),
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { ok: true, enabled: rule.enabled };
+  }
+
   // ── intercept ──
-  if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
-  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
+  if (path === "/intercept/rules" && m === "GET") return { rules: mockInterceptRules };
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "revoke" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (!String(b.reason ?? "").trim()) throw new Error("撤销规则必须填写变更原因");
+    const before = structuredClone(rule);
+    const now = new Date().toISOString();
+    rule.status = "revoked";
+    rule.enabled = false;
+    rule.revoked_at = now;
+    rule.revoked_by = "ARTEX";
+    rule.revocation_reason = String(b.reason).trim();
+    rule.updated_at = now;
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "intercept_rule",
+      resource_id: String(id),
+      action: "rule.revoked",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: rule.revocation_reason,
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { deleted: id, revoked: true, rule };
+  }
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle") {
+    const id = Number(seg[2]);
+    const rule = mockInterceptRules.find((r) => r.id === id);
+    if (rule) {
+      const before = structuredClone(rule);
+      rule.enabled = b.enabled !== undefined ? Boolean(b.enabled) : true;
+      mockGovernanceAuditEvents.unshift({
+        id: Date.now(),
+        event_id: `evt-mock-${Date.now()}`,
+        resource_type: "intercept_rule",
+        resource_id: String(id),
+        action: "rule.toggled",
+        actor: "ARTEX",
+        actor_role: "admin",
+        decided_at: new Date().toISOString(),
+        reason: String(b.reason ?? "").trim(),
+        before_snapshot: before,
+        after_snapshot: structuredClone(rule),
+      });
+    }
     return { ok: true, enabled: b.enabled ?? true };
+  }
   if (path === "/intercept/pending" && m === "GET")
     return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {

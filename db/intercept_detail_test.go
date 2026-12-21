@@ -208,7 +208,9 @@ func TestInterceptDetails(t *testing.T) {
 				delete(row, "rationale")
 			}
 			archived, _ := json.Marshal([]map[string]any{row})
-			if err := d.DeleteInterceptRule(rule.ID); err != nil {
+			// Hard-delete the rule row directly to exercise missing-FK archive restore
+			// fallback (DeleteInterceptRule performs soft-delete revocation).
+			if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
 				t.Fatal(err)
 			}
 			if err := d.DeleteConversation(conv.ID); err != nil {
@@ -301,7 +303,9 @@ func TestInterceptDetails(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := d.DeleteInterceptRule(rule.ID); err != nil {
+		// Hard-delete the rule row directly to exercise missing-FK archive restore
+		// fallback (DeleteInterceptRule performs soft-delete revocation).
+		if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.DeleteConversation(conv.ID); err != nil {
@@ -467,22 +471,41 @@ func TestInterceptRetentionAndMigration(t *testing.T) {
 			t.Fatalf("pending approval %d missing from ListPendingIntercepts after conversation delete", approvalID)
 		}
 
-		// Delete the matched rule; rule_id becomes NULL but rule_name and config_digest remain visible.
+		// Soft-delete revocation via DeleteInterceptRule preserves rule_id and metadata.
 		if err := d.DeleteInterceptRule(rule.ID); err != nil {
 			t.Fatal(err)
 		}
 		detail, err = d.GetInterceptDetail(approvalID)
 		if err != nil || detail == nil {
-			t.Fatalf("approval detail failed after rule delete: %+v %v", detail, err)
+			t.Fatalf("approval detail failed after rule revocation: %+v %v", detail, err)
 		}
-		if detail.RuleID != nil {
-			t.Fatalf("expected rule_id NULL after rule delete, got %v", *detail.RuleID)
+		if detail.RuleID == nil || *detail.RuleID != rule.ID {
+			t.Fatalf("expected rule_id %d preserved after soft-delete revocation, got %v", rule.ID, detail.RuleID)
 		}
 		if detail.RuleName != "Synthetic Ask Rule" {
 			t.Fatalf("expected preserved rule_name 'Synthetic Ask Rule', got %q", detail.RuleName)
 		}
 		if detail.Audit == nil || detail.Audit.RuleName != "Synthetic Ask Rule" || detail.Audit.ConfigDigest == "" {
 			t.Fatalf("expected preserved audit rule snapshot and config_digest, got %+v", detail.Audit)
+		}
+
+		// Even if the rule row is hard-deleted directly in SQL, ON DELETE SET NULL
+		// clears rule_id while rule_name and config_digest remain visible via snapshot fallback.
+		if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id = $1`, rule.ID); err != nil {
+			t.Fatal(err)
+		}
+		detail, err = d.GetInterceptDetail(approvalID)
+		if err != nil || detail == nil {
+			t.Fatalf("approval detail failed after direct SQL rule delete: %+v %v", detail, err)
+		}
+		if detail.RuleID != nil {
+			t.Fatalf("expected rule_id NULL after direct SQL rule delete, got %v", *detail.RuleID)
+		}
+		if detail.RuleName != "Synthetic Ask Rule" {
+			t.Fatalf("expected preserved rule_name 'Synthetic Ask Rule' after SQL delete, got %q", detail.RuleName)
+		}
+		if detail.Audit == nil || detail.Audit.RuleName != "Synthetic Ask Rule" || detail.Audit.ConfigDigest == "" {
+			t.Fatalf("expected preserved audit rule snapshot and config_digest after SQL delete, got %+v", detail.Audit)
 		}
 
 		// List queries must also project the preserved snapshot fields.
