@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -20,9 +21,14 @@ import (
 
 const taskArchivePollInterval = 2 * time.Second
 
+type archiveQueueRequest struct {
+	IncludeLLMRecords *bool `json:"include_llm_records,omitempty"`
+}
+
 type archiveBatchRequest struct {
-	TaskIDs    []string `json:"task_ids"`
-	ArchiveIDs []int64  `json:"archive_ids"`
+	TaskIDs           []string `json:"task_ids"`
+	ArchiveIDs        []int64  `json:"archive_ids"`
+	IncludeLLMRecords *bool    `json:"include_llm_records,omitempty"`
 }
 
 type archiveBatchItem struct {
@@ -154,7 +160,7 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		snapshot    *pgdb.TaskArchiveSnapshot
 		snapshotErr error
 	)
-	if s.m.ArchiveIncludeLLMRecords() {
+	if job.IncludeLLMRecords {
 		streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
 		if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
 			return err
@@ -485,8 +491,21 @@ func (s *Server) queueTaskArchive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务 id 无效")
 		return
 	}
+	var request archiveQueueRequest
+	if r.Body != nil {
+		if err := decode(r, &request); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	includeLLMRecords := s.m.ArchiveIncludeLLMRecords()
+	if request.IncludeLLMRecords != nil {
+		includeLLMRecords = *request.IncludeLLMRecords
+	}
 	numeric, _ := strconv.ParseInt(id, 10, 64)
-	item, err := s.m.pg.QueueTaskArchive(numeric)
+	item, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, pgdb.TaskArchiveQueueOptions{
+		IncludeLLMRecords: includeLLMRecords,
+	})
 	if err != nil {
 		writeArchiveError(w, err)
 		return
@@ -549,10 +568,16 @@ func (s *Server) queueTaskArchivesBatch(w http.ResponseWriter, r *http.Request) 
 		}
 		ids = append(ids, item.id)
 	}
+	includeLLMRecords := s.m.ArchiveIncludeLLMRecords()
+	if request.IncludeLLMRecords != nil {
+		includeLLMRecords = *request.IncludeLLMRecords
+	}
 	ids = s.orderLiveTaskArchiveBatch(ids)
 	for _, id := range ids {
 		numeric, _ := strconv.ParseInt(id, 10, 64)
-		archive, err := s.m.pg.QueueTaskArchive(numeric)
+		archive, err := s.m.pg.QueueTaskArchiveWithOptions(numeric, pgdb.TaskArchiveQueueOptions{
+			IncludeLLMRecords: includeLLMRecords,
+		})
 		item := archiveBatchItem{ID: id, OK: err == nil, Queued: err == nil}
 		if err != nil {
 			item.Error = err.Error()

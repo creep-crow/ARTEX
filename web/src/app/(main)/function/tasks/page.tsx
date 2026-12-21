@@ -554,9 +554,9 @@ export default function TasksPage() {
   );
 
   const queueTaskArchive = React.useCallback(
-    async (task: Task) => {
+    async (task: Task, includeLLMRecords: boolean) => {
       try {
-        await api.archiveTask(task.id);
+        await api.archiveTask(task.id, { include_llm_records: includeLLMRecords });
         toast.success(`任务 #${task.id} 已进入归档队列`);
         setActiveTab("archived");
         load();
@@ -641,24 +641,27 @@ export default function TasksPage() {
     [selectedTasks],
   );
 
-  const archiveSelectedTasks = React.useCallback(async () => {
-    if (archivableTaskIDs.length === 0) return;
-    const result = await api.archiveTasks(archivableTaskIDs);
-    const succeeded = result.items.filter((item) => item.ok);
-    const failed = result.items.filter((item) => !item.ok);
-    if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
-    if (failed.length > 0) {
-      toast.error(
-        `${failed.length} 个任务无法归档：${failed
-          .slice(0, 3)
-          .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
-          .join("；")}`,
-      );
-    }
-    setSelectedIds(new Set());
-    setActiveTab("archived");
-    load();
-  }, [archivableTaskIDs, load]);
+  const archiveSelectedTasks = React.useCallback(
+    async (includeLLMRecords: boolean) => {
+      if (archivableTaskIDs.length === 0) return;
+      const result = await api.archiveTasks(archivableTaskIDs, { include_llm_records: includeLLMRecords });
+      const succeeded = result.items.filter((item) => item.ok);
+      const failed = result.items.filter((item) => !item.ok);
+      if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
+      if (failed.length > 0) {
+        toast.error(
+          `${failed.length} 个任务无法归档：${failed
+            .slice(0, 3)
+            .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
+            .join("；")}`,
+        );
+      }
+      setSelectedIds(new Set());
+      setActiveTab("archived");
+      load();
+    },
+    [archivableTaskIDs, load],
+  );
 
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
@@ -1151,7 +1154,7 @@ const TaskRow = React.memo(function TaskRow({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
-  onArchive: (task: Task) => Promise<void>;
+  onArchive: (task: Task, includeLLMRecords: boolean) => Promise<void>;
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
@@ -1456,7 +1459,7 @@ function ArchiveConfirmDialog({
 }: {
   count: number;
   trigger: React.ReactNode;
-  onConfirm: () => Promise<void>;
+  onConfirm: (includeLLMRecords: boolean) => Promise<void>;
 }) {
   return (
     <TaskArchiveConfirmDialog
@@ -1467,7 +1470,13 @@ function ArchiveConfirmDialog({
   );
 }
 
-function TaskArchiveAction({ task, onArchive }: { task: Task; onArchive: (task: Task) => Promise<void> }) {
+function TaskArchiveAction({
+  task,
+  onArchive,
+}: {
+  task: Task;
+  onArchive: (task: Task, includeLLMRecords: boolean) => Promise<void>;
+}) {
   const reason = archiveBlockReason(task);
   const trigger = (
     <Button size="icon" variant="ghost" disabled={Boolean(reason)} aria-label={`归档任务 #${task.id}`}>
@@ -1484,7 +1493,13 @@ function TaskArchiveAction({ task, onArchive }: { task: Task; onArchive: (task: 
       </Tooltip>
     );
   }
-  return <ArchiveConfirmDialog count={1} trigger={trigger} onConfirm={() => onArchive(task)} />;
+  return (
+    <ArchiveConfirmDialog
+      count={1}
+      trigger={trigger}
+      onConfirm={(includeLLMRecords) => onArchive(task, includeLLMRecords)}
+    />
+  );
 }
 
 const ARCHIVE_PROCESSING_STATES = new Set<TaskArchiveState>([
@@ -1711,7 +1726,12 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   async function retry(archive: TaskArchive) {
     try {
-      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id));
+      if (archive.state === "archive_failed") {
+        await api.archiveTask(
+          String(archive.task_id),
+          archive.include_llm_records !== undefined ? { include_llm_records: archive.include_llm_records } : undefined,
+        );
+      }
       if (archive.state === "restore_failed") await api.restoreTaskArchive(archive.id);
       if (archive.state === "delete_failed") await api.deleteTaskArchive(archive.id);
       toast.success("已重新加入处理队列");

@@ -453,11 +453,11 @@ function TaskDetailInner() {
     }
   }
 
-  async function archiveTask() {
+  async function archiveTask(includeLLMRecords: boolean) {
     if (!task || archiving) return;
     setArchiving(true);
     try {
-      await api.archiveTask(task.id);
+      await api.archiveTask(task.id, { include_llm_records: includeLLMRecords });
       toast.success("任务已加入归档队列");
       router.push("/function/tasks");
     } catch (error) {

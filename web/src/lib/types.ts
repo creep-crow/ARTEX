@@ -108,6 +108,7 @@ export interface TaskArchive {
   error?: string;
   warnings?: string[];
   format_version: number;
+  include_llm_records?: boolean;
   sha256?: string;
   original_size: number;
   compressed_size: number;

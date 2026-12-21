@@ -61,6 +61,7 @@ type TaskArchive struct {
 	Error                   string          `json:"error,omitempty"`
 	Warnings                json.RawMessage `json:"warnings"`
 	FormatVersion           int             `json:"format_version"`
+	IncludeLLMRecords       bool            `json:"include_llm_records"`
 	ArchivePath             string          `json:"-"`
 	SHA256                  string          `json:"sha256,omitempty"`
 	OriginalSize            int64           `json:"original_size"`
@@ -136,7 +137,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 	var sources string
 	err := sc.Scan(
 		&item.ID, &item.TaskID, &item.State, &item.Phase, &item.Progress, &item.Error,
-		&item.Warnings, &item.FormatVersion, &item.ArchivePath, &item.SHA256,
+		&item.Warnings, &item.FormatVersion, &item.IncludeLLMRecords, &item.ArchivePath, &item.SHA256,
 		&item.OriginalSize, &item.CompressedSize, &item.TaskName, &item.TaskDescription,
 		&item.TaskGoal, &item.OriginalStatus, &item.CategoryIDSnapshot,
 		&item.CategoryNameSnapshot, &sources, &item.RemainingTimeoutSeconds,
@@ -162,7 +163,7 @@ func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
 }
 
 const taskArchiveCols = `id, task_id, state, phase, progress, COALESCE(error,''), warnings,
-format_version, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
+format_version, include_llm_records, COALESCE(archive_path,''), COALESCE(sha256,''), original_size,
 compressed_size, COALESCE(task_name,''), COALESCE(task_description,''),
 COALESCE(task_goal,''), COALESCE(original_status,''), category_id_snapshot,
 COALESCE(category_name_snapshot,''), array_to_json(source_task_ids)::text,
@@ -217,9 +218,21 @@ ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, 
 	return out, rows.Err()
 }
 
+// TaskArchiveQueueOptions captures the confirmed archive policy at enqueue time
+// so background execution never drifts if global settings change while queued.
+type TaskArchiveQueueOptions struct {
+	IncludeLLMRecords bool
+}
+
 // QueueTaskArchive validates lifecycle and direct inheritance while holding the
 // task row. A failed archive can be explicitly retried through the same API.
 func (d *DB) QueueTaskArchive(taskID int64) (*TaskArchive, error) {
+	return d.QueueTaskArchiveWithOptions(taskID, TaskArchiveQueueOptions{})
+}
+
+// QueueTaskArchiveWithOptions queues a task archive with an explicit policy
+// snapshot persisted on the task_archives row.
+func (d *DB) QueueTaskArchiveWithOptions(taskID int64, opts TaskArchiveQueueOptions) (*TaskArchive, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -284,18 +297,19 @@ LIMIT 1`, taskID).Scan(&dependent)
 		remaining = max(int64(time.Until(*deadline).Seconds()), 0)
 	}
 	_, err = tx.Exec(`INSERT INTO task_archives(
- task_id,state,phase,progress,error,warnings,format_version,task_name,
+ task_id,state,phase,progress,error,warnings,format_version,include_llm_records,task_name,
  task_description,task_goal,original_status,category_id_snapshot,
  category_name_snapshot,source_task_ids,remaining_timeout_seconds,requested_at)
-VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,now())
+VALUES ($1,$2,'queued',0,'','[]',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
 	ON CONFLICT (task_id) DO UPDATE SET
 	 state=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.state ELSE task_archives.state END,
 	 phase=CASE WHEN task_archives.state IN ('archive_failed') THEN 'queued' ELSE task_archives.phase END,
 	 progress=CASE WHEN task_archives.state IN ('archive_failed') THEN 0 ELSE task_archives.progress END,
 	 error=CASE WHEN task_archives.state IN ('archive_failed') THEN '' ELSE task_archives.error END,
 	 format_version=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.format_version ELSE task_archives.format_version END,
+	 include_llm_records=CASE WHEN task_archives.state IN ('archive_failed') THEN EXCLUDED.include_llm_records ELSE task_archives.include_llm_records END,
 	 requested_at=CASE WHEN task_archives.state IN ('archive_failed') THEN now() ELSE task_archives.requested_at END`,
-		taskID, ArchiveQueued, TaskArchiveFormatVersion, name, description, goal, status,
+		taskID, ArchiveQueued, TaskArchiveFormatVersion, opts.IncludeLLMRecords, name, description, goal, status,
 		categoryID, categoryName, sources, remaining)
 	if err != nil {
 		return nil, err
