@@ -25,6 +25,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAsyncQuery } from "@/hooks/use-async-query";
 import { api, isNotFoundError } from "@/lib/api";
+import { formatTimestamp } from "@/lib/format";
 import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
 import type { FindingStatus, Severity } from "@/lib/types";
@@ -47,10 +48,6 @@ const FINDING_STATUSES: FindingStatus[] = [
   "duplicate",
   "risk_accepted",
 ];
-
-function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN");
-}
 
 // FieldRow is one label/value line in the right-hand status panel.
 function FieldRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -395,7 +392,7 @@ function FindingDetailInner() {
 
                 {/* 发现时间 */}
                 <FieldRow label="发现时间">
-                  <span className="tabular-nums">{fmtTime(finding.ts)}</span>
+                  <span className="tabular-nums">{formatTimestamp(finding.ts, { style: "zh-full" })}</span>
                 </FieldRow>
               </CardContent>
             </Card>
