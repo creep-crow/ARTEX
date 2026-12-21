@@ -578,14 +578,14 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 				return true
 			}
 			if conv == nil {
-				writeErr(w, http.StatusGone, "对话已被删除")
+				writeErr(w, http.StatusGone, db.ErrInterceptConversationDeleted.Error())
 				return true
 			}
 		}
 		return false
 	}
 	target, err := pg.GetInterceptExecution(id)
-	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) {
+	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) || errors.Is(err, db.ErrInterceptConversationDeleted) {
 		writeErr(w, http.StatusGone, err.Error())
 		return
 	}

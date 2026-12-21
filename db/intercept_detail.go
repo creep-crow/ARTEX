@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"time"
@@ -40,6 +41,9 @@ type InterceptAudit struct {
 	DecidedByRole          string                  `json:"decided_by_role,omitempty"`
 	DecidedAt              *time.Time              `json:"decided_at,omitempty"`
 	DecisionJustification  string                  `json:"decision_justification,omitempty"`
+	ConversationID         *int64                  `json:"conversation_id,omitempty"`
+	ConvTitle              string                  `json:"conv_title,omitempty"`
+	ConvAgentKey           string                  `json:"conv_agent_key,omitempty"`
 	RuleName               string                  `json:"rule_name,omitempty"`
 	ConfigDigest           string                  `json:"config_digest,omitempty"`
 	ProfileID              int64                   `json:"profile_id,omitempty"`
@@ -90,12 +94,23 @@ type InterceptDecisionActor struct {
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
-	return d.ResolveInterceptWithActor(id, status, action, reason, InterceptDecisionActor{})
+	return d.ResolveInterceptWithActorContext(context.Background(), id, status, action, reason, InterceptDecisionActor{})
+}
+
+// ResolveInterceptContext atomically settles a pending request using ctx.
+func (d *DB) ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error) {
+	return d.ResolveInterceptWithActorContext(ctx, id, status, action, reason, InterceptDecisionActor{})
 }
 
 // ResolveInterceptWithActor atomically settles a pending request and persists
 // the verified actor identifier, email, role, timestamp, and justification.
 func (d *DB) ResolveInterceptWithActor(id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
+	return d.ResolveInterceptWithActorContext(context.Background(), id, status, action, reason, actor)
+}
+
+// ResolveInterceptWithActorContext atomically settles a pending request using ctx
+// and persists the verified actor identifier, email, role, timestamp, and justification.
+func (d *DB) ResolveInterceptWithActorContext(ctx context.Context, id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
@@ -123,7 +138,7 @@ func (d *DB) ResolveInterceptWithActor(id int64, status, action, reason string, 
 	if err != nil {
 		return false, err
 	}
-	r, err := d.Exec(`UPDATE intercept_pending
+	r, err := d.ExecContext(ctx, `UPDATE intercept_pending
 		SET status=$2,
 		    decided_at=$5,
 		    decided_by_id=$6,
@@ -145,6 +160,11 @@ func (d *DB) ResolveInterceptWithActor(id int64, status, action, reason string, 
 // CompleteIntercept only updates the exact recorded call after it was allowed.
 // A blocked tool_result must never be presented as a failed execution.
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
+	return d.CompleteInterceptContext(context.Background(), id, runID, toolUseID, status, output, truncated)
+}
+
+// CompleteInterceptContext updates the recorded execution result using ctx.
+func (d *DB) CompleteInterceptContext(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error {
 	patch, err := json.Marshal(map[string]any{
 		"execution_status": status, "output": output, "output_truncated": truncated,
 		"execution_ended_at": time.Now().UTC(),
@@ -152,7 +172,7 @@ func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(`UPDATE intercept_pending SET audit=audit || $4::jsonb
+	_, err = d.ExecContext(ctx, `UPDATE intercept_pending SET audit=audit || $4::jsonb
 		WHERE id=$1 AND audit->>'run_id'=$2 AND audit->>'tool_use_id'=$3
 		AND audit->>'effective_action'='allow' AND audit->>'execution_status'='awaiting_result'`,
 		id, runID, toolUseID, patch)

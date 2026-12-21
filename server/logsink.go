@@ -5,14 +5,89 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
+
+var (
+	reLogURL         = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>\]\)]+`)
+	reLogURLUserinfo = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^\s/"'<>]+@)`)
+	reLogHeader      = regexp.MustCompile(`(?i)\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie)(\s*[:=]\s*)"([^"\r\n]*)"|\b(Authorization|Proxy-Authorization|Set-Cookie|Cookie)(\s*[:=]\s*)'([^'\r\n]*)'|(^|[\s,(;])(Authorization|Proxy-Authorization|Set-Cookie|Cookie)(\s*:\s*)([^"'\s\r\n][^\r\n]*)`)
+)
+
+// scrubLogText deterministically masks sensitive credentials, headers, URLs/DSNs,
+// JWTs, API keys, and PEM private keys in backend log text.
+func scrubLogText(text string) string {
+	if text == "" {
+		return text
+	}
+	out := reLogURL.ReplaceAllStringFunc(text, scrubEmbeddedURL)
+	matches := reLogHeader.FindAllStringSubmatchIndex(out, -1)
+	if len(matches) == 0 {
+		return traffic.RedactTextPatterns(out)
+	}
+	var b strings.Builder
+	b.Grow(len(out))
+	last := 0
+	for _, m := range matches {
+		if m[0] > last {
+			b.WriteString(traffic.RedactTextPatterns(out[last:m[0]]))
+		}
+		switch {
+		case m[2] >= 0: // double-quoted header
+			name := out[m[2]:m[3]]
+			sep := out[m[4]:m[5]]
+			val := out[m[6]:m[7]]
+			b.WriteString(name)
+			b.WriteString(sep)
+			b.WriteByte('"')
+			b.WriteString(traffic.RedactHeaderValue(name, val))
+			b.WriteByte('"')
+		case m[8] >= 0: // single-quoted header
+			name := out[m[8]:m[9]]
+			sep := out[m[10]:m[11]]
+			val := out[m[12]:m[13]]
+			b.WriteString(name)
+			b.WriteString(sep)
+			b.WriteByte('\'')
+			b.WriteString(traffic.RedactHeaderValue(name, val))
+			b.WriteByte('\'')
+		case m[16] >= 0: // unquoted colon-delimited header
+			prefix := out[m[14]:m[15]]
+			name := out[m[16]:m[17]]
+			sep := out[m[18]:m[19]]
+			val := out[m[20]:m[21]]
+			b.WriteString(prefix)
+			b.WriteString(name)
+			b.WriteString(sep)
+			b.WriteString(traffic.RedactHeaderValue(name, val))
+		default:
+			b.WriteString(traffic.RedactTextPatterns(out[m[0]:m[1]]))
+		}
+		last = m[1]
+	}
+	if last < len(out) {
+		b.WriteString(traffic.RedactTextPatterns(out[last:]))
+	}
+	return b.String()
+}
+
+func scrubEmbeddedURL(raw string) string {
+	if _, err := url.Parse(raw); err == nil {
+		redacted := traffic.RedactURL(raw)
+		return strings.ReplaceAll(redacted, "%5BREDACTED%5D@", traffic.RedactedPlaceholder+"@")
+	}
+	fallback := reLogURLUserinfo.ReplaceAllString(raw, "${1}"+traffic.RedactedPlaceholder+"@")
+	return traffic.RedactTextPatterns(fallback)
+}
 
 const (
 	defaultDBChCap          = 2000
@@ -143,7 +218,7 @@ func (s *logSinkT) setDB(_ context.Context, pg logDB) {
 					TS:    l.CreatedAt.Format(time.RFC3339),
 					Level: l.Level,
 					Tag:   l.Tag,
-					Text:  l.Text,
+					Text:  scrubLogText(l.Text),
 				})
 			}
 			// Prepend history before any in-memory startup logs already in ring.
@@ -168,7 +243,7 @@ func (s *logSinkT) setDB(_ context.Context, pg logDB) {
 			for req := range ch {
 				id, err := s.insertWithRetry(pg, req.ll)
 				if err != nil {
-					s.writeStderr("[logsink] db write: " + err.Error() + "\n")
+					s.writeStderr(scrubLogText("[logsink] db write: " + err.Error() + "\n"))
 					continue
 				}
 				// Stamp DBID back into the ring entry so history pagination works.
@@ -263,8 +338,9 @@ func (s *logSinkT) enqueueLocked(req dbWriteReq) {
 
 // Write implements io.Writer for the log package: one call per log.Printf line.
 func (s *logSinkT) Write(p []byte) (int, error) {
-	_, _ = s.out.Write(p) // keep the terminal output
-	line := strings.TrimRight(string(p), "\n")
+	scrubbed := scrubLogText(string(p))
+	_, _ = s.out.Write([]byte(scrubbed)) // keep the terminal output
+	line := strings.TrimRight(scrubbed, "\n")
 	if strings.TrimSpace(line) != "" {
 		s.add(parseLog(line))
 	}
@@ -335,7 +411,7 @@ func parseLog(line string) LogLine {
 		msg = strings.TrimSpace(msg[19:])
 	}
 	tag := ""
-	if strings.HasPrefix(msg, "[") {
+	if strings.HasPrefix(msg, "[") && !strings.HasPrefix(msg, traffic.RedactedPlaceholder) {
 		if i := strings.IndexByte(msg, ']'); i > 1 {
 			tag = msg[1:i]
 		}
