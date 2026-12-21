@@ -69,7 +69,11 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				if err := ic.Decide(detail.ID, tc.approve); err != nil {
+				rationale := "denied in capture approval test"
+				if tc.approve {
+					rationale = "approved in capture approval test"
+				}
+				if err := ic.Decide(detail.ID, tc.approve, "test-reviewer", rationale); err != nil {
 					t.Error(err)
 				}
 			})

@@ -695,6 +695,15 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 			}
 			row["decision_source"] = source
 		}
+		if _, ok := row["decided_by"].(string); !ok {
+			row["decided_by"] = ""
+		}
+		if _, ok := row["resolution_type"].(string); !ok {
+			row["resolution_type"] = ""
+		}
+		if _, ok := row["rationale"].(string); !ok {
+			row["rationale"] = ""
+		}
 		if ruleID, _ := jsonInt64(row["rule_id"]); ruleID > 0 && !rowExists(tx, "intercept_rules", ruleID) {
 			row["rule_id"] = nil
 			ensureInterceptAuditMap(row)["original_rule_id"] = ruleID
@@ -713,11 +722,13 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 		}
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"
+			row["resolution_type"] = ResolutionTimeout
 			row["reason"] = "任务归档期间审批已超时"
 			row["decided_at"] = time.Now().UTC()
 			if audit, ok := row["audit"].(map[string]any); ok {
 				audit["effective_action"] = "deny"
 				audit["decision_reason"] = "任务归档期间审批已超时"
+				audit["resolution_type"] = ResolutionTimeout
 				audit["execution_status"] = "not_executed"
 			}
 		} else if audit, ok := row["audit"].(map[string]any); ok && audit["execution_status"] == "awaiting_result" {

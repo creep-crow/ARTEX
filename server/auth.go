@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -218,6 +219,17 @@ func generateOpaqueToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
+type authSubjectKey struct{}
+
+// authSubjectFromContext returns the authenticated session subject attached by requireAuth.
+func authSubjectFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	sub, _ := ctx.Value(authSubjectKey{}).(string)
+	return sub
+}
+
 func generateSessionID() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
@@ -417,10 +429,12 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		if _, _, ok := s.authenticateRequest(w, r); !ok {
+		sess, _, ok := s.authenticateRequest(w, r)
+		if !ok {
 			return
 		}
-		h.ServeHTTP(w, r)
+		ctx := context.WithValue(r.Context(), authSubjectKey{}, sess.Subject)
+		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

@@ -12,9 +12,16 @@ import (
 // injected authStore) for HTTP API tests that exercise protected endpoints.
 func issueTestSessionToken(t *testing.T, s *Server) string {
 	t.Helper()
+	return issueTestSessionTokenForSubject(t, s, authSubject)
+}
+
+// issueTestSessionTokenForSubject creates a session token bound to a specific
+// subject (e.g. a synthetic reviewer identity in audit tests).
+func issueTestSessionTokenForSubject(t *testing.T, s *Server, subject string) string {
+	t.Helper()
 	store := s.sessionStore()
 	if store == nil {
-		t.Fatal("issueTestSessionToken: server has no session store")
+		t.Fatal("issueTestSessionTokenForSubject: server has no session store")
 	}
 	rawToken, err := generateOpaqueToken()
 	if err != nil {
@@ -25,7 +32,7 @@ func issueTestSessionToken(t *testing.T, s *Server) string {
 		t.Fatalf("generateSessionID: %v", err)
 	}
 	tokenHash := hashSessionToken(rawToken)
-	if _, err := store.CreateAuthSession(sessionID, tokenHash, authSubject, "127.0.0.1", time.Now().Add(time.Hour)); err != nil {
+	if _, err := store.CreateAuthSession(sessionID, tokenHash, subject, "127.0.0.1", time.Now().Add(time.Hour)); err != nil {
 		t.Fatalf("CreateAuthSession: %v", err)
 	}
 	if s.m != nil && s.m.pg != nil && s.authStore == nil {

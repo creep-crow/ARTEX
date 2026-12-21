@@ -137,6 +137,8 @@ type interceptStore interface {
 	AppendConvActivity(convID int64, a db.Activity) (int64, error)
 	ResolveIntercept(id int64, status, action, reason string) (bool, error)
 	ResolveInterceptContext(ctx context.Context, id int64, status, action, reason string) (bool, error)
+	ResolveInterceptAudit(id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error)
+	ResolveInterceptAuditContext(ctx context.Context, id int64, status, action, reason, resolutionType, decidedBy, rationale string) (bool, error)
 	CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error
 	CompleteInterceptContext(ctx context.Context, id int64, runID, toolUseID, status, output string, truncated bool) error
 }
@@ -693,7 +695,7 @@ func isRetryableLogError(err error) bool {
 func (i *Interceptor) cancelPending(ctx context.Context, pendingID int64, audit *db.InterceptAudit, toolName string) {
 	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cancelAuditTimeout)
 	defer cancel()
-	if _, err := i.store.ResolveInterceptContext(cancelCtx, pendingID, "denied", "deny", "工作已取消"); err != nil {
+	if _, err := i.store.ResolveInterceptAuditContext(cancelCtx, pendingID, "denied", "deny", "工作已取消", db.ResolutionCanceled, "", ""); err != nil {
 		i.logError("intercept cancel resolve failed",
 			"pending_id", pendingID,
 			"tool", toolName,
@@ -793,7 +795,7 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		if allowed {
 			action = "allow"
 		}
-		resolved, err := i.store.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
+		resolved, err := i.store.ResolveInterceptAudit(pendingID, "timeout", action, "审批超时，按超时策略处理", db.ResolutionTimeout, "", "")
 		if err != nil {
 			i.logError("intercept timeout resolve failed",
 				"pending_id", pendingID,
@@ -816,17 +818,26 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")
 
-// Decide resolves a pending request. Called by the HTTP decide endpoint.
-func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+// Decide resolves a pending request with explicit reviewer attribution and rationale.
+// Called by the HTTP decide endpoint.
+func (i *Interceptor) Decide(pendingID int64, allowed bool, decidedBy, rationale string) error {
 	status := "denied"
+	action := "deny"
+	resolutionType := db.ResolutionHumanDenied
+	decisionReason := strings.TrimSpace(rationale)
 	if allowed {
 		status = "allowed"
+		action = "allow"
+		resolutionType = db.ResolutionHumanApproved
 	}
-	action, reason := "deny", "人工拒绝执行"
-	if allowed {
-		action, reason = "allow", "人工允许执行"
+	if decisionReason == "" {
+		if allowed {
+			decisionReason = "人工允许执行"
+		} else {
+			decisionReason = "人工拒绝执行"
+		}
 	}
-	resolved, err := i.store.ResolveIntercept(pendingID, status, action, reason)
+	resolved, err := i.store.ResolveInterceptAudit(pendingID, status, action, decisionReason, resolutionType, strings.TrimSpace(decidedBy), strings.TrimSpace(rationale))
 	if err != nil {
 		return err
 	}
