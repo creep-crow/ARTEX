@@ -214,6 +214,7 @@ export function stats(
   const findingList = state.findings ?? findings;
   const base: Stats = {
     assets: assets.length,
+    asset_counts: assetCounts,
     engine_mode: "exploring",
     llm_configured: true,
     roe_enabled: true,
