@@ -2,7 +2,9 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -125,7 +127,7 @@ func TestProxyRewriteRulesGlobalAndTaskScoped(t *testing.T) {
 		t.Fatalf("ListTaskProxyRewriteRules: %v", err)
 	}
 	if len(taskRules) != 1 || taskRules[0].MatchKey != "Cookie" {
-		t.Fatalf("unexpected task rules: %+v", taskRules)
+		t.Fatalf("unexpected task rules: count=%d", len(taskRules))
 	}
 
 	// Active rules must include g1 and the task rule, but NOT disabled g2.
@@ -177,6 +179,9 @@ func TestProxyRewriteRulesTaskScopedCRUDAndIsolation(t *testing.T) {
 		rules, err := d.ListTaskProxyRewriteRules(badID)
 		if err != nil || rules != nil {
 			t.Fatalf("ListTaskProxyRewriteRules(%d) = (%v, %v), want (nil, nil)", badID, rules, err)
+		}
+		if _, err := d.GetTaskProxyRewriteRule(badID, 1); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("GetTaskProxyRewriteRule(%d, 1) err = %v, want sql.ErrNoRows", badID, err)
 		}
 		if err := d.ReorderTaskProxyRewriteRules(badID, []int64{1, 2}); err != nil {
 			t.Fatalf("ReorderTaskProxyRewriteRules(%d) err = %v, want nil", badID, err)
@@ -308,5 +313,52 @@ func TestProxyRewriteRulesTaskScopedCRUDAndIsolation(t *testing.T) {
 	}
 	if deleted, err := d.DeleteTaskProxyRewriteRule(taskA.ID, a1.ID); err != nil || deleted {
 		t.Fatalf("second DeleteTaskProxyRewriteRule(a1) = (%v, %v), want (false, nil)", deleted, err)
+	}
+
+	// GetGlobalProxyRewriteRule / GetTaskProxyRewriteRule in-scope lookup and cross-scope isolation.
+	gotG, err := d.GetGlobalProxyRewriteRule(gRule.ID)
+	if err != nil || gotG.ID != gRule.ID || gotG.TaskID != nil {
+		t.Fatalf("GetGlobalProxyRewriteRule(%d) = (id=%d, taskID=%v, err=%v)", gRule.ID, gotG.ID, gotG.TaskID, err)
+	}
+	gotA2, err := d.GetTaskProxyRewriteRule(taskA.ID, a2.ID)
+	if err != nil || gotA2.ID != a2.ID || gotA2.TaskID == nil || *gotA2.TaskID != taskA.ID {
+		t.Fatalf("GetTaskProxyRewriteRule(%d, %d) = (id=%d, taskID=%v, err=%v)", taskA.ID, a2.ID, gotA2.ID, gotA2.TaskID, err)
+	}
+	if _, err := d.GetGlobalProxyRewriteRule(a2.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetGlobalProxyRewriteRule on task rule err = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := d.GetTaskProxyRewriteRule(taskA.ID, gRule.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetTaskProxyRewriteRule on global rule err = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := d.GetTaskProxyRewriteRule(taskA.ID, b1.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetTaskProxyRewriteRule on taskB rule err = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestProxyRewriteRuleJSONOmitsRawValues(t *testing.T) {
+	const (
+		syntheticPattern = "SYNTHETIC_DB_PATTERN_PLACEHOLDER"
+		syntheticValue   = "SYNTHETIC_DB_VALUE_PLACEHOLDER"
+	)
+	rule := ProxyRewriteRule{
+		ID:           42,
+		Name:         "Synthetic Auth",
+		Section:      "request_header",
+		Action:       "replace",
+		MatchKey:     "Authorization",
+		MatchMode:    "string",
+		MatchPattern: syntheticPattern,
+		ReplaceValue: syntheticValue,
+	}
+	raw, err := json.Marshal(rule)
+	if err != nil {
+		t.Fatalf("json.Marshal(ProxyRewriteRule): %v", err)
+	}
+	jsonStr := string(raw)
+	if strings.Contains(jsonStr, syntheticPattern) || strings.Contains(jsonStr, syntheticValue) {
+		t.Fatalf("ProxyRewriteRule JSON unexpectedly serialized raw pattern/value fields")
+	}
+	if strings.Contains(jsonStr, `"match_pattern"`) || strings.Contains(jsonStr, `"replace_value"`) {
+		t.Fatalf("ProxyRewriteRule JSON unexpectedly included match_pattern or replace_value keys")
 	}
 }

@@ -359,3 +359,62 @@ func TestRewriteLiveProxyEndToEnd(t *testing.T) {
 		t.Errorf("disabled body rule should leave marker intact, got %q", string(body2))
 	}
 }
+
+func TestValidateRewriteRuleClearsUnusedFields(t *testing.T) {
+	// Action "remove" on header clears stale replace_value, match_pattern, and resets match_mode.
+	removeRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestHeader,
+		Action:       ActionRemove,
+		MatchKey:     "Authorization",
+		MatchMode:    MatchModeRegex,
+		MatchPattern: "SYNTHETIC_OLD_PATTERN_.*",
+		ReplaceValue: "SYNTHETIC_STALE_TOKEN_PLACEHOLDER",
+	}
+	if err := ValidateRewriteRule(&removeRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(remove): %v", err)
+	}
+	if removeRule.ReplaceValue != "" || removeRule.MatchPattern != "" || removeRule.MatchMode != MatchModeString {
+		t.Fatalf("remove rule did not clear unused fields: hasReplace=%v hasPattern=%v matchMode=%q",
+			removeRule.ReplaceValue != "", removeRule.MatchPattern != "", removeRule.MatchMode)
+	}
+
+	// Action "set" clears stale match_pattern and resets match_mode while keeping replace_value.
+	const syntheticSetVal = "SYNTHETIC_SET_PLACEHOLDER_001"
+	setRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestHeader,
+		Action:       ActionSet,
+		MatchKey:     "Cookie",
+		MatchMode:    MatchModeRegex,
+		MatchPattern: "[not-even-valid-regex",
+		ReplaceValue: syntheticSetVal,
+	}
+	if err := ValidateRewriteRule(&setRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(set): %v", err)
+	}
+	if setRule.MatchPattern != "" || setRule.MatchMode != MatchModeString || setRule.ReplaceValue != syntheticSetVal {
+		t.Fatalf("set rule did not normalize unused fields: hasPattern=%v matchMode=%q valuePreserved=%v",
+			setRule.MatchPattern != "", setRule.MatchMode, setRule.ReplaceValue == syntheticSetVal)
+	}
+
+	// Body section clears stale match_key.
+	bodyRule := RewriteRule{
+		ScopeType:    ScopeExactHost,
+		ScopePattern: "api.example.test",
+		Section:      SectionRequestBody,
+		Action:       ActionReplace,
+		MatchKey:     "Authorization",
+		MatchMode:    MatchModeString,
+		MatchPattern: "SYNTHETIC_BODY_OLD",
+		ReplaceValue: "SYNTHETIC_BODY_NEW",
+	}
+	if err := ValidateRewriteRule(&bodyRule); err != nil {
+		t.Fatalf("ValidateRewriteRule(body): %v", err)
+	}
+	if bodyRule.MatchKey != "" {
+		t.Fatalf("body rule did not clear match_key: matchKeyEmpty=%v", bodyRule.MatchKey == "")
+	}
+}

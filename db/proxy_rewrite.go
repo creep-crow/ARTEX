@@ -22,8 +22,8 @@ type ProxyRewriteRule struct {
 	Action       string    `json:"action"`
 	MatchKey     string    `json:"match_key"`
 	MatchMode    string    `json:"match_mode"`
-	MatchPattern string    `json:"match_pattern"`
-	ReplaceValue string    `json:"replace_value"`
+	MatchPattern string    `json:"-"`
+	ReplaceValue string    `json:"-"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
@@ -115,6 +115,15 @@ func (d *DB) listProxyRewriteRules(taskID *int64) ([]ProxyRewriteRule, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (d *DB) getProxyRewriteRule(taskID *int64, ruleID int64) (ProxyRewriteRule, error) {
+	if taskID == nil {
+		row := d.QueryRow(`SELECT `+proxyRewriteRuleCols+` FROM proxy_rewrite_rules WHERE id=$1 AND task_id IS NULL`, ruleID)
+		return scanProxyRewriteRule(row)
+	}
+	row := d.QueryRow(`SELECT `+proxyRewriteRuleCols+` FROM proxy_rewrite_rules WHERE id=$1 AND task_id=$2`, ruleID, *taskID)
+	return scanProxyRewriteRule(row)
 }
 
 func (d *DB) createProxyRewriteRule(taskID *int64, in ProxyRewriteRuleInput) (ProxyRewriteRule, error) {
@@ -213,6 +222,11 @@ func (d *DB) ListGlobalProxyRewriteRules() ([]ProxyRewriteRule, error) {
 	return d.listProxyRewriteRules(nil)
 }
 
+// GetGlobalProxyRewriteRule returns a single global rule by ID.
+func (d *DB) GetGlobalProxyRewriteRule(id int64) (ProxyRewriteRule, error) {
+	return d.getProxyRewriteRule(nil, id)
+}
+
 // CreateGlobalProxyRewriteRule inserts a new global match-and-replace rule.
 func (d *DB) CreateGlobalProxyRewriteRule(in ProxyRewriteRuleInput) (ProxyRewriteRule, error) {
 	return d.createProxyRewriteRule(nil, in)
@@ -245,6 +259,14 @@ func (d *DB) ListTaskProxyRewriteRules(taskID int64) ([]ProxyRewriteRule, error)
 		return nil, nil
 	}
 	return d.listProxyRewriteRules(&taskID)
+}
+
+// GetTaskProxyRewriteRule returns a single task-scoped rule by task ID and rule ID.
+func (d *DB) GetTaskProxyRewriteRule(taskID, ruleID int64) (ProxyRewriteRule, error) {
+	if taskID <= 0 {
+		return ProxyRewriteRule{}, sql.ErrNoRows
+	}
+	return d.getProxyRewriteRule(&taskID, ruleID)
 }
 
 // CreateTaskProxyRewriteRule inserts a rewrite rule scoped to a task.

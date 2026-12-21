@@ -706,6 +706,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tasks/{id}/rewrite-rules/{rid}", s.taskUpdateRewriteRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/rewrite-rules/{rid}", s.taskDeleteRewriteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/toggle", s.taskToggleRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/reveal", s.taskRevealRewriteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/reorder", s.taskReorderRewriteRules)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
@@ -821,6 +822,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/traffic/rewrite-rules/{id}", s.trafficUpdateRewriteRule)
 	mux.HandleFunc("DELETE /api/traffic/rewrite-rules/{id}", s.trafficDeleteRewriteRule)
 	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/toggle", s.trafficToggleRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/reveal", s.trafficRevealRewriteRule)
 	mux.HandleFunc("POST /api/traffic/rewrite-rules/reorder", s.trafficReorderRewriteRules)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
