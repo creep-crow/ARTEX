@@ -17,10 +17,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -92,22 +95,194 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
+// AllowLocalTargetsEnv allows dialing loopback targets even when the configured
+// MCP base URL does not explicitly point at a loopback host.
+const AllowLocalTargetsEnv = "ARTEX_MCP_ALLOW_LOCAL"
+
+func allowLocalTargets() bool {
+	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func parseHTTPURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("mcphttp: invalid URL %q: %w", raw, err)
+	}
+	if !isHTTPScheme(u.Scheme) {
+		return nil, fmt.Errorf("mcphttp: unsupported URL scheme %q (must be http or https)", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("mcphttp: URL %q is missing host", raw)
+	}
+	return u, nil
+}
+
+func isHTTPScheme(scheme string) bool {
+	return strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func hostsEqual(a, b string) bool {
+	if ipA, ipB := net.ParseIP(a), net.ParseIP(b); ipA != nil && ipB != nil {
+		return ipA.Equal(ipB)
+	}
+	return strings.EqualFold(a, b)
+}
+
+func validateSameOrigin(baseURL, targetURL *url.URL) error {
+	if baseURL == nil || targetURL == nil {
+		return errors.New("mcphttp: missing URL for origin check")
+	}
+	if !isHTTPScheme(targetURL.Scheme) {
+		return fmt.Errorf("mcphttp: unsupported URL scheme %q (must be http or https)", targetURL.Scheme)
+	}
+	if targetURL.Hostname() == "" {
+		return fmt.Errorf("mcphttp: URL %q is missing host", targetURL.String())
+	}
+	if !strings.EqualFold(baseURL.Scheme, targetURL.Scheme) ||
+		!hostsEqual(baseURL.Hostname(), targetURL.Hostname()) ||
+		effectivePort(baseURL) != effectivePort(targetURL) {
+		return fmt.Errorf("mcphttp: origin mismatch: %s://%s does not match configured origin %s://%s",
+			strings.ToLower(targetURL.Scheme), targetURL.Host,
+			strings.ToLower(baseURL.Scheme), baseURL.Host)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if clean == "localhost" || strings.HasSuffix(clean, ".localhost") {
+		return true
+	}
+	if idx := strings.IndexByte(clean, '%'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	ip := net.ParseIP(clean)
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback()
+}
+
+// isBlockedDialIP reports whether ip is blocked for outbound MCP connections.
+// Link-local (including cloud metadata 169.254.169.254 and fe80::/10),
+// unspecified, and multicast addresses are always blocked. Loopback addresses
+// are blocked unless allowLoopback is true. RFC1918 private networks remain
+// allowed for self-hosted internal MCP servers.
+func isBlockedDialIP(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip.IsLoopback() {
+		return !allowLoopback
+	}
+	return false
+}
+
+func dialControl(allowLoopback bool) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		if idx := strings.IndexByte(host, '%'); idx >= 0 {
+			host = host[:idx]
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return fmt.Errorf("mcphttp: invalid dial target address %q", host)
+		}
+		if isBlockedDialIP(ip, allowLoopback || allowLocalTargets()) {
+			return fmt.Errorf("mcphttp: blocked dial target IP %s (set %s=1 to allow loopback targets)", ip, AllowLocalTargetsEnv)
+		}
+		return nil
+	}
+}
+
+func newHTTPTransport(baseURL *url.URL, insecure bool) *http.Transport {
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	allowLoopback := baseURL != nil && isLoopbackHost(baseURL.Hostname())
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   dialControl(allowLoopback),
+	}
+	transport.DialContext = dialer.DialContext
+	if insecure {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		} else {
+			cfg := transport.TLSClientConfig.Clone()
+			cfg.InsecureSkipVerify = true
+			transport.TLSClientConfig = cfg
+		}
+	}
+	return transport
+}
+
+func newHTTPClient(baseURL *url.URL, timeout time.Duration, insecure bool) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: newHTTPTransport(baseURL, insecure),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("mcphttp: stopped after 5 redirects")
+			}
+			if len(via) > 0 {
+				if err := validateSameOrigin(via[0].URL, req.URL); err != nil {
+					return fmt.Errorf("mcphttp: cross-origin redirect rejected: %w", err)
+				}
+			}
+			return nil
+		},
+	}
+}
+
 // New connects to a remote MCP endpoint and performs the initialize handshake.
 // headers are sent on every request (Authorization, custom API keys, …).
 // When insecure is true, TLS certificate verification is skipped so servers that
 // present a self-signed certificate can still be reached (issue #108).
-func New(ctx context.Context, server, url string, headers map[string]string, insecure bool) (*Client, error) {
+func New(ctx context.Context, server, rawURL string, headers map[string]string, insecure bool) (*Client, error) {
 	cleanHeaders, err := normalizeHeaders(headers)
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{Timeout: 120 * time.Second}
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	baseURL, err := parseHTTPURL(rawURL)
+	if err != nil {
+		return nil, err
 	}
+	hc := newHTTPClient(baseURL, 120*time.Second, insecure)
 	c := &Client{
 		server:   server,
-		url:      url,
+		url:      rawURL,
 		headers:  cleanHeaders,
 		http:     hc,
 		protocol: protocolVersion,
@@ -126,10 +301,11 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	if err != nil {
 		return nil, err
 	}
-	hc := &http.Client{} // the SSE stream is intentionally long-lived.
-	if insecure {
-		hc.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	baseURL, err := parseHTTPURL(sseURL)
+	if err != nil {
+		return nil, err
 	}
+	hc := newHTTPClient(baseURL, 0, insecure) // the SSE stream is intentionally long-lived.
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
@@ -180,6 +356,10 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 }
 
 func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+	baseURL, err := parseHTTPURL(base)
+	if err != nil {
+		return "", fmt.Errorf("mcp sse base URL: %w", err)
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -197,14 +377,11 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint URL: %w", err)
 		}
-		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
-			}
-			candidate = b.ResolveReference(u).String()
+		resolved := baseURL.ResolveReference(u)
+		if err := validateSameOrigin(baseURL, resolved); err != nil {
+			return "", fmt.Errorf("mcp sse endpoint rejected: %w", err)
 		}
-		return candidate, nil
+		return resolved.String(), nil
 	}
 }
 
