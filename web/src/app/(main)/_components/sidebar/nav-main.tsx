@@ -49,6 +49,7 @@ interface NavItemProps {
   readonly isSubItemActive: (item: NavMainParentItem, url: string) => boolean;
   readonly isSubmenuOpen: (item: NavMainParentItem) => boolean;
   readonly interceptPendingCount: number;
+  readonly llmConfigured: boolean;
 }
 
 interface NavLinkItemProps {
@@ -68,6 +69,7 @@ interface NavDropdownItemProps {
   readonly isActive: boolean;
   readonly isSubItemActive: (url: string) => boolean;
   readonly interceptPendingCount: number;
+  readonly llmConfigured: boolean;
 }
 
 interface NavCollapsibleItemProps {
@@ -76,6 +78,7 @@ interface NavCollapsibleItemProps {
   readonly defaultOpen: boolean;
   readonly isSubItemActive: (url: string) => boolean;
   readonly interceptPendingCount: number;
+  readonly llmConfigured: boolean;
 }
 
 function CollapsedIconFallback({ title }: { title: string }) {
@@ -105,10 +108,26 @@ function useInterceptPendingCount() {
   return count;
 }
 
+function useLLMConfigured() {
+  const [configured, setConfigured] = React.useState(true);
+  const poll = React.useCallback(async (ctx: VisibilityPollContext) => {
+    try {
+      const stats = await api.stats();
+      if (ctx.isCurrent()) setConfigured(stats.llm_configured);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  useVisibilityPoll(poll, { intervalMs: 15000, enabled: true, immediate: true });
+  return configured;
+}
+
 export function NavMain({ items }: NavMainProps) {
   const rawPath = usePathname();
   const path = normalizePathname(rawPath);
   const interceptPendingCount = useInterceptPendingCount();
+  const llmConfigured = useLLMConfigured();
 
   const isItemActive = (item: NavMainItem) => {
     if (hasSubItems(item)) {
@@ -149,6 +168,7 @@ export function NavMain({ items }: NavMainProps) {
                   isSubItemActive={isSubItemActive}
                   isSubmenuOpen={isSubmenuOpen}
                   interceptPendingCount={interceptPendingCount}
+                  llmConfigured={llmConfigured}
                 />
               ))}
             </SidebarMenu>
@@ -159,7 +179,14 @@ export function NavMain({ items }: NavMainProps) {
   );
 }
 
-function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen, interceptPendingCount }: NavItemProps) {
+function NavItem({
+  item,
+  isItemActive,
+  isSubItemActive,
+  isSubmenuOpen,
+  interceptPendingCount,
+  llmConfigured,
+}: NavItemProps) {
   const { state, isMobile } = useSidebar();
   const isCollapsedDesktop = state === "collapsed" && !isMobile;
 
@@ -181,6 +208,7 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen, intercept
         isActive={isItemActive(item)}
         isSubItemActive={(url) => isSubItemActive(item, url)}
         interceptPendingCount={interceptPendingCount}
+        llmConfigured={llmConfigured}
       />
     );
   }
@@ -192,7 +220,34 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen, intercept
       defaultOpen={isSubmenuOpen(item)}
       isSubItemActive={(url) => isSubItemActive(item, url)}
       interceptPendingCount={interceptPendingCount}
+      llmConfigured={llmConfigured}
     />
+  );
+}
+
+// LLMUnconfiguredBadge highlights the LLM navigation entry when no provider is active.
+function LLMUnconfiguredBadge({
+  configured,
+  variant = "inline",
+}: {
+  configured: boolean;
+  variant?: "inline" | "icon";
+}) {
+  if (configured) return null;
+
+  if (variant === "icon") {
+    return (
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-0.5 -right-0.5 size-2 rounded-full bg-amber-500 shadow-sm ring-1 ring-background"
+      />
+    );
+  }
+
+  return (
+    <span className="ml-auto inline-flex shrink-0 items-center rounded-full bg-amber-500/15 px-1.5 py-0.5 font-medium text-[10px] text-amber-700 leading-none dark:text-amber-400">
+      未配置
+    </span>
   );
 }
 
@@ -261,9 +316,16 @@ function NavLinkIcon({ item, showFallback }: NavLinkIconProps) {
   return null;
 }
 
-function NavDropdownItem({ item, isActive, isSubItemActive, interceptPendingCount }: NavDropdownItemProps) {
+function NavDropdownItem({
+  item,
+  isActive,
+  isSubItemActive,
+  interceptPendingCount,
+  llmConfigured,
+}: NavDropdownItemProps) {
   const Icon = item.icon;
   const hasApprovals = item.subItems.some((sub) => sub.id === "approvals");
+  const hasLLM = item.subItems.some((sub) => sub.id === "llm");
 
   return (
     <SidebarMenuItem>
@@ -295,6 +357,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive, interceptPendingCoun
                     {subItem.id === "approvals" && (
                       <InterceptPendingBadge count={interceptPendingCount} variant="inline" />
                     )}
+                    {subItem.id === "llm" && <LLMUnconfiguredBadge configured={llmConfigured} variant="inline" />}
                   </Link>
                 </DropdownMenuItem>
               );
@@ -303,6 +366,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive, interceptPendingCoun
         </DropdownMenuContent>
       </DropdownMenu>
       {hasApprovals && <InterceptPendingBadge count={interceptPendingCount} variant="icon" />}
+      {hasLLM && <LLMUnconfiguredBadge configured={llmConfigured} variant="icon" />}
     </SidebarMenuItem>
   );
 }
@@ -313,11 +377,15 @@ function NavCollapsibleItem({
   defaultOpen,
   isSubItemActive,
   interceptPendingCount,
+  llmConfigured,
 }: NavCollapsibleItemProps) {
   const Icon = item.icon;
   const [open, setOpen] = React.useState(defaultOpen);
   const hasApprovals = item.subItems.some((sub) => sub.id === "approvals");
-  const showCollapsedParentBadge = hasApprovals && !open && interceptPendingCount > 0;
+  const hasLLM = item.subItems.some((sub) => sub.id === "llm");
+  const showCollapsedApprovalsBadge = hasApprovals && !open && interceptPendingCount > 0;
+  const showCollapsedLLMBadge = hasLLM && !open && !llmConfigured;
+  const showCollapsedParentBadge = showCollapsedApprovalsBadge || showCollapsedLLMBadge;
 
   React.useEffect(() => {
     if (isActive) {
@@ -332,7 +400,8 @@ function NavCollapsibleItem({
           <SidebarMenuButton tooltip={item.title} isActive={isActive} disabled={item.disabled}>
             {Icon && <Icon />}
             <span>{item.title}</span>
-            {showCollapsedParentBadge && <InterceptPendingBadge count={interceptPendingCount} variant="inline" />}
+            {showCollapsedApprovalsBadge && <InterceptPendingBadge count={interceptPendingCount} variant="inline" />}
+            {showCollapsedLLMBadge && <LLMUnconfiguredBadge configured={llmConfigured} variant="inline" />}
             <ChevronRight
               className={cn(
                 "transition-transform duration-200 group-data-[state=open]/collapsible:rotate-90",
@@ -366,6 +435,7 @@ function NavCollapsibleItem({
                       {subItem.id === "approvals" && (
                         <InterceptPendingBadge count={interceptPendingCount} variant="inline" />
                       )}
+                      {subItem.id === "llm" && <LLMUnconfiguredBadge configured={llmConfigured} variant="inline" />}
                     </Link>
                   </SidebarMenuSubButton>
                 </SidebarMenuSubItem>

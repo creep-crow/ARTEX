@@ -1490,6 +1490,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !s.taskCreateLLMReady(req.LLMProfileIDs) {
+		writeErr(w, 400, "尚未配置可用的 LLM 提供商，请先前往「系统 → LLM」添加并激活配置，或在创建任务时指定 LLM 配置链")
+		return
+	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
@@ -1561,6 +1565,25 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 		}
 	}
 	return nil
+}
+
+// taskCreateLLMReady reports whether a new task with the given validated
+// profile chain can resolve an LLM runtime for planner and worker: either via
+// an explicit task chain, a global active provider, or explicit agent-level
+// bindings for every required role.
+func (s *Server) taskCreateLLMReady(profileIDs []int64) bool {
+	if len(profileIDs) > 0 {
+		return true
+	}
+	if _, _, ok := s.globalProvider(); ok {
+		return true
+	}
+	for _, key := range []string{"planner", "worker"} {
+		if _, _, ok := s.agentBindingProvider(key); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {

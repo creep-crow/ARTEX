@@ -2,13 +2,18 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
+  ArrowRightIcon,
+  CheckCircle2Icon,
   Loader2Icon,
   PlugZapIcon,
   PlusIcon,
   RefreshCwIcon,
   RotateCcwIcon,
   SaveIcon,
+  SparklesIcon,
   StarIcon,
   Trash2Icon,
   ZapIcon,
@@ -795,11 +800,16 @@ export default function LLMPage() {
   // 「编辑 X」闪成「新建」。editing = null 表示新建。
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
+  const [onboarding, setOnboarding] = React.useState(false);
 
   React.useEffect(() => {
-    const tab = new URLSearchParams(window.location.search).get("tab");
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
     if (tab === "pricing" || tab === "retry" || tab === "profiles") {
       setActiveTab(tab);
+    }
+    if (params.get("onboarding") === "1") {
+      setOnboarding(true);
     }
   }, []);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
@@ -860,9 +870,43 @@ export default function LLMPage() {
   }
 
   const poolOn = pool?.enabled ?? false;
+  const hasActiveProfile = profiles.some((p) => p.is_default && Boolean(p.api_key_hint));
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      {onboarding && (
+        <div
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-3 rounded-lg border px-4 py-3 text-sm",
+            hasActiveProfile
+              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300"
+              : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+          )}
+        >
+          <span className="flex items-center gap-2">
+            {hasActiveProfile ? (
+              <CheckCircle2Icon className="size-4 shrink-0" />
+            ) : (
+              <SparklesIcon className="size-4 shrink-0" />
+            )}
+            {hasActiveProfile
+              ? "LLM 配置已激活，现在可以前往创建第一个安全测试任务。"
+              : "欢迎使用 ARTEX！请先新建并激活至少一个可用的 LLM 配置，随后即可创建任务或开始对话。"}
+          </span>
+          {hasActiveProfile ? (
+            <Button size="sm" asChild>
+              <Link href="/function/tasks">
+                前往任务列表
+                <ArrowRightIcon />
+              </Link>
+            </Button>
+          ) : (
+            <Button size="sm" onClick={() => openEditor(null)}>
+              <PlusIcon /> 新建 LLM 配置
+            </Button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">LLM</h1>
