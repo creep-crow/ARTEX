@@ -60,6 +60,10 @@ func (t *Traffic) ValidateExportIDs(ids []string) ([]string, error) {
 		return nil, ErrHARBatchTooLarge
 	}
 
+	t.Flush()
+	t.wmu.RLock()
+	defer t.wmu.RUnlock()
+
 	existing := make([]string, 0, len(clean))
 	for _, id := range clean {
 		var found string
@@ -83,6 +87,7 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 	if t == nil {
 		return errors.New("流量存储不可用")
 	}
+	t.Flush()
 	bw := bufio.NewWriterSize(w, 64*1024)
 	if _, err := bw.WriteString(`{"log":{"version":"1.2","creator":{"name":"ARTEX","version":"1.0"},"entries":[`); err != nil {
 		return err
@@ -130,16 +135,16 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 }
 
 type harExchangeSource struct {
-	meta         ExchangeMeta
-	reqLen       int64
-	respLen      int64
-	reqHead      string
-	respHead     string
-	reqReader    io.Reader
-	respReader   io.Reader
-	reqPreview   []byte
-	respPreview  []byte
-	closers      []io.Closer
+	meta        ExchangeMeta
+	reqLen      int64
+	respLen     int64
+	reqHead     string
+	respHead    string
+	reqReader   io.Reader
+	respReader  io.Reader
+	reqPreview  []byte
+	respPreview []byte
+	closers     []io.Closer
 }
 
 func (s *harExchangeSource) close() {
@@ -148,12 +153,12 @@ func (s *harExchangeSource) close() {
 	}
 }
 
-// openHARExchange acquires t.wmu only long enough to read index/body rows and
-// open any spilled blob file handles, avoiding holding the write lock across
-// network streaming.
+// openHARExchange acquires t.wmu.RLock only long enough to read index/body rows
+// and open any spilled blob file handles, avoiding holding the lock across
+// network streaming. Callers must call t.Flush() beforehand.
 func (t *Traffic) openHARExchange(id string) (*harExchangeSource, error) {
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.wmu.RLock()
+	defer t.wmu.RUnlock()
 
 	src := &harExchangeSource{}
 	var legacy string
@@ -214,7 +219,7 @@ func (t *Traffic) openHARExchange(id string) (*harExchangeSource, error) {
 	src.respReader = bytes.NewReader(respBody)
 
 	if reqBlob.Valid && reqBlob.String != "" {
-		f, sz, berr := t.Blob(reqBlob.String)
+		f, sz, berr := t.openBlob(reqBlob.String)
 		if berr != nil {
 			src.close()
 			return nil, berr
@@ -226,7 +231,7 @@ func (t *Traffic) openHARExchange(id string) (*harExchangeSource, error) {
 		}
 	}
 	if respBlob.Valid && respBlob.String != "" {
-		f, sz, berr := t.Blob(respBlob.String)
+		f, sz, berr := t.openBlob(respBlob.String)
 		if berr != nil {
 			src.close()
 			return nil, berr

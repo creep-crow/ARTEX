@@ -36,6 +36,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatTimestamp } from "@/lib/format";
 import { statusMeta } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -75,15 +76,6 @@ export function findingRowKey(finding: Finding): string {
 
 export function isSameFinding(left: Finding, right: Finding): boolean {
   return findingRowKey(left) === findingRowKey(right);
-}
-
-export function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 const COLUMN_COUNT = 9;
@@ -152,7 +144,9 @@ export function FindingsTable({
               aria-label={selectAllLabel}
             />
           </TableHead>
-          <TableHead className="w-8" />
+          <TableHead className="w-10">
+            <span className="sr-only">展开</span>
+          </TableHead>
           <TableHead className="w-20">严重度</TableHead>
           <TableHead>漏洞名称</TableHead>
           <TableHead className="w-44">资产</TableHead>
@@ -169,18 +163,7 @@ export function FindingsTable({
           const retest = f.finding_id ? activeRetests[f.finding_id] : undefined;
           return (
             <React.Fragment key={rowKey}>
-              <TableRow
-                className="cursor-pointer"
-                role="button"
-                tabIndex={0}
-                aria-expanded={open}
-                onClick={() => onToggleRow(f)}
-                onKeyDown={(event) => {
-                  if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
-                  event.preventDefault();
-                  onToggleRow(f);
-                }}
-              >
+              <TableRow className="cursor-pointer" onClick={() => onToggleRow(f)}>
                 <TableCell onClick={(e) => e.stopPropagation()}>
                   {f.finding_id && (
                     <Checkbox
@@ -190,10 +173,25 @@ export function FindingsTable({
                     />
                   )}
                 </TableCell>
-                <TableCell>
-                  <ChevronRightIcon
-                    className={cn("size-4 text-muted-foreground transition-transform", open && "rotate-90")}
-                  />
+                <TableCell onClick={(e) => e.stopPropagation()}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-expanded={open}
+                    aria-label={
+                      open
+                        ? `收起漏洞「${f.name || f.vulnclass || "未分类"}」详情`
+                        : `展开漏洞「${f.name || f.vulnclass || "未分类"}」详情`
+                    }
+                    onClick={() => onToggleRow(f)}
+                    className="text-muted-foreground"
+                  >
+                    <ChevronRightIcon
+                      className={cn("size-4 transition-transform", open && "rotate-90")}
+                      aria-hidden="true"
+                    />
+                  </Button>
                 </TableCell>
                 <TableCell>
                   <StatusBadge domain="severity" value={f.severity} dot />
@@ -239,7 +237,11 @@ export function FindingsTable({
                 <TableCell onClick={(e) => e.stopPropagation()}>
                   {f.finding_id ? (
                     <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
-                      <SelectTrigger size="sm" className="h-7 w-full border-none px-1 shadow-none focus-visible:ring-0">
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="修改漏洞状态"
+                        className="h-7 w-full border-none px-1 shadow-none"
+                      >
                         <StatusBadge domain="finding" value={f.status} dot />
                       </SelectTrigger>
                       <SelectContent position="popper" align="end">
@@ -269,7 +271,9 @@ export function FindingsTable({
                     <span className="text-muted-foreground">—</span>
                   )}
                 </TableCell>
-                <TableCell className="text-xs text-muted-foreground tabular-nums">{fmtTime(f.ts)}</TableCell>
+                <TableCell className="text-xs text-muted-foreground tabular-nums">
+                  {formatTimestamp(f.ts, { style: "zh-short" })}
+                </TableCell>
                 <TableCell onClick={(e) => e.stopPropagation()}>
                   <div className="flex items-center gap-1">
                     {retest ? (

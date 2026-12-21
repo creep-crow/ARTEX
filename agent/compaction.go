@@ -110,7 +110,7 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 	if err != nil {
 		return
 	}
-	g, _, err := loadColdGraph(ts)
+	g, _, err := loadColdGraphMeta(ts)
 	if err != nil {
 		return
 	}
@@ -135,11 +135,10 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 			uncompressed++
 		}
 	}
-	ad, err := ts.ActiveDigests()
+	activeDigests, err = ts.CountActiveDigests()
 	if err != nil {
 		return
 	}
-	activeDigests = len(ad)
 	return
 }
 
@@ -182,7 +181,7 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, nil))
 	}
 	// A minor may have pushed the segment count over M → merge in the same run.
-	if ad, e := ts.ActiveDigests(); e == nil && len(ad) >= c.m {
+	if n, e := ts.CountActiveDigests(); e == nil && n >= c.m {
 		c.major(ctx, ts)
 	}
 }
@@ -260,7 +259,7 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		return
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
-	fresh, _, err := loadColdGraph(ts)
+	fresh, _, err := loadColdGraphMeta(ts)
 	if err != nil {
 		return
 	}
@@ -330,8 +329,35 @@ func (c *Compactor) finish(expID int64) {
 
 // --- helpers: db ↔ coldgraph ---
 
-// loadColdGraph reads the exploration's nodes + edges and builds the cold-graph
-// view plus an id→node index (for summaries/payload during compression).
+// loadColdGraphMeta reads only node metadata (id, kind, state — no JSONB
+// payload) plus all exploration edges, returning both the cold-graph view and
+// the raw edge slice so callers can reuse edges without querying a second time.
+func loadColdGraphMeta(ts *db.ExplorationStore) (*coldGraph, []db.Edge, error) {
+	// Compaction must see the WHOLE graph, not the default row caps — pass a very
+	// high limit so the LIMIT clause is effectively unbounded for real task sizes.
+	const allRows = 1 << 30
+	metas, err := ts.NodeMetas(allRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	edges, err := ts.Edges(allRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	cgNodes := make([]cgNode, 0, len(metas))
+	for _, m := range metas {
+		cgNodes = append(cgNodes, cgNode{ID: m.ID, Kind: m.Kind, State: m.State})
+	}
+	cgEdges := make([]cgEdge, 0, len(edges))
+	for _, e := range edges {
+		cgEdges = append(cgEdges, cgEdge{From: e.From, Rel: e.Rel, To: e.To})
+	}
+	return newColdGraph(cgNodes, cgEdges), edges, nil
+}
+
+// loadColdGraph reads the exploration's full nodes + edges and builds the
+// cold-graph view plus an id→node index (for summaries/payload during background
+// minor/major compression).
 func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, error) {
 	// Compaction must see the WHOLE graph, not the default row caps — pass a very
 	// high limit so the LIMIT clause is effectively unbounded for real task sizes.

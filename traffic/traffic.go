@@ -126,6 +126,14 @@ const (
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
 	reclaimBudget = 5 * time.Minute
+
+	// Async batched writer defaults: keep live proxy delivery decoupled from
+	// SQLite commits and blob I/O while bounding memory under sustained bursts.
+	defaultQueueMaxItems  = 1024
+	defaultQueueMaxBytes  = 64 * 1024 * 1024 // 64 MiB
+	defaultBatchSize      = 64
+	defaultFlushInterval  = 25 * time.Millisecond
+	defaultEnqueueTimeout = 20 * time.Millisecond
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -133,12 +141,39 @@ const (
 // and the catalog migration cannot drift apart.
 const TrafficSearchDescription = "查询记录代理已抓取的目标流量（必须指定 host；支持裸主机、主机:端口或完整 URL，可再按 URL 子串或正文关键词过滤）。指定端口时只返回该服务的流量，避免同一 IP 的不同端口串包。body_contains 会在已抓取的请求/响应头与正文中做全文搜索，支持任意子串和中文（至少 3 个字符）。仅返回极轻量索引(id/method/url/status/resp_len)，不含响应内容；结果非空后必须用 traffic_get 逐条核实请求/响应，再把确实支持当前漏洞的 ID 交给 bind_finding_traffic。默认只返回 3 条、每页最多 10 条；结果多时用 page 翻页。"
 
+// RecorderStats reports asynchronous traffic recorder counters.
+type RecorderStats struct {
+	Queued  int64
+	Flushed int64
+	Dropped int64
+}
+
+// pendingRecord is an immutable snapshot of one proxied HTTP exchange ready for
+// background persistence.
+type pendingRecord struct {
+	seq         uint64
+	id          string
+	ts          int64
+	host        string
+	method      string
+	tmpl        string
+	url         string
+	status      int
+	reqCT       string
+	respCT      string
+	reqHead     string
+	respHead    string
+	reqBody     []byte
+	respBody    []byte
+	approxBytes int64
+}
+
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
 	dir   string
 	addr  string
 	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	wmu   sync.RWMutex // serializes exclusive writers (batches, deletes, blob GC) vs readers (export, evidence)
 	seq   atomic.Int64
 	proxy *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
@@ -161,6 +196,28 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// Async batched writer state. Lock order: never acquire qmu while holding
+	// wmu, and never call Flush() while holding wmu.
+	qmu            sync.Mutex
+	queue          []pendingRecord
+	queueBytes     int64
+	queueMaxItems  int
+	queueMaxBytes  int64
+	batchSize      int
+	flushInterval  time.Duration
+	enqueueTimeout time.Duration
+	enqueuedSeq    uint64
+	committedSeq   uint64
+	flushRequested bool
+	queueClosed    bool
+	writerExited   bool
+	spaceCh        chan struct{}
+	flushCh        chan struct{}
+	wakeCh         chan struct{}
+	writerDone     chan struct{}
+	statQueued     atomic.Int64
+	statFlushed    atomic.Int64
+	statDropped    atomic.Int64
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -189,13 +246,27 @@ func Open(dir, addr string) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	t := &Traffic{
+		dir:            dir,
+		addr:           addr,
+		db:             db,
+		closed:         make(chan struct{}),
+		queueMaxItems:  defaultQueueMaxItems,
+		queueMaxBytes:  defaultQueueMaxBytes,
+		batchSize:      defaultBatchSize,
+		flushInterval:  defaultFlushInterval,
+		enqueueTimeout: defaultEnqueueTimeout,
+		spaceCh:        make(chan struct{}),
+		flushCh:        make(chan struct{}),
+		wakeCh:         make(chan struct{}, 1),
+		writerDone:     make(chan struct{}),
+	}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -228,6 +299,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
+	go t.writerLoop()
 	return t, nil
 }
 
@@ -256,7 +328,7 @@ func (t *Traffic) initIndex() error {
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
 	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA busy_timeout=5000`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -358,14 +430,28 @@ func (t *Traffic) CACertPath() string {
 // Start runs the proxy (blocking); run in a goroutine.
 func (t *Traffic) Start() error { return t.proxy.Start() }
 
-// Close waits for background tree reclamation to finish before closing the
-// index, so shutdown never leaves a goroutine unlinking files out from under a
+// Close drains the async recording queue and waits for background tree
+// reclamation to finish before closing the index, so shutdown never loses
+// enqueued exchanges or leaves a goroutine unlinking files out from under a
 // removed data directory. Index-space reclamation is signalled to stop first:
 // it holds a whole minutes-long budget, and finishing it is never worth delaying
 // shutdown for — the next deletion resumes it.
 func (t *Traffic) Close() error {
 	if t.closed != nil {
-		t.closeOnce.Do(func() { close(t.closed) })
+		t.closeOnce.Do(func() {
+			t.qmu.Lock()
+			t.queueClosed = true
+			if t.spaceCh != nil {
+				close(t.spaceCh)
+				t.spaceCh = make(chan struct{})
+			}
+			t.qmu.Unlock()
+			close(t.closed)
+			t.wakeWriter()
+		})
+	}
+	if t.writerDone != nil {
+		<-t.writerDone
 	}
 	t.reaping.Wait()
 	return t.db.Close()
@@ -390,10 +476,10 @@ type sink struct {
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
-	if f.Request == nil || f.Response == nil {
+	if f == nil || f.Request == nil || f.Response == nil || f.Request.URL == nil {
 		return
 	}
-	s.t.record(f)
+	s.t.enqueue(f)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -430,14 +516,58 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
-	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
-	// can run under the same lock without racing a concurrent record.
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+// Stats returns a snapshot of the asynchronous recorder counters.
+func (t *Traffic) Stats() RecorderStats {
+	if t == nil {
+		return RecorderStats{}
+	}
+	return RecorderStats{
+		Queued:  t.statQueued.Load(),
+		Flushed: t.statFlushed.Load(),
+		Dropped: t.statDropped.Load(),
+	}
+}
+
+func (t *Traffic) wakeWriter() {
+	if t.wakeCh == nil {
+		return
+	}
+	select {
+	case t.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// Flush waits until all exchanges enqueued prior to this call have been
+// committed to SQLite. Callers must not hold t.wmu when calling Flush.
+func (t *Traffic) Flush() {
+	if t == nil || t.writerDone == nil {
+		return
+	}
+	t.qmu.Lock()
+	target := t.enqueuedSeq
+	if t.committedSeq >= target {
+		t.qmu.Unlock()
+		return
+	}
+	t.flushRequested = true
+	t.wakeWriter()
+	for t.committedSeq < target {
+		if t.writerExited {
+			t.qmu.Unlock()
+			return
+		}
+		ch := t.flushCh
+		t.qmu.Unlock()
+		<-ch
+		t.qmu.Lock()
+	}
+	t.qmu.Unlock()
+}
+
+// snapshotFlow copies all metadata and body slices out of f so the background
+// writer never races go-mitmproxy reusing or discarding the Flow.
+func (t *Traffic) snapshotFlow(f *mproxy.Flow) pendingRecord {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
@@ -445,68 +575,402 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	now := time.Now()
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
-	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
+	reqCT := f.Request.Header.Get("Content-Type")
+	respCT := f.Response.Header.Get("Content-Type")
+	rawURL := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
-	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	reqBody := bytes.Clone(f.Request.Body)
+	respBody := bytes.Clone(f.Response.Body)
+	approx := int64(len(reqBody) + len(respBody) + len(reqHead) + len(respHead) + len(rawURL))
+	if approx <= 0 {
+		approx = 1
+	}
+	return pendingRecord{
+		id:          id,
+		ts:          now.Unix(),
+		host:        host,
+		method:      method,
+		tmpl:        tmpl,
+		url:         rawURL,
+		status:      f.Response.StatusCode,
+		reqCT:       reqCT,
+		respCT:      respCT,
+		reqHead:     reqHead,
+		respHead:    respHead,
+		reqBody:     reqBody,
+		respBody:    respBody,
+		approxBytes: approx,
+	}
+}
+
+func (t *Traffic) hasQueueSpaceLocked(itemBytes int64) bool {
+	maxItems := t.queueMaxItems
+	if maxItems <= 0 {
+		maxItems = defaultQueueMaxItems
+	}
+	maxBytes := t.queueMaxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultQueueMaxBytes
+	}
+	if len(t.queue) >= maxItems {
+		return false
+	}
+	if len(t.queue) == 0 {
+		// Allow a single record even if it exceeds queueMaxBytes so oversized
+		// responses do not deadlock an empty queue.
+		return true
+	}
+	return t.queueBytes+itemBytes <= maxBytes
+}
+
+// enqueue snapshots f and appends it to the bounded async writer queue without
+// acquiring t.wmu or performing disk I/O. When the queue is saturated, it
+// applies bounded backpressure and drops the item if capacity does not free up
+// in time.
+func (t *Traffic) enqueue(f *mproxy.Flow) bool {
+	if t == nil || t.writerDone == nil {
+		return false
+	}
+	rec := t.snapshotFlow(f)
+	t.qmu.Lock()
+	var timer *time.Timer
+	for !t.hasQueueSpaceLocked(rec.approxBytes) {
+		if t.queueClosed {
+			t.qmu.Unlock()
+			if timer != nil {
+				timer.Stop()
+			}
+			t.statDropped.Add(1)
+			return false
+		}
+		timeout := t.enqueueTimeout
+		if timeout <= 0 {
+			timeout = defaultEnqueueTimeout
+		}
+		if timer == nil {
+			timer = time.NewTimer(timeout)
+		}
+		waitCh := t.spaceCh
+		t.qmu.Unlock()
+		select {
+		case <-waitCh:
+			t.qmu.Lock()
+		case <-timer.C:
+			t.statDropped.Add(1)
+			return false
+		case <-t.closed:
+			timer.Stop()
+			t.statDropped.Add(1)
+			return false
+		}
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	if t.queueClosed {
+		t.qmu.Unlock()
+		t.statDropped.Add(1)
+		return false
+	}
+	t.enqueuedSeq++
+	rec.seq = t.enqueuedSeq
+	t.queue = append(t.queue, rec)
+	t.queueBytes += rec.approxBytes
+	t.statQueued.Add(1)
+	t.qmu.Unlock()
+	t.wakeWriter()
+	return true
+}
+
+func (t *Traffic) popBatchLocked(max int) ([]pendingRecord, uint64) {
+	n := len(t.queue)
+	if n > max {
+		n = max
+	}
+	batch := make([]pendingRecord, n)
+	copy(batch, t.queue[:n])
+	var freed int64
+	for i := range batch {
+		freed += batch[i].approxBytes
+	}
+	for i := 0; i < n; i++ {
+		t.queue[i] = pendingRecord{}
+	}
+	if n == len(t.queue) {
+		t.queue = t.queue[:0]
+		t.queueBytes = 0
+	} else {
+		remaining := copy(t.queue, t.queue[n:])
+		for i := remaining; i < len(t.queue); i++ {
+			t.queue[i] = pendingRecord{}
+		}
+		t.queue = t.queue[:remaining]
+		t.queueBytes -= freed
+		if t.queueBytes < 0 {
+			t.queueBytes = 0
+		}
+	}
+	lastSeq := batch[n-1].seq
+	close(t.spaceCh)
+	t.spaceCh = make(chan struct{})
+	return batch, lastSeq
+}
+
+func (t *Traffic) markCommitted(lastSeq uint64, count int64) {
+	t.statFlushed.Add(count)
+	t.qmu.Lock()
+	if lastSeq > t.committedSeq {
+		t.committedSeq = lastSeq
+	}
+	close(t.flushCh)
+	t.flushCh = make(chan struct{})
+	t.qmu.Unlock()
+}
+
+func (t *Traffic) writerLoop() {
+	defer func() {
+		t.qmu.Lock()
+		t.writerExited = true
+		close(t.flushCh)
+		t.flushCh = make(chan struct{})
+		t.qmu.Unlock()
+		close(t.writerDone)
+	}()
+
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		t.qmu.Lock()
+		qLen := len(t.queue)
+		closing := t.queueClosed
+		flushReq := t.flushRequested
+		batchSize := t.batchSize
+		if batchSize <= 0 {
+			batchSize = defaultBatchSize
+		}
+		flushInterval := t.flushInterval
+		if flushInterval <= 0 {
+			flushInterval = defaultFlushInterval
+		}
+
+		if qLen == 0 {
+			t.flushRequested = false
+			t.qmu.Unlock()
+			stopTimer()
+			if closing {
+				return
+			}
+			<-t.wakeCh
+			continue
+		}
+
+		if qLen >= batchSize || flushReq || closing {
+			batch, lastSeq := t.popBatchLocked(batchSize)
+			t.qmu.Unlock()
+			stopTimer()
+			committed := t.writeBatch(batch)
+			t.markCommitted(lastSeq, committed)
+			continue
+		}
+
+		if timer == nil {
+			timer = time.NewTimer(flushInterval)
+			timerC = timer.C
+		}
+		t.qmu.Unlock()
+
+		select {
+		case <-t.wakeCh:
+		case <-timerC:
+			stopTimer()
+			t.qmu.Lock()
+			if len(t.queue) > 0 {
+				batch, lastSeq := t.popBatchLocked(batchSize)
+				t.qmu.Unlock()
+				committed := t.writeBatch(batch)
+				t.markCommitted(lastSeq, committed)
+			} else {
+				t.qmu.Unlock()
+			}
+		}
+	}
+}
+
+// record persists one exchange synchronously in SQLite: metadata, bodies and
+// the full-text index. Live proxy traffic uses enqueue(); this helper keeps
+// synchronous semantics for direct unit-test callers.
+func (t *Traffic) record(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Response == nil || f.Request.URL == nil {
+		return
+	}
+	t.writeBatch([]pendingRecord{t.snapshotFlow(f)})
+}
+
+type preparedRecord struct {
+	rec   pendingRecord
+	reqB  storedBody
+	respB storedBody
+}
+
+// writeBatch spills large bodies to _blobs outside the SQLite transaction and
+// commits the entire batch in a single SQLite transaction under t.wmu.Lock() so
+// gcBlobs cannot race active blob writes or blob_refs inserts. Returns the
+// number of records committed.
+func (t *Traffic) writeBatch(batch []pendingRecord) int64 {
+	if len(batch) == 0 {
+		return 0
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+
+	prepared := make([]preparedRecord, len(batch))
+	for i, rec := range batch {
+		// Bodies are spilled before the transaction opens: blob writes are
+		// filesystem work and must not sit inside the SQLite write lock.
+		prepared[i] = preparedRecord{
+			rec:   rec,
+			reqB:  t.spill(rec.reqBody, rec.reqCT),
+			respB: t.spill(rec.respBody, rec.respCT),
+		}
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
-		return
+		log.Printf("[traffic] 记录批量流量失败（开启事务，%d 条）：%v", len(batch), err)
+		return 0
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
-	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
-	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+	stmtEx, err := tx.Prepare(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
-		return
+		log.Printf("[traffic] 记录批量流量失败（准备写索引）：%v", err)
+		return 0
 	}
-	rowid, err := res.LastInsertId()
+	defer stmtEx.Close()
+
+	stmtBody, err := tx.Prepare(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
-		return
+		log.Printf("[traffic] 记录批量流量失败（准备写正文）：%v", err)
+		return 0
 	}
+	defer stmtBody.Close()
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
-		return
+	stmtRef, err := tx.Prepare(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`)
+	if err != nil {
+		log.Printf("[traffic] 记录批量流量失败（准备登记 blob 引用）：%v", err)
+		return 0
 	}
+	defer stmtRef.Close()
 
-	for _, h := range []string{reqB.hash, respB.hash} {
-		if h == "" {
-			continue
-		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
-			return
-		}
-	}
-
+	var stmtFTS *sql.Stmt
 	if t.fts {
-		// The index is fed from memory, so a body that spilled to _blobs is still
-		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
-			return
+		stmtFTS, err = tx.Prepare(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`)
+		if err != nil {
+			log.Printf("[traffic] 记录批量流量失败（准备写全文索引）：%v", err)
+			return 0
+		}
+		defer stmtFTS.Close()
+	}
+
+	for _, item := range prepared {
+		rec := item.rec
+		// path stays empty for db-resident exchanges; a non-empty path marks a legacy
+		// row whose bodies still live in the old on-disk tree (see Get).
+		res, err := stmtEx.Exec(
+			rec.id, rec.ts, rec.host, rec.method, rec.tmpl, rec.url, rec.status, rec.respCT,
+			len(rec.reqBody), len(rec.respBody))
+		if err != nil {
+			log.Printf("[traffic] 记录 %s 失败（写索引）：%v", rec.url, err)
+			return 0
+		}
+		rowid, err := res.LastInsertId()
+		if err != nil {
+			log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", rec.url, err)
+			return 0
+		}
+
+		if _, err := stmtBody.Exec(
+			rec.id, rec.reqHead, item.reqB.inline, nullIfEmpty(item.reqB.hash),
+			rec.respHead, item.respB.inline, nullIfEmpty(item.respB.hash)); err != nil {
+			log.Printf("[traffic] 记录 %s 失败（写正文）：%v", rec.url, err)
+			return 0
+		}
+
+		for _, h := range []string{item.reqB.hash, item.respB.hash} {
+			if h == "" {
+				continue
+			}
+			if _, err := stmtRef.Exec(h, rec.id); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", rec.url, err)
+				return 0
+			}
+		}
+
+		if stmtFTS != nil {
+			// The index is fed from memory, so a body that spilled to _blobs is still
+			// fully searchable even though only its preview is stored inline.
+			idx := strings.Join([]string{rec.url, rec.reqHead, item.reqB.index, rec.respHead, item.respB.index}, "\n")
+			if _, err := stmtFTS.Exec(rowid, idx); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", rec.url, err)
+				return 0
+			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		log.Printf("[traffic] 记录批量流量失败（提交，%d 条）：%v", len(batch), err)
+		return 0
 	}
+	return int64(len(batch))
+}
+
+// writeBlobFile writes body to a temp file in blobDir and atomically renames it
+// into place at blobPath so concurrent readers never observe partial writes.
+func writeBlobFile(blobDir, blobPath string, body []byte) error {
+	tmp, err := os.CreateTemp(blobDir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, blobPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -549,7 +1013,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		if err := writeBlobFile(blobDir, blobPath, body); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
@@ -706,6 +1170,13 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 // Streaming matters here: the driver exposes no incremental BLOB API, so keeping
 // large bodies on disk is what lets them be served without loading them whole.
 func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
+	t.Flush()
+	return t.openBlob(hash)
+}
+
+// openBlob opens a spilled body without calling Flush; used by callers that
+// already flushed and hold t.wmu (such as ReadEvidence).
+func (t *Traffic) openBlob(hash string) (*os.File, int64, error) {
 	p, err := t.blobPath(hash)
 	if err != nil {
 		return nil, 0, err
@@ -726,7 +1197,8 @@ func (t *Traffic) Blob(hash string) (*os.File, int64, error) {
 // blob's total size. Used by the agent tool to page through a large body without
 // pulling all of it into the model's context.
 func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, total int64, err error) {
-	f, size, err := t.Blob(hash)
+	t.Flush()
+	f, size, err := t.openBlob(hash)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -764,6 +1236,7 @@ type ExchangeMeta struct {
 
 // Search returns paged exchange metadata (never bodies).
 func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
+	t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -857,6 +1330,7 @@ func statusFilter(s string) (cond string, args []any, ok bool) {
 // Also returns the total number of rows matching the filter (for the UI's
 // pagination). Bodies are never included in the rows.
 func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
+	t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
@@ -948,6 +1422,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // path and are read from the legacy on-disk tree instead, so history stays
 // readable without being migrated.
 func (t *Traffic) Get(id string) (req, resp string, err error) {
+	t.Flush()
 	var reqHead, respHead string
 	var reqBody, respBody []byte
 	var reqBlob, respBlob sql.NullString
@@ -997,6 +1472,7 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
+	t.Flush()
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
 	if err != nil {
 		return nil, err
@@ -1016,6 +1492,7 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
+	t.Flush()
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err
@@ -1028,6 +1505,7 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
+	t.Flush()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -1081,6 +1559,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // Returns the number of exchanges deleted and how many bytes of index the
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
+	t.Flush()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	before := t.indexBytes()
@@ -1422,6 +1901,7 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+	t.Flush()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -1481,6 +1961,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if t == nil {
 		return nil
 	}
+	t.Flush()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
@@ -1834,6 +2315,11 @@ func (t *Traffic) gcBlobs() error {
 			}
 			return nil
 		}
+		// Skip in-flight atomic temp files written by concurrent ImportArchive
+		// pre-lock blob staging.
+		if strings.HasPrefix(d.Name(), ".tmp-") {
+			return nil
+		}
 		h := strings.TrimSuffix(d.Name(), ".bin")
 		if _, ok := refs[h]; !ok {
 			os.Remove(p)
@@ -1895,6 +2381,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	t.Flush()
 	if limit <= 0 {
 		limit = 3
 	}

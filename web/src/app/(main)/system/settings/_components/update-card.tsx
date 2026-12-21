@@ -17,23 +17,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { api, sseUrl } from "@/lib/api";
+import { formatBytes } from "@/lib/format";
 import type { UpdateCheck, UpdateProgress } from "@/lib/types";
 
 /** 等待新版本上线的最长时间。一次升级要经过三次进程启动（暂存 → 换装 → 新版），
  *  每次都是秒级，三分钟足够覆盖慢磁盘和 Docker 容器重建。 */
 const RESTART_TIMEOUT_MS = 180_000;
-
-function humanSize(n?: number): string {
-  if (!n || n <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let v = n;
-  let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i++;
-  }
-  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -254,7 +243,8 @@ export function UpdateCard() {
         {info?.has_update && info.asset_available !== false && (
           <p className="text-xs text-muted-foreground">
             将下载 <span className="font-mono">{info.asset}</span>
-            {info.size ? `（${humanSize(info.size)}）` : ""}，校验 SHA256 并冒烟测试后才会替换，失败自动保留当前版本。
+            {info.size ? `（${formatBytes(info.size, { maxUnit: "GB", zeroFallback: "" })}）` : ""}，校验 SHA256
+            并冒烟测试后才会替换，失败自动保留当前版本。
           </p>
         )}
 
@@ -276,7 +266,11 @@ export function UpdateCard() {
 
         {showProgress && (
           <div className="space-y-1.5">
-            <Progress value={pct} className={downloading ? undefined : "animate-pulse"} />
+            <Progress
+              value={pct}
+              aria-label={restarting ? "重启并应用更新进度" : "更新下载进度"}
+              className={downloading ? undefined : "animate-pulse"}
+            />
             <p className="text-xs text-muted-foreground">
               {restarting ? "正在重启并应用新版本，请稍候（页面会自动刷新）…" : progress?.message}
             </p>

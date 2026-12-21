@@ -1,3 +1,104 @@
-npm run generate:presets
-git add src/lib/preferences/theme.ts
-npm exec -- lint-staged
+#!/usr/bin/env sh
+set -e
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+tmp_dir=""
+cleanup() {
+  if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
+    rm -rf "$tmp_dir"
+  fi
+}
+
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+ensure_index_snapshot() {
+  if [ -z "$tmp_dir" ]; then
+    tmp_dir=$(mktemp -d)
+    git checkout-index --all --prefix="$tmp_dir/"
+  fi
+}
+
+if [ -n "$(git diff --cached --name-only -- web/)" ]; then
+  if [ -n "$(git diff --cached --name-only -- web/src/styles/presets web/src/app/globals.css web/src/scripts/generate-theme-presets.ts)" ]; then
+    ensure_index_snapshot
+    if [ ! -e "$tmp_dir/web/node_modules" ] && [ -d "$repo_root/web/node_modules" ]; then
+      ln -s "$repo_root/web/node_modules" "$tmp_dir/web/node_modules"
+    fi
+
+    staged_theme="$tmp_dir/web/src/lib/preferences/theme.ts"
+    staged_theme_before="$tmp_dir/theme.staged.ts"
+    cp "$staged_theme" "$staged_theme_before"
+
+    (
+      cd "$tmp_dir/web"
+      npm run generate:presets
+    )
+
+    if ! cmp -s "$staged_theme_before" "$staged_theme"; then
+      if ! git diff --quiet -- web/src/lib/preferences/theme.ts; then
+        printf '%s\n' "Staged theme preset inputs require updating web/src/lib/preferences/theme.ts, but it has unstaged changes." >&2
+        printf '%s\n' "Run 'cd web && npm run generate:presets' and stage the intended changes in web/src/lib/preferences/theme.ts." >&2
+        exit 1
+      fi
+      cp "$staged_theme" "$repo_root/web/src/lib/preferences/theme.ts"
+      git add -- web/src/lib/preferences/theme.ts
+    fi
+  fi
+
+  (
+    cd web
+    npm exec -- lint-staged
+  )
+fi
+
+staged_go=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR -- '*.go')
+if [ -n "$staged_go" ]; then
+  ensure_index_snapshot
+  unformatted=""
+  go_pkgs=""
+
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+
+    gofmt_out=$(cd "$tmp_dir" && gofmt -l "$file")
+    if [ -n "$gofmt_out" ]; then
+      unformatted="${unformatted}${gofmt_out}
+"
+    fi
+
+    dir=$(dirname "$file")
+    case "$dir" in
+      .) pkg="." ;;
+      *) pkg="./$dir" ;;
+    esac
+
+    case "
+$go_pkgs
+" in
+      *"
+$pkg
+"*) ;;
+      *) go_pkgs="${go_pkgs}${pkg}
+" ;;
+    esac
+  done <<EOF
+$staged_go
+EOF
+
+  if [ -n "$unformatted" ]; then
+    printf '%s\n' "Unformatted Go files (run gofmt -w):" >&2
+    printf '%s' "$unformatted" >&2
+    exit 1
+  fi
+
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    (cd "$tmp_dir" && go vet "$pkg")
+  done <<EOF
+$go_pkgs
+EOF
+fi

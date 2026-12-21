@@ -45,6 +45,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { QueryErrorState, StaleDataBanner, TableSkeleton } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -118,7 +119,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -136,13 +139,6 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 // UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
 // description, so re-uploads append under the same block instead of adding a new header.
 const UPLOAD_MARKER = "【上传文件（绝对路径）】";
@@ -151,7 +147,7 @@ const UPLOAD_MARKER = "【上传文件（绝对路径）】";
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
 // first upload adds the header, later uploads append bullets under it.
 function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${fmtBytes(a.size)}）`).join("\n");
+  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${formatBytes(a.size)}）`).join("\n");
   if (desc.includes(UPLOAD_MARKER)) {
     return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
   }
@@ -163,26 +159,6 @@ function appendUploads(desc: string, atts: ChatAttachment[]): string {
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
 const POLL_MS = 10_000;
 const MAX_SOURCE_TASKS = 8;
-
-// fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return String(n);
-}
-
-// fmtDuration renders a run duration in seconds as a compact human string.
-function fmtDuration(sec: number): string {
-  if (sec <= 0) return "—";
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (d > 0) return `${d}d ${h}h`;
-  if (h > 0) return `${h}h ${m}m`;
-  if (m > 0) return `${m}m ${s}s`;
-  return `${s}s`;
-}
 
 // taskDuration is the task's run duration in seconds: created → now while running,
 // created → completion for a finished task, else created → last activity. 0 when it
@@ -217,15 +193,6 @@ function deleteDetails(result: DeleteCounts): string[] {
 function deleteSummary(result: DeleteTaskResult): string {
   const details = deleteDetails(result);
   return details.length > 0 ? `任务已删除（${details.join("，")}）` : "任务已删除";
-}
-
-// fmtDateTime renders a unix-seconds timestamp as a compact local date-time
-// (MM-DD HH:mm), or "—" when unset.
-function fmtDateTime(unix?: number): string {
-  if (!unix || unix <= 0) return "—";
-  const d = new Date(unix * 1000);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 const STATUS_OPTIONS: { value: TaskStatus; label: string }[] = [
@@ -302,11 +269,29 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
   return -compareTaskIDs(left.id, right.id);
 }
 
+const EMPTY_TASKS: Task[] = [];
+
+function tasksPayloadEqual(prev: Task[], next: Task[]): boolean {
+  return JSON.stringify(prev) === JSON.stringify(next);
+}
+
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
-  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
+
+  const fetchTasks = React.useCallback(async (): Promise<Task[]> => {
+    const r = await api.tasks();
+    return r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+  }, []);
+
+  const tasksQuery = usePollingQuery(fetchTasks, {
+    intervalMs: POLL_MS,
+    isEqual: tasksPayloadEqual,
+  });
+  const tasks = tasksQuery.data ?? EMPTY_TASKS;
+  const load = tasksQuery.retry;
+  const setTasks = tasksQuery.setData;
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
@@ -448,26 +433,6 @@ export default function TasksPage() {
     [pageIds],
   );
 
-  // lastRef holds the previous poll's serialized payload: the list is re-fetched every
-  // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
-  // re-render the whole page for nothing. Bail out when it matches.
-  const lastRef = React.useRef<string>("");
-
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
-        const sig = JSON.stringify(next);
-        if (sig === lastRef.current) return;
-        lastRef.current = sig;
-        setTasks(next);
-      })
-      .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
-      });
-  }, []);
-
   const loadCategories = React.useCallback(() => {
     api
       .taskCategories()
@@ -481,14 +446,10 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
-  }, [load, loadCategories]);
+  }, [loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
-    lastRef.current = "";
     loadCategories();
     load();
   }, [load, loadCategories]);
@@ -496,15 +457,14 @@ export default function TasksPage() {
   const applyTaskCategoryMove = React.useCallback(
     (taskID: string, category: TaskCategory | null) => {
       setTasks((current) => {
-        const next = current.map((task) =>
+        if (!current) return current;
+        return current.map((task) =>
           task.id === taskID ? { ...task, category_id: category?.id, category_name: category?.name } : task,
         );
-        lastRef.current = JSON.stringify(next);
-        return next;
       });
       loadCategories();
     },
-    [loadCategories],
+    [loadCategories, setTasks],
   );
 
   React.useEffect(() => {
@@ -557,7 +517,6 @@ export default function TasksPage() {
         toast.error(`${action === "pause" ? "暂停" : "继续"}失败：${(e as Error).message}`);
       } finally {
         // 无论成败都刷新:失败多半是状态已变化,重新拉取才能让按钮回到正确形态。
-        lastRef.current = "";
         load();
       }
     },
@@ -569,7 +528,6 @@ export default function TasksPage() {
       try {
         await api.renameTask(task.id, name);
         toast.success(`任务 #${task.id} 已重命名`);
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`重命名失败：${(error as Error).message}`);
@@ -585,7 +543,6 @@ export default function TasksPage() {
       try {
         await api.pinTask(task.id, !pinned);
         toast.success(pinned ? `任务 #${task.id} 已取消置顶` : `任务 #${task.id} 已置顶`);
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`${pinned ? "取消置顶" : "置顶"}失败：${(error as Error).message}`);
@@ -601,7 +558,6 @@ export default function TasksPage() {
         await api.archiveTask(task.id);
         toast.success(`任务 #${task.id} 已进入归档队列`);
         setActiveTab("archived");
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`归档失败：${(error as Error).message}`);
@@ -700,7 +656,6 @@ export default function TasksPage() {
     }
     setSelectedIds(new Set());
     setActiveTab("archived");
-    lastRef.current = "";
     load();
   }, [archivableTaskIDs, load]);
 
@@ -730,7 +685,6 @@ export default function TasksPage() {
             .join("；");
           toast.error(`${failed.length} 个任务操作失败：${details}${failed.length > 3 ? " 等" : ""}`);
         }
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`${action === "pause" ? "批量暂停" : "批量继续"}失败：${(error as Error).message}`);
@@ -790,6 +744,7 @@ export default function TasksPage() {
               <div className="relative w-full sm:max-w-xs">
                 <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" />
                 <Input
+                  aria-label="搜索任务描述、目标或 ID"
                   placeholder="搜索描述 / 目标 / ID"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -807,7 +762,7 @@ export default function TasksPage() {
                 )}
               </div>
               <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
-                <SelectTrigger className="w-36">
+                <SelectTrigger aria-label="按状态筛选" className="w-36">
                   <SelectValue placeholder="状态" />
                 </SelectTrigger>
                 <SelectContent>
@@ -822,7 +777,7 @@ export default function TasksPage() {
                 </SelectContent>
               </Select>
               <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
+                <SelectTrigger aria-label="按任务分类筛选" className="w-40">
                   <SelectValue placeholder="任务分类" />
                 </SelectTrigger>
                 <SelectContent>
@@ -912,7 +867,29 @@ export default function TasksPage() {
               />
             </div>
 
-            {tasks.length === 0 ? (
+            {Boolean(tasksQuery.refreshError) && (
+              <div className="mx-4 lg:mx-6">
+                <StaleDataBanner
+                  title="任务列表刷新失败，当前显示的是上次获取的数据"
+                  error={tasksQuery.refreshError}
+                  onRetry={load}
+                  retrying={tasksQuery.isRefreshing}
+                />
+              </div>
+            )}
+
+            {tasksQuery.status === "loading" && tasksQuery.data === null ? (
+              <TableSkeleton />
+            ) : tasksQuery.status === "error" && tasksQuery.data === null ? (
+              <div className="mx-4 lg:mx-6">
+                <QueryErrorState
+                  title="任务列表加载失败"
+                  error={tasksQuery.error}
+                  onRetry={load}
+                  retrying={tasksQuery.isRefreshing}
+                />
+              </div>
+            ) : tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 暂无任务，点击右上角「新建任务」开始。
               </div>
@@ -1245,7 +1222,7 @@ const TaskRow = React.memo(function TaskRow({
         )}
       </TableCell>
       <TableCell className="text-muted-foreground text-right text-xs whitespace-nowrap tabular-nums">
-        {fmtDateTime(task.created_unix)}
+        {formatTimestamp(task.created_unix, { style: "compact-local", unit: "s" })}
       </TableCell>
       <TableCell className="text-right text-xs whitespace-nowrap tabular-nums">
         {(() => {
@@ -1253,7 +1230,7 @@ const TaskRow = React.memo(function TaskRow({
           if (secs <= 0) return <span className="text-muted-foreground">—</span>;
           return (
             <span className={task.status === "running" ? "text-foreground" : "text-muted-foreground"}>
-              {fmtDuration(secs)}
+              {formatDurationSec(secs)}
             </span>
           );
         })()}
@@ -1268,11 +1245,11 @@ const TaskRow = React.memo(function TaskRow({
       >
         {task.tokens ? (
           <span className="text-muted-foreground">
-            入 <span className="text-foreground">{fmtTokens(task.tokens.input_tokens)}</span>
+            入 <span className="text-foreground">{formatTokens(task.tokens.input_tokens)}</span>
             {" · 缓 "}
-            <span className="text-foreground">{fmtTokens(task.tokens.cache_read_tokens)}</span>
+            <span className="text-foreground">{formatTokens(task.tokens.cache_read_tokens)}</span>
             {" · 出 "}
-            <span className="text-foreground">{fmtTokens(task.tokens.output_tokens)}</span>
+            <span className="text-foreground">{formatTokens(task.tokens.output_tokens)}</span>
           </span>
         ) : (
           "—"
@@ -1571,29 +1548,14 @@ function ArchiveStateBadge({ state }: { state: TaskArchiveState }) {
   return <Badge variant={variant}>{archiveStateLabel(state)}</Badge>;
 }
 
-function formatArchiveBytes(bytes: number): string {
-  if (bytes <= 0) return "—";
-  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
-  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
-}
-
 function archiveCompressionLabel(archive: TaskArchive): string {
   if (archive.original_size <= 0 || archive.compressed_size <= 0) return "—";
   const saved = Math.max(0, 100 - (archive.compressed_size / archive.original_size) * 100);
-  return `${formatArchiveBytes(archive.compressed_size)} · 节省 ${saved.toFixed(0)}%`;
+  return `${formatBytes(archive.compressed_size, { maxUnit: "GB", zeroFallback: "—" })} · 节省 ${saved.toFixed(0)}%`;
 }
 
 function archiveDataTotal(archive: TaskArchive): number {
   return Object.values(archive.data_counts).reduce((sum, value) => sum + (Number(value) || 0), 0);
-}
-
-function archiveDate(value?: string): string {
-  if (!value) return "—";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleString();
 }
 
 function ArchiveDeleteDialog({
@@ -1616,7 +1578,8 @@ function ArchiveDeleteDialog({
         <AlertDialogHeader>
           <AlertDialogTitle>永久删除 {archives.length} 个任务归档？</AlertDialogTitle>
           <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            将永久删除约 {formatArchiveBytes(bytes)} 的归档包及 {rows.toLocaleString()} 条关联数据快照。此操作不可恢复。
+            将永久删除约 {formatBytes(bytes, { maxUnit: "GB", zeroFallback: "—" })} 的归档包及 {rows.toLocaleString()}{" "}
+            条关联数据快照。此操作不可恢复。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -1922,11 +1885,15 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     </TableCell>
                     <TableCell className="text-muted-foreground">{archive.category_name || "未分类"}</TableCell>
                     <TableCell className="text-muted-foreground whitespace-nowrap text-xs">
-                      {archiveDate(archive.archived_at || archive.requested_at)}
+                      {formatTimestamp(archive.archived_at || archive.requested_at, {
+                        style: "locale",
+                        emptyFallback: "—",
+                        invalidFallback: "—",
+                      })}
                     </TableCell>
                     <TableCell
                       className="whitespace-nowrap text-xs"
-                      title={`压缩前 ${formatArchiveBytes(archive.original_size)}`}
+                      title={`压缩前 ${formatBytes(archive.original_size, { maxUnit: "GB", zeroFallback: "—" })}`}
                     >
                       {archiveCompressionLabel(archive)}
                     </TableCell>
@@ -1934,7 +1901,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                     <TableCell>
                       <div className="flex min-w-0 flex-col gap-1.5">
                         <ArchiveStateBadge state={archive.state} />
-                        {processing && <Progress value={archive.progress} />}
+                        {processing && (
+                          <Progress value={archive.progress} aria-label={`归档进度 ${archive.progress}%`} />
+                        )}
                         {archive.error && (
                           <p className="text-destructive text-xs [overflow-wrap:anywhere]">{archive.error}</p>
                         )}

@@ -19,6 +19,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
 import type {
   InterceptAction,
   InterceptRule,
@@ -28,13 +29,6 @@ import type {
   LLMProfile,
   Tool,
 } from "@/lib/types";
-
-// fmtTokens 把 token 数压成紧凑写法(1.2k / 3.4M),用于审批用量统计。
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
-  return String(n);
-}
 
 // JudgeStat 是一块统计数字(标签 + 数值)。
 function JudgeStat({ label, value }: { label: string; value: string }) {
@@ -57,7 +51,7 @@ function JudgeSparkbars({ daily }: { daily: JudgeDayUsage[] }) {
         return (
           <div
             key={d.date}
-            title={`${d.date} · ${d.calls} 次 · ${fmtTokens(total)} tokens`}
+            title={`${d.date} · ${d.calls} 次 · ${formatTokens(total, { decimals: "fixed" })} tokens`}
             className="min-w-[2px] flex-1 rounded-sm bg-violet-500/60 hover:bg-violet-500"
             style={{ height: `${h}%` }}
           />
@@ -288,10 +282,10 @@ function JudgeCard() {
             </div>
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
               <JudgeStat label="审批调用" value={usage.calls.toLocaleString()} />
-              <JudgeStat label="输入 Token" value={fmtTokens(usage.input_tokens)} />
-              <JudgeStat label="输出 Token" value={fmtTokens(usage.output_tokens)} />
-              <JudgeStat label="缓存读" value={fmtTokens(usage.cache_read_tokens)} />
-              <JudgeStat label="缓存写" value={fmtTokens(usage.cache_write_tokens)} />
+              <JudgeStat label="输入 Token" value={formatTokens(usage.input_tokens, { decimals: "fixed" })} />
+              <JudgeStat label="输出 Token" value={formatTokens(usage.output_tokens, { decimals: "fixed" })} />
+              <JudgeStat label="缓存读" value={formatTokens(usage.cache_read_tokens, { decimals: "fixed" })} />
+              <JudgeStat label="缓存写" value={formatTokens(usage.cache_write_tokens, { decimals: "fixed" })} />
             </div>
             {usage.daily.length > 0 && (
               <div className="mt-4">

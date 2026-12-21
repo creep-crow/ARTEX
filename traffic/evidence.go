@@ -30,8 +30,9 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	if t == nil {
 		return errors.New("流量录制存储不可用")
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.Flush()
+	t.wmu.RLock()
+	defer t.wmu.RUnlock()
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -84,7 +85,7 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)
 	if reqBlob.Valid && reqBlob.String != "" {
-		f, _, err := t.Blob(reqBlob.String)
+		f, _, err := t.openBlob(reqBlob.String)
 		if err != nil {
 			return err
 		}
@@ -93,7 +94,7 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 		e.ReqHash = reqBlob.String
 	}
 	if respBlob.Valid && respBlob.String != "" {
-		f, _, err := t.Blob(respBlob.String)
+		f, _, err := t.openBlob(respBlob.String)
 		if err != nil {
 			return err
 		}

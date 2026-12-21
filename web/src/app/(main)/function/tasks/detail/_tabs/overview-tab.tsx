@@ -28,6 +28,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { formatTokens } from "@/lib/format";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -40,13 +41,6 @@ import type {
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
-
-// 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return String(n);
-}
 
 // 缓存命中率 = 缓存读 / 输入（InputTokens 已含 cache_read 子集，故比值在 0–100%）。
 function cacheHitRate(cacheRead: number, input: number): string {
@@ -718,7 +712,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 已测 {coverage.tested} / 范围内 {coverage.denominator}
               </span>
             </div>
-            {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
+            {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} aria-label="资产测试覆盖度" />}
             {coverage.by_type.length > 0 && (
               <div className="flex flex-wrap gap-1.5 text-xs">
                 {coverage.by_type.map((b) => (
@@ -751,15 +745,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
                 <span className="tabular-nums">
                   <span className="text-muted-foreground">输入 </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.input)}</span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.input)}</span>
                 </span>
                 <span className="tabular-nums">
                   <span className="text-muted-foreground">输出 </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.output)}</span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.output)}</span>
                 </span>
                 <span className="tabular-nums">
                   <span className="text-muted-foreground">缓存读 </span>
-                  <span className="font-semibold">{fmtTokens(tokenTotals.cacheRead)}</span>
+                  <span className="font-semibold">{formatTokens(tokenTotals.cacheRead)}</span>
                 </span>
                 <span className="tabular-nums">
                   <span className="text-muted-foreground">缓存命中率 </span>
@@ -788,9 +782,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                           {m.model}
                         </td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{m.calls}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.input_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.output_tokens)}</td>
-                        <td className="py-1.5 pr-3 text-right tabular-nums">{fmtTokens(m.cache_read_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.input_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.output_tokens)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.cache_read_tokens)}</td>
                         <td className="py-1.5 text-right tabular-nums text-emerald-500">
                           {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
                         </td>
@@ -923,7 +917,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <div className="text-xs text-muted-foreground">
               目标 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
             </div>
-            <Progress value={goalsPct} className="mt-2" />
+            <Progress
+              value={goalsPct}
+              aria-label={`任务目标进度 ${task?.goals_met ?? 0}/${task?.goals_total ?? 0}`}
+              className="mt-2"
+            />
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>

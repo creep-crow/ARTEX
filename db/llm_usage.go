@@ -47,6 +47,12 @@ CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 `
 
+// llmUsageMigrate normalizes any legacy empty-string task_id values to NULL so
+// direct task_id predicates match them without COALESCE.
+const llmUsageMigrate = `
+UPDATE llm_usage SET task_id = NULL WHERE task_id = '';
+`
+
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
 func (d *DB) EnsureLLMUsageTable() error {
 	tx, err := d.Begin()
@@ -58,6 +64,9 @@ func (d *DB) EnsureLLMUsageTable() error {
 		return err
 	}
 	if _, err := tx.Exec(llmUsageSchema); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(llmUsageMigrate); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -83,14 +92,20 @@ VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$
 // Accurate even with per-agent model bindings, pool rotation/failover, and
 // interrupted runs, since every call (success or error) is metered.
 func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
+	where := `WHERE task_id = $1`
+	args := []any{taskID}
+	if taskID == "" {
+		where = `WHERE task_id IS NULL`
+		args = nil
+	}
 	rows, err := d.Query(`
 SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
-WHERE COALESCE(task_id,'') = $1
+`+where+`
 GROUP BY model
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
+ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, args...)
 	if err != nil {
 		return nil, err
 	}

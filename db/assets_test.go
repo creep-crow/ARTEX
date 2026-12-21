@@ -900,6 +900,50 @@ func TestNormalizeURL(t *testing.T) {
 	}
 }
 
+func TestFormatTaskIDs(t *testing.T) {
+	tests := []struct {
+		taskID int64
+		want   string
+	}{
+		{0, "{}"},
+		{-1, "{}"},
+		{1, "{1}"},
+		{42, "{42}"},
+	}
+	for _, tc := range tests {
+		if got := formatTaskIDs(tc.taskID); got != tc.want {
+			t.Errorf("formatTaskIDs(%d): want %q, got %q", tc.taskID, tc.want, got)
+		}
+	}
+}
+
+func TestNullableString(t *testing.T) {
+	if got := nullableString(""); got != nil {
+		t.Errorf("nullableString(%q): want nil, got %v", "", got)
+	}
+	if got := nullableString("abc"); got != "abc" {
+		t.Errorf("nullableString(%q): want %q, got %v", "abc", "abc", got)
+	}
+}
+
+func TestResolveRootDomain(t *testing.T) {
+	tests := []struct {
+		domain string
+		want   string
+	}{
+		{"", ""},
+		{"sub.example.com", "example.com"},
+		{"example.com", "example.com"},
+		{"localhost", "localhost"},
+		{"192.0.2.1", "192.0.2.1"},
+	}
+	for _, tc := range tests {
+		if got := resolveRootDomain(tc.domain); got != tc.want {
+			t.Errorf("resolveRootDomain(%q): want %q, got %q", tc.domain, tc.want, got)
+		}
+	}
+}
+
 func TestAssetPaginationUsesStableIDTieBreaker(t *testing.T) {
 	d, assets, _ := testSetup(t)
 	defer d.Close()
@@ -1122,5 +1166,367 @@ func TestQueryDSLInScopeMembership(t *testing.T) {
 	}
 	if !sawOut {
 		t.Fatalf("taskID<=0 should fall back to global and include out-of-scope asset %d", outIDs[0])
+	}
+}
+
+// TestUpsertEntryPointsReturnValuesAndRollbackOnError verifies that all seven
+// AssetStore write entry points preserve validation errors, success/dedup IDs,
+// and full transaction rollback (zero partial commits) when a nested
+// withCompanyScopeMutation transaction fails mid-way.
+func TestUpsertEntryPointsReturnValuesAndRollbackOnError(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+
+	stamp := time.Now().UnixNano()
+	marker := fmt.Sprintf("tx-entry-%d", stamp)
+	ipOctet := int((stamp/1000)%200) + 10
+	okTaskID := stamp + 1
+	abortTaskID := stamp + 2
+
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids) OR $2 = ANY(task_ids)`, okTaskID, abortTaskID); err != nil {
+			t.Errorf("cleanup test assets: %v", err)
+		}
+	})
+
+	t.Run("validation_errors_return_zero", func(t *testing.T) {
+		cases := []struct {
+			name string
+			call func() (int64, error)
+		}{
+			{"UpsertRootDomain", func() (int64, error) {
+				return assets.UpsertRootDomain(UpsertRootDomainReq{Domain: "   ", TaskID: abortTaskID})
+			}},
+			{"UpsertIP_empty", func() (int64, error) {
+				return assets.UpsertIP(UpsertIPReq{IP: "", TaskID: abortTaskID})
+			}},
+			{"UpsertIP_invalid", func() (int64, error) {
+				return assets.UpsertIP(UpsertIPReq{IP: "not-an-ip", TaskID: abortTaskID})
+			}},
+			{"UpsertSubdomain", func() (int64, error) {
+				return assets.UpsertSubdomain(UpsertSubdomainReq{Domain: "", TaskID: abortTaskID})
+			}},
+			{"UpsertApp", func() (int64, error) {
+				return assets.UpsertApp(UpsertAppReq{Name: "", TaskID: abortTaskID})
+			}},
+			{"UpsertHTTPService", func() (int64, error) {
+				return assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: "", TaskID: abortTaskID})
+			}},
+			{"UpsertOtherService", func() (int64, error) {
+				return assets.UpsertOtherService(UpsertOtherServiceReq{IP: "198.51.100.1", Port: 0, ServiceName: "ssh", TaskID: abortTaskID})
+			}},
+			{"UpsertEndpoint", func() (int64, error) {
+				return assets.UpsertEndpoint(UpsertEndpointReq{URL: "https://example.invalid/a", Method: "", TaskID: abortTaskID})
+			}},
+		}
+		for _, tc := range cases {
+			id, err := tc.call()
+			if err == nil || id != 0 {
+				t.Fatalf("%s: got (id=%d, err=%v), want (0, non-nil error)", tc.name, id, err)
+			}
+		}
+	})
+
+	t.Run("success_and_idempotent_dedup_return_values", func(t *testing.T) {
+		root := marker + "-ok.invalid"
+		sub := "api." + root
+		httpURL := "https://web." + root + "/"
+		epURL := "https://ep." + root + "/v1/items"
+		ip := fmt.Sprintf("198.51.100.%d", ipOctet)
+		bundleID := "com.test." + marker
+		appName := "App-" + marker
+
+		cases := []struct {
+			name string
+			call func() (int64, error)
+		}{
+			{"UpsertRootDomain", func() (int64, error) {
+				return assets.UpsertRootDomain(UpsertRootDomainReq{Domain: root, TaskID: okTaskID})
+			}},
+			{"UpsertIP", func() (int64, error) {
+				return assets.UpsertIP(UpsertIPReq{IP: ip, TaskID: okTaskID})
+			}},
+			{"UpsertSubdomain", func() (int64, error) {
+				return assets.UpsertSubdomain(UpsertSubdomainReq{
+					Domain:      sub,
+					RecordType:  "A",
+					RecordValue: []string{ip},
+					TaskID:      okTaskID,
+				})
+			}},
+			{"UpsertApp_with_bundle", func() (int64, error) {
+				return assets.UpsertApp(UpsertAppReq{Name: appName, BundleID: bundleID, TaskID: okTaskID})
+			}},
+			{"UpsertApp_without_bundle", func() (int64, error) {
+				return assets.UpsertApp(UpsertAppReq{Name: appName + "-nobundle", TaskID: okTaskID})
+			}},
+			{"UpsertHTTPService", func() (int64, error) {
+				return assets.UpsertHTTPService(UpsertHTTPServiceReq{URL: httpURL, IP: ip, TaskID: okTaskID})
+			}},
+			{"UpsertOtherService", func() (int64, error) {
+				return assets.UpsertOtherService(UpsertOtherServiceReq{
+					Domain:      "ssh." + root,
+					IP:          ip,
+					Port:        2222,
+					ServiceName: "SSH",
+					TaskID:      okTaskID,
+				})
+			}},
+			{"UpsertEndpoint", func() (int64, error) {
+				return assets.UpsertEndpoint(UpsertEndpointReq{
+					URL:    epURL,
+					Method: "post",
+					IP:     ip,
+					TaskID: okTaskID,
+				})
+			}},
+		}
+		for _, tc := range cases {
+			id1, err := tc.call()
+			if err != nil || id1 <= 0 {
+				t.Fatalf("%s first call: got (id=%d, err=%v), want (>0, nil)", tc.name, id1, err)
+			}
+			id2, err := tc.call()
+			if err != nil || id2 != id1 {
+				t.Fatalf("%s second call: got (id=%d, err=%v), want (%d, nil)", tc.name, id2, err, id1)
+			}
+		}
+	})
+
+	t.Run("nested_transaction_abort_rolls_back_all_seven_entry_points", func(t *testing.T) {
+		root := marker + "-abort.invalid"
+		ip := fmt.Sprintf("203.0.113.%d", ipOctet)
+		errMidTxAbort := errors.New("abort mid-transaction")
+
+		id, err := assets.withCompanyScopeMutation(func(txStore *AssetStore) (int64, error) {
+			calls := []struct {
+				name string
+				fn   func() (int64, error)
+			}{
+				{"UpsertRootDomain", func() (int64, error) {
+					return txStore.UpsertRootDomain(UpsertRootDomainReq{Domain: root, TaskID: abortTaskID})
+				}},
+				{"UpsertIP", func() (int64, error) {
+					return txStore.UpsertIP(UpsertIPReq{IP: ip, TaskID: abortTaskID})
+				}},
+				{"UpsertSubdomain", func() (int64, error) {
+					return txStore.UpsertSubdomain(UpsertSubdomainReq{
+						Domain:      "sub." + root,
+						RecordType:  "A",
+						RecordValue: []string{ip},
+						TaskID:      abortTaskID,
+					})
+				}},
+				{"UpsertApp_with_bundle", func() (int64, error) {
+					return txStore.UpsertApp(UpsertAppReq{Name: "AbortApp-" + marker, BundleID: "com.abort." + marker, TaskID: abortTaskID})
+				}},
+				{"UpsertApp_without_bundle", func() (int64, error) {
+					return txStore.UpsertApp(UpsertAppReq{Name: "AbortAppNoBundle-" + marker, TaskID: abortTaskID})
+				}},
+				{"UpsertHTTPService", func() (int64, error) {
+					return txStore.UpsertHTTPService(UpsertHTTPServiceReq{URL: "https://web." + root + "/", IP: ip, TaskID: abortTaskID})
+				}},
+				{"UpsertOtherService", func() (int64, error) {
+					return txStore.UpsertOtherService(UpsertOtherServiceReq{Domain: "svc." + root, IP: ip, Port: 6379, ServiceName: "redis", TaskID: abortTaskID})
+				}},
+				{"UpsertEndpoint", func() (int64, error) {
+					return txStore.UpsertEndpoint(UpsertEndpointReq{URL: "https://ep." + root + "/health", Method: "GET", IP: ip, TaskID: abortTaskID})
+				}},
+			}
+			for _, c := range calls {
+				gotID, callErr := c.fn()
+				if callErr != nil || gotID <= 0 {
+					return 0, fmt.Errorf("%s inside tx: got (%d, %v)", c.name, gotID, callErr)
+				}
+			}
+			return 0, errMidTxAbort
+		})
+		if id != 0 || !errors.Is(err, errMidTxAbort) {
+			t.Fatalf("withCompanyScopeMutation: got (id=%d, err=%v), want (0, %v)", id, err, errMidTxAbort)
+		}
+
+		var persisted int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE $1 = ANY(task_ids)`, abortTaskID).Scan(&persisted); err != nil {
+			t.Fatal(err)
+		}
+		if persisted != 0 {
+			t.Fatalf("expected 0 committed rows after mid-transaction rollback, got %d", persisted)
+		}
+	})
+}
+
+// TestUpsertNestedSideEffectsRollbackOnMidwayFailure forces real PostgreSQL
+// errors mid-way through nested upsert side-effect chains and single-write
+// upserts, verifying every failing entry point returns (0, err) with zero
+// partial commits.
+func TestUpsertNestedSideEffectsRollbackOnMidwayFailure(t *testing.T) {
+	d, assets, _ := testSetup(t)
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
+
+	stamp := time.Now().UnixNano()
+	marker := fmt.Sprintf("txfail%d", stamp)
+	fnName := "test_fail_assets_" + marker
+	trigName := "trg_fail_assets_" + marker
+
+	subFailDomain := "subfail." + marker + ".invalid"
+	rootFailDomain := "rootfail." + marker + ".invalid"
+	otherSvcSubFailDomain := "othersvc." + marker + ".invalid"
+	octet := int((stamp/1000)%200) + 10
+	ipDirectFail := fmt.Sprintf("198.51.100.%d", octet)
+	ipHTTPFail := fmt.Sprintf("203.0.113.%d", octet)
+	ipEndpointFail := fmt.Sprintf("192.0.2.%d", octet)
+	ipSubSideEffect := fmt.Sprintf("198.51.100.%d", (octet%200)+20)
+	ipOtherSideEffect := fmt.Sprintf("203.0.113.%d", (octet%200)+20)
+
+	triggerSQL := fmt.Sprintf(`
+CREATE OR REPLACE FUNCTION %s() RETURNS trigger AS $$
+BEGIN
+	IF (NEW.type = 'subdomain' AND NEW.domain IN ('%s', '%s'))
+	   OR (NEW.type = 'root_domain' AND NEW.domain = '%s')
+	   OR (NEW.type = 'ip' AND NEW.ip IN ('%s', '%s', '%s')) THEN
+		RAISE EXCEPTION 'injected mid-tx failure for %% %%', NEW.type, COALESCE(NEW.domain, NEW.ip, '');
+	END IF;
+	RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER %s BEFORE INSERT ON assets FOR EACH ROW EXECUTE FUNCTION %s();`,
+		fnName, subFailDomain, otherSvcSubFailDomain, rootFailDomain,
+		ipDirectFail, ipHTTPFail, ipEndpointFail,
+		trigName, fnName,
+	)
+	if _, err := d.Exec(triggerSQL); err != nil {
+		t.Fatalf("install test trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(fmt.Sprintf(`DROP TRIGGER IF EXISTS %s ON assets`, trigName)); err != nil {
+			t.Errorf("cleanup trigger %s: %v", trigName, err)
+		}
+		if _, err := d.Exec(fmt.Sprintf(`DROP FUNCTION IF EXISTS %s()`, fnName)); err != nil {
+			t.Errorf("cleanup function %s: %v", fnName, err)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		taskID int64
+		call   func(taskID int64) (int64, error)
+	}{
+		{
+			name:   "UpsertSubdomain_rolls_back_root_domain_and_ip_side_effects",
+			taskID: stamp + 101,
+			call: func(taskID int64) (int64, error) {
+				// Nested UpsertRootDomain + UpsertIP succeed first, then the main
+				// subdomain INSERT hits the trigger and must roll back both side effects.
+				return assets.UpsertSubdomain(UpsertSubdomainReq{
+					Domain:      subFailDomain,
+					RecordType:  "A",
+					RecordValue: []string{ipSubSideEffect},
+					TaskID:      taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertHTTPService_rolls_back_service_and_host_side_effects",
+			taskID: stamp + 102,
+			call: func(taskID int64) (int64, error) {
+				// Main service INSERT + linkHostAssets succeed, then nested UpsertIP
+				// aborts the transaction; commit must fail with zero partial rows.
+				return assets.UpsertHTTPService(UpsertHTTPServiceReq{
+					URL:    "https://httpfail." + marker + ".invalid/",
+					IP:     ipHTTPFail,
+					TaskID: taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertOtherService_rolls_back_service_ip_and_root_domain",
+			taskID: stamp + 103,
+			call: func(taskID int64) (int64, error) {
+				// Main service INSERT + nested UpsertIP + UpsertRootDomain succeed,
+				// then nested UpsertSubdomain fails and aborts the transaction.
+				return assets.UpsertOtherService(UpsertOtherServiceReq{
+					Domain:      otherSvcSubFailDomain,
+					IP:          ipOtherSideEffect,
+					Port:        5432,
+					ServiceName: "postgres",
+					TaskID:      taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertEndpoint_rolls_back_endpoint_and_host_side_effects",
+			taskID: stamp + 104,
+			call: func(taskID int64) (int64, error) {
+				// Main endpoint INSERT + linkHostAssets succeed, then nested UpsertIP
+				// fails and aborts the transaction.
+				return assets.UpsertEndpoint(UpsertEndpointReq{
+					URL:    "https://epfail." + marker + ".invalid/api/v1",
+					Method: "GET",
+					IP:     ipEndpointFail,
+					TaskID: taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertRootDomain_error_returns_zero_without_commit",
+			taskID: stamp + 105,
+			call: func(taskID int64) (int64, error) {
+				return assets.UpsertRootDomain(UpsertRootDomainReq{
+					Domain: rootFailDomain,
+					TaskID: taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertIP_error_returns_zero_without_commit",
+			taskID: stamp + 106,
+			call: func(taskID int64) (int64, error) {
+				return assets.UpsertIP(UpsertIPReq{
+					IP:     ipDirectFail,
+					TaskID: taskID,
+				})
+			},
+		},
+		{
+			name:   "UpsertApp_fk_error_returns_zero_without_commit",
+			taskID: stamp + 107,
+			call: func(taskID int64) (int64, error) {
+				return assets.UpsertApp(UpsertAppReq{
+					Name:      "FKFailApp-" + marker,
+					BundleID:  "com.fkfail." + marker,
+					CompanyID: new(int64(999999999999)),
+					TaskID:    taskID,
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				if _, err := d.Exec(`DELETE FROM assets WHERE $1 = ANY(task_ids)`, tc.taskID); err != nil {
+					t.Errorf("cleanup test assets for task_id=%d: %v", tc.taskID, err)
+				}
+			})
+			id, err := tc.call(tc.taskID)
+			if err == nil || id != 0 {
+				t.Fatalf("got (id=%d, err=%v), want (0, non-nil error)", id, err)
+			}
+			var count int
+			if qErr := d.QueryRow(`SELECT COUNT(*) FROM assets WHERE $1 = ANY(task_ids)`, tc.taskID).Scan(&count); qErr != nil {
+				t.Fatal(qErr)
+			}
+			if count != 0 {
+				t.Fatalf("partial commit detected: %d rows persisted for task_id=%d", count, tc.taskID)
+			}
+		})
 	}
 }

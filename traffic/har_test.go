@@ -72,10 +72,10 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 					} `json:"postData"`
 				} `json:"request"`
 				Response struct {
-					Status   int            `json:"status"`
-					Cookies  []harNameValue `json:"cookies"`
-					Headers  []harNameValue `json:"headers"`
-					Content  struct {
+					Status  int            `json:"status"`
+					Cookies []harNameValue `json:"cookies"`
+					Headers []harNameValue `json:"headers"`
+					Content struct {
 						Size     int64  `json:"size"`
 						MimeType string `json:"mimeType"`
 						Encoding string `json:"encoding"`
