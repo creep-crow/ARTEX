@@ -908,6 +908,7 @@ export interface TrafficResp {
   page?: number;
   size?: number;
   exchanges?: TrafficExchange[];
+  active_rewrite_rules?: number;
 }
 
 // Full raw request/response of one exchange (lazy-loaded on row select).
@@ -922,9 +923,49 @@ export interface TrafficHost {
   count: number;
 }
 
+export type ProxyRewriteScopeType = "exact_host" | "wildcard_host" | "url_regex";
+export type ProxyRewriteSection =
+  | "request_header"
+  | "request_query"
+  | "request_body"
+  | "response_header"
+  | "response_body";
+export type ProxyRewriteAction = "add" | "set" | "replace" | "remove";
+export type ProxyRewriteMatchMode = "string" | "regex";
+
+export interface ProxyRewriteRuleInput {
+  name: string;
+  priority: number;
+  enabled: boolean;
+  scope_type: ProxyRewriteScopeType;
+  scope_pattern: string;
+  methods?: string[];
+  section: ProxyRewriteSection;
+  action: ProxyRewriteAction;
+  match_key: string;
+  match_mode: ProxyRewriteMatchMode;
+  match_pattern: string;
+  replace_value: string;
+}
+
+export interface ProxyRewriteRule extends ProxyRewriteRuleInput {
+  id: number;
+  task_id?: number;
+  methods: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProxyRewriteRulesResp {
+  rules: ProxyRewriteRule[];
+  traffic_capture: boolean;
+  active_rewrite_rules: number;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  active_rewrite_rules?: number;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored

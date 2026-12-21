@@ -438,6 +438,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
+		if err := m.ReloadProxyRewriteRules(); err != nil {
+			log.Printf("[traffic] 加载 Match & Replace 规则失败，已忽略: %v", err)
+		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
@@ -733,6 +736,24 @@ func (m *Manager) HostTools() []actool.CoreTool {
 	return m.traffic.Tools()
 }
 
+// ReloadProxyRewriteRules loads all enabled global and active-task match-and-replace
+// rules from PostgreSQL and atomically swaps the compiled rule snapshot on the
+// running embedded proxy.
+func (m *Manager) ReloadProxyRewriteRules() error {
+	if m.traffic == nil || m.pg == nil {
+		return nil
+	}
+	dbRules, err := m.pg.ListActiveProxyRewriteRules()
+	if err != nil {
+		return err
+	}
+	out := make([]traffic.RewriteRule, 0, len(dbRules))
+	for _, r := range dbRules {
+		out = append(out, dbRewriteRuleToTraffic(r))
+	}
+	return m.traffic.SetRewriteRules(out)
+}
+
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
@@ -902,6 +923,9 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	m.tasks[t.ID] = t
 	m.active = t.ID
 	m.mu.Unlock()
+	if len(opts.RewriteRules) > 0 {
+		_ = m.ReloadProxyRewriteRules()
+	}
 	return t, nil
 }
 
@@ -1135,6 +1159,7 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 		})
 	}
 	m.mu.Unlock()
+	_ = m.ReloadProxyRewriteRules()
 	return nil
 }
 
@@ -1431,6 +1456,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	_ = m.ReloadProxyRewriteRules()
 	return nil
 }
 
@@ -1506,6 +1532,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 	m.forgetTask(id, n)
+	_ = m.ReloadProxyRewriteRules()
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}
 	}

@@ -231,6 +231,9 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// rewriter holds the compiled host-scoped match-and-replace rules. Hot-swappable
+	// atomically via SetRewriteRules without restarting the proxy.
+	rewriter atomic.Pointer[compiledRuleSet]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -301,6 +304,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		_, tunnel := t.pass.Load(hostOnly(req.Host))
 		return !tunnel
 	})
+	p.AddAddon(&rewriter{t: t})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	go t.writerLoop()
