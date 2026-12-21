@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -375,10 +376,8 @@ func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) strin
 		return def
 	}
 	v = strings.TrimSpace(v)
-	for _, a := range allowed {
-		if v == a {
-			return v
-		}
+	if slices.Contains(allowed, v) {
+		return v
 	}
 	return def
 }

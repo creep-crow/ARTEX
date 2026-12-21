@@ -1,12 +1,18 @@
 # AGENTS.md
 
-Guidelines for local setup and verification in the ARTEX repository (Go backend at the repository root + Next.js frontend in `web/`).
+This file documents local setup, Git hooks, and verification commands that match `.github/workflows/ci.yml` so contributors and coding agents can validate backend Go, PostgreSQL, and frontend web changes before pushing.
+
+## Prerequisites
+
+- **Go**: Matches the version declared in `go.mod` (`go 1.26.3`).
+- **PostgreSQL 16**: Required to run PostgreSQL-backed `db` and `server` test suites (not skipped).
+- **Node.js 22**: Required for frontend checks, TypeScript validation, Node unit tests, and static export builds in `web/`.
 
 ## Git Hooks Setup
 
 Install frontend dependencies and configure Husky hooks from `web/.husky` at the repository root:
 
-```sh
+```bash
 cd web && npm install
 ```
 
@@ -15,20 +21,54 @@ The `web/.husky/pre-commit` hook runs from the repository root and:
 - Regenerates `web/src/lib/preferences/theme.ts` from the staged index when theme preset inputs (`web/src/styles/presets/`, `web/src/app/globals.css`, `web/src/scripts/generate-theme-presets.ts`) are staged (preserving unstaged edits in `theme.ts`), and runs `lint-staged` (Biome) inside `web/` when `web/` files are staged.
 - Runs `gofmt -l` and `go vet` against the staged index snapshot for staged `.go` files and their packages when Go files are staged.
 
-## Local Verification Commands
+## Go & PostgreSQL Verification
 
-### Go (run from repository root)
+Start a **temporary, disposable** local PostgreSQL 16 test database matching `docker-compose.yml` and CI (bound strictly to loopback `127.0.0.1` so the container with fixed example credentials is not exposed on other host interfaces):
 
-```sh
+```bash
+docker run -d --name artex-ci-pg \
+  -e POSTGRES_USER=artex \
+  -e POSTGRES_PASSWORD=artex \
+  -e POSTGRES_DB=artex \
+  -p 127.0.0.1:5432:5432 \
+  --health-cmd "pg_isready -U artex -d artex" \
+  --health-interval 5s \
+  --health-timeout 3s \
+  --health-retries 10 \
+  postgres:16-alpine
+```
+
+> **Note:** This container is strictly for ephemeral local test runs. Do **not** point `ARTEX_PG_DSN` at an existing development or production database, as tests create, mutate, and clean up tables and records. If `127.0.0.1:5432` is already in use by an existing local PostgreSQL instance, bind a different loopback port (for example, `-p 127.0.0.1:5433:5432`) and update the port in `ARTEX_PG_DSN` accordingly.
+
+Wait until the container is healthy, then export `ARTEX_PG_DSN` and run the exact CI commands (plus formatting check) from the repository root:
+
+```bash
+export ARTEX_PG_DSN="postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable"
 gofmt -l .
 go vet ./...
-go test ./...
+go test -p 1 ./...
+go build ./cmd/artex
 ```
 
-### Web (run from `web/`)
+Notes:
+- Keep `ARTEX_REVIEW_LIVE_CONFIG` unset for standard local and CI runs so live external LLM tests (such as `server/intercept_live_test.go`) remain skipped.
+- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`.
+- Stop and remove the temporary container when finished: `docker rm -f artex-ci-pg`.
 
-```sh
-cd web && npm run check
-cd web && node --test src/lib/*.test.mjs
-cd web && npm run build:static
+## Web Verification
+
+Run the exact CI commands from `web/`:
+
+```bash
+cd web
+npm ci
+npm run check
+npm run typecheck
+npm test
+npm run build:static
 ```
+
+## Guardrails
+
+- Do not weaken Biome rules in `web/biome.json`, disable tests, or mask non-zero exit codes.
+- Keep `.github/workflows/release.yml` focused on tag-triggered releases; PR and `main` CI checks live in `.github/workflows/ci.yml`.

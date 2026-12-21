@@ -344,7 +344,7 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 		return
 	}
 	previousSize := 0
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		var req llm.CompletionRequest
 		req, err = b.prepare(ctx, snapshot, question, options, attempt > 0)
 		if err != nil {
