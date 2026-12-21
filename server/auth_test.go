@@ -1,13 +1,19 @@
 package server
 
 import (
+	"crypto/tls"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // GetSetting 对"键不存在"和"读取出错"的返回值只差一个 error：两种情况 value 都是
@@ -226,5 +232,360 @@ func TestLoadOrCreateJWTKeyGeneratesNewKeyWhenMissing(t *testing.T) {
 	}
 	if string(second) != string(first) {
 		t.Fatalf("subsequent load returned different key")
+	}
+}
+
+func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Handler) {
+	t.Helper()
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	origHash, origOK, err := m.pg.GetSetting(authPassKey)
+	if err != nil {
+		t.Fatalf("read original password hash: %v", err)
+	}
+	t.Cleanup(func() {
+		if origOK {
+			_ = m.pg.SetSetting(authPassKey, origHash)
+		} else {
+			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+		}
+		_, _ = m.pg.Exec(`DELETE FROM auth_sessions`)
+		_, _ = m.pg.Exec(`DELETE FROM auth_audit_events`)
+	})
+
+	if initialPassword != "" {
+		hash, err := bcrypt.GenerateFromPassword([]byte(initialPassword), bcrypt.MinCost)
+		if err != nil {
+			t.Fatalf("bcrypt: %v", err)
+		}
+		if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+	} else {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey)
+	}
+
+	s := &Server{
+		m:            m,
+		loginLimiter: newLoginRateLimiter(3, time.Minute),
+	}
+	return s, s.Handler()
+}
+
+func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestAuthLoginSetsHttpOnlyCookieAndRejectsQueryToken(t *testing.T) {
+	s, h := setupAuthTestServer(t, "correct-horse-1")
+
+	// Login over HTTPS proxy header -> Secure cookie.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+	loginReq.RemoteAddr = "198.51.100.10:43210"
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d want 200; body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	if strings.Contains(loginRec.Body.String(), `"token"`) {
+		t.Fatalf("login JSON body must not expose raw token: %s", loginRec.Body.String())
+	}
+	cookie := findCookie(loginRec.Result().Cookies(), sessionCookieName)
+	if cookie == nil || cookie.Value == "" {
+		t.Fatalf("expected %s Set-Cookie header, got %v", sessionCookieName, loginRec.Header().Values("Set-Cookie"))
+	}
+	if !cookie.HttpOnly {
+		t.Fatalf("expected HttpOnly=true on session cookie")
+	}
+	if cookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected SameSite=Lax, got %v", cookie.SameSite)
+	}
+	if !cookie.Secure {
+		t.Fatalf("expected Secure=true when X-Forwarded-Proto=https")
+	}
+
+	// Verify local HTTP login sets Secure=false so local dev works.
+	httpLoginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+	httpLoginReq.RemoteAddr = "127.0.0.1:43211"
+	httpLoginRec := httptest.NewRecorder()
+	h.ServeHTTP(httpLoginRec, httpLoginReq)
+	if httpLoginRec.Code != http.StatusOK {
+		t.Fatalf("local HTTP login status=%d want 200", httpLoginRec.Code)
+	}
+	httpCookie := findCookie(httpLoginRec.Result().Cookies(), sessionCookieName)
+	if httpCookie == nil || httpCookie.Secure {
+		t.Fatalf("expected Secure=false on plain HTTP login, got %+v", httpCookie)
+	}
+
+	// Valid session cookie accesses /api/auth/me and protected routes.
+	meReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	meReq.AddCookie(cookie)
+	meRec := httptest.NewRecorder()
+	h.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("/api/auth/me status=%d want 200; body=%s", meRec.Code, meRec.Body.String())
+	}
+
+	// Passing the valid session token via ?token= query parameter MUST return 401.
+	queryReq := httptest.NewRequest(http.MethodGet, "/api/logs?token="+cookie.Value, nil)
+	queryRec := httptest.NewRecorder()
+	h.ServeHTTP(queryRec, queryReq)
+	if queryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("protected route with ?token= status=%d want 401; body=%s", queryRec.Code, queryRec.Body.String())
+	}
+
+	// Audit event recorded for session creation without leaking raw token.
+	events, err := s.m.pg.ListAuthAuditEvents(10)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	foundCreated := false
+	for _, ev := range events {
+		if ev.Event == "session.created" && ev.SourceIP == "198.51.100.10" && ev.Transport == "cookie_httponly_secure" {
+			foundCreated = true
+		}
+		if strings.Contains(ev.SessionID, cookie.Value) || strings.Contains(ev.Reason, cookie.Value) {
+			t.Fatalf("audit event leaked raw session token: %+v", ev)
+		}
+	}
+	if !foundCreated {
+		t.Fatalf("expected session.created audit event for 198.51.100.10, got %+v", events)
+	}
+}
+
+func TestAuthLogoutRevokesSessionAndBlocksReplay(t *testing.T) {
+	s, h := setupAuthTestServer(t, "correct-horse-2")
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`))
+	loginReq.RemoteAddr = "198.51.100.10:50000"
+	loginReq.TLS = &tls.ConnectionState{}
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d want 200", loginRec.Code)
+	}
+	cookie := findCookie(loginRec.Result().Cookies(), sessionCookieName)
+	if cookie == nil || cookie.Value == "" {
+		t.Fatalf("missing session cookie")
+	}
+
+	// Logout revokes the session and clears the cookie.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	logoutReq.RemoteAddr = "198.51.100.10:50001"
+	logoutReq.TLS = &tls.ConnectionState{}
+	logoutReq.AddCookie(cookie)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("logout status=%d want 200; body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	cleared := findCookie(logoutRec.Result().Cookies(), sessionCookieName)
+	if cleared == nil || cleared.MaxAge >= 0 || cleared.Value != "" {
+		t.Fatalf("expected cleared cookie on logout, got %+v", cleared)
+	}
+
+	// Replay attempt with the captured cookie MUST immediately fail with 401.
+	replayReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	replayReq.AddCookie(cookie)
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed cookie status=%d want 401; body=%s", replayRec.Code, replayRec.Body.String())
+	}
+
+	// Structured session.revoked audit event must be written.
+	events, err := s.m.pg.ListAuthAuditEvents(10)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	foundRevoked := false
+	for _, ev := range events {
+		if ev.Event == "session.revoked" && ev.Reason == "user_logout" && ev.RevokedAt != nil && ev.SourceIP == "198.51.100.10" && ev.Transport == "cookie_httponly_secure" {
+			foundRevoked = true
+		}
+	}
+	if !foundRevoked {
+		t.Fatalf("expected session.revoked(user_logout) audit event, got %+v", events)
+	}
+}
+
+func TestAuthChangePasswordRevokesAllSessionsAndWritesAuditEvent(t *testing.T) {
+	s, h := setupAuthTestServer(t, "old-password-123")
+
+	login := func(ip string) *http.Cookie {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"old-password-123"}`))
+		req.RemoteAddr = ip + ":51000"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login(%s) status=%d want 200; body=%s", ip, rec.Code, rec.Body.String())
+		}
+		c := findCookie(rec.Result().Cookies(), sessionCookieName)
+		if c == nil || c.Value == "" {
+			t.Fatalf("login(%s) missing cookie", ip)
+		}
+		return c
+	}
+
+	sessionA := login("198.51.100.10")
+	sessionB := login("198.51.100.11")
+
+	changeReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"old-password-123","new_password":"new-password-456"}`))
+	changeReq.RemoteAddr = "198.51.100.10:51002"
+	changeReq.Header.Set("X-Forwarded-Proto", "https")
+	changeReq.AddCookie(sessionA)
+	changeRec := httptest.NewRecorder()
+	h.ServeHTTP(changeRec, changeReq)
+	if changeRec.Code != http.StatusOK {
+		t.Fatalf("change-password status=%d want 200; body=%s", changeRec.Code, changeRec.Body.String())
+	}
+
+	// Both session A and session B MUST receive 401 immediately.
+	for name, c := range map[string]*http.Cookie{"sessionA": sessionA, "sessionB": sessionB} {
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+		req.AddCookie(c)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s after password change: status=%d want 401", name, rec.Code)
+		}
+	}
+
+	// Audit events must include session.revoked with reason password_changed.
+	events, err := s.m.pg.ListAuthAuditEvents(20)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	revokedCount := 0
+	for _, ev := range events {
+		if ev.Event == "session.revoked" && ev.Reason == "password_changed" && ev.RevokedAt != nil && ev.SourceIP == "198.51.100.10" && ev.Transport == "cookie_httponly_secure" {
+			revokedCount++
+		}
+		if strings.Contains(ev.Reason, "old-password-123") || strings.Contains(ev.Reason, "new-password-456") {
+			t.Fatalf("audit event leaked password: %+v", ev)
+		}
+	}
+	if revokedCount < 2 {
+		t.Fatalf("expected at least 2 session.revoked(password_changed) audit events, got %d (%+v)", revokedCount, events)
+	}
+}
+
+func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
+	s, h := setupAuthTestServer(t, "real-password-999")
+
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req.RemoteAddr = "198.51.100.10:52000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+
+	// 4th attempt from the same IP must be rate-limited with 429.
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"real-password-999"}`))
+	limitedReq.RemoteAddr = "198.51.100.10:52001"
+	limitedRec := httptest.NewRecorder()
+	h.ServeHTTP(limitedRec, limitedReq)
+	if limitedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited login status=%d want 429; body=%s", limitedRec.Code, limitedRec.Body.String())
+	}
+	if limitedRec.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 429 response")
+	}
+
+	// A different IP is not blocked.
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"real-password-999"}`))
+	otherIPReq.RemoteAddr = "198.51.100.99:52002"
+	otherIPRec := httptest.NewRecorder()
+	h.ServeHTTP(otherIPRec, otherIPReq)
+	if otherIPRec.Code != http.StatusOK {
+		t.Fatalf("other IP login status=%d want 200; body=%s", otherIPRec.Code, otherIPRec.Body.String())
+	}
+
+	events, err := s.m.pg.ListAuthAuditEvents(20)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	foundRateLimit := false
+	for _, ev := range events {
+		if ev.Event == "auth.login.rate_limited" && ev.Reason == "rate_limit_exceeded" && ev.SourceIP == "198.51.100.10" {
+			foundRateLimit = true
+		}
+	}
+	if !foundRateLimit {
+		t.Fatalf("expected auth.login.rate_limited audit event, got %+v", events)
+	}
+}
+
+func TestRequireAuthFailsClosedWhenDataSourceUnavailable(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	if err := m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	h := s.Handler()
+	req := httptest.NewRequest(http.MethodGet, "/api/logs", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "some-opaque-session"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("requireAuth status=%d want 503 on DB outage; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAuthAuditSyntheticReferenceSchema(t *testing.T) {
+	revokedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	ev := db.AuthAuditEvent{
+		Event:     "session.revoked",
+		Actor:     "reviewer.alice@example.invalid",
+		Subject:   "reviewer.alice@example.invalid",
+		SessionID: "syn-jti-001",
+		Reason:    "password_changed",
+		RevokedAt: &revokedAt,
+		SourceIP:  "198.51.100.10",
+		Transport: "cookie_httponly_secure",
+	}
+	data, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	for k, want := range map[string]string{
+		"event":      "session.revoked",
+		"actor":      "reviewer.alice@example.invalid",
+		"subject":    "reviewer.alice@example.invalid",
+		"session_id": "syn-jti-001",
+		"reason":     "password_changed",
+		"source_ip":  "198.51.100.10",
+		"transport":  "cookie_httponly_secure",
+	} {
+		if got[k] != want {
+			t.Fatalf("field %q = %v, want %q", k, got[k], want)
+		}
+	}
+	if _, ok := got["revoked_at"].(string); !ok {
+		t.Fatalf("missing revoked_at in serialized audit event: %s", string(data))
 	}
 }

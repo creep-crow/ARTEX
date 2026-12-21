@@ -4,14 +4,19 @@ import { useEffect, useState } from "react";
 
 import { auth, type CurrentUser } from "@/lib/auth";
 
-const FALLBACK: CurrentUser = { id: "1", name: "ARTEX", username: "artex", email: "", avatar: "", role: "operator" };
+const FALLBACK: CurrentUser = { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "operator" };
 
 export function useCurrentUser(): CurrentUser {
-  const [user, setUser] = useState<CurrentUser>(FALLBACK);
+  const [user, setUser] = useState<CurrentUser>(() => auth.getCachedUser() ?? FALLBACK);
 
   useEffect(() => {
-    const u = auth.getCurrentUser();
-    if (u) setUser(u);
+    let active = true;
+    void auth.fetchCurrentUser().then((u) => {
+      if (active && u) setUser(u);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   return user;

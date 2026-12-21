@@ -1384,3 +1384,42 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- =====================================================================
+-- Auth: server-side opaque sessions & structured auth audit events
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    id              BIGSERIAL PRIMARY KEY,
+    session_id      TEXT NOT NULL UNIQUE,
+    token_hash      TEXT NOT NULL UNIQUE,
+    subject         TEXT NOT NULL,
+    source_ip       TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    revoked_at      TIMESTAMPTZ,
+    revoked_reason  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_active
+    ON auth_sessions(token_hash) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_subject_active
+    ON auth_sessions(subject) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_at
+    ON auth_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS auth_audit_events (
+    id          BIGSERIAL PRIMARY KEY,
+    event       TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT '',
+    subject     TEXT NOT NULL DEFAULT '',
+    session_id  TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    revoked_at  TIMESTAMPTZ,
+    source_ip   TEXT NOT NULL DEFAULT '',
+    transport   TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_events_created_at
+    ON auth_audit_events(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_events_event
+    ON auth_audit_events(event, created_at DESC);
+

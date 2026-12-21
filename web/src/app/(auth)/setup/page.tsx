@@ -47,9 +47,9 @@ export default function SetupPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.initPassword(password);
-      auth.setToken(token);
-      router.replace("/function/tasks");
+      const res = await api.initPassword(password);
+      if (res.user) auth.setCachedUser(res.user);
+      window.location.replace("/function/tasks");
     } catch (err) {
       setError(err instanceof Error ? err.message : "初始化失败");
     } finally {

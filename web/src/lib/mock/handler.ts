@@ -1057,8 +1057,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── auth：让 demo 直接进主界面 ──
   if (path === "/auth/status") return { initialized: true };
-  if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
-  if (path === "/auth/change-password") return { ok: true };
+  if (path === "/auth/me") {
+    return {
+      authenticated: true,
+      user: { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "operator" },
+    };
+  }
+  if (path === "/auth/login" || path === "/auth/init") {
+    return {
+      ok: true,
+      user: { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "operator" },
+    };
+  }
+  if (path === "/auth/logout" || path === "/auth/change-password") return { ok: true };
 
   // ── task cold archives ──
   if (path === "/task-archives" && m === "GET") {
