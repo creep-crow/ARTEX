@@ -21,6 +21,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
@@ -4004,13 +4005,49 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(md))
 }
 
+const (
+	defaultAuditPageLimit = 200
+	maxAuditPageLimit     = 2000
+)
+
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"entries": t.Guard.Audit(), "attributions": t.Guard.Attributions()})
+	if t.Guard == nil {
+		writeJSON(w, 200, map[string]any{
+			"entries":      []guard.AuditEntry{},
+			"attributions": map[string]int{},
+			"has_more":     false,
+		})
+		return
+	}
+	q := r.URL.Query()
+	limit := atoiDefault(q.Get("limit"), defaultAuditPageLimit)
+	if limit <= 0 {
+		limit = defaultAuditPageLimit
+	}
+	if limit > maxAuditPageLimit {
+		limit = maxAuditPageLimit
+	}
+	var beforeID int64
+	if raw := strings.TrimSpace(q.Get("before_id")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			beforeID = n
+		}
+	}
+	entries, hasMore, err := t.Guard.AuditPage(limit, beforeID)
+	if err != nil {
+		writeErr(w, 500, "db: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"entries":      entries,
+		"attributions": t.Guard.Attributions(),
+		"has_more":     hasMore,
+	})
 }
 
 // gc is a no-op stub (GC not yet implemented in the new asset store).
