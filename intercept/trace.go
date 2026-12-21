@@ -185,7 +185,15 @@ func (i *Interceptor) bindResult(ctx context.Context, id int64, audit *db.Interc
 		return
 	}
 	t.bind(audit.ToolUseID, func(status, output string, cut bool) {
-		_ = i.db.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut)
+		if err := i.store.CompleteIntercept(id, audit.RunID, audit.ToolUseID, status, output, cut); err != nil {
+			i.logError("intercept complete update failed",
+				"pending_id", id,
+				"run_id", audit.RunID,
+				"tool_use_id", audit.ToolUseID,
+				"status", status,
+				"err", err,
+			)
+		}
 	})
 }
 

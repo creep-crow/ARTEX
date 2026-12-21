@@ -542,11 +542,22 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target, err := pg.GetInterceptExecution(id)
-	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) {
+	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) || errors.Is(err, db.ErrInterceptConversationDeleted) {
 		writeErr(w, http.StatusGone, err.Error())
 		return
 	}
 	if errors.Is(err, db.ErrInterceptExecutionUnavailable) {
+		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
+			conv, getErr := pg.GetConversation(convID)
+			if getErr != nil {
+				writeErr(w, 500, getErr.Error())
+				return
+			}
+			if conv == nil {
+				writeErr(w, http.StatusGone, db.ErrInterceptConversationDeleted.Error())
+				return
+			}
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}
@@ -555,9 +566,8 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target == nil {
-		// Conversation deletion cascades approval rows. A stale source link still
-		// carries its conversation ID, allowing a precise message without retaining
-		// deleted conversations or changing their deletion semantics.
+		// If an approval record itself is missing but a stale source link still
+		// carries its conversation ID, report 410 Gone when that conversation was deleted.
 		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
 			conv, getErr := pg.GetConversation(convID)
 			if getErr != nil {
@@ -565,7 +575,7 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if conv == nil {
-				writeErr(w, http.StatusGone, "对话已被删除")
+				writeErr(w, http.StatusGone, db.ErrInterceptConversationDeleted.Error())
 				return
 			}
 		}

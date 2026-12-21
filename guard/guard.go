@@ -10,6 +10,7 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"maps"
 	"regexp"
 	"sync"
@@ -102,11 +103,27 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	switch dec.Action {
 	case "deny":
 		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		if err := g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied"); err != nil {
+			slog.Error("intercept deny audit log persistence failed",
+				"tool", ev.ToolName,
+				"rule_id", dec.RuleID,
+				"conv_id", intercept.ConvIDFromContext(ctx),
+				"err", err,
+			)
+		}
 		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		// Fail closed: block execution if the audit row cannot be persisted.
+		if err := g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed"); err != nil {
+			slog.Error("intercept allow blocked due to audit log persistence failure",
+				"tool", ev.ToolName,
+				"rule_id", dec.RuleID,
+				"conv_id", intercept.ConvIDFromContext(ctx),
+				"err", err,
+			)
+			return g.block(ev.ToolName, systemBlockMessage("审批审计日志写入失败，为保障安全管控已阻止执行"), "")
+		}
 		return hook.Result{}
 	case "ask":
 		// If the worker context is already cancelled (task stopped / killed), block
