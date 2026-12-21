@@ -2,6 +2,8 @@ package db
 
 import (
 	"fmt"
+	"maps"
+	"strings"
 	"testing"
 )
 
@@ -293,4 +295,178 @@ func TestNodesPageQueryMatchesID(t *testing.T) {
 	} else if total != 0 || len(nodes) != 0 {
 		t.Fatalf("non-existent id: total=%d nodes=%+v, want empty", total, nodes)
 	}
+}
+
+func TestExplorationStatsSummary(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("test", "stats summary aggregation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	// Empty exploration: returns empty non-nil ByKind map and zero counts.
+	emptySummary, err := es.StatsSummary()
+	if err != nil {
+		t.Fatalf("empty StatsSummary: %v", err)
+	}
+	if emptySummary.ByKind == nil || len(emptySummary.ByKind) != 0 {
+		t.Fatalf("empty ByKind: got %#v, want empty non-nil map", emptySummary.ByKind)
+	}
+	if emptySummary.InFlight != 0 || emptySummary.GoalsTotal != 0 || emptySummary.GoalsMet != 0 {
+		t.Fatalf("empty counts: got %+v, want all zero", emptySummary)
+	}
+
+	// Mixed intent states: 2 open, 2 running, 1 done.
+	for i := range 2 {
+		if _, err := es.AddNode(KindIntent, map[string]any{"summary": fmt.Sprintf("open-%d", i)}, 5, "open", "planner", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 {
+		if _, err := es.AddNode(KindIntent, map[string]any{"summary": fmt.Sprintf("running-%d", i)}, 7, "running", "planner", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := es.AddNode(KindIntent, map[string]any{"summary": "done-0"}, 3, "done", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mixed goal states: 1 open, 2 met, 1 abandoned.
+	if _, err := es.AddNode(KindGoal, map[string]any{"text": "goal-open"}, 0, "open", "human", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, err := es.AddNode(KindGoal, map[string]any{"text": fmt.Sprintf("goal-met-%d", i)}, 0, "met", "human", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := es.AddNode(KindGoal, map[string]any{"text": "goal-abandoned"}, 0, "abandoned", "human", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-intent/goal kinds to verify ByKind aggregation across all kinds.
+	if _, err := es.AddNode(KindFact, map[string]any{"summary": "fact-0"}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(KindFinding, map[string]any{"summary": "finding-0"}, 9, "confirmed", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	wantByKind, err := es.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	got, err := es.StatsSummary()
+	if err != nil {
+		t.Fatalf("StatsSummary: %v", err)
+	}
+	if !maps.Equal(got.ByKind, wantByKind) {
+		t.Fatalf("ByKind mismatch: got %+v, want %+v", got.ByKind, wantByKind)
+	}
+	if got.InFlight != 2 || got.GoalsTotal != 4 || got.GoalsMet != 2 {
+		t.Fatalf("unexpected summary counts: got %+v, want InFlight=2 GoalsTotal=4 GoalsMet=2", got)
+	}
+}
+
+func BenchmarkExplorationStatsSummary(b *testing.B) {
+	d, err := Open(testDSN(b))
+	if err != nil {
+		b.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	expID, err := d.CreateExploration("bench", "stats summary benchmark")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	es := d.Exploration(expID)
+
+	// Seed 1,000 intents and 200 goals with realistic ~1.5KB JSONB payloads.
+	notes := strings.Repeat("observed response header and endpoint trace; ", 30)
+	tx, err := d.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin) VALUES ($1, $2, $3::jsonb, $4, $5, $6)`)
+	if err != nil {
+		tx.Rollback()
+		b.Fatal(err)
+	}
+	intentStates := []string{"open", "running", "done", "exhausted"}
+	for i := range 1000 {
+		payload := fmt.Sprintf(`{"summary":"probe endpoint /api/v1/items/%d","target":"https://example.invalid/api/v1/items/%d","notes":%q}`, i, i, notes)
+		if _, err := stmt.Exec(expID, KindIntent, payload, i%10, intentStates[i%len(intentStates)], "planner"); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			b.Fatal(err)
+		}
+	}
+	goalStates := []string{"open", "met", "abandoned"}
+	for i := range 200 {
+		payload := fmt.Sprintf(`{"text":"verify authz boundary %d","vulnclass":"idor","notes":%q}`, i, notes)
+		if _, err := stmt.Exec(expID, KindGoal, payload, 0, goalStates[i%len(goalStates)], "human"); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			b.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("StatsSummary", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			summary, err := es.StatsSummary()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if summary.GoalsTotal != 200 || summary.InFlight != 250 {
+				b.Fatalf("unexpected summary: %+v", summary)
+			}
+		}
+	})
+
+	b.Run("StatsAndListByKind", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := es.Stats(); err != nil {
+				b.Fatal(err)
+			}
+			intents, err := es.ListByKind(KindIntent, 100000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			inFlight := 0
+			for _, in := range intents {
+				if in.State == "running" {
+					inFlight++
+				}
+			}
+			goals, err := es.ListByKind(KindGoal, 10000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			goalsMet := 0
+			for _, g := range goals {
+				if g.State == "met" {
+					goalsMet++
+				}
+			}
+			if len(goals) != 200 || inFlight != 250 || goalsMet == 0 {
+				b.Fatalf("unexpected counts: goals=%d inFlight=%d goalsMet=%d", len(goals), inFlight, goalsMet)
+			}
+		}
+	})
 }
