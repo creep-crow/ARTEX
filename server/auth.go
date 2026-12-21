@@ -452,7 +452,6 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.init", "user", user.ID, map[string]any{"username": user.Username})
 	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
@@ -546,7 +545,6 @@ func (s *Server) authMigrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	_ = pg.RecordGovernanceAudit(user.ID, user.Email, user.Role, "auth.migrate", "user", user.ID, map[string]any{"username": user.Username})
 	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
@@ -705,15 +703,18 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.UpdateUserPassword(user.ID, string(newHash)); err != nil {
+	if err := pg.ChangeUserPasswordAudited(user.ID, string(newHash), db.GovernanceAuditLogInput{
+		ActorID:      actor.ID,
+		ActorEmail:   actor.Email,
+		ActorRole:    actor.Role,
+		Action:       "user.change_password",
+		ResourceType: "user",
+		ResourceID:   user.ID,
+		Detail:       map[string]any{"username": user.Username},
+	}); err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
-	if err := pg.RevokeAllUserSessions(user.ID); err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
 	clearSessionCookie(w, r)
-	s.recordAudit(r, "user.change_password", "user", user.ID, map[string]any{"username": user.Username})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

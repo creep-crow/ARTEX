@@ -87,7 +87,12 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	if req.IsActive != nil {
 		isActive = *req.IsActive
 	}
-	user, err := pg.CreateUser(
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	user, err := pg.CreateUserAudited(
 		strings.TrimSpace(req.ID),
 		strings.TrimSpace(req.Username),
 		strings.TrimSpace(req.Email),
@@ -95,6 +100,13 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		req.Role,
 		string(hash),
 		isActive,
+		db.GovernanceAuditLogInput{
+			ActorID:      actor.ID,
+			ActorEmail:   actor.Email,
+			ActorRole:    actor.Role,
+			Action:       "user.create",
+			ResourceType: "user",
+		},
 	)
 	if err != nil {
 		if errors.Is(err, db.ErrUserConflict) {
@@ -104,12 +116,6 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.recordAudit(r, "user.create", "user", user.ID, map[string]any{
-		"username":  user.Username,
-		"email":     user.Email,
-		"role":      user.Role,
-		"is_active": user.IsActive,
-	})
 	writeJSON(w, 201, map[string]any{"user": user})
 }
 
@@ -167,7 +173,23 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		upd.PasswordHash = &h
 	}
 
-	user, err := pg.UpdateUser(id, upd)
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	action := "user.update"
+	if req.IsActive != nil && !*req.IsActive {
+		action = "user.deactivate"
+	}
+	user, err := pg.UpdateUserAudited(id, upd, db.GovernanceAuditLogInput{
+		ActorID:      actor.ID,
+		ActorEmail:   actor.Email,
+		ActorRole:    actor.Role,
+		Action:       action,
+		ResourceType: "user",
+		ResourceID:   id,
+	})
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrUserNotFound):
@@ -182,16 +204,6 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	action := "user.update"
-	if req.IsActive != nil && !*req.IsActive {
-		action = "user.deactivate"
-	}
-	s.recordAudit(r, action, "user", user.ID, map[string]any{
-		"username":         user.Username,
-		"role":             user.Role,
-		"is_active":        user.IsActive,
-		"password_changed": req.Password != nil,
-	})
 	writeJSON(w, 200, map[string]any{"user": user})
 }
 
@@ -205,7 +217,19 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad user id")
 		return
 	}
-	if err := pg.DeleteUser(id); err != nil {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	if err := pg.DeleteUserAudited(id, db.GovernanceAuditLogInput{
+		ActorID:      actor.ID,
+		ActorEmail:   actor.Email,
+		ActorRole:    actor.Role,
+		Action:       "user.delete",
+		ResourceType: "user",
+		ResourceID:   id,
+	}); err != nil {
 		switch {
 		case errors.Is(err, db.ErrUserNotFound):
 			writeErr(w, 404, err.Error())
@@ -216,7 +240,6 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.recordAudit(r, "user.delete", "user", id, nil)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -230,7 +253,19 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad user id")
 		return
 	}
-	if err := pg.RevokeAllUserSessions(id); err != nil {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	if err := pg.RevokeAllUserSessionsAudited(id, db.GovernanceAuditLogInput{
+		ActorID:      actor.ID,
+		ActorEmail:   actor.Email,
+		ActorRole:    actor.Role,
+		Action:       "user.revoke_sessions",
+		ResourceType: "user",
+		ResourceID:   id,
+	}); err != nil {
 		if errors.Is(err, db.ErrUserNotFound) {
 			writeErr(w, 404, err.Error())
 			return
@@ -238,7 +273,6 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.recordAudit(r, "user.revoke_sessions", "user", id, nil)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

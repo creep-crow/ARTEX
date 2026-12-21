@@ -1657,7 +1657,7 @@ CREATE INDEX IF NOT EXISTS idx_governance_audit_actor
 
 CREATE OR REPLACE FUNCTION reject_governance_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'governance_audit_events is append-only; % is not allowed', TG_OP;
+    RAISE EXCEPTION '% is append-only; % is not allowed', TG_TABLE_NAME, TG_OP;
 END;
 $$;
 DROP TRIGGER IF EXISTS trg_governance_audit_no_update ON governance_audit_events;
@@ -1667,4 +1667,12 @@ CREATE TRIGGER trg_governance_audit_no_update
 DROP TRIGGER IF EXISTS trg_governance_audit_no_delete ON governance_audit_events;
 CREATE TRIGGER trg_governance_audit_no_delete
     BEFORE DELETE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_logs_no_update ON governance_audit_logs;
+CREATE TRIGGER trg_governance_audit_logs_no_update
+    BEFORE UPDATE ON governance_audit_logs
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_logs_no_delete ON governance_audit_logs;
+CREATE TRIGGER trg_governance_audit_logs_no_delete
+    BEFORE DELETE ON governance_audit_logs
     FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();

@@ -3,7 +3,9 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -476,5 +478,97 @@ func TestSyntheticReviewerApprovalAttributionAndPromptAttribution(t *testing.T) 
 	if latest.UpdatedBy == "ui" || latest.UpdatedByID != adminUser.ID || latest.UpdatedByRole != db.RoleAdmin {
 		t.Fatalf("prompt attribution mismatch: by=%q id=%q role=%q want id=%q role=%q",
 			latest.UpdatedBy, latest.UpdatedByID, latest.UpdatedByRole, adminUser.ID, db.RoleAdmin)
+	}
+}
+
+func TestUserManagementHTTPFailClosedOnAuditFailure(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	pg := s.m.pg
+	adminTok, adminUser := testAuthToken(t, s, db.RoleAdmin)
+	targetTok, targetUser := testAuthToken(t, s, db.RoleReviewer)
+
+	t.Cleanup(func() {
+		pg.SetGovernanceAuditLogWriteHook(nil)
+		_, _ = pg.Exec(`DELETE FROM user_sessions WHERE user_id=$1`, targetUser.ID)
+		_, _ = pg.Exec(`DELETE FROM users WHERE id=$1`, targetUser.ID)
+	})
+
+	boom := errors.New("injected governance_audit_logs write error")
+	pg.SetGovernanceAuditLogWriteHook(func(_ *sql.Tx, _ db.GovernanceAuditLogInput) error {
+		return boom
+	})
+
+	// 1. POST /api/users fails with 500 and rolls back user creation.
+	newID := fmt.Sprintf("usr-http-rb-%d", time.Now().UnixNano())
+	rec := doAuthJSON(t, h, adminTok, "POST", "/api/users", map[string]any{
+		"id":       newID,
+		"username": "http.rb." + fmt.Sprintf("%d", time.Now().UnixNano()),
+		"email":    fmt.Sprintf("http.rb.%d@example.invalid", time.Now().UnixNano()),
+		"role":     db.RoleOperator,
+		"password": "Password!123",
+	})
+	if rec.Code != 500 {
+		t.Fatalf("POST /api/users with audit failure = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	if u, err := pg.GetUserByID(newID); err != nil || u != nil {
+		t.Fatalf("expected created user rolled back, got u=%+v err=%v", u, err)
+	}
+
+	// 2. PATCH /api/users/{id} (role change) fails with 500 and rolls back role & active session.
+	rec = doAuthJSON(t, h, adminTok, "PATCH", "/api/users/"+targetUser.ID, map[string]any{
+		"role": db.RoleOperator,
+	})
+	if rec.Code != 500 {
+		t.Fatalf("PATCH /api/users/{id} with audit failure = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	got, err := pg.GetUserByID(targetUser.ID)
+	if err != nil || got == nil || got.Role != db.RoleReviewer {
+		t.Fatalf("expected role change rolled back to reviewer, got=%+v err=%v", got, err)
+	}
+	// Target user's session must still work because revocation was rolled back.
+	if meRec := doAuthJSON(t, h, targetTok, "GET", "/api/auth/me", nil); meRec.Code != 200 {
+		t.Fatalf("expected target session to remain active after rolled-back role change, got %d", meRec.Code)
+	}
+
+	// 3. POST /api/users/{id}/revoke-sessions fails with 500 and keeps session active.
+	rec = doAuthJSON(t, h, adminTok, "POST", "/api/users/"+targetUser.ID+"/revoke-sessions", nil)
+	if rec.Code != 500 {
+		t.Fatalf("POST /api/users/{id}/revoke-sessions with audit failure = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	if meRec := doAuthJSON(t, h, targetTok, "GET", "/api/auth/me", nil); meRec.Code != 200 {
+		t.Fatalf("expected target session to remain active after rolled-back revoke-sessions, got %d", meRec.Code)
+	}
+
+	// 4. DELETE /api/users/{id} fails with 500 and rolls back user deletion.
+	rec = doAuthJSON(t, h, adminTok, "DELETE", "/api/users/"+targetUser.ID, nil)
+	if rec.Code != 500 {
+		t.Fatalf("DELETE /api/users/{id} with audit failure = %d, want 500; body=%s", rec.Code, rec.Body.String())
+	}
+	if got, err := pg.GetUserByID(targetUser.ID); err != nil || got == nil {
+		t.Fatalf("expected deleted user rolled back, got=%+v err=%v", got, err)
+	}
+
+	// 5. Clear fault injection: PATCH role change and DELETE commit atomically with audit logs.
+	pg.SetGovernanceAuditLogWriteHook(nil)
+	rec = doAuthJSON(t, h, adminTok, "PATCH", "/api/users/"+targetUser.ID, map[string]any{
+		"role": db.RoleOperator,
+	})
+	if rec.Code != 200 {
+		t.Fatalf("PATCH /api/users/{id} after clearing hook = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doAuthJSON(t, h, adminTok, "DELETE", "/api/users/"+targetUser.ID, nil)
+	if rec.Code != 200 {
+		t.Fatalf("DELETE /api/users/{id} after clearing hook = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	var count int
+	if err := pg.QueryRow(
+		`SELECT COUNT(*) FROM governance_audit_logs WHERE actor_id=$1 AND actor_email=$2 AND actor_role=$3 AND resource_id=$4 AND action IN ('user.update','user.delete')`,
+		adminUser.ID, adminUser.Email, db.RoleAdmin, targetUser.ID,
+	).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 governance_audit_logs entries for user.update + user.delete, got %d", count)
 	}
 }

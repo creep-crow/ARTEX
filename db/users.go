@@ -84,6 +84,24 @@ type GovernanceAuditLog struct {
 	CreatedAt    time.Time       `json:"created_at"`
 }
 
+// GovernanceAuditLogInput carries verified actor attribution and event metadata
+// written atomically inside the same SQL transaction as user management mutations.
+type GovernanceAuditLogInput struct {
+	ActorID      string
+	ActorEmail   string
+	ActorRole    string
+	Action       string
+	ResourceType string
+	ResourceID   string
+	Detail       any
+}
+
+// SetGovernanceAuditLogWriteHook installs a test-only hook invoked inside
+// recordGovernanceAuditTx. Pass nil to clear.
+func (d *DB) SetGovernanceAuditLogWriteHook(fn func(tx *sql.Tx, entry GovernanceAuditLogInput) error) {
+	d.governanceAuditLogWriteHook = fn
+}
+
 const userCols = `id, username, email, display_name, role, password_hash, is_active, token_version, created_at, updated_at, disabled_at, last_login_at`
 
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
@@ -176,6 +194,17 @@ RETURNING `+userCols,
 		}
 		return nil, err
 	}
+	if err := d.recordGovernanceAuditTx(tx, GovernanceAuditLogInput{
+		ActorID:      u.ID,
+		ActorEmail:   u.Email,
+		ActorRole:    u.Role,
+		Action:       "auth.init",
+		ResourceType: "user",
+		ResourceID:   u.ID,
+		Detail:       map[string]any{"username": u.Username},
+	}); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -237,6 +266,17 @@ RETURNING `+userCols,
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key=$1`, legacyAuthPassKey); err != nil {
 		return nil, err
 	}
+	if err := d.recordGovernanceAuditTx(tx, GovernanceAuditLogInput{
+		ActorID:      u.ID,
+		ActorEmail:   u.Email,
+		ActorRole:    u.Role,
+		Action:       "auth.migrate",
+		ResourceType: "user",
+		ResourceID:   u.ID,
+		Detail:       map[string]any{"username": u.Username},
+	}); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -245,6 +285,16 @@ RETURNING `+userCols,
 
 // CreateUser inserts a new user account.
 func (d *DB) CreateUser(id, username, email, displayName, role, passwordHash string, isActive bool) (*User, error) {
+	return d.createUser(id, username, email, displayName, role, passwordHash, isActive, nil)
+}
+
+// CreateUserAudited inserts a new user account and records the corresponding
+// governance_audit_logs entry in the same SQL transaction (fail-closed).
+func (d *DB) CreateUserAudited(id, username, email, displayName, role, passwordHash string, isActive bool, audit GovernanceAuditLogInput) (*User, error) {
+	return d.createUser(id, username, email, displayName, role, passwordHash, isActive, &audit)
+}
+
+func (d *DB) createUser(id, username, email, displayName, role, passwordHash string, isActive bool, audit *GovernanceAuditLogInput) (*User, error) {
 	if !ValidRole(role) {
 		return nil, fmt.Errorf("无效角色: %s", role)
 	}
@@ -259,7 +309,13 @@ func (d *DB) CreateUser(id, username, email, displayName, role, passwordHash str
 		now := time.Now().UTC()
 		disabledAt = &now
 	}
-	u, err := scanUser(d.QueryRow(`
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	u, err := scanUser(tx.QueryRow(`
 INSERT INTO users(id, username, email, display_name, role, password_hash, is_active, token_version, disabled_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)
 RETURNING `+userCols,
@@ -268,6 +324,32 @@ RETURNING `+userCols,
 		if isUniqueViolation(err) {
 			return nil, ErrUserConflict
 		}
+		return nil, err
+	}
+	if audit != nil {
+		entry := *audit
+		if entry.Action == "" {
+			entry.Action = "user.create"
+		}
+		if entry.ResourceType == "" {
+			entry.ResourceType = "user"
+		}
+		if entry.ResourceID == "" {
+			entry.ResourceID = u.ID
+		}
+		if entry.Detail == nil {
+			entry.Detail = map[string]any{
+				"username":  u.Username,
+				"email":     u.Email,
+				"role":      u.Role,
+				"is_active": u.IsActive,
+			}
+		}
+		if err := d.recordGovernanceAuditTx(tx, entry); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return u, nil
@@ -321,6 +403,16 @@ type UserUpdate struct {
 // Deactivating a user, changing their role, or resetting their password bumps
 // token_version and revokes all active sessions immediately.
 func (d *DB) UpdateUser(id string, upd UserUpdate) (*User, error) {
+	return d.updateUser(id, upd, nil)
+}
+
+// UpdateUserAudited updates an existing user and records the corresponding
+// governance_audit_logs entry in the same SQL transaction (fail-closed).
+func (d *DB) UpdateUserAudited(id string, upd UserUpdate, audit GovernanceAuditLogInput) (*User, error) {
+	return d.updateUser(id, upd, &audit)
+}
+
+func (d *DB) updateUser(id string, upd UserUpdate, audit *GovernanceAuditLogInput) (*User, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -417,6 +509,36 @@ RETURNING `+userCols,
 		}
 	}
 
+	if audit != nil {
+		entry := *audit
+		if entry.Action == "" {
+			if upd.IsActive != nil && !*upd.IsActive {
+				entry.Action = "user.deactivate"
+			} else {
+				entry.Action = "user.update"
+			}
+		}
+		if entry.ResourceType == "" {
+			entry.ResourceType = "user"
+		}
+		if entry.ResourceID == "" {
+			entry.ResourceID = updated.ID
+		}
+		if entry.Detail == nil {
+			entry.Detail = map[string]any{
+				"username":           updated.Username,
+				"previous_role":      cur.Role,
+				"role":               updated.Role,
+				"previous_is_active": cur.IsActive,
+				"is_active":          updated.IsActive,
+				"password_changed":   upd.PasswordHash != nil,
+			}
+		}
+		if err := d.recordGovernanceAuditTx(tx, entry); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -425,6 +547,16 @@ RETURNING `+userCols,
 
 // DeleteUser removes a user account while enforcing last-admin protection.
 func (d *DB) DeleteUser(id string) error {
+	return d.deleteUser(id, nil)
+}
+
+// DeleteUserAudited removes a user account and records the corresponding
+// governance_audit_logs entry in the same SQL transaction (fail-closed).
+func (d *DB) DeleteUserAudited(id string, audit GovernanceAuditLogInput) error {
+	return d.deleteUser(id, &audit)
+}
+
+func (d *DB) deleteUser(id string, audit *GovernanceAuditLogInput) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -457,6 +589,28 @@ func (d *DB) DeleteUser(id string) error {
 	if _, err := tx.Exec(`DELETE FROM users WHERE id=$1`, id); err != nil {
 		return err
 	}
+	if audit != nil {
+		entry := *audit
+		if entry.Action == "" {
+			entry.Action = "user.delete"
+		}
+		if entry.ResourceType == "" {
+			entry.ResourceType = "user"
+		}
+		if entry.ResourceID == "" {
+			entry.ResourceID = id
+		}
+		if entry.Detail == nil {
+			entry.Detail = map[string]any{
+				"username": cur.Username,
+				"email":    cur.Email,
+				"role":     cur.Role,
+			}
+		}
+		if err := d.recordGovernanceAuditTx(tx, entry); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -474,6 +628,45 @@ func (d *DB) UpdateUserPassword(id, newPasswordHash string) error {
 		return ErrUserNotFound
 	}
 	return nil
+}
+
+// ChangeUserPasswordAudited updates a user's password hash, bumps token_version,
+// revokes all active sessions, and records a governance_audit_logs entry in one
+// atomic SQL transaction (fail-closed).
+func (d *DB) ChangeUserPasswordAudited(userID, newPasswordHash string, audit GovernanceAuditLogInput) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`UPDATE users SET password_hash=$2, token_version=token_version+1 WHERE id=$1`, userID, newPasswordHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrUserNotFound
+	}
+	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=COALESCE(revoked_at, now()) WHERE user_id=$1`, userID); err != nil {
+		return err
+	}
+	if audit.Action == "" {
+		audit.Action = "user.change_password"
+	}
+	if audit.ResourceType == "" {
+		audit.ResourceType = "user"
+	}
+	if audit.ResourceID == "" {
+		audit.ResourceID = userID
+	}
+	if err := d.recordGovernanceAuditTx(tx, audit); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TouchUserLogin records the latest successful login timestamp.
@@ -527,6 +720,17 @@ func (d *DB) RevokeSession(sessionID string) error {
 // RevokeAllUserSessions revokes all active sessions for a user and increments
 // token_version so all outstanding JWTs are immediately invalidated.
 func (d *DB) RevokeAllUserSessions(userID string) error {
+	return d.revokeAllUserSessions(userID, nil)
+}
+
+// RevokeAllUserSessionsAudited revokes all active sessions for a user, bumps
+// token_version, and records a governance_audit_logs entry in one atomic SQL
+// transaction (fail-closed).
+func (d *DB) RevokeAllUserSessionsAudited(userID string, audit GovernanceAuditLogInput) error {
+	return d.revokeAllUserSessions(userID, &audit)
+}
+
+func (d *DB) revokeAllUserSessions(userID string, audit *GovernanceAuditLogInput) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -546,6 +750,21 @@ func (d *DB) RevokeAllUserSessions(userID string) error {
 	}
 	if _, err := tx.Exec(`UPDATE user_sessions SET revoked_at=COALESCE(revoked_at, now()) WHERE user_id=$1`, userID); err != nil {
 		return err
+	}
+	if audit != nil {
+		entry := *audit
+		if entry.Action == "" {
+			entry.Action = "user.revoke_sessions"
+		}
+		if entry.ResourceType == "" {
+			entry.ResourceType = "user"
+		}
+		if entry.ResourceID == "" {
+			entry.ResourceID = userID
+		}
+		if err := d.recordGovernanceAuditTx(tx, entry); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -576,16 +795,58 @@ LIMIT $2`, userID, limit)
 	return out, rows.Err()
 }
 
-// RecordGovernanceAudit persists an immutable audit record attributed to a verified actor.
-func (d *DB) RecordGovernanceAudit(actorID, actorEmail, actorRole, action, resourceType, resourceID string, detail any) error {
-	raw := json.RawMessage("{}")
-	if detail != nil {
-		b, err := json.Marshal(detail)
-		if err == nil && len(b) > 0 {
-			raw = b
+func marshalAuditDetail(detail any) (json.RawMessage, error) {
+	if detail == nil {
+		return json.RawMessage("{}"), nil
+	}
+	b, err := json.Marshal(detail)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 || string(b) == "null" {
+		return json.RawMessage("{}"), nil
+	}
+	return json.RawMessage(b), nil
+}
+
+func (d *DB) recordGovernanceAuditTx(tx *sql.Tx, entry GovernanceAuditLogInput) error {
+	if d.governanceAuditLogWriteHook != nil {
+		if err := d.governanceAuditLogWriteHook(tx, entry); err != nil {
+			return err
 		}
 	}
-	_, err := d.Exec(`
+	raw, err := marshalAuditDetail(entry.Detail)
+	if err != nil {
+		return fmt.Errorf("marshal governance audit detail: %w", err)
+	}
+	_, err = tx.Exec(`
+INSERT INTO governance_audit_logs(actor_id, actor_email, actor_role, action, resource_type, resource_id, detail)
+VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		entry.ActorID, entry.ActorEmail, entry.ActorRole, entry.Action, entry.ResourceType, entry.ResourceID, raw)
+	return err
+}
+
+// RecordGovernanceAudit persists an immutable audit record attributed to a verified actor.
+func (d *DB) RecordGovernanceAudit(actorID, actorEmail, actorRole, action, resourceType, resourceID string, detail any) error {
+	entry := GovernanceAuditLogInput{
+		ActorID:      actorID,
+		ActorEmail:   actorEmail,
+		ActorRole:    actorRole,
+		Action:       action,
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Detail:       detail,
+	}
+	if d.governanceAuditLogWriteHook != nil {
+		if err := d.governanceAuditLogWriteHook(nil, entry); err != nil {
+			return err
+		}
+	}
+	raw, err := marshalAuditDetail(detail)
+	if err != nil {
+		return fmt.Errorf("marshal governance audit detail: %w", err)
+	}
+	_, err = d.Exec(`
 INSERT INTO governance_audit_logs(actor_id, actor_email, actor_role, action, resource_type, resource_id, detail)
 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		actorID, actorEmail, actorRole, action, resourceType, resourceID, raw)
