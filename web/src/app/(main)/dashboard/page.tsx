@@ -29,18 +29,13 @@ import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
 import type {
   Activity,
-  Agent,
   ConvTokenSummary,
   Finding,
   InterceptPending,
   LLMProfile,
-  MCPServer,
   Settings,
-  SkillItem,
   Stats,
   Task,
-  TokenTotal,
-  Tool,
   TrafficExchange,
   UsageStats,
 } from "@/lib/types";
@@ -141,19 +136,12 @@ interface DashboardCoreData {
   settings: Settings;
   pending: InterceptPending[];
   activity: Activity[];
-  tokens: TokenTotal | null;
-  convTokens: ConvTokenSummary[];
 }
 
 interface DashboardSlowData {
   traffic: TrafficExchange[];
   assetCounts: Record<string, number>;
-  agents: Agent[];
-  mcpServers: MCPServer[];
-  skills: SkillItem[];
-  tools: Tool[];
   llmProfiles: LLMProfile[];
-  usageStats: UsageStats;
 }
 
 function tasksEqual(prev: Task[], next: Task[]): boolean {
@@ -163,6 +151,9 @@ function tasksEqual(prev: Task[], next: Task[]): boolean {
 // ── page ─────────────────────────────────────────────────────────────────────
 
 export default function DashboardPage() {
+  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
   const fetchTasks = React.useCallback(async () => {
@@ -176,14 +167,12 @@ export default function DashboardPage() {
 
   // The remaining fast sources stay batched so one poll causes a single render.
   const fetchCore = React.useCallback(async (): Promise<DashboardCoreData> => {
-    const [findings, stats, settings, pending, activity, tokens, convTokens] = await Promise.all([
+    const [findings, stats, settings, pending, activity] = await Promise.all([
       api.findings(),
       api.stats(),
       api.settings(),
       api.interceptPending(),
       api.activity(undefined, { limit: 30 }),
-      api.tokenStats(),
-      api.conversationTokens(),
     ]);
     return {
       findings,
@@ -191,36 +180,35 @@ export default function DashboardPage() {
       settings,
       pending,
       activity: activity.items,
-      tokens: tokens.total ?? null,
-      convTokens,
     };
   }, []);
   const coreQuery = usePollingQuery(fetchCore, { intervalMs: 5000 });
 
-  // slow poll: traffic, assets, system-static (every 15s)
+  // slow poll: traffic, assets, LLM profiles (every 15s)
   const fetchSlow = React.useCallback(async (): Promise<DashboardSlowData> => {
-    const [traf, counts, agents, mcpServers, skills, tools, llmProfiles, usageStats] = await Promise.all([
-      api.traffic(0, 50),
-      api.assetCounts(),
-      api.agents(),
-      api.mcpServers(),
-      api.skills(),
-      api.tools(),
-      api.llmProfiles(),
-      api.usageStats(365),
-    ]);
+    const [traf, counts, llmProfiles] = await Promise.all([api.traffic(0, 50), api.assetCounts(), api.llmProfiles()]);
     return {
       traffic: traf.exchanges ?? [],
       assetCounts: counts ?? {},
-      agents,
-      mcpServers,
-      skills,
-      tools,
       llmProfiles,
-      usageStats,
     };
   }, []);
   const slowQuery = usePollingQuery(fetchSlow, { intervalMs: 15000 });
+
+  // Poll only the token source required by the active tokenVersion.
+  const fetchConvTokens = React.useCallback((): Promise<ConvTokenSummary[]> => api.conversationTokens(), []);
+  const convTokensQuery = usePollingQuery(fetchConvTokens, {
+    intervalMs: 5000,
+    enabled: tokenVersion === "old",
+  });
+
+  const fetchUsageStats = React.useCallback((): Promise<UsageStats> => api.usageStats(365), []);
+  const usageStatsQuery = usePollingQuery(fetchUsageStats, {
+    intervalMs: 15000,
+    enabled: tokenVersion === "new",
+  });
+
+  const activeTokenQuery = tokenVersion === "new" ? usageStatsQuery : convTokensQuery;
 
   const tasks = tasksQuery.data ?? EMPTY_TASKS;
   const findings = coreQuery.data?.findings ?? EMPTY_FINDINGS;
@@ -228,24 +216,32 @@ export default function DashboardPage() {
   const settings = coreQuery.data?.settings ?? null;
   const pending = coreQuery.data?.pending ?? EMPTY_PENDING;
   const activity = coreQuery.data?.activity ?? EMPTY_ACTIVITY;
-  const convTokens = coreQuery.data?.convTokens ?? EMPTY_CONV_TOKENS;
+  const convTokens = convTokensQuery.data ?? EMPTY_CONV_TOKENS;
   const traffic = slowQuery.data?.traffic ?? EMPTY_TRAFFIC;
   const assetCounts = slowQuery.data?.assetCounts ?? EMPTY_ASSET_COUNTS;
   const llmProfiles = slowQuery.data?.llmProfiles ?? EMPTY_LLM_PROFILES;
-  const usageStats = slowQuery.data?.usageStats ?? null;
+  const usageStats = usageStatsQuery.data ?? null;
 
   const allInitialFailed =
-    tasksQuery.status === "error" && coreQuery.status === "error" && slowQuery.status === "error";
-  const anyInitialError = tasksQuery.error ?? coreQuery.error ?? slowQuery.error;
-  const anyRefreshError = tasksQuery.refreshError ?? coreQuery.refreshError ?? slowQuery.refreshError;
+    tasksQuery.status === "error" &&
+    coreQuery.status === "error" &&
+    slowQuery.status === "error" &&
+    activeTokenQuery.status === "error";
+  const anyInitialError = tasksQuery.error ?? coreQuery.error ?? slowQuery.error ?? activeTokenQuery.error;
+  const anyRefreshError =
+    tasksQuery.refreshError ?? coreQuery.refreshError ?? slowQuery.refreshError ?? activeTokenQuery.refreshError;
   const bannerError = anyRefreshError ?? (!allInitialFailed ? anyInitialError : null);
-  const anyRefreshing = tasksQuery.isRefreshing || coreQuery.isRefreshing || slowQuery.isRefreshing;
+  const anyRefreshing =
+    tasksQuery.isRefreshing || coreQuery.isRefreshing || slowQuery.isRefreshing || activeTokenQuery.isRefreshing;
 
   const retryAll = React.useCallback(() => {
     if (tasksQuery.status === "error" || tasksQuery.refreshError || allInitialFailed) tasksQuery.retry();
     if (coreQuery.status === "error" || coreQuery.refreshError || allInitialFailed) coreQuery.retry();
     if (slowQuery.status === "error" || slowQuery.refreshError || allInitialFailed) slowQuery.retry();
-  }, [allInitialFailed, coreQuery, slowQuery, tasksQuery]);
+    if (activeTokenQuery.status === "error" || activeTokenQuery.refreshError || allInitialFailed) {
+      activeTokenQuery.retry();
+    }
+  }, [activeTokenQuery, allInitialFailed, coreQuery, slowQuery, tasksQuery]);
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -320,8 +316,6 @@ export default function DashboardPage() {
   // tasks whose llm_profile_id is null/undefined used the active default profile
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
-  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
   // selected profile tab: "all" = 全部; number = specific profile id
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
@@ -489,8 +483,12 @@ export default function DashboardPage() {
   const coreFailed = coreQuery.status === "error" && coreQuery.data === null;
   const slowLoading = slowQuery.status === "loading" && slowQuery.data === null;
   const slowFailed = slowQuery.status === "error" && slowQuery.data === null;
-  const tokenLoading = tokenVersion === "new" ? slowLoading : tasksLoading && coreLoading;
-  const tokenFailed = tokenVersion === "new" ? slowFailed : tasksFailed && coreFailed;
+  const convTokensLoading = convTokensQuery.status === "loading" && convTokensQuery.data === null;
+  const convTokensFailed = convTokensQuery.status === "error" && convTokensQuery.data === null;
+  const usageStatsLoading = usageStatsQuery.status === "loading" && usageStatsQuery.data === null;
+  const usageStatsFailed = usageStatsQuery.status === "error" && usageStatsQuery.data === null;
+  const tokenLoading = tokenVersion === "new" ? usageStatsLoading : tasksLoading && convTokensLoading;
+  const tokenFailed = tokenVersion === "new" ? usageStatsFailed : tasksFailed && convTokensFailed;
 
   if (allInitialFailed) {
     return (
