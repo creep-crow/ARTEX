@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import { EllipsisVertical, KeyRound, LogOut } from "lucide-react";
+import { toast } from "sonner";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -30,12 +31,28 @@ export function NavUser({
 }) {
   const { isMobile } = useSidebar();
   const [pwOpen, setPwOpen] = React.useState(false);
+  const [loggingOut, setLoggingOut] = React.useState(false);
 
   async function handleLogout() {
-    await auth.logout();
-    // 硬跳转：让浏览器用服务端已清除的 HttpOnly cookie 发起全新请求，
-    // middleware 才能正确读到空会话并放行 /login
-    window.location.href = "/login";
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await auth.logout();
+      // 硬跳转：让浏览器用服务端已清除的 HttpOnly cookie 发起全新请求，
+      // middleware 才能正确读到空会话并放行 /login
+      window.location.href = "/login";
+    } catch (err) {
+      setLoggingOut(false);
+      const detail = err instanceof Error && err.message ? err.message : "请稍后重试";
+      toast.error(`退出登录失败：${detail}`, {
+        action: {
+          label: "重试",
+          onClick: () => {
+            void handleLogout();
+          },
+        },
+      });
+    }
   }
 
   return (
@@ -84,9 +101,13 @@ export function NavUser({
               修改密码
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
+            <DropdownMenuItem
+              onClick={handleLogout}
+              disabled={loggingOut}
+              className="text-destructive focus:text-destructive"
+            >
               <LogOut aria-hidden="true" />
-              退出登录
+              {loggingOut ? "正在退出..." : "退出登录"}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

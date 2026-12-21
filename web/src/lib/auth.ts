@@ -69,16 +69,33 @@ export const auth = {
   },
 
   async logout(): Promise<void> {
-    cachedUser = null;
-    inflightMe = null;
-    if (process.env.NEXT_PUBLIC_MOCK === "1") return;
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      cachedUser = null;
+      inflightMe = null;
+      return;
+    }
+    let res: Response;
     try {
-      await fetch("/api/auth/logout", {
+      res = await fetch("/api/auth/logout", {
         method: "POST",
         credentials: "same-origin",
       });
-    } catch {
-      // Proceed to redirect even if the network request fails.
+    } catch (err) {
+      throw new Error("无法连接到服务，退出登录未确认，请检查网络后重试", { cause: err });
     }
+    if (!res.ok) {
+      let message = res.status >= 500 ? "服务暂时不可用，退出登录未确认，请稍后重试" : "退出登录未确认，请稍后重试";
+      try {
+        const data = (await res.json()) as { error?: unknown };
+        if (typeof data?.error === "string" && data.error.trim()) {
+          message = data.error.trim();
+        }
+      } catch {
+        // Ignore non-JSON error bodies and keep the fallback message.
+      }
+      throw new Error(message);
+    }
+    cachedUser = null;
+    inflightMe = null;
   },
 };

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -47,9 +48,11 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // legacy key file kept out of browsable workspace
 
-	authMu       sync.Mutex
-	loginLimiter *loginRateLimiter
-	authStore    authSessionStore // optional override for tests without PostgreSQL
+	authMu             sync.Mutex
+	loginLimiter       *loginRateLimiter
+	authStore          authSessionStore // optional override for tests without PostgreSQL
+	trustedProxies     []netip.Prefix   // CIDRs/IPs allowed to supply X-Forwarded-* / X-Real-IP headers
+	trustedProxiesInit bool
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count

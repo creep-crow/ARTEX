@@ -289,9 +289,13 @@ func findCookie(cookies []*http.Cookie, name string) *http.Cookie {
 func TestAuthLoginSetsHttpOnlyCookieAndRejectsQueryToken(t *testing.T) {
 	s, h := setupAuthTestServer(t, "correct-horse-1")
 
-	// Login over HTTPS proxy header -> Secure cookie.
+	// Login over HTTPS behind a configured trusted proxy -> Secure cookie and forwarded client IP.
+	if err := s.SetTrustedProxies("10.0.0.0/8"); err != nil {
+		t.Fatalf("SetTrustedProxies: %v", err)
+	}
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
-	loginReq.RemoteAddr = "198.51.100.10:43210"
+	loginReq.RemoteAddr = "10.0.0.10:43210"
+	loginReq.Header.Set("X-Forwarded-For", "198.51.100.10")
 	loginReq.Header.Set("X-Forwarded-Proto", "https")
 	loginRec := httptest.NewRecorder()
 	h.ServeHTTP(loginRec, loginReq)
@@ -427,7 +431,7 @@ func TestAuthChangePasswordRevokesAllSessionsAndWritesAuditEvent(t *testing.T) {
 	login := func(ip string) *http.Cookie {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"old-password-123"}`))
 		req.RemoteAddr = ip + ":51000"
-		req.Header.Set("X-Forwarded-Proto", "https")
+		req.TLS = &tls.ConnectionState{}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -445,7 +449,7 @@ func TestAuthChangePasswordRevokesAllSessionsAndWritesAuditEvent(t *testing.T) {
 
 	changeReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password", strings.NewReader(`{"old_password":"old-password-123","new_password":"new-password-456"}`))
 	changeReq.RemoteAddr = "198.51.100.10:51002"
-	changeReq.Header.Set("X-Forwarded-Proto", "https")
+	changeReq.TLS = &tls.ConnectionState{}
 	changeReq.AddCookie(sessionA)
 	changeRec := httptest.NewRecorder()
 	h.ServeHTTP(changeRec, changeReq)
@@ -673,5 +677,169 @@ func TestAuthAuditSyntheticReferenceSchema(t *testing.T) {
 	}
 	if _, ok := got["revoked_at"].(string); !ok {
 		t.Fatalf("missing revoked_at in serialized audit event: %s", string(data))
+	}
+}
+
+func TestClientIPAndRateLimitDirectConnectionIgnoresForwardedHeaders(t *testing.T) {
+	t.Setenv(envTrustedProxies, "")
+	s, h := setupAuthTestServer(t, "direct-password-123")
+
+	// Direct connection: rotating X-Forwarded-For / X-Real-IP headers MUST NOT
+	// bypass per-IP login rate limiting or forge audit source_ip, and spoofed
+	// X-Forwarded-Proto MUST NOT mark cookies Secure without TLS.
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req.RemoteAddr = "203.0.113.50:54000"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", i+10))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("direct attempt %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+
+	// 4th attempt from the same peer IP with yet another spoofed XFF MUST be rate-limited.
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"direct-password-123"}`))
+	blockedReq.RemoteAddr = "203.0.113.50:54001"
+	blockedReq.Header.Set("X-Forwarded-For", "198.51.100.99")
+	blockedReq.Header.Set("X-Real-IP", "198.51.100.99")
+	blockedRec := httptest.NewRecorder()
+	h.ServeHTTP(blockedRec, blockedReq)
+	if blockedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("direct spoofed XFF should still be rate-limited: status=%d want 429; body=%s", blockedRec.Code, blockedRec.Body.String())
+	}
+
+	// A different direct peer IP succeeds, and spoofed X-Forwarded-Proto=https is ignored.
+	okReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"direct-password-123"}`))
+	okReq.RemoteAddr = "203.0.113.51:54002"
+	okReq.Header.Set("X-Forwarded-For", "198.51.100.200")
+	okReq.Header.Set("X-Forwarded-Proto", "https")
+	okRec := httptest.NewRecorder()
+	h.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("direct login from other peer status=%d want 200; body=%s", okRec.Code, okRec.Body.String())
+	}
+	cookie := findCookie(okRec.Result().Cookies(), sessionCookieName)
+	if cookie == nil || cookie.Secure {
+		t.Fatalf("direct HTTP login with spoofed X-Forwarded-Proto must set Secure=false, got %+v", cookie)
+	}
+
+	events, err := s.m.pg.ListAuthAuditEvents(20)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	foundRateLimit := false
+	foundCreated := false
+	for _, ev := range events {
+		if strings.HasPrefix(ev.SourceIP, "198.51.100.") {
+			t.Fatalf("direct deployment audit event must not trust spoofed forwarded IP: %+v", ev)
+		}
+		if ev.Event == "auth.login.rate_limited" && ev.SourceIP == "203.0.113.50" {
+			foundRateLimit = true
+		}
+		if ev.Event == "session.created" && ev.SourceIP == "203.0.113.51" && ev.Transport == "cookie_httponly" {
+			foundCreated = true
+		}
+	}
+	if !foundRateLimit {
+		t.Fatalf("expected auth.login.rate_limited audit event for peer 203.0.113.50, got %+v", events)
+	}
+	if !foundCreated {
+		t.Fatalf("expected session.created audit event for peer 203.0.113.51 with cookie_httponly, got %+v", events)
+	}
+}
+
+func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
+	t.Setenv(envTrustedProxies, "127.0.0.1,10.0.0.0/8")
+	s, h := setupAuthTestServer(t, "proxy-password-123")
+
+	// 1. Requests via trusted proxy 10.0.0.5: rightmost untrusted XFF IP is used
+	// even if client prepends a spoofed leftmost IP (192.0.2.1).
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req.RemoteAddr = "10.0.0.5:55000"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d, 198.51.100.10, 10.0.0.2", i+1))
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("proxied attempt %d: status=%d want 401", i+1, rec.Code)
+		}
+	}
+
+	// 4th attempt for client 198.51.100.10 through trusted proxy is rate-limited (429).
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	limitedReq.RemoteAddr = "10.0.0.5:55001"
+	limitedReq.Header.Set("X-Forwarded-For", "192.0.2.99, 198.51.100.10")
+	limitedReq.Header.Set("X-Forwarded-Proto", "https")
+	limitedRec := httptest.NewRecorder()
+	h.ServeHTTP(limitedRec, limitedReq)
+	if limitedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("proxied client 198.51.100.10 status=%d want 429; body=%s", limitedRec.Code, limitedRec.Body.String())
+	}
+
+	// Another client (198.51.100.11 via X-Real-IP) behind the SAME trusted proxy
+	// is NOT blocked and gets Secure=true cookie from X-Forwarded-Proto: https.
+	otherClientReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	otherClientReq.RemoteAddr = "10.0.0.5:55002"
+	otherClientReq.Header.Set("X-Real-IP", "198.51.100.11")
+	otherClientReq.Header.Set("X-Forwarded-Proto", "https")
+	otherClientRec := httptest.NewRecorder()
+	h.ServeHTTP(otherClientRec, otherClientReq)
+	if otherClientRec.Code != http.StatusOK {
+		t.Fatalf("other proxied client status=%d want 200; body=%s", otherClientRec.Code, otherClientRec.Body.String())
+	}
+	proxiedCookie := findCookie(otherClientRec.Result().Cookies(), sessionCookieName)
+	if proxiedCookie == nil || !proxiedCookie.Secure {
+		t.Fatalf("trusted proxy with X-Forwarded-Proto=https must set Secure=true, got %+v", proxiedCookie)
+	}
+
+	// 2. Untrusted peer (203.0.113.77) attempting to spoof XFF/X-Forwarded-Proto
+	// while trusted proxies are configured MUST still have forwarded headers ignored.
+	untrustedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	untrustedReq.RemoteAddr = "203.0.113.77:55003"
+	untrustedReq.Header.Set("X-Forwarded-For", "198.51.100.10")
+	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
+	untrustedRec := httptest.NewRecorder()
+	h.ServeHTTP(untrustedRec, untrustedReq)
+	if untrustedRec.Code != http.StatusOK {
+		t.Fatalf("untrusted peer login status=%d want 200; body=%s", untrustedRec.Code, untrustedRec.Body.String())
+	}
+	untrustedCookie := findCookie(untrustedRec.Result().Cookies(), sessionCookieName)
+	if untrustedCookie == nil || untrustedCookie.Secure {
+		t.Fatalf("untrusted peer with spoofed X-Forwarded-Proto must set Secure=false, got %+v", untrustedCookie)
+	}
+
+	events, err := s.m.pg.ListAuthAuditEvents(30)
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	foundRateLimit := false
+	foundProxiedCreated := false
+	foundUntrustedCreated := false
+	for _, ev := range events {
+		if strings.HasPrefix(ev.SourceIP, "192.0.2.") {
+			t.Fatalf("leftmost spoofed XFF IP must not appear in audit events: %+v", ev)
+		}
+		if ev.Event == "auth.login.rate_limited" && ev.SourceIP == "198.51.100.10" {
+			foundRateLimit = true
+		}
+		if ev.Event == "session.created" && ev.SourceIP == "198.51.100.11" && ev.Transport == "cookie_httponly_secure" {
+			foundProxiedCreated = true
+		}
+		if ev.Event == "session.created" && ev.SourceIP == "203.0.113.77" && ev.Transport == "cookie_httponly" {
+			foundUntrustedCreated = true
+		}
+	}
+	if !foundRateLimit {
+		t.Fatalf("expected auth.login.rate_limited audit event for 198.51.100.10, got %+v", events)
+	}
+	if !foundProxiedCreated {
+		t.Fatalf("expected session.created audit event for 198.51.100.11 (cookie_httponly_secure), got %+v", events)
+	}
+	if !foundUntrustedCreated {
+		t.Fatalf("expected session.created audit event for 203.0.113.77 (cookie_httponly), got %+v", events)
 	}
 }

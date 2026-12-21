@@ -109,10 +109,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 	<-s.side.done
 	s.ctx = context.Background()
 
-	token, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestSessionToken(t, s)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

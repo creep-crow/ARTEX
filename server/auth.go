@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,6 +42,12 @@ const (
 
 	defaultLoginMaxFailures = 5
 	defaultLoginWindow      = 5 * time.Minute
+
+	// envTrustedProxies configures comma-separated IP addresses or CIDRs
+	// (e.g. "127.0.0.1,::1,10.0.0.0/8") whose forwarded headers
+	// (X-Forwarded-For, X-Real-IP, X-Forwarded-Proto) are trusted.
+	// When unset/empty, ARTEX assumes direct connections and ignores forwarded headers.
+	envTrustedProxies = "ARTEX_TRUSTED_PROXIES"
 )
 
 // errDataSourceUnavailable 是密码/会话相关读操作失败时统一的回复。这些 handler 绝不能
@@ -243,12 +250,133 @@ func hashSessionToken(rawToken string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func isSecureRequest(r *http.Request) bool {
+func parseTrustedProxyEntry(entry string) (netip.Prefix, error) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return netip.Prefix{}, fmt.Errorf("empty trusted proxy entry")
+	}
+	if strings.Contains(entry, "/") {
+		p, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		return p.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(entry)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
+
+func parseTrustedProxiesCSV(raw string) ([]netip.Prefix, []string) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	var invalid []string
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		p, err := parseTrustedProxyEntry(trimmed)
+		if err != nil {
+			invalid = append(invalid, trimmed)
+			continue
+		}
+		prefixes = append(prefixes, p)
+	}
+	return prefixes, invalid
+}
+
+// SetTrustedProxies configures the trusted reverse-proxy IPs/CIDRs for this
+// Server instance. Calling SetTrustedProxies() with no entries explicitly
+// disables forwarded-header trust (direct deployment mode).
+func (s *Server) SetTrustedProxies(entries ...string) error {
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, entry := range entries {
+		for _, part := range strings.Split(entry, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			p, err := parseTrustedProxyEntry(trimmed)
+			if err != nil {
+				return fmt.Errorf("invalid trusted proxy %q: %w", trimmed, err)
+			}
+			prefixes = append(prefixes, p)
+		}
+	}
+	s.authMu.Lock()
+	s.trustedProxies = prefixes
+	s.trustedProxiesInit = true
+	s.authMu.Unlock()
+	return nil
+}
+
+func (s *Server) trustedProxyPrefixes() []netip.Prefix {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if !s.trustedProxiesInit {
+		prefixes, invalid := parseTrustedProxiesCSV(os.Getenv(envTrustedProxies))
+		if len(invalid) > 0 {
+			log.Printf("[auth] ignoring invalid %s entries: %v", envTrustedProxies, invalid)
+		}
+		s.trustedProxies = prefixes
+		s.trustedProxiesInit = true
+	}
+	return s.trustedProxies
+}
+
+func peerAddr(r *http.Request) (netip.Addr, string) {
+	if r == nil {
+		return netip.Addr{}, ""
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return netip.Addr{}, ""
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
+}
+
+func isTrustedProxyAddr(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() || len(trusted) == 0 {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
+	peer, _ := peerAddr(r)
+	return isTrustedProxyAddr(peer, s.trustedProxyPrefixes())
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	if !s.isTrustedProxyRequest(r) {
+		return false
 	}
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
 		first := strings.TrimSpace(strings.Split(proto, ",")[0])
@@ -259,14 +387,14 @@ func isSecureRequest(r *http.Request) bool {
 	return false
 }
 
-func cookieTransport(r *http.Request) string {
-	if isSecureRequest(r) {
+func (s *Server) cookieTransport(r *http.Request) string {
+	if s.isSecureRequest(r) {
 		return "cookie_httponly_secure"
 	}
 	return "cookie_httponly"
 }
 
-func setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    rawToken,
@@ -274,11 +402,11 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
 		MaxAge:   int(sessionTTL.Seconds()),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -287,30 +415,53 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 	})
 }
 
-func clientIP(r *http.Request) string {
+// clientIP resolves the caller's IP address for login rate limiting and auth
+// audit logging. For direct connections (or peers outside trustedProxies), it
+// always uses the TCP peer address from r.RemoteAddr and ignores forwarded
+// headers. Only when the peer matches a configured trusted proxy does it read
+// X-Forwarded-For (selecting the rightmost untrusted IP to resist client-side
+// header spoofing) or X-Real-IP.
+func (s *Server) clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
+	peer, peerStr := peerAddr(r)
+	trusted := s.trustedProxyPrefixes()
+	if !isTrustedProxyAddr(peer, trusted) {
+		return peerStr
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if ip := net.ParseIP(first); ip != nil {
-			return ip.String()
+		parts := strings.Split(xff, ",")
+		var lastValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			if candidate == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(candidate)
+			if err != nil {
+				break
+			}
+			addr = addr.Unmap()
+			lastValid = addr.String()
+			if !isTrustedProxyAddr(addr, trusted) {
+				return lastValid
+			}
+		}
+		if lastValid != "" {
+			return lastValid
 		}
 	}
 	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		if ip := net.ParseIP(xri); ip != nil {
-			return ip.String()
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
 		}
 	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return peerStr
 }
 
 func currentUserPayload(subject string) map[string]any {
@@ -330,9 +481,9 @@ func currentUserPayload(subject string) map[string]any {
 // extractToken reads the opaque session token from the artex_token HttpOnly
 // cookie or Authorization: Bearer header. Query-string credentials (?token=)
 // are intentionally never accepted.
-func extractToken(r *http.Request) (token string, transport string, fromCookie bool) {
+func (s *Server) extractToken(r *http.Request) (token string, transport string, fromCookie bool) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		return c.Value, cookieTransport(r), true
+		return c.Value, s.cookieTransport(r), true
 	}
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" {
@@ -372,12 +523,12 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, r
 	if err != nil {
 		return nil, fmt.Errorf("generate session id: %w", err)
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	sess, err := store.CreateAuthSession(sessionID, hashSessionToken(rawToken), subject, ip, time.Now().Add(sessionTTL))
 	if err != nil {
 		return nil, err
 	}
-	setSessionCookie(w, r, rawToken)
+	s.setSessionCookie(w, r, rawToken)
 	s.recordAuthAudit(db.AuthAuditEvent{
 		Event:     "session.created",
 		Actor:     subject,
@@ -385,7 +536,7 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, r
 		SessionID: sess.SessionID,
 		Reason:    reason,
 		SourceIP:  ip,
-		Transport: cookieTransport(r),
+		Transport: s.cookieTransport(r),
 	})
 	return sess, nil
 }
@@ -394,7 +545,7 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, r
 // against auth_sessions. Fails closed with HTTP 503 on database errors and HTTP
 // 401 on missing, expired, or revoked sessions.
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*db.AuthSession, string, bool) {
-	tok, transport, fromCookie := extractToken(r)
+	tok, transport, fromCookie := s.extractToken(r)
 	if tok == "" {
 		writeErr(w, 401, "未授权")
 		return nil, "", false
@@ -411,7 +562,7 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*d
 	}
 	if sess == nil {
 		if fromCookie {
-			clearSessionCookie(w, r)
+			s.clearSessionCookie(w, r)
 		}
 		writeErr(w, 401, "会话无效或已过期")
 		return nil, "", false
@@ -527,7 +678,7 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	tok, transport, _ := extractToken(r)
+	tok, transport, _ := s.extractToken(r)
 	if tok != "" {
 		revoked, err := store.RevokeAuthSessionByHash(hashSessionToken(tok), "user_logout")
 		if err != nil {
@@ -542,12 +693,12 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 				SessionID: revoked.SessionID,
 				Reason:    "user_logout",
 				RevokedAt: revoked.RevokedAt,
-				SourceIP:  clientIP(r),
+				SourceIP:  s.clientIP(r),
 				Transport: transport,
 			})
 		}
 	}
-	clearSessionCookie(w, r)
+	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -587,7 +738,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "密码未初始化，请先设置密码")
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.password_change.failed",
@@ -637,7 +788,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	clearSessionCookie(w, r)
+	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true, "revoked_sessions": len(revokedSessions)})
 }
 
@@ -656,8 +807,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	ip := clientIP(r)
-	transport := cookieTransport(r)
+	ip := s.clientIP(r)
+	transport := s.cookieTransport(r)
 	now := time.Now()
 	limiter := s.getLoginLimiter()
 	if allowed, retryAfter := limiter.allow(ip, now); !allowed {

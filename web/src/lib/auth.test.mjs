@@ -1,3 +1,4 @@
+import { auth } from "./auth.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -19,4 +20,96 @@ test("auth endpoints use /api/auth/me and /api/auth/logout with same-origin cred
   assert.match(authSource, /\/api\/auth\/me/);
   assert.match(authSource, /\/api\/auth\/logout/);
   assert.match(authSource, /credentials:\s*"same-origin"/);
+});
+
+const SAMPLE_USER = {
+  id: "1",
+  name: "ARTEX",
+  username: "ARTEX",
+  email: "",
+  avatar: "",
+  role: "operator",
+};
+
+test("auth.logout rejects on HTTP 503 without clearing cached user and allows retry", async () => {
+  const origFetch = globalThis.fetch;
+  const origMock = process.env.NEXT_PUBLIC_MOCK;
+  delete process.env.NEXT_PUBLIC_MOCK;
+  auth.setCachedUser(SAMPLE_USER);
+
+  let attempts = 0;
+  globalThis.fetch = async (input, init) => {
+    attempts += 1;
+    assert.equal(input, "/api/auth/logout");
+    assert.equal(init?.method, "POST");
+    assert.equal(init?.credentials, "same-origin");
+    if (attempts === 1) {
+      return new Response(JSON.stringify({ error: "数据源暂时不可用，请稍后重试" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    await assert.rejects(() => auth.logout(), /数据源暂时不可用/);
+    assert.deepEqual(auth.getCachedUser(), SAMPLE_USER, "cachedUser must remain intact when logout is unconfirmed");
+
+    await auth.logout();
+    assert.equal(auth.getCachedUser(), null, "cachedUser must be cleared after confirmed logout retry");
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;
+    auth.clearCachedUser();
+  }
+});
+
+test("auth.logout rejects on network error without clearing cached user and allows retry", async () => {
+  const origFetch = globalThis.fetch;
+  const origMock = process.env.NEXT_PUBLIC_MOCK;
+  delete process.env.NEXT_PUBLIC_MOCK;
+  auth.setCachedUser(SAMPLE_USER);
+
+  let attempts = 0;
+  globalThis.fetch = async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      throw new TypeError("fetch failed");
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    await assert.rejects(() => auth.logout(), /无法连接到服务.*重试/);
+    assert.deepEqual(auth.getCachedUser(), SAMPLE_USER, "cachedUser must remain intact on network error");
+
+    await auth.logout();
+    assert.equal(auth.getCachedUser(), null, "cachedUser must be cleared after confirmed logout retry");
+    assert.equal(attempts, 2);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;
+    auth.clearCachedUser();
+  }
+});
+
+test("nav-user surfaces logout errors and supports retry instead of redirecting unconditionally", () => {
+  const navUserSource = readFileSync(
+    new URL("../app/(main)/_components/sidebar/nav-user.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(navUserSource, /toast\.error/);
+  assert.match(navUserSource, /重试/);
+  assert.match(
+    navUserSource,
+    /try\s*\{[\s\S]*await auth\.logout\(\);[\s\S]*window\.location\.href\s*=\s*"\/login";[\s\S]*\}\s*catch/,
+  );
 });
