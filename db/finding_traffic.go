@@ -268,51 +268,25 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	return out, rows.Err()
 }
 
-// FindingExportEvidence holds the point-in-time version, report, and ordered
-// traffic bindings for one finding staged for export.
+// FindingExportEvidence holds the point-in-time finding record, versions,
+// report, and ordered traffic bindings for one finding staged for export.
 type FindingExportEvidence struct {
 	FindingID     int64
 	Version       int64
 	ReportVersion int64
 	Report        string
+	Finding       DBFinding
 	Bindings      []FindingTrafficBinding
 }
 
-// FindingsExportEvidenceTx loads versions, reports, and ordered traffic
-// bindings for all requested findingIDs using two batched ANY($1::bigint[])
-// queries inside the caller's transaction. Returns ErrFindingNotFound if any
-// requested finding ID does not exist.
-func FindingsExportEvidenceTx(ctx context.Context, tx *sql.Tx, findingIDs []int64) (map[int64]*FindingExportEvidence, error) {
-	byID := make(map[int64]*FindingExportEvidence, len(findingIDs))
+// FindingsExportBindingsTx loads ordered traffic bindings and their snapshots
+// for all requested findingIDs using a single batched ANY($1::bigint[]) query
+// inside the caller's transaction.
+func FindingsExportBindingsTx(ctx context.Context, tx *sql.Tx, findingIDs []int64) (map[int64][]FindingTrafficBinding, error) {
+	byID := make(map[int64][]FindingTrafficBinding, len(findingIDs))
 	if len(findingIDs) == 0 {
 		return byID, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, evidence_version, report_evidence_version, COALESCE(report, '')
-FROM findings WHERE id = ANY($1::bigint[])`, findingIDs)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		item := &FindingExportEvidence{Bindings: []FindingTrafficBinding{}}
-		if err := rows.Scan(&item.FindingID, &item.Version, &item.ReportVersion, &item.Report); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		byID[item.FindingID] = item
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	for _, id := range findingIDs {
-		if _, ok := byID[id]; !ok {
-			return nil, ErrFindingNotFound
-		}
-	}
-
 	bRows, err := tx.QueryContext(ctx, `SELECT b.id, b.finding_id, b.snapshot_id, b.role, b.note, b.position, b.created_at, to_jsonb(s)
 FROM finding_traffic_bindings b
 JOIN traffic_evidence_snapshots s ON s.id = b.snapshot_id
@@ -331,12 +305,66 @@ ORDER BY b.finding_id, b.position, b.id`, findingIDs)
 		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
 			return nil, err
 		}
-		if item, ok := byID[b.FindingID]; ok {
-			item.Bindings = append(item.Bindings, b)
-		}
+		byID[b.FindingID] = append(byID[b.FindingID], b)
 	}
 	if err := bRows.Err(); err != nil {
 		return nil, err
+	}
+	return byID, nil
+}
+
+// FindingsExportEvidenceTx loads the full finding rows (metadata, versions,
+// reports) and ordered traffic bindings for all requested findingIDs using two
+// batched ANY($1::bigint[]) queries inside the caller's transaction. Returns
+// ErrFindingNotFound if any requested finding ID does not exist.
+func FindingsExportEvidenceTx(ctx context.Context, tx *sql.Tx, findingIDs []int64) (map[int64]*FindingExportEvidence, error) {
+	byID := make(map[int64]*FindingExportEvidence, len(findingIDs))
+	if len(findingIDs) == 0 {
+		return byID, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT `+findingExportSelectCols+`
+FROM findings f
+LEFT JOIN tasks t ON f.task_id = t.id
+WHERE f.id = ANY($1::bigint[])`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		f, err := scanExportFinding(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		byID[f.ID] = &FindingExportEvidence{
+			FindingID:     f.ID,
+			Version:       f.EvidenceVersion,
+			ReportVersion: f.ReportEvidenceVersion,
+			Report:        f.Report,
+			Finding:       *f,
+			Bindings:      []FindingTrafficBinding{},
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, id := range findingIDs {
+		if _, ok := byID[id]; !ok {
+			return nil, ErrFindingNotFound
+		}
+	}
+
+	bindingsByID, err := FindingsExportBindingsTx(ctx, tx, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	for fid, bindings := range bindingsByID {
+		if item, ok := byID[fid]; ok {
+			item.Bindings = bindings
+		}
 	}
 	return byID, nil
 }

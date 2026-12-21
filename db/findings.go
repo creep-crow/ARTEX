@@ -132,6 +132,26 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
  (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
 
+// findingExportSelectCols selects all finding fields including the full report
+// without a correlated traffic_count subquery, for callers that load traffic
+// bindings in the same transaction and derive TrafficCount from len(Bindings).
+const findingExportSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
+	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
+	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
+	       COALESCE(f.report, '')`
+
+func scanExportFinding(scanner interface{ Scan(...any) error }) (*DBFinding, error) {
+	f := &DBFinding{}
+	var aidsJSON string
+	if err := scanner.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
+		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.Report); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
+	return f, nil
+}
+
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
 	Next() bool
@@ -488,6 +508,57 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 		return 0, Activity{}, err
 	}
 	return intentID, audit, nil
+}
+
+// ResolveFindingFilter resolves AssetScope (tree key) into concrete asset IDs
+// so callers opening their own transaction (e.g. ListFindingsForExportTx) can
+// execute the findings query cleanly inside that transaction.
+func (d *DB) ResolveFindingFilter(f FindingFilter) (FindingFilter, error) {
+	return d.applyAssetScope(f)
+}
+
+// ListFindingsForExportTx returns findings for the 发现 page 导出功能 inside the
+// caller's transaction, carrying all finding metadata, versions, and the full
+// report from the transaction's snapshot (without populating TrafficCount or
+// TrafficBindings, which the caller loads in the same transaction).
+// When len(ids) == 0 and f.AssetScope is set, callers must resolve f via
+// ResolveFindingFilter beforehand.
+func ListFindingsForExportTx(ctx context.Context, tx *sql.Tx, f FindingFilter, ids []int64) ([]*DBFinding, error) {
+	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
+
+	var q string
+	var args []any
+	if len(ids) > 0 {
+		q = `SELECT ` + findingExportSelectCols + `
+			FROM findings f
+			LEFT JOIN tasks t ON f.task_id = t.id
+			WHERE f.id = ANY($1::bigint[])
+			` + order
+		args = []any{ids}
+	} else {
+		where, wargs := f.where()
+		q = `SELECT ` + findingExportSelectCols + `
+			FROM findings f
+			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
+			` + order
+		args = wargs
+	}
+
+	rows, err := tx.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*DBFinding
+	for rows.Next() {
+		item, err := scanExportFinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }
 
 // ListFindingsForExport returns findings for the 发现 page 导出功能，携带完整
