@@ -189,21 +189,23 @@ docker image prune -f          # 清理旧镜像（可选）
 请**不要**使用 `chmod -R 777` 等方式放宽敏感文件权限，应使用 `scripts/migrate-data-uid.sh` 在保留原有数据与精确权限位的前提下完成迁移、完整性校验与失败回退：
 
 ```bash
-# 1) 停止旧容器，避免写入竞争
+# 1) 先拉取目标镜像，确认目标版本可用且以非 root UID/GID 10001:10001 运行
+docker compose pull artex
+
+# 2) 停止旧容器，避免写入竞争
 docker compose stop artex
 
-# 2) （可选）预览待变更条目，不修改磁盘
+# 3) （可选）预览待变更条目，不修改磁盘
 ./scripts/migrate-data-uid.sh migrate --data-dir ./data --dry-run
 
-# 3) 执行迁移：自动创建 0700/0600 备份与 SHA-256 清单 → chown -h 10001:10001（不修改任何权限位）→ 自动校验
+# 4) 执行迁移：自动创建 0700/0600 备份与 SHA-256 清单 → chown -h 10001:10001（不修改任何权限位）→ 自动校验
 #    若任一步骤失败，脚本会自动回滚到原始属主并复验完整性
 sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data
 
-# 4) 拉取并启动新镜像
-docker compose pull artex
+# 5) 启动新镜像
 docker compose up -d artex
 
-# 5) 随时复验数据完整性、权限位严格性与 UID 10001 访问可用性
+# 6) 随时复验数据完整性、权限位严格性与 UID 10001 访问可用性
 sudo ./scripts/migrate-data-uid.sh verify --data-dir ./data
 ```
 
@@ -223,7 +225,7 @@ sudo ./scripts/migrate-data-uid.sh rollback --data-dir ./data --restore-files
 docker compose up -d artex
 ```
 
-> 使用 `./update.sh` 选择 Docker 更新时，脚本会自动检测 `./data` 中是否存在非 `10001:10001` 的文件，并在拉起新容器前自动停止旧容器、调用上述迁移与校验流程。
+> 使用 `./update.sh` 选择 Docker 更新时，脚本会**先拉取目标镜像并核验其实际运行身份**；在目标镜像不可用或运行身份与预期不匹配时，脚本不会停止旧服务，也不会修改 `./data`。仅当确认目标镜像以 `10001:10001` 运行且 `./data` 仍包含非 `10001:10001` 文件时，脚本才会要求用户**明确确认**（默认 `n`，或通过 `./update.sh --migrate-data-uid` 显式启用）后再停服并调用上述迁移与校验流程。
 
 ### 方式四：预编译二进制（Releases）
 
