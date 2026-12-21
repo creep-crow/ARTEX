@@ -2,27 +2,378 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func openGovernanceTestDB(t *testing.T) *DB {
-	t.Helper()
-	dsn, _, err := DSN()
+var governanceTestDBSeq atomic.Uint64
+
+func parseGovernanceTestDSN(rawDSN string) (*url.URL, error) {
+	u, err := url.Parse(rawDSN)
 	if err != nil {
-		t.Skip("no test database configured")
+		return nil, errors.New("governance audit tests require a valid postgres:// or postgresql:// DSN: failed to parse URL")
 	}
-	d, err := Open(dsn)
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return nil, fmt.Errorf("governance audit tests require a postgres:// or postgresql:// DSN, got scheme %q", u.Scheme)
+	}
+	return u, nil
+}
+
+func openGovernanceTestDBForDSN(t *testing.T, baseDSN string) (*DB, string) {
+	t.Helper()
+	u, err := parseGovernanceTestDSN(baseDSN)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
+
+	adminURL := *u
+	adminURL.Path = "/postgres"
+	adminConn, err := sql.Open("pgx", adminURL.String())
+	if err != nil {
+		t.Fatalf("open postgres admin conn: %v", err)
+	}
+	if err := adminConn.Ping(); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("ping postgres admin conn: %v", err)
+	}
+
+	tempDBName := fmt.Sprintf("artex_gov_audit_%d_%d", time.Now().UnixNano(), governanceTestDBSeq.Add(1))
+	if _, err := adminConn.Exec(`CREATE DATABASE "` + tempDBName + `"`); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("create disposable test database %s: %v", tempDBName, err)
+	}
+
+	// Register cleanups in LIFO order:
+	// 1. Test-local cleanups run while d is still open.
+	// 2. d.Close() closes all connections to the disposable database.
+	// 3. DROP DATABASE drops the disposable database.
+	// 4. adminConn.Close() closes the admin connection.
+	t.Cleanup(func() {
+		if err := adminConn.Close(); err != nil {
+			t.Errorf("close postgres admin conn: %v", err)
+		}
+	})
+	t.Cleanup(func() {
+		if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + tempDBName + `" WITH (FORCE)`); err != nil {
+			t.Errorf("drop disposable test database %s: %v", tempDBName, err)
+		}
+	})
+
+	tempURL := *u
+	tempURL.Path = "/" + tempDBName
+	d, err := Open(tempURL.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close disposable test database %s: %v", tempDBName, err)
+		}
+	})
+
+	var curDB string
+	if err := d.QueryRow(`SELECT current_database()`).Scan(&curDB); err != nil {
+		t.Fatalf("query current_database(): %v", err)
+	}
+	if curDB != tempDBName {
+		t.Fatalf("expected disposable database %q, got %q", tempDBName, curDB)
+	}
+	return d, tempDBName
+}
+
+// openGovernanceTestDB creates a disposable PostgreSQL database for governance
+// audit tests so append-only audit rows written during tests never pollute the
+// configured database.
+func openGovernanceTestDB(t *testing.T) *DB {
+	t.Helper()
+	baseDSN, _, err := DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, _ := openGovernanceTestDBForDSN(t, baseDSN)
 	return d
+}
+
+// governanceAuditDigest computes row count and a SHA-256 digest over
+// governance_audit_events in a temporary synthetic database so assertions never
+// log sensitive audit fields.
+func governanceAuditDigest(t *testing.T, d *DB) (int, string) {
+	t.Helper()
+	rows, err := d.Query(`
+		SELECT id, event_id, resource_type, resource_id, action, actor, actor_role,
+		       decided_at, reason,
+		       COALESCE(before_snapshot::text, ''),
+		       COALESCE(after_snapshot::text, '')
+		FROM governance_audit_events
+		ORDER BY id ASC`)
+	if err != nil {
+		t.Fatalf("query synthetic governance_audit_events: %v", err)
+	}
+	defer func() {
+		if err := rows.Close(); err != nil {
+			t.Errorf("close synthetic governance_audit_events rows: %v", err)
+		}
+	}()
+
+	h := sha256.New()
+	count := 0
+	for rows.Next() {
+		var (
+			id             int64
+			eventID        string
+			resourceType   string
+			resourceID     string
+			action         string
+			actor          string
+			actorRole      string
+			decidedAt      time.Time
+			reason         string
+			beforeSnapshot string
+			afterSnapshot  string
+		)
+		if err := rows.Scan(
+			&id, &eventID, &resourceType, &resourceID, &action,
+			&actor, &actorRole, &decidedAt, &reason,
+			&beforeSnapshot, &afterSnapshot,
+		); err != nil {
+			t.Fatalf("scan synthetic governance_audit_events row %d: %v", count, err)
+		}
+		fmt.Fprintf(
+			h,
+			"%d|%s|%s|%s|%s|%s|%s|%d|%s|%s|%s\n",
+			id, eventID, resourceType, resourceID, action,
+			actor, actorRole, decidedAt.UTC().UnixNano(), reason,
+			beforeSnapshot, afterSnapshot,
+		)
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate synthetic governance_audit_events: %v", err)
+	}
+	return count, hex.EncodeToString(h.Sum(nil))
+}
+
+func TestParseGovernanceTestDSN(t *testing.T) {
+	validCases := []struct {
+		name   string
+		dsn    string
+		scheme string
+	}{
+		{
+			name:   "postgres scheme",
+			dsn:    "postgres://fake_user:fake_pass_999@127.0.0.1:5432/fake_db?sslmode=disable",
+			scheme: "postgres",
+		},
+		{
+			name:   "postgresql scheme",
+			dsn:    "postgresql://fake_user:fake_pass_999@127.0.0.1:5432/fake_db?sslmode=disable",
+			scheme: "postgresql",
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := parseGovernanceTestDSN(tc.dsn)
+			if err != nil {
+				t.Fatalf("expected valid DSN, got error: %v", err)
+			}
+			if u == nil {
+				t.Fatalf("expected non-nil URL for valid DSN")
+			}
+			if u.Scheme != tc.scheme {
+				t.Fatalf("unexpected parsed scheme: got %q want %q", u.Scheme, tc.scheme)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name            string
+		dsn             string
+		forbiddenTokens []string
+		expectSubstr    string
+	}{
+		{
+			name:            "missing scheme parse failure",
+			dsn:             "://fake_user:fake_pass_999@127.0.0.1:5432/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass_999", "fake_db"},
+			expectSubstr:    "failed to parse URL",
+		},
+		{
+			name:            "malformed escape in credentials",
+			dsn:             "postgres://fake_user:fake_pass%zz@127.0.0.1:5432/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass", "%zz", "fake_db"},
+			expectSubstr:    "failed to parse URL",
+		},
+		{
+			name:            "unsupported scheme",
+			dsn:             "mysql://fake_user:fake_pass_999@127.0.0.1:3306/fake_db",
+			forbiddenTokens: []string{"fake_user", "fake_pass_999", "fake_db"},
+			expectSubstr:    `got scheme "mysql"`,
+		},
+		{
+			name:            "empty scheme",
+			dsn:             "/var/run/postgresql/fake_db",
+			forbiddenTokens: []string{"fake_db"},
+			expectSubstr:    `got scheme ""`,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := parseGovernanceTestDSN(tc.dsn)
+			if err == nil {
+				t.Fatalf("expected error for invalid DSN case %q, got nil", tc.name)
+			}
+			if u != nil {
+				t.Fatalf("expected nil URL on error for case %q", tc.name)
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.expectSubstr) {
+				t.Fatalf("error for case %q missing expected context %q", tc.name, tc.expectSubstr)
+			}
+			for _, tok := range tc.forbiddenTokens {
+				if strings.Contains(msg, tok) {
+					t.Fatalf("error for case %q leaked sensitive connection token", tc.name)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenGovernanceTestDBIsolatesBaseDatabase(t *testing.T) {
+	baseDSN, _, err := DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	u, err := parseGovernanceTestDSN(baseDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	adminURL := *u
+	adminURL.Path = "/postgres"
+	adminConn, err := sql.Open("pgx", adminURL.String())
+	if err != nil {
+		t.Fatalf("open postgres admin conn: %v", err)
+	}
+	if err := adminConn.Ping(); err != nil {
+		_ = adminConn.Close()
+		t.Fatalf("ping postgres admin conn: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := adminConn.Close(); err != nil {
+			t.Errorf("close postgres admin conn: %v", err)
+		}
+	})
+
+	syntheticBaseDBName := fmt.Sprintf("artex_gov_base_%d_%d", time.Now().UnixNano(), governanceTestDBSeq.Add(1))
+	if _, err := adminConn.Exec(`CREATE DATABASE "` + syntheticBaseDBName + `"`); err != nil {
+		t.Fatalf("create synthetic base database %s: %v", syntheticBaseDBName, err)
+	}
+	t.Cleanup(func() {
+		if _, err := adminConn.Exec(`DROP DATABASE IF EXISTS "` + syntheticBaseDBName + `" WITH (FORCE)`); err != nil {
+			t.Errorf("drop synthetic base database %s: %v", syntheticBaseDBName, err)
+		}
+	})
+
+	syntheticBaseURL := *u
+	syntheticBaseURL.Path = "/" + syntheticBaseDBName
+	syntheticBaseDB, err := Open(syntheticBaseURL.String())
+	if err != nil {
+		t.Fatalf("open synthetic base database %s: %v", syntheticBaseDBName, err)
+	}
+	t.Cleanup(func() {
+		if err := syntheticBaseDB.Close(); err != nil {
+			t.Errorf("close synthetic base database %s: %v", syntheticBaseDBName, err)
+		}
+	})
+
+	ctx := context.Background()
+	tag := fmt.Sprintf("iso-%d", time.Now().UnixNano())
+	tx, err := syntheticBaseDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedEv, err := syntheticBaseDB.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		Actor:         "synthetic-auditor-" + tag,
+		ActorRole:     "security_admin",
+		Action:        "rule.created",
+		ResourceType:  "intercept_rule",
+		ResourceID:    "synthetic-" + tag,
+		Reason:        "synthetic baseline record",
+		AfterSnapshot: json.RawMessage(`{"synthetic":true}`),
+	})
+	if err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeCount, beforeDigest := governanceAuditDigest(t, syntheticBaseDB)
+	if beforeCount != 1 {
+		t.Fatalf("expected 1 synthetic baseline audit row, got %d", beforeCount)
+	}
+
+	var disposableDBName string
+	t.Run("disposable_writes", func(t *testing.T) {
+		var disposableDB *DB
+		disposableDB, disposableDBName = openGovernanceTestDBForDSN(t, syntheticBaseURL.String())
+		if disposableDBName == syntheticBaseDBName {
+			t.Fatalf("expected disposable database distinct from synthetic base %q", syntheticBaseDBName)
+		}
+
+		dtx, err := disposableDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		disposableEv, err := disposableDB.InsertGovernanceAuditEventTx(ctx, dtx, GovernanceAuditEvent{
+			Actor:        "disposable-auditor-" + tag,
+			ActorRole:    "admin",
+			Action:       "rule.created",
+			ResourceType: "intercept_rule",
+			ResourceID:   "disposable-" + tag,
+			Reason:       "disposable isolation write",
+		})
+		if err != nil {
+			_ = dtx.Rollback()
+			t.Fatal(err)
+		}
+		if err := dtx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := disposableDB.Exec(`UPDATE governance_audit_events SET reason = 'tampered' WHERE id = $1`, disposableEv.ID); err == nil {
+			t.Fatal("expected UPDATE on disposable governance_audit_events to fail via append-only trigger")
+		}
+		if _, err := disposableDB.Exec(`DELETE FROM governance_audit_events WHERE id = $1`, disposableEv.ID); err == nil {
+			t.Fatal("expected DELETE on disposable governance_audit_events to fail via append-only trigger")
+		}
+	})
+
+	var disposableExists bool
+	if err := adminConn.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, disposableDBName).Scan(&disposableExists); err != nil {
+		t.Fatalf("check disposable database %q cleanup: %v", disposableDBName, err)
+	}
+	if disposableExists {
+		t.Fatalf("expected disposable database %q to be dropped after subtest cleanup", disposableDBName)
+	}
+
+	afterCount, afterDigest := governanceAuditDigest(t, syntheticBaseDB)
+	if afterCount != beforeCount || afterDigest != beforeDigest {
+		t.Fatalf(
+			"synthetic base database governance_audit_events changed: count before=%d after=%d digest_match=%v seed_event_id=%s",
+			beforeCount, afterCount, beforeDigest == afterDigest, seedEv.EventID,
+		)
+	}
 }
 
 func TestGovernanceAuditTableIsAppendOnly(t *testing.T) {
@@ -539,5 +890,163 @@ func TestGovernanceAuditStrictURLAndArrayRedaction(t *testing.T) {
 	}
 	if afterMap["base_url"] != RedactedValue || afterMap["proxy"] != "http://proxy-after.example.invalid:9090" {
 		t.Fatalf("expected malformed after base_url omitted as [REDACTED] and sanitized proxy, got %s", afterStr)
+	}
+}
+
+func TestTaskInterceptRuleAuditedLifecycleAndRollback(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+	tag := fmt.Sprintf("task-rule-%d", time.Now().UnixNano())
+	audit := GovernanceAuditInput{
+		Actor:     "  sec-" + tag + "  ",
+		ActorRole: "  security_admin  ",
+		Reason:    "  task rule governance test  ",
+	}
+
+	tk, err := d.CreateTask("task-"+tag, "target-"+tag, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.DeleteTask(tk.ID); err != nil {
+			t.Errorf("cleanup DeleteTask(%d): %v", tk.ID, err)
+		}
+	})
+
+	store := d.Assets()
+
+	// 1. Create succeeds and writes a rule.created audit event.
+	rule, err := store.CreateTaskInterceptRuleAudited(ctx, tk.ID, "block", "exact_domain", tag+".example.invalid", "baseline", true, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resID := taskRuleResourceID(tk.ID, rule.ID)
+	events, total, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "task_intercept_rule",
+		ResourceID:   resID,
+		Action:       "rule.created",
+	})
+	if err != nil || total != 1 || len(events) != 1 {
+		t.Fatalf("expected 1 rule.created audit event, total=%d len=%d err=%v", total, len(events), err)
+	}
+	if events[0].Actor != "sec-"+tag || events[0].ActorRole != "security_admin" || events[0].Reason != "task rule governance test" {
+		t.Fatalf("expected normalized audit fields, got %+v", events[0])
+	}
+
+	// 2. Missing rule ID or mismatched task ID returns ErrRuleNotFound.
+	missingID := int64(987654321)
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, missingID, "allow", "exact_domain", "missing.invalid", "note", true, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on update, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, missingID, false, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on toggle, got %v", err)
+	}
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, missingID, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound on revoke, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID+999999, rule.ID, false, audit); !errors.Is(err, ErrRuleNotFound) {
+		t.Fatalf("expected ErrRuleNotFound for mismatched task ID, got %v", err)
+	}
+
+	// 3. Fail-closed rollback when audit write fails for all four operations.
+	boom := errors.New("simulated task rule audit failure")
+	d.SetAuditWriteHook(func(_ *sql.Tx, _ GovernanceAuditEvent) error { return boom })
+	t.Cleanup(func() { d.SetAuditWriteHook(nil) })
+
+	if _, err := store.CreateTaskInterceptRuleAudited(ctx, tk.ID, "block", "exact_domain", "rollback-"+tag+".invalid", "should rollback", true, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule create, got %v", err)
+	}
+	var rolledBackCount int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM task_intercept_rules WHERE task_id = $1 AND pattern = $2`, tk.ID, "rollback-"+tag+".invalid").Scan(&rolledBackCount); err != nil {
+		t.Fatal(err)
+	}
+	if rolledBackCount != 0 {
+		t.Fatalf("expected rolled-back task rule not to exist, count=%d", rolledBackCount)
+	}
+
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "allow", "exact_domain", "mutated-"+tag+".invalid", "mutated", false, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule update, got %v", err)
+	}
+	var persistedPattern string
+	if err := d.QueryRow(`SELECT pattern FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedPattern); err != nil {
+		t.Fatal(err)
+	}
+	if persistedPattern != tag+".example.invalid" {
+		t.Fatalf("expected pattern unchanged after failed update, got %q", persistedPattern)
+	}
+
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, false, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule toggle, got %v", err)
+	}
+	var persistedEnabled bool
+	if err := d.QueryRow(`SELECT enabled FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if !persistedEnabled {
+		t.Fatal("expected task rule to remain enabled after failed toggle")
+	}
+
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit); !errors.Is(err, boom) {
+		t.Fatalf("expected boom on task rule revoke, got %v", err)
+	}
+	var persistedStatus string
+	var persistedRevokedAt *time.Time
+	if err := d.QueryRow(`SELECT status, revoked_at FROM task_intercept_rules WHERE id = $1`, rule.ID).Scan(&persistedStatus, &persistedRevokedAt); err != nil {
+		t.Fatal(err)
+	}
+	if persistedStatus != RuleStatusActive || persistedRevokedAt != nil {
+		t.Fatalf("expected task rule to remain active after failed revoke, got status=%q revoked_at=%v", persistedStatus, persistedRevokedAt)
+	}
+
+	// 4. Clear hook and verify update, toggle, revoke, and ErrRuleRevoked guards.
+	d.SetAuditWriteHook(nil)
+
+	updated, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "allow", "exact_domain", "updated-"+tag+".invalid", "updated note", true, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Action != "allow" || updated.Pattern != "updated-"+tag+".invalid" {
+		t.Fatalf("unexpected updated task rule: %+v", updated)
+	}
+
+	toggled, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, false, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toggled.Enabled {
+		t.Fatalf("expected toggled task rule to be disabled: %+v", toggled)
+	}
+
+	revoked, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revoked.Status != RuleStatusRevoked || revoked.Enabled || revoked.RevokedAt == nil || revoked.RevokedBy != "sec-"+tag || revoked.RevocationReason != "task rule governance test" {
+		t.Fatalf("unexpected revoked task rule: %+v", revoked)
+	}
+
+	if _, err := store.UpdateTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, "block", "exact_domain", "after-revoke.invalid", "note", true, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on update after revoke, got %v", err)
+	}
+	if _, err := store.ToggleTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, true, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on toggle after revoke, got %v", err)
+	}
+	if _, err := store.RevokeTaskInterceptRuleAudited(ctx, tk.ID, rule.ID, audit); !errors.Is(err, ErrRuleRevoked) {
+		t.Fatalf("expected ErrRuleRevoked on second revoke, got %v", err)
+	}
+
+	// 5. Verify all four lifecycle audit events were persisted and append-only protection remains active.
+	allEvents, allTotal, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "task_intercept_rule",
+		ResourceID:   resID,
+	})
+	if err != nil || allTotal != 4 || len(allEvents) != 4 {
+		t.Fatalf("expected 4 lifecycle audit events for %s, total=%d len=%d err=%v", resID, allTotal, len(allEvents), err)
+	}
+	if _, err := d.Exec(`UPDATE governance_audit_events SET reason = 'tampered' WHERE id = $1`, allEvents[0].ID); err == nil {
+		t.Fatal("expected UPDATE on governance_audit_events to fail via append-only trigger")
+	}
+	if _, err := d.Exec(`DELETE FROM governance_audit_events WHERE id = $1`, allEvents[0].ID); err == nil {
+		t.Fatal("expected DELETE on governance_audit_events to fail via append-only trigger")
 	}
 }
