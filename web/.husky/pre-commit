@@ -1,3 +1,58 @@
-npm run generate:presets
-git add src/lib/preferences/theme.ts
-npm exec -- lint-staged
+#!/usr/bin/env sh
+set -e
+
+if [ -n "$(git diff --cached --name-only -- web/)" ]; then
+  (
+    cd web
+    npm run generate:presets
+    git add src/lib/preferences/theme.ts
+    npm exec -- lint-staged
+  )
+fi
+
+staged_go=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR -- '*.go')
+if [ -n "$staged_go" ]; then
+  unformatted=""
+  go_pkgs=""
+
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+
+    gofmt_out=$(gofmt -l "$file")
+    if [ -n "$gofmt_out" ]; then
+      unformatted="${unformatted}${gofmt_out}
+"
+    fi
+
+    dir=$(dirname "$file")
+    case "$dir" in
+      .) pkg="." ;;
+      *) pkg="./$dir" ;;
+    esac
+
+    case "
+$go_pkgs
+" in
+      *"
+$pkg
+"*) ;;
+      *) go_pkgs="${go_pkgs}${pkg}
+" ;;
+    esac
+  done <<EOF
+$staged_go
+EOF
+
+  if [ -n "$unformatted" ]; then
+    printf '%s\n' "Unformatted Go files (run gofmt -w):" >&2
+    printf '%s' "$unformatted" >&2
+    exit 1
+  fi
+
+  while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    go vet "$pkg"
+  done <<EOF
+$go_pkgs
+EOF
+fi
