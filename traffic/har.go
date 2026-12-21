@@ -98,12 +98,7 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if written > 0 {
-			if err := bw.WriteByte(','); err != nil {
-				return err
-			}
-		}
-		ok, omitted, err := t.writeHAREntry(bw, id)
+		ok, omitted, err := t.writeHAREntry(bw, id, written > 0)
 		if err != nil {
 			return err
 		}
@@ -245,7 +240,7 @@ func (t *Traffic) openHARExchange(id string) (*harExchangeSource, error) {
 	return src, nil
 }
 
-func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) {
+func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string, needComma bool) (bool, int, error) {
 	src, err := t.openHARExchange(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil
@@ -342,6 +337,11 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) 
 	started := time.Unix(src.meta.TS, 0).UTC().Format(time.RFC3339)
 
 	// Entry prefix + request object
+	if needComma {
+		if err := bw.WriteByte(','); err != nil {
+			return false, 0, err
+		}
+	}
 	if err := writeJSONField(bw, `{"startedDateTime":`, started); err != nil {
 		return false, 0, err
 	}

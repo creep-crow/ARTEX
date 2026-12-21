@@ -56,6 +56,7 @@ CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
 CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
+CREATE INDEX IF NOT EXISTS idx_ex_content_type ON exchanges(content_type);
 
 CREATE TABLE IF NOT EXISTS exchange_bodies (
   id        TEXT PRIMARY KEY,
@@ -1324,16 +1325,26 @@ func ftsQuote(s string) string {
 // of -1 skip the response-size bounds. An empty Sort/Order defaults to
 // newest-first by timestamp.
 type PageQuery struct {
-	Host    string // host substring
-	Method  string // exact method (case-insensitive)
-	Query   string // broad search box: metadata columns OR captured text
-	Body    string // content box: captured request/response text only (full-text)
-	Path    string // url_template substring — the vulnerability's path
-	Status  string // exact code ("404") or class bucket ("4xx")
-	RespMin int64  // minimum resp_len, or -1 when unset
-	RespMax int64  // maximum resp_len, or -1 when unset
-	Sort    string // ts | status | resp_len (default ts)
-	Order   string // asc | desc (default desc)
+	Host          string   // host substring
+	Method        string   // exact method (case-insensitive)
+	Query         string   // broad search box: metadata columns OR captured text
+	Body          string   // content box: captured request/response text only (full-text)
+	Path          string   // url_template substring — the vulnerability's path
+	Status        string   // exact code ("404") or class bucket ("4xx")
+	RespMin       int64    // minimum resp_len, or -1 when unset
+	RespMax       int64    // maximum resp_len, or -1 when unset
+	MimeTypes     []string // positive MIME categories or prefixes (combined with OR)
+	HideStatic    bool     // exclude images, stylesheets, fonts, and media
+	ExcludeHosts  []string // host substrings to exclude
+	ExcludePaths  []string // path substrings (url_template / url) to exclude
+	ExcludeStatus []string // exact status codes or Nxx classes to exclude
+	ExcludeMimes  []string // MIME categories or prefixes to exclude
+	InScope       bool     // when true, restrict host to ScopeHosts / ScopeDomains / ScopeCIDRs
+	ScopeHosts    []string // exact in-scope hosts (without port)
+	ScopeDomains  []string // in-scope root domains (matches exact host or *.domain)
+	ScopeCIDRs    []string // in-scope IP/CIDR blocks (e.g. "10.0.0.0/24")
+	Sort          string   // ts | status | resp_len (default ts)
+	Order         string   // asc | desc (default desc)
 }
 
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
@@ -1356,6 +1367,139 @@ func statusFilter(s string) (cond string, args []any, ok bool) {
 		return "status=?", []any{n}, true
 	}
 	return "", nil, false
+}
+
+// mimeLikePatterns maps a canonical MIME category token or explicit MIME type
+// to parameterized LOWER(COALESCE(content_type,”)) LIKE patterns.
+func mimeLikePatterns(tok string) []string {
+	s := strings.ToLower(strings.TrimSpace(tok))
+	if s == "" {
+		return nil
+	}
+	switch s {
+	case "json":
+		return []string{"%json%"}
+	case "html":
+		return []string{"text/html%", "application/xhtml%"}
+	case "xml":
+		return []string{"%xml%"}
+	case "script", "js", "javascript":
+		return []string{"%javascript%", "%ecmascript%"}
+	case "css", "stylesheet":
+		return []string{"text/css%"}
+	case "image", "images":
+		return []string{"image/%"}
+	case "font", "fonts":
+		return []string{"font/%", "application/font-%", "application/vnd.ms-fontobject%", "application/x-font-%"}
+	case "media", "audio", "video":
+		return []string{"audio/%", "video/%"}
+	case "text", "plain":
+		return []string{"text/plain%"}
+	case "binary":
+		return []string{"application/octet-stream%", "application/pdf%", "application/zip%", "application/wasm%"}
+	default:
+		if strings.Contains(s, "/") {
+			return []string{s + "%"}
+		}
+		return []string{"%" + s + "%"}
+	}
+}
+
+// staticAssetMimePatterns covers images, stylesheets, fonts, and audio/video
+// media excluded when PageQuery.HideStatic is enabled.
+var staticAssetMimePatterns = []string{
+	"image/%",
+	"text/css%",
+	"font/%",
+	"application/font-%",
+	"application/vnd.ms-fontobject%",
+	"application/x-font-%",
+	"audio/%",
+	"video/%",
+}
+
+func mimePatternsCondition(patterns []string) (string, []any) {
+	if len(patterns) == 0 {
+		return "", nil
+	}
+	parts := make([]string, 0, len(patterns))
+	args := make([]any, 0, len(patterns))
+	for _, p := range patterns {
+		parts = append(parts, "LOWER(COALESCE(content_type,'')) LIKE ?")
+		args = append(args, p)
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+func cleanQueryTokens(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func stripExchangeHostPort(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(raw, "[]")
+}
+
+// matchCIDRHosts resolves distinct recorded hosts whose bare IP falls within
+// any of the provided CIDRs. Returns lowercase bare hostnames/IPs suitable for
+// parameterized SQL equality/prefix matching.
+func (t *Traffic) matchCIDRHosts(cidrs []string) []string {
+	var nets []*net.IPNet
+	for _, raw := range cidrs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if _, ipNet, err := net.ParseCIDR(raw); err == nil && ipNet != nil {
+			nets = append(nets, ipNet)
+		}
+	}
+	if len(nets) == 0 {
+		return nil
+	}
+	rs, err := t.db.Query(`SELECT DISTINCT host FROM exchanges WHERE host IS NOT NULL AND host <> ''`)
+	if err != nil {
+		return nil
+	}
+	defer rs.Close()
+	var matched []string
+	for rs.Next() {
+		var h string
+		if err := rs.Scan(&h); err != nil {
+			continue
+		}
+		ip := net.ParseIP(stripExchangeHostPort(h))
+		if ip == nil {
+			continue
+		}
+		for _, ipNet := range nets {
+			if ipNet.Contains(ip) {
+				matched = append(matched, strings.ToLower(strings.TrimSpace(h)))
+				break
+			}
+		}
+	}
+	return cleanQueryTokens(matched)
 }
 
 // Page returns one page of exchange metadata for the traffic list, filtered by
@@ -1401,6 +1545,73 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	if f.RespMax >= 0 {
 		add("resp_len<=?", f.RespMax)
+	}
+	if mimes := cleanQueryTokens(f.MimeTypes); len(mimes) > 0 {
+		var patterns []string
+		for _, m := range mimes {
+			patterns = append(patterns, mimeLikePatterns(m)...)
+		}
+		if cond, margs := mimePatternsCondition(patterns); cond != "" {
+			add(cond, margs...)
+		}
+	}
+	if f.HideStatic {
+		if cond, sargs := mimePatternsCondition(staticAssetMimePatterns); cond != "" {
+			add("NOT "+cond, sargs...)
+		}
+	}
+	for _, eh := range cleanQueryTokens(f.ExcludeHosts) {
+		add("LOWER(COALESCE(host,'')) NOT LIKE ?", "%"+strings.ToLower(eh)+"%")
+	}
+	for _, ep := range cleanQueryTokens(f.ExcludePaths) {
+		like := "%" + strings.ToLower(ep) + "%"
+		add("(LOWER(COALESCE(url_template,'')) NOT LIKE ? AND LOWER(COALESCE(url,'')) NOT LIKE ?)", like, like)
+	}
+	for _, es := range cleanQueryTokens(f.ExcludeStatus) {
+		if cond, sargs, ok := statusFilter(es); ok {
+			add("(status IS NULL OR NOT ("+cond+"))", sargs...)
+		}
+	}
+	for _, em := range cleanQueryTokens(f.ExcludeMimes) {
+		if cond, margs := mimePatternsCondition(mimeLikePatterns(em)); cond != "" {
+			add("NOT "+cond, margs...)
+		}
+	}
+	if f.InScope {
+		scopeParts := make([]string, 0)
+		scopeArgs := make([]any, 0)
+		for _, sh := range cleanQueryTokens(f.ScopeHosts) {
+			h := strings.ToLower(stripExchangeHostPort(sh))
+			if h == "" {
+				continue
+			}
+			if strings.Contains(h, ":") {
+				// IPv6 literal may appear bare or bracketed with port.
+				scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ?")
+				scopeArgs = append(scopeArgs, h, "["+h+"]", "["+h+"]:%")
+			} else {
+				scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ?")
+				scopeArgs = append(scopeArgs, h, h+":%")
+			}
+		}
+		for _, sd := range cleanQueryTokens(f.ScopeDomains) {
+			d := strings.TrimPrefix(strings.ToLower(stripExchangeHostPort(sd)), ".")
+			if d == "" {
+				continue
+			}
+			scopeParts = append(scopeParts,
+				"LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ? OR LOWER(COALESCE(host,'')) LIKE ? OR LOWER(COALESCE(host,'')) LIKE ?")
+			scopeArgs = append(scopeArgs, d, d+":%", "%."+d, "%."+d+":%")
+		}
+		for _, ch := range t.matchCIDRHosts(f.ScopeCIDRs) {
+			scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ?")
+			scopeArgs = append(scopeArgs, ch)
+		}
+		if len(scopeParts) == 0 {
+			add("1=0")
+		} else {
+			add("("+strings.Join(scopeParts, " OR ")+")", scopeArgs...)
+		}
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
 		like := "%" + s + "%"

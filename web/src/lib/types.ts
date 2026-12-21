@@ -948,6 +948,36 @@ export interface TrafficHost {
   count: number;
 }
 
+export interface TrafficFilterConfig {
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  resp_min?: string;
+  resp_max?: string;
+  mime_types?: string[];
+  hide_static?: boolean;
+  in_scope?: boolean;
+  scope_task_id?: number | null;
+  exclude_hosts?: string[];
+  exclude_paths?: string[];
+  exclude_status?: string[];
+  exclude_mimes?: string[];
+}
+
+export interface TrafficFilterPreset {
+  id: number;
+  key?: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  filters: TrafficFilterConfig;
+  created_at: string;
+  updated_at: string;
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
@@ -1679,4 +1709,53 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- Multi-format asset import (OpenAPI / Swagger / Postman / URL / CSV) ----
+
+export type AssetImportFormat = "auto" | "openapi" | "swagger" | "postman" | "urls" | "csv";
+
+export interface AssetImportParam {
+  location: string;
+  name: string;
+  type?: string;
+  value?: string;
+}
+
+export interface AssetImportItem {
+  type: "service" | "endpoint";
+  method?: string;
+  url: string;
+  page_title?: string;
+  params?: AssetImportParam[];
+  param_count: number;
+  status: "new" | "existing";
+}
+
+export interface AssetImportError {
+  location: string;
+  line?: number;
+  message: string;
+}
+
+export interface AssetImportResponse {
+  dry_run: boolean;
+  committed: boolean;
+  detected_format: string;
+  detected_label: string;
+  filename?: string;
+  services_total: number;
+  endpoints_total: number;
+  total_assets: number;
+  new_count: number;
+  existing_count: number;
+  error_count: number;
+  truncated: boolean;
+  total_before_cap: number;
+  imported_services?: number;
+  imported_endpoints?: number;
+  company_id?: number;
+  company_name?: string;
+  items: AssetImportItem[];
+  errors: AssetImportError[];
 }

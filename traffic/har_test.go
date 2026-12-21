@@ -732,3 +732,84 @@ func TestExportHAROmitsBinaryBodiesWithSyntheticPII(t *testing.T) {
 		t.Errorf("ex3 safe JSON response should be preserved, got %q", e3.Response.Content.Text)
 	}
 }
+
+func TestExportHARSkipsMissingExchangeIDs(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	tr.record(newFlow("api.example.test", "GET", "/v1/first", nil, []byte(`{"n":1}`), withRespType("application/json")))
+	tr.record(newFlow("api.example.test", "GET", "/v1/second", nil, []byte(`{"n":2}`), withRespType("application/json")))
+
+	rows, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "ts", Order: "asc"}, 0, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("Page() = %d, err=%v", len(rows), err)
+	}
+	var id1, id2 string
+	for _, r := range rows {
+		switch {
+		case strings.Contains(r.URL, "/v1/first"):
+			id1 = r.ID
+		case strings.Contains(r.URL, "/v1/second"):
+			id2 = r.ID
+		}
+	}
+	if id1 == "" || id2 == "" {
+		t.Fatalf("expected both /v1/first and /v1/second rows, got %+v", rows)
+	}
+
+	cases := []struct {
+		name      string
+		ids       []string
+		wantPaths []string
+	}{
+		{
+			name:      "leading missing ID",
+			ids:       []string{"missing-id", id1},
+			wantPaths: []string{"/v1/first"},
+		},
+		{
+			name:      "trailing missing ID",
+			ids:       []string{id1, "missing-id"},
+			wantPaths: []string{"/v1/first"},
+		},
+		{
+			name:      "middle missing ID",
+			ids:       []string{id1, "missing-id", id2},
+			wantPaths: []string{"/v1/first", "/v1/second"},
+		},
+		{
+			name:      "all missing IDs",
+			ids:       []string{"missing-1", "missing-2"},
+			wantPaths: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := tr.ExportHAR(context.Background(), tc.ids, &buf); err != nil {
+				t.Fatalf("ExportHAR(%v) error = %v", tc.ids, err)
+			}
+
+			var har struct {
+				Log struct {
+					Entries []struct {
+						Request struct {
+							URL string `json:"url"`
+						} `json:"request"`
+					} `json:"entries"`
+				} `json:"log"`
+			}
+			if err := json.Unmarshal(buf.Bytes(), &har); err != nil {
+				t.Fatalf("ExportHAR(%v) produced invalid JSON: %v\nraw: %s", tc.ids, err, buf.String())
+			}
+			if len(har.Log.Entries) != len(tc.wantPaths) {
+				t.Fatalf("entries len = %d, want %d (raw: %s)", len(har.Log.Entries), len(tc.wantPaths), buf.String())
+			}
+			for i, wantPath := range tc.wantPaths {
+				if !strings.Contains(har.Log.Entries[i].Request.URL, wantPath) {
+					t.Errorf("entry[%d].request.url = %q, want substring %q", i, har.Log.Entries[i].Request.URL, wantPath)
+				}
+			}
+		})
+	}
+}

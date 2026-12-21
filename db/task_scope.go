@@ -642,3 +642,170 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 	}
 	return out, total, rows.Err()
 }
+
+// TrafficScopeRules holds host/domain/CIDR matchers resolved from task_scope
+// for in-scope traffic filtering.
+type TrafficScopeRules struct {
+	Hosts   []string
+	Domains []string
+	CIDRs   []string
+}
+
+// ResolveTrafficScope collects authorized hosts, root domains, and CIDRs from
+// task_scope (for a single task when taskID > 0, or across all live non-deleted
+// tasks when taskID <= 0). Company scope rows expand into their company_scope
+// rules and known assets so company-scoped tasks match captured HTTP traffic.
+func (d *DB) ResolveTrafficScope(taskID int64) (TrafficScopeRules, error) {
+	var rules TrafficScopeRules
+	hostSet := map[string]struct{}{}
+	domainSet := map[string]struct{}{}
+	cidrSet := map[string]struct{}{}
+	companyIDs := map[int64]struct{}{}
+
+	addHost := func(raw string) {
+		h := strings.ToLower(stripHostPort(raw))
+		h = strings.Trim(h, "[]")
+		if h != "" {
+			hostSet[h] = struct{}{}
+		}
+	}
+	addDomain := func(raw string) {
+		dom := strings.TrimPrefix(strings.ToLower(stripHostPort(raw)), ".")
+		if dom != "" {
+			domainSet[dom] = struct{}{}
+		}
+	}
+	addNet := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		ip, ipNet, err := net.ParseCIDR(raw)
+		if err != nil || ipNet == nil {
+			addHost(raw)
+			return
+		}
+		ones, bits := ipNet.Mask.Size()
+		if ones == bits && ip != nil {
+			addHost(ip.String())
+			return
+		}
+		cidrSet[ipNet.String()] = struct{}{}
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if taskID > 0 {
+		rows, err = d.Query(`
+SELECT ts.kind, COALESCE(ts.company_id,0), COALESCE(ts.domain,''), COALESCE(ts.net::text,'')
+FROM task_scope ts
+JOIN tasks t ON t.id = ts.task_id AND t.deleted_at IS NULL
+WHERE ts.task_id = $1`, taskID)
+	} else {
+		rows, err = d.Query(`
+SELECT ts.kind, COALESCE(ts.company_id,0), COALESCE(ts.domain,''), COALESCE(ts.net::text,'')
+FROM task_scope ts
+JOIN tasks t ON t.id = ts.task_id AND t.deleted_at IS NULL`)
+	}
+	if err != nil {
+		return rules, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, dom, netStr string
+		var cid int64
+		if err := rows.Scan(&kind, &cid, &dom, &netStr); err != nil {
+			return rules, err
+		}
+		switch kind {
+		case "root_domain":
+			addDomain(dom)
+		case "subdomain":
+			addHost(dom)
+		case "ip", "cidr":
+			addNet(netStr)
+		case "company":
+			if cid > 0 {
+				companyIDs[cid] = struct{}{}
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return rules, err
+	}
+
+	if len(companyIDs) > 0 {
+		ids := make([]int64, 0, len(companyIDs))
+		for id := range companyIDs {
+			ids = append(ids, id)
+		}
+		csRows, err := d.Query(`
+SELECT kind, COALESCE(domain,''), COALESCE(net::text,'')
+FROM company_scope
+WHERE company_id = ANY($1) AND kind IN ('domain','ip','cidr')`, ids)
+		if err != nil {
+			return rules, err
+		}
+		defer csRows.Close()
+		for csRows.Next() {
+			var kind, dom, netStr string
+			if err := csRows.Scan(&kind, &dom, &netStr); err != nil {
+				return rules, err
+			}
+			switch kind {
+			case "domain":
+				addDomain(dom)
+			case "ip", "cidr":
+				addNet(netStr)
+			}
+		}
+		if err := csRows.Err(); err != nil {
+			return rules, err
+		}
+
+		assetRows, err := d.Query(`
+SELECT type, COALESCE(domain,''), COALESCE(root_domain,''), COALESCE(ip,'')
+FROM assets
+WHERE company_id = ANY($1)`, ids)
+		if err != nil {
+			return rules, err
+		}
+		defer assetRows.Close()
+		for assetRows.Next() {
+			var typ, dom, rootDom, ip string
+			if err := assetRows.Scan(&typ, &dom, &rootDom, &ip); err != nil {
+				return rules, err
+			}
+			switch typ {
+			case "root_domain":
+				addDomain(dom)
+			default:
+				if dom != "" {
+					addHost(dom)
+				}
+				if rootDom != "" {
+					addDomain(rootDom)
+				}
+				if ip != "" {
+					addHost(ip)
+				}
+			}
+		}
+		if err := assetRows.Err(); err != nil {
+			return rules, err
+		}
+	}
+
+	for h := range hostSet {
+		rules.Hosts = append(rules.Hosts, h)
+	}
+	for dom := range domainSet {
+		rules.Domains = append(rules.Domains, dom)
+	}
+	for c := range cidrSet {
+		rules.CIDRs = append(rules.CIDRs, c)
+	}
+	return rules, nil
+}
