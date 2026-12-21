@@ -96,6 +96,29 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 		t.Fatalf("list tasks: %d", code)
 	}
 
+	// Seed mixed intent and goal states so /api/stats exercises SQL aggregation
+	// for exploration counts, in_flight, goals_total, and goals_met.
+	es := m.pg.Exploration(expID)
+	if _, err := es.AddNode(db.KindIntent, map[string]any{"summary": "open intent"}, 5, "open", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(db.KindIntent, map[string]any{"summary": "running intent 1"}, 7, "running", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(db.KindIntent, map[string]any{"summary": "running intent 2"}, 8, "running", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(db.KindIntent, map[string]any{"summary": "done intent"}, 3, "done", "planner", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := es.SetNodeState(goals[0].ID, "met"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.AddNode(db.KindGoal, map[string]any{"text": "abandoned goal"}, 0, "abandoned", "human", nil); err != nil {
+		t.Fatal(err)
+	}
+	wantGoalsTotal := len(goals) + 1
+
 	// The task detail header consumes the top-level engine mode while some clients
 	// read the active-task snapshot. Keep both representations in sync.
 	code, out = doRetry("GET", "/api/stats?task="+id, nil)
@@ -105,6 +128,25 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	activeTask, ok := out["active_task"].(map[string]any)
 	if !ok || activeTask["engine_mode"] != out["engine_mode"] {
 		t.Fatalf("engine mode mismatch: top=%v active_task=%v", out["engine_mode"], activeTask)
+	}
+	if got := int(activeTask["in_flight"].(float64)); got != 2 {
+		t.Fatalf("active_task.in_flight = %d, want 2 (active_task=%v)", got, activeTask)
+	}
+	if got := int(activeTask["goals_total"].(float64)); got != wantGoalsTotal {
+		t.Fatalf("active_task.goals_total = %d, want %d (active_task=%v)", got, wantGoalsTotal, activeTask)
+	}
+	if got := int(activeTask["goals_met"].(float64)); got != 1 {
+		t.Fatalf("active_task.goals_met = %d, want 1 (active_task=%v)", got, activeTask)
+	}
+	exploration, ok := out["exploration"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected exploration map in stats response, got %T (%v)", out["exploration"], out)
+	}
+	if got := int(exploration[db.KindIntent].(float64)); got != 4 {
+		t.Fatalf("exploration.intent = %d, want 4 (exploration=%v)", got, exploration)
+	}
+	if got := int(exploration[db.KindGoal].(float64)); got != wantGoalsTotal {
+		t.Fatalf("exploration.goal = %d, want %d (exploration=%v)", got, wantGoalsTotal, exploration)
 	}
 
 	// delete → cascade removes the exploration subgraph and selected related data

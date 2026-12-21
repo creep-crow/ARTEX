@@ -1317,6 +1317,15 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 	return n == 1, nil
 }
 
+// StatsSummary holds node counts grouped by kind alongside derived intent and
+// goal progress counters for the stats endpoint.
+type StatsSummary struct {
+	ByKind     map[string]int
+	InFlight   int
+	GoalsTotal int
+	GoalsMet   int
+}
+
 // Stats returns node counts grouped by kind (for dashboard).
 func (s *ExplorationStore) Stats() (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT kind, count(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind`, s.expID)
@@ -1334,6 +1343,40 @@ func (s *ExplorationStore) Stats() (map[string]int, error) {
 		out[k] = c
 	}
 	return out, rows.Err()
+}
+
+// StatsSummary returns node counts grouped by kind plus running intent and
+// goal progress totals in a single SQL aggregation query.
+func (s *ExplorationStore) StatsSummary() (StatsSummary, error) {
+	rows, err := s.db.Query(`SELECT kind, state, COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 GROUP BY kind, state`, s.expID)
+	if err != nil {
+		return StatsSummary{}, err
+	}
+	defer rows.Close()
+	out := StatsSummary{ByKind: map[string]int{}}
+	for rows.Next() {
+		var k, state string
+		var c int
+		if err := rows.Scan(&k, &state, &c); err != nil {
+			return StatsSummary{}, err
+		}
+		out.ByKind[k] += c
+		switch k {
+		case KindIntent:
+			if state == "running" {
+				out.InFlight += c
+			}
+		case KindGoal:
+			out.GoalsTotal += c
+			if state == "met" {
+				out.GoalsMet += c
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return StatsSummary{}, err
+	}
+	return out, nil
 }
 
 // --- activity (poll by global id cursor) ---

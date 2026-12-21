@@ -76,7 +76,10 @@ var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.St
 func StartLogCapture() { log.SetOutput(logSink) }
 
 // FlushLogs stops enqueueing new DB log writes, closes the async channel, and
-// waits until queued entries are persisted or ctx expires.
+// waits until the writer goroutine drains all buffered entries or ctx expires.
+// A nil return only indicates that the queue finished draining before ctx
+// expired; permanent DB write failures after bounded retries are written only
+// to stderr and do not cause FlushLogs to return an error.
 func FlushLogs(ctx context.Context) error { return logSink.Flush(ctx) }
 
 func (s *logSinkT) writeStderr(msg string) {
@@ -204,6 +207,9 @@ func (s *logSinkT) insertWithRetry(pg logDB, ll LogLine) (int64, error) {
 
 // Flush stops enqueueing new DB writes, closes the async channel, and waits
 // until the writer goroutine drains all buffered entries or ctx expires.
+// A nil return only indicates that the queue finished draining before ctx
+// expired; permanent DB write failures after bounded retries are written only
+// to stderr and do not cause Flush to return an error.
 func (s *logSinkT) Flush(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -273,20 +279,16 @@ func (s *logSinkT) add(l LogLine) {
 	if len(s.ring) > s.cap {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
-	// Non-blocking enqueue under s.mu prevents send-on-closed-channel during Flush.
+	// Non-blocking enqueue and subscriber fanout under s.mu prevent
+	// send-on-closed-channel races during Flush and concurrent unsubscribe.
 	s.enqueueLocked(dbWriteReq{seq: l.Seq, ll: l})
-	subs := make([]chan LogLine, 0, len(s.subs))
 	for sub := range s.subs {
-		subs = append(subs, sub)
-	}
-	s.mu.Unlock()
-
-	for _, sub := range subs {
 		select {
 		case sub <- l:
 		default:
 		}
 	}
+	s.mu.Unlock()
 }
 
 // recent returns ring lines with Seq > since (capped to limit), and the latest seq.
@@ -318,8 +320,8 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 		once.Do(func() {
 			s.mu.Lock()
 			delete(s.subs, ch)
-			s.mu.Unlock()
 			close(ch)
+			s.mu.Unlock()
 		})
 	}
 }
