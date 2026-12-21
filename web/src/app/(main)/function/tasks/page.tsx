@@ -17,14 +17,17 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import {
+  AlertTriangleIcon,
   ArchiveIcon,
   ArrowDownIcon,
+  ArrowRightIcon,
   ArrowUpDownIcon,
   ArrowUpIcon,
   ChevronRightIcon,
   EyeIcon,
   FolderInputIcon,
   GripVerticalIcon,
+  InfoIcon,
   Loader2Icon,
   PaperclipIcon,
   PauseIcon,
@@ -134,6 +137,7 @@ import {
 } from "@/lib/create-task-form";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { sanitizeRewriteRuleFields } from "@/lib/rewrite-rules";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AssetInterceptRuleInput,
@@ -274,6 +278,7 @@ export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
+  const [llmConfigured, setLLMConfigured] = React.useState<boolean | null>(null);
 
   const fetchTasks = React.useCallback(async (): Promise<Task[]> => {
     const r = await api.tasks();
@@ -443,6 +448,21 @@ export default function TasksPage() {
   React.useEffect(() => {
     loadCategories();
   }, [loadCategories]);
+
+  React.useEffect(() => {
+    let active = true;
+    api
+      .stats()
+      .then((stats) => {
+        if (active) setLLMConfigured(stats.llm_configured);
+      })
+      .catch(() => {
+        /* Leave llmConfigured unknown if stats lookup fails. */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     loadCategories();
@@ -857,9 +877,19 @@ export default function TasksPage() {
                 onChanged={refreshCategoriesAndTasks}
                 onTaskMoved={applyTaskCategoryMove}
               />
+              {llmConfigured === false && (
+                <Link
+                  href="/system/llm"
+                  className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1 text-muted-foreground text-xs transition-colors hover:bg-muted/80 hover:text-foreground"
+                >
+                  <InfoIcon className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>需先配置 LLM</span>
+                </Link>
+              )}
               <CreateTaskSheet
                 tasks={tasks}
                 categories={categories}
+                llmConfigured={llmConfigured}
                 onCreated={refreshCategoriesAndTasks}
                 onCategoriesChanged={refreshCategoriesAndTasks}
               />
@@ -888,9 +918,33 @@ export default function TasksPage() {
                 />
               </div>
             ) : tasks.length === 0 ? (
-              <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
-                暂无任务，点击右上角「新建任务」开始。
-              </div>
+              llmConfigured === false ? (
+                <div className="mx-4 flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-16 text-center lg:mx-6">
+                  <div className="mb-4 flex size-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400">
+                    <AlertTriangleIcon className="size-6" />
+                  </div>
+                  <h2 className="font-semibold text-base tracking-tight">尚未配置 LLM 提供商</h2>
+                  <p className="mt-2 max-w-md text-muted-foreground text-sm">
+                    运行任务与 Agent 对话前，请先添加并激活至少一个可用的 LLM 配置。配置完成后即可创建并启动任务。
+                  </p>
+                  <Button asChild className="mt-6">
+                    <Link href="/system/llm">
+                      前往配置 LLM
+                      <ArrowRightIcon />
+                    </Link>
+                  </Button>
+                  <Link
+                    href="/dashboard"
+                    className="mt-3 text-muted-foreground text-xs underline underline-offset-4 transition-colors hover:text-foreground"
+                  >
+                    查看系统状态
+                  </Link>
+                </div>
+              ) : (
+                <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
+                  暂无任务，点击右上角「新建任务」开始。
+                </div>
+              )
             ) : filtered.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 没有匹配的任务。
@@ -3018,11 +3072,13 @@ function CategoryManagementSheet({
 function CreateTaskSheet({
   tasks,
   categories,
+  llmConfigured,
   onCreated,
   onCategoriesChanged,
 }: {
   tasks: Task[];
   categories: TaskCategory[];
+  llmConfigured: boolean | null;
   onCreated: () => void;
   onCategoriesChanged: () => void;
 }) {
@@ -3033,6 +3089,7 @@ function CreateTaskSheet({
   const [goal, setGoal] = React.useState("");
   const [selectedTemplateID, setSelectedTemplateID] = React.useState<number | null>(null);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
@@ -3094,17 +3151,35 @@ function CreateTaskSheet({
     coverageEnabled,
   });
 
-  // load LLM profiles once for the create-task profile picker.
+  // load LLM profiles on mount and whenever the drawer opens so readiness stays current.
   React.useEffect(() => {
+    if (!open && profilesLoaded) return;
+    let active = true;
     api
       .llmProfiles()
-      .then(setProfiles)
-      .catch(() => setProfiles([]));
+      .then((list) => {
+        if (!active) return;
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
+      .catch(() => {
+        if (!active) return;
+        setProfiles([]);
+        setProfilesLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, profilesLoaded]);
+
+  React.useEffect(() => {
     api
       .companies()
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  const noLLMProfiles = profiles.length === 0;
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description for automatic reading by the test engine.
@@ -3140,6 +3215,10 @@ function CreateTaskSheet({
   }
 
   async function createTask() {
+    if (noLLMProfiles) {
+      toast.error("尚未配置可用的 LLM 提供商，请先前往「系统 → LLM」添加配置");
+      return;
+    }
     const errors = validateCreateTaskFields({ description, goal });
     if (errors.description || errors.goal) {
       setFieldErrors(errors);
@@ -3175,12 +3254,14 @@ function CreateTaskSheet({
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
         rewriteRules: rewriteRules
-          .map((r) => ({
-            ...r,
-            name: r.name.trim(),
-            scope_pattern: r.scope_pattern.trim(),
-            match_key: r.match_key.trim(),
-          }))
+          .map((r) =>
+            sanitizeRewriteRuleFields({
+              ...r,
+              name: r.name.trim(),
+              scope_pattern: r.scope_pattern.trim(),
+              match_key: r.match_key.trim(),
+            }),
+          )
           .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
@@ -3194,18 +3275,18 @@ function CreateTaskSheet({
     }
   }
 
+  function handleSheetOpenChange(nextOpen: boolean) {
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      // Clear abandoned draft fields (including sensitive rewrite rules) whenever the drawer is cancelled or closed.
+      resetDraft();
+    }
+  }
+
   return (
-    <Sheet
-      open={open}
-      onOpenChange={(nextOpen) => {
-        setOpen(nextOpen);
-        if (!nextOpen) {
-          resetDraft();
-        }
-      }}
-    >
+    <Sheet open={open} onOpenChange={handleSheetOpenChange}>
       <SheetTrigger asChild>
-        <Button size="sm">
+        <Button size="sm" variant={llmConfigured === false ? "outline" : "default"}>
           <PlusIcon /> 新建任务
         </Button>
       </SheetTrigger>
@@ -3503,16 +3584,33 @@ function CreateTaskSheet({
           </div>
         </div>
 
-        <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
-          <SheetClose asChild>
-            <Button type="button" variant="outline">
-              取消
+        <SheetFooter className="flex-col gap-2.5 border-t p-4">
+          {profilesLoaded && noLLMProfiles && (
+            <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-800 text-xs dark:text-amber-300">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangleIcon className="size-3.5 shrink-0" />
+                暂无可用 LLM 配置，请先添加并激活后再创建任务。
+              </span>
+              <Link
+                href="/system/llm"
+                className="inline-flex shrink-0 items-center gap-1 font-medium underline underline-offset-4 hover:opacity-80"
+              >
+                前往配置 LLM
+                <ArrowRightIcon className="size-3" />
+              </Link>
+            </div>
+          )}
+          <div className="flex w-full items-center justify-end gap-2">
+            <SheetClose asChild>
+              <Button type="button" variant="outline">
+                取消
+              </Button>
+            </SheetClose>
+            <Button onClick={createTask} disabled={creating || uploading || noLLMProfiles}>
+              {creating && <Spinner data-icon="inline-start" />}
+              {creating ? "创建中" : "创建"}
             </Button>
-          </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
-            {creating && <Spinner data-icon="inline-start" />}
-            {creating ? "创建中" : "创建"}
-          </Button>
+          </div>
         </SheetFooter>
       </SheetContent>
     </Sheet>

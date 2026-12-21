@@ -15,6 +15,11 @@ import type { ChatMention } from "@/lib/chat-mentions";
 import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import {
+  extractHarEntryCountFromBlob,
+  extractHarEntryCountFromPayload,
+  type HarExportResult,
+} from "@/lib/traffic-har-export";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -86,8 +91,11 @@ import type {
   PromptVar,
   PromptVersion,
   ProxyRewriteRule,
+  ProxyRewriteRuleDeleteResp,
   ProxyRewriteRuleInput,
+  ProxyRewriteRuleRevealResp,
   ProxyRewriteRulesResp,
+  ProxyRewriteRuleUpdateInput,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -476,12 +484,14 @@ export const api = {
     get<{ rules: ProxyRewriteRule[] | null }>(`/tasks/${id}/rewrite-rules`).then((r) => arr(r.rules)),
   createTaskRewriteRule: (id: string, rule: ProxyRewriteRuleInput) =>
     post<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules`, rule),
-  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleInput) =>
+  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleUpdateInput) =>
     put<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules/${ruleId}`, rule),
   deleteTaskRewriteRule: (id: string, ruleId: number) =>
-    del<{ deleted: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}`),
+    del<ProxyRewriteRuleDeleteResp>(`/tasks/${id}/rewrite-rules/${ruleId}`),
   toggleTaskRewriteRule: (id: string, ruleId: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
+  revealTaskRewriteRule: (id: string, ruleId: number) =>
+    post<ProxyRewriteRuleRevealResp>(`/tasks/${id}/rewrite-rules/${ruleId}/reveal`),
   reorderTaskRewriteRules: (id: string, ids: number[]) =>
     post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
 
@@ -1031,11 +1041,12 @@ export const api = {
       rules: arr(r.rules),
     })),
   createTrafficRewriteRule: (rule: ProxyRewriteRuleInput) => post<ProxyRewriteRule>(`/traffic/rewrite-rules`, rule),
-  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleInput) =>
+  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleUpdateInput) =>
     put<ProxyRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
-  deleteTrafficRewriteRule: (id: number) => del<{ deleted: boolean }>(`/traffic/rewrite-rules/${id}`),
+  deleteTrafficRewriteRule: (id: number) => del<ProxyRewriteRuleDeleteResp>(`/traffic/rewrite-rules/${id}`),
   toggleTrafficRewriteRule: (id: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+  revealTrafficRewriteRule: (id: number) => post<ProxyRewriteRuleRevealResp>(`/traffic/rewrite-rules/${id}/reveal`),
   reorderTrafficRewriteRules: (ids: number[]) =>
     post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/traffic/rewrite-rules/reorder`, { ids }),
   trafficBlob: async (hash: string): Promise<Uint8Array | null> => {
@@ -1047,20 +1058,24 @@ export const api = {
     if (!response.ok) return null;
     return new Uint8Array(await response.arrayBuffer());
   },
-  trafficExportHar: async (ids: string[]): Promise<void> => {
+  trafficExportHar: async (ids: string[]): Promise<HarExportResult> => {
     if (ids.length === 0) throw new Error("请选择至少一条流量记录");
     if (MOCK) {
       const payload = await mockHandle<Record<string, unknown>>("POST", "/traffic/export/har", JSON.stringify({ ids }));
+      const filename = `artex-traffic-mock-${Date.now()}.har`;
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `artex-traffic-mock-${Date.now()}.har`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      return;
+      return {
+        exportedCount: extractHarEntryCountFromPayload(payload),
+        filename,
+      };
     }
     const token = getToken();
     const response = await fetch(`/api/traffic/export/har`, {
@@ -1093,6 +1108,7 @@ export const api = {
     const match = /filename="?([^";]+)"?/i.exec(disposition);
     const filename = match?.[1] || `artex-traffic-${Date.now()}.har`;
     const blob = await response.blob();
+    const exportedCount = await extractHarEntryCountFromBlob(blob);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1101,6 +1117,7 @@ export const api = {
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+    return { exportedCount, filename };
   },
 
   // ---- app settings (runtime toggles) ----
@@ -1554,6 +1571,7 @@ export const api = {
     if (filter.actor) sp.set("actor", filter.actor);
     if (filter.from) sp.set("from", filter.from);
     if (filter.to) sp.set("to", filter.to);
+    if (filter.to_before) sp.set("to_before", filter.to_before);
     return get<import("@/lib/types").GovernanceAuditPage>(`/governance/audit-events?${sp}`).then((r) => ({
       events: arr(r.events),
       total: r.total ?? 0,

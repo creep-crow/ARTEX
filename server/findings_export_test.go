@@ -216,41 +216,73 @@ func TestFindingsExportAllFormats(t *testing.T) {
 		t.Fatalf("md-single: status=%d body=%s", w.Code, w.Body.String())
 	}
 
-	// 3. md-zip (scope=filtered&task_id=...): verify ZIP entries and binary body integrity.
+	// 3. md-zip (scope=filtered&task_id=...): verify ZIP entries, default-on binary
+	// omission, and byte-for-byte binary body integrity under authorized opt-out.
 	// Scoped to this test's task so leftover findings from earlier tests in the
 	// shared Postgres DB (whose t.TempDir() blob dirs were already removed) are excluded.
+	readZipEntries := func(raw []byte) map[string][]byte {
+		t.Helper()
+		zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+		if err != nil {
+			t.Fatalf("md-zip invalid archive: %v", err)
+		}
+		files := make(map[string][]byte, len(zr.File))
+		for _, zf := range zr.File {
+			rc, err := zf.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[zf.Name] = data
+		}
+		return files
+	}
+
 	w = req("GET", fmt.Sprintf("/api/exploration/findings/export?format=md-zip&scope=filtered&task_id=%d", task.ID), "")
 	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("md-zip: status=%d ct=%q body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
-	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-	if err != nil {
-		t.Fatalf("md-zip invalid archive: %v", err)
+	if got := w.Header().Get("X-Artex-Redacted"); got != "true" {
+		t.Fatalf("md-zip X-Artex-Redacted = %q, want true", got)
 	}
-	zipFiles := map[string][]byte{}
-	for _, zf := range zr.File {
-		rc, err := zf.Open()
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		zipFiles[zf.Name] = data
-	}
-	for idx, bindingID := range reordered {
+	zipFiles := readZipEntries(w.Body.Bytes())
+	for _, bindingID := range reordered {
 		prefix := fmt.Sprintf("evidence/%d/%d/", f.FindingID, bindingID)
 		if _, ok := zipFiles[prefix+"manifest.json"]; !ok {
 			t.Fatalf("md-zip missing %smanifest.json", prefix)
+		}
+		if gotBody := string(zipFiles[prefix+"response.bin"]); !strings.HasPrefix(gotBody, "[BODY OMITTED:") {
+			t.Fatalf("md-zip %sresponse.bin expected default-on binary omission placeholder, got %q", prefix, gotBody)
+		}
+	}
+
+	// Verify byte-for-byte binary body integrity when admin opt-out is explicitly authorized.
+	prevAllow := s.allowUnredactedExports
+	s.allowUnredactedExports = true
+	w = req("GET", fmt.Sprintf("/api/exploration/findings/export?format=md-zip&scope=filtered&task_id=%d&redaction=off&reason=verify-binary-integrity", task.ID), "")
+	s.allowUnredactedExports = prevAllow
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("md-zip unredacted: status=%d ct=%q body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
+	}
+	if got := w.Header().Get("X-Artex-Redacted"); got != "false" {
+		t.Fatalf("md-zip unredacted X-Artex-Redacted = %q, want false", got)
+	}
+	unredactedZipFiles := readZipEntries(w.Body.Bytes())
+	for idx, bindingID := range reordered {
+		prefix := fmt.Sprintf("evidence/%d/%d/", f.FindingID, bindingID)
+		if _, ok := unredactedZipFiles[prefix+"manifest.json"]; !ok {
+			t.Fatalf("md-zip unredacted missing %smanifest.json", prefix)
 		}
 		wantBody := bodyB
 		if idx == 1 {
 			wantBody = bodyA
 		}
-		if gotBody := zipFiles[prefix+"response.bin"]; !bytes.Equal(gotBody, wantBody) {
-			t.Fatalf("md-zip %sresponse.bin mismatch: got %d bytes, want %d bytes", prefix, len(gotBody), len(wantBody))
+		if gotBody := unredactedZipFiles[prefix+"response.bin"]; !bytes.Equal(gotBody, wantBody) {
+			t.Fatalf("md-zip unredacted %sresponse.bin mismatch: got %d bytes, want %d bytes", prefix, len(gotBody), len(wantBody))
 		}
 	}
 

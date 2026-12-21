@@ -36,6 +36,7 @@ import { Switch } from "@/components/ui/switch";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
+import { partitionTaskInterceptRules } from "@/lib/policy-audit-log";
 import {
   formatRewriteMatchSummary,
   isSensitiveRewriteRule,
@@ -50,6 +51,7 @@ import type {
   ModelTokenStat,
   ProxyRewriteRule,
   ProxyRewriteRuleInput,
+  ProxyRewriteRuleUpdateInput,
   TaskConstraint,
   TaskGoal,
   TaskNode,
@@ -1130,6 +1132,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   function startEdit(r: AssetInterceptRule) {
+    if (r.status === "revoked") return;
     setEditId(r.id);
     setEditAction(r.action ?? "block");
     setEditKind(r.kind);
@@ -1139,7 +1142,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   async function saveEdit(r: AssetInterceptRule) {
-    if (!editPattern.trim()) return;
+    if (!editPattern.trim() || r.status === "revoked") return;
     setBusy(true);
     setErr("");
     try {
@@ -1160,15 +1163,23 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   }
 
   async function remove(r: AssetInterceptRule) {
-    setRules((prev) => prev.filter((x) => x.id !== r.id));
+    if (r.status === "revoked") return;
+    setBusy(true);
+    setErr("");
+    setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: false, status: "revoked" } : x)));
     try {
       await api.deleteTaskInterceptRule(taskId, r.id);
-    } catch {
       await load();
+    } catch (e) {
+      setErr((e as Error).message);
+      await load();
+    } finally {
+      setBusy(false);
     }
   }
 
   async function toggle(r: AssetInterceptRule) {
+    if (r.status === "revoked") return;
     setRules((prev) => prev.map((x) => (x.id === r.id ? { ...x, enabled: !x.enabled } : x)));
     try {
       await api.toggleTaskInterceptRule(taskId, r.id, !r.enabled);
@@ -1176,6 +1187,11 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       await load();
     }
   }
+
+  const { active: activeRules, revoked: revokedRules } = React.useMemo(
+    () => partitionTaskInterceptRules(rules),
+    [rules],
+  );
 
   const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
 
@@ -1185,7 +1201,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
         <CardTitle className="flex items-center gap-2 text-base">
           <ShieldCheckIcon className="size-4 text-sky-500" /> 任务级资产拦截 / 允许
           <span className="text-muted-foreground text-xs font-normal">
-            （仅本任务生效，不进全局；先拦截后允许，共 {rules.length} 条）
+            （仅本任务生效，不进全局；先拦截后允许，当前有效 {activeRules.length} 条
+            {revokedRules.length > 0 ? `，历史已撤销 ${revokedRules.length} 条` : ""}）
           </span>
         </CardTitle>
       </CardHeader>
@@ -1226,9 +1243,9 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           {err && <span className="text-xs text-red-500">{err}</span>}
         </div>
         {/* 规则列表 */}
-        {rules.length > 0 ? (
+        {activeRules.length > 0 ? (
           <div className="flex flex-col gap-1.5">
-            {rules.map((r) =>
+            {activeRules.map((r) =>
               editId === r.id ? (
                 <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
                   <NativeSelect
@@ -1318,6 +1335,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     variant="ghost"
                     className="h-6 shrink-0 px-1.5"
                     disabled={busy}
+                    title="撤销规则"
                     onClick={() => void remove(r)}
                   >
                     <Trash2Icon className="size-3.5 text-red-500" />
@@ -1328,8 +1346,40 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </div>
         ) : (
           <p className="text-muted-foreground text-sm">
-            暂无任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
+            暂无当前有效任务级规则。「拦截」命中即禁止测试；「允许」为白名单——配置后本任务只允许命中允许规则的资产（未配置则不启用白名单）。
           </p>
+        )}
+        {revokedRules.length > 0 && (
+          <div className="flex flex-col gap-1.5 border-t pt-2.5">
+            <p className="text-muted-foreground text-xs font-medium">
+              历史已撤销规则（只读，共 {revokedRules.length} 条，不再参与匹配且不可修改）
+            </p>
+            {revokedRules.map((r) => (
+              <div
+                key={r.id}
+                className="bg-muted/30 flex flex-wrap items-center gap-2 rounded-md border border-dashed px-2.5 py-1.5 text-sm opacity-75"
+              >
+                <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                  {r.action === "allow" ? "允许" : "拦截"}
+                </span>
+                <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
+                <code className="bg-muted text-muted-foreground min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs line-through">
+                  {r.pattern}
+                </code>
+                {r.revocation_reason && (
+                  <span
+                    className="text-muted-foreground max-w-[180px] shrink-0 truncate text-xs"
+                    title={r.revocation_reason}
+                  >
+                    撤销原因: {r.revocation_reason}
+                  </span>
+                )}
+                <Badge variant="outline" className="text-muted-foreground shrink-0 text-[10px]">
+                  已撤销 · 只读
+                </Badge>
+              </div>
+            ))}
+          </div>
         )}
       </CardContent>
     </Card>
@@ -1343,40 +1393,63 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
   const [busy, setBusy] = React.useState(false);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [editingRule, setEditingRule] = React.useState<ProxyRewriteRule | null>(null);
-  const [revealedIds, setRevealedIds] = React.useState<Set<number>>(() => new Set());
+  const [revealedSecrets, setRevealedSecrets] = React.useState<
+    Record<number, { match_pattern: string; replace_value: string }>
+  >({});
+  const [revealingId, setRevealingId] = React.useState<number | null>(null);
 
   const load = React.useCallback(async () => {
-    try {
-      setRules(await api.taskRewriteRules(taskId));
-    } catch {
-      // 忽略瞬时错误
-    }
+    setRules(await api.taskRewriteRules(taskId));
   }, [taskId]);
 
   React.useEffect(() => {
-    void load();
+    void load().catch(() => {
+      // 忽略瞬时错误
+    });
   }, [load]);
 
-  function toggleReveal(id: number) {
-    setRevealedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  async function toggleReveal(id: number) {
+    if (revealedSecrets[id]) {
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    setRevealingId(id);
+    try {
+      const res = await api.revealTaskRewriteRule(taskId, id);
+      setRevealedSecrets((prev) => ({
+        ...prev,
+        [id]: { match_pattern: res.match_pattern, replace_value: res.replace_value },
+      }));
+    } catch (e) {
+      toast.error(`获取敏感值失败：${(e as Error).message}`);
+    } finally {
+      setRevealingId((cur) => (cur === id ? null : cur));
+    }
   }
 
-  async function handleSave(payload: ProxyRewriteRuleInput) {
+  async function handleSave(payload: ProxyRewriteRuleUpdateInput) {
     setBusy(true);
     try {
       if (editingRule != null) {
         await api.updateTaskRewriteRule(taskId, editingRule.id, payload);
+        setRevealedSecrets((prev) => {
+          if (!(editingRule.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[editingRule.id];
+          return next;
+        });
         toast.success("任务替换规则已更新");
       } else {
-        await api.createTaskRewriteRule(taskId, payload);
+        await api.createTaskRewriteRule(taskId, payload as ProxyRewriteRuleInput);
         toast.success("任务替换规则已创建并热加载");
       }
-      await load();
+      await load().catch(() => {
+        // 忽略瞬时刷新错误
+      });
     } catch (e) {
       toast.error((e as Error).message);
       throw e;
@@ -1389,21 +1462,38 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
     setRules((prev) => prev.map((r) => (r.id === rule.id ? { ...r, enabled } : r)));
     try {
       await api.toggleTaskRewriteRule(taskId, rule.id, enabled);
-      await load();
+      await load().catch(() => undefined);
     } catch (e) {
       toast.error("切换失败：" + (e as Error).message);
-      await load();
+      await load().catch(() => undefined);
     }
   }
 
   async function handleDelete(rule: ProxyRewriteRule) {
-    setRules((prev) => prev.filter((r) => r.id !== rule.id));
+    let res: { deleted: boolean; reload_error?: string };
     try {
-      await api.deleteTaskRewriteRule(taskId, rule.id);
-      toast.success("已删除任务替换规则");
+      res = await api.deleteTaskRewriteRule(taskId, rule.id);
     } catch (e) {
       toast.error("删除失败：" + (e as Error).message);
+      await load().catch(() => undefined);
+      return;
+    }
+    setRules((prev) => prev.filter((r) => r.id !== rule.id));
+    setRevealedSecrets((prev) => {
+      if (!(rule.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[rule.id];
+      return next;
+    });
+    if (res.reload_error) {
+      toast.warning(`任务替换规则已从数据库删除，但代理热重载失败：${res.reload_error}`);
+    } else {
+      toast.success("已删除任务替换规则");
+    }
+    try {
       await load();
+    } catch (e) {
+      toast.warning(`任务替换规则已删除，但刷新列表失败：${(e as Error).message}`);
     }
   }
 
@@ -1436,8 +1526,10 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
           <div className="flex flex-col gap-2">
             {rules.map((r) => {
               const sensitive = isSensitiveRewriteRule(r);
-              const revealed = revealedIds.has(r.id);
-              const summary = formatRewriteMatchSummary(r, revealed);
+              const revealedData = revealedSecrets[r.id];
+              const revealed = Boolean(revealedData);
+              const displayRule = revealedData ? { ...r, ...revealedData } : r;
+              const summary = formatRewriteMatchSummary(displayRule, revealed);
               return (
                 <div
                   key={r.id}
@@ -1464,7 +1556,8 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
                       size="sm"
                       variant="ghost"
                       className="h-6 shrink-0 px-1.5"
-                      onClick={() => toggleReveal(r.id)}
+                      disabled={revealingId === r.id}
+                      onClick={() => void toggleReveal(r.id)}
                       title={revealed ? "隐藏敏感值" : "显示敏感值"}
                     >
                       {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
@@ -1507,6 +1600,7 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
         editing={editingRule}
         defaultPriority={(rules.length + 1) * 10}
         titlePrefix="任务"
+        onReveal={(id) => api.revealTaskRewriteRule(taskId, id)}
         onSubmit={handleSave}
       />
     </Card>

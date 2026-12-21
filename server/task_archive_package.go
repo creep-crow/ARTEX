@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/tar"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,8 +17,11 @@ import (
 	"strings"
 
 	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/klauspost/compress/zstd"
 )
+
+const redactedArchiveRestoreNotice = "该归档包在创建时已启用默认脱敏（redacted=true），被替换为 [REDACTED] 的凭据、令牌或敏感正文无法在还原时重建。"
 
 const (
 	archiveDirMode  = 0o700
@@ -520,10 +524,137 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 }
 
 func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
+	return writeTaskArchivePackageWithOptions(path, payloadDir, snapshot, true)
+}
+
+func redactTaskArchiveSnapshot(snapshot *pgdb.TaskArchiveSnapshot, redactor traffic.ExportRedactor) (*pgdb.TaskArchiveSnapshot, error) {
+	cp := *snapshot
+	cp.Redacted = redactor.Enabled
+	if !redactor.Enabled || len(snapshot.Tables) == 0 {
+		return &cp, nil
+	}
+	cp.Tables = make(map[string]json.RawMessage, len(snapshot.Tables))
+	for table, raw := range snapshot.Tables {
+		redactedRaw, err := redactor.RedactJSON(raw)
+		if err != nil {
+			return nil, fmt.Errorf("redact task archive table %s: %w", table, err)
+		}
+		cp.Tables[table] = redactedRaw
+	}
+	return &cp, nil
+}
+
+func shouldRedactArchiveFile(slashRel string) (mode string, mimeType string) {
+	lower := strings.ToLower(slashRel)
+	switch {
+	case lower == "manifest.json":
+		return "none", ""
+	case strings.HasPrefix(lower, "files/transcripts/") || strings.HasSuffix(lower, ".jsonl") || strings.HasSuffix(lower, ".ndjson"):
+		return "jsonl", "application/x-ndjson"
+	case lower == "traffic/snapshot.json":
+		return "json", "application/json"
+	case strings.HasPrefix(lower, "files/tasks/"):
+		switch filepath.Ext(lower) {
+		case ".json":
+			return "stream", "application/json"
+		default:
+			return "stream", "text/plain"
+		}
+	default:
+		return "none", ""
+	}
+}
+
+func writeRedactedArchiveTarEntry(tarWriter *tar.Writer, header *tar.Header, current, slashRel string, redactor traffic.ExportRedactor) (int64, error) {
+	mode, mimeType := shouldRedactArchiveFile(slashRel)
+	if !redactor.Enabled || mode == "none" {
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return 0, err
+		}
+		input, err := os.Open(current)
+		if err != nil {
+			return 0, err
+		}
+		n, copyErr := io.Copy(tarWriter, input)
+		closeErr := input.Close()
+		return n, errors.Join(copyErr, closeErr)
+	}
+
+	input, err := os.Open(current)
+	if err != nil {
+		return 0, err
+	}
+	defer input.Close()
+
+	switch mode {
+	case "jsonl":
+		tmp, err := os.CreateTemp("", "artex-archive-redact-")
+		if err != nil {
+			return 0, err
+		}
+		tmpName := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}()
+		if err := redactor.RedactJSONLStream(input, tmp); err != nil {
+			return 0, err
+		}
+		size, err := tmp.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return 0, err
+		}
+		header.Size = size
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return 0, err
+		}
+		n, err := io.Copy(tarWriter, tmp)
+		return n, err
+	case "json", "stream":
+		res, err := redactor.RedactStream(input, mimeType)
+		if err != nil {
+			return 0, err
+		}
+		var payload []byte
+		if res.Omitted {
+			payload = []byte(fmt.Sprintf("[CONTENT OMITTED: %s]\n", res.OmitReason))
+		} else {
+			payload, err = io.ReadAll(res.Reader)
+			if err != nil {
+				return 0, err
+			}
+		}
+		header.Size = int64(len(payload))
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return 0, err
+		}
+		n, err := io.Copy(tarWriter, bytes.NewReader(payload))
+		return n, err
+	default:
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return 0, err
+		}
+		n, err := io.Copy(tarWriter, input)
+		return n, err
+	}
+}
+
+func writeTaskArchivePackageWithOptions(path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot, redacted bool) (originalSize, compressedSize int64, checksum string, err error) {
 	if snapshot == nil {
 		return 0, 0, "", errors.New("nil task archive snapshot")
 	}
 	if err = os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
+		return 0, 0, "", err
+	}
+	redactor := traffic.DefaultExportRedactor()
+	if !redacted {
+		redactor = traffic.NoopExportRedactor()
+	}
+	manifestSnapshot, err := redactTaskArchiveSnapshot(snapshot, redactor)
+	if err != nil {
 		return 0, 0, "", err
 	}
 	manifestFile, err := os.OpenFile(
@@ -534,7 +665,7 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 	if err != nil {
 		return 0, 0, "", err
 	}
-	encodeErr := json.NewEncoder(manifestFile).Encode(snapshot)
+	encodeErr := json.NewEncoder(manifestFile).Encode(manifestSnapshot)
 	var syncErr error
 	if encodeErr == nil {
 		syncErr = manifestFile.Sync()
@@ -588,21 +719,14 @@ func writeTaskArchivePackage(path, payloadDir string, snapshot *pgdb.TaskArchive
 		if err != nil {
 			return err
 		}
-		header.Name = filepath.ToSlash(relative)
-		if err := tarWriter.WriteHeader(header); err != nil {
-			return err
-		}
+		slashRel := filepath.ToSlash(relative)
+		header.Name = slashRel
 		if entry.IsDir() {
-			return nil
+			return tarWriter.WriteHeader(header)
 		}
-		originalSize += info.Size()
-		input, err := os.Open(current)
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(tarWriter, input)
-		closeErr := input.Close()
-		return errors.Join(copyErr, closeErr)
+		written, err := writeRedactedArchiveTarEntry(tarWriter, header, current, slashRel, redactor)
+		originalSize += written
+		return err
 	})
 	if walkErr != nil {
 		_ = tarWriter.Close()
@@ -708,6 +832,15 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			}
 		default:
 			return fmt.Errorf("unsupported task archive entry type %d", header.Typeflag)
+		}
+	}
+	if manifestRaw, err := os.ReadFile(filepath.Join(destination, "manifest.json")); err == nil {
+		var meta struct {
+			TaskID   int64 `json:"task_id"`
+			Redacted bool  `json:"redacted"`
+		}
+		if json.Unmarshal(manifestRaw, &meta) == nil && meta.Redacted {
+			log.Printf("[task-archive] task %d: %s", meta.TaskID, redactedArchiveRestoreNotice)
 		}
 	}
 	return nil

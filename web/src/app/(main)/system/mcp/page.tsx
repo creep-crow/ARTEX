@@ -2,13 +2,20 @@
 
 import * as React from "react";
 
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import { MoreVerticalIcon, PencilIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -39,6 +46,7 @@ const emptyForm: FormState = {
 };
 
 export default function MCPPage() {
+  const confirm = useConfirm();
   const [servers, setServers] = React.useState<MCPServer[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [visibility, setVisibility] = React.useState<Record<number, string[]>>({});
@@ -196,14 +204,28 @@ export default function MCPPage() {
   }
 
   async function removeServer(s: MCPServer) {
-    try {
-      await api.deleteMcpServer(s.id);
-      toast.success(`已删除：${s.name}`);
-      setOpen(false);
-      load();
-    } catch (e) {
-      toast.error("删除失败：" + (e as Error).message);
-    }
+    const toolCount = s.tools?.length ?? 0;
+    const description =
+      toolCount > 0
+        ? `删除后将永久移除该服务器的连接配置与请求头凭据，且已授权的 Agent 将无法继续调用其 ${toolCount} 个工具。此操作不可撤销。`
+        : "删除后将永久移除该服务器的连接配置与请求头凭据，已授权的 Agent 将无法继续使用该服务器。此操作不可撤销。";
+
+    await confirm({
+      title: `删除 MCP 服务器「${s.name}」？`,
+      description,
+      confirmLabel: "确认删除",
+      variant: "destructive",
+      onConfirm: async () => {
+        try {
+          await api.deleteMcpServer(s.id);
+          toast.success(`已删除：${s.name}`);
+          setOpen(false);
+          load();
+        } catch (e) {
+          toast.error("删除失败：" + (e as Error).message);
+        }
+      },
+    });
   }
 
   async function toggleEnabled(s: MCPServer) {
@@ -378,21 +400,54 @@ export default function MCPPage() {
             className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
           >
             <CardHeader>
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-2">
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="truncate text-base">{s.name}</CardTitle>
-                <Badge variant="outline" className="uppercase">
+                <CardTitle className="min-w-0 truncate text-base">{s.name}</CardTitle>
+                <Badge variant="outline" className="shrink-0 uppercase">
                   {s.transport}
                 </Badge>
                 <fieldset
-                  className="ml-auto flex items-center gap-2 border-0 p-0"
+                  className="ml-auto flex shrink-0 items-center gap-1 border-0 p-0"
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => e.stopPropagation()}
                 >
                   <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label="启用" />
-                  <Button size="icon" variant="outline" aria-label="删除" onClick={() => removeServer(s)}>
-                    <Trash2Icon className="text-destructive" />
-                  </Button>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label={`更多操作：${s.name}`}
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
+                      >
+                        <MoreVerticalIcon className="size-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent
+                      align="end"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          openEdit(s);
+                        }}
+                      >
+                        <PencilIcon />
+                        编辑
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onSelect={() => {
+                          void removeServer(s);
+                        }}
+                      >
+                        <Trash2Icon />
+                        删除
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 </fieldset>
               </div>
             </CardHeader>

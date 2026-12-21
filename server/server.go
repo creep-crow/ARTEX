@@ -20,11 +20,13 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -121,6 +123,10 @@ type Server struct {
 	archiveWG     sync.WaitGroup
 	retentionWake chan struct{}
 	side          *sideQuestionState
+
+	// Export/archive redaction opt-out policy (disabled by default) and audit log mutex.
+	allowUnredactedExports bool
+	auditMu                sync.Mutex
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -153,7 +159,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
-		retentionWake: make(chan struct{}, 1)}
+		retentionWake:          make(chan struct{}, 1),
+		allowUnredactedExports: config.AllowUnredactedExports()}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -705,6 +712,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tasks/{id}/rewrite-rules/{rid}", s.taskUpdateRewriteRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/rewrite-rules/{rid}", s.taskDeleteRewriteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/toggle", s.taskToggleRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/reveal", s.taskRevealRewriteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/reorder", s.taskReorderRewriteRules)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
@@ -820,6 +828,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/traffic/rewrite-rules/{id}", s.trafficUpdateRewriteRule)
 	mux.HandleFunc("DELETE /api/traffic/rewrite-rules/{id}", s.trafficDeleteRewriteRule)
 	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/toggle", s.trafficToggleRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/reveal", s.trafficRevealRewriteRule)
 	mux.HandleFunc("POST /api/traffic/rewrite-rules/reorder", s.trafficReorderRewriteRules)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
@@ -1512,6 +1521,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !s.taskCreateLLMReady(req.LLMProfileIDs) {
+		writeErr(w, 400, "尚未配置可用的 LLM 提供商，请先前往「系统 → LLM」添加并激活配置，或在创建任务时指定 LLM 配置链")
+		return
+	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
@@ -1589,6 +1602,25 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 		}
 	}
 	return nil
+}
+
+// taskCreateLLMReady reports whether a new task with the given validated
+// profile chain can resolve an LLM runtime for planner and worker: either via
+// an explicit task chain, a global active provider, or explicit agent-level
+// bindings for every required role.
+func (s *Server) taskCreateLLMReady(profileIDs []int64) bool {
+	if len(profileIDs) > 0 {
+		return true
+	}
+	if _, _, ok := s.globalProvider(); ok {
+		return true
+	}
+	for _, key := range []string{"planner", "worker"} {
+		if _, _, ok := s.agentBindingProvider(key); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
@@ -2145,6 +2177,18 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scope := q.Get("scope")
 	format := q.Get("format")
+	switch format {
+	case "md-single", "md-zip", "csv", "json", "sarif", "html":
+	default:
+		writeErr(w, 400, "bad format: "+format)
+		return
+	}
+
+	dec, status, msg := s.resolveExportRedaction(r, q.Get("redaction"), q.Get("reason"))
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
 
 	var ids []int64
 	var filter db.FindingFilter
@@ -2175,36 +2219,54 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fs, err := s.m.pg.ListFindingsForExport(filter, ids)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-
 	stage, err := os.MkdirTemp("", "artex-finding-export-")
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	defer os.RemoveAll(stage)
-	if err = s.evidenceStore().StageFindingsExport(r.Context(), fs, stage, format == "md-zip"); err != nil {
+	fs, err := s.evidenceStore().StageFindingsExportQuery(r.Context(), filter, ids, stage, format == "md-zip")
+	if err != nil {
 		evidenceError(w, err)
 		return
 	}
 	now := time.Now()
 	stamp := now.Format("20060102-150405")
+	if !dec.Redacted {
+		findingIDs := make([]int64, 0, len(fs))
+		for _, f := range fs {
+			if f != nil {
+				findingIDs = append(findingIDs, f.ID)
+			}
+		}
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation:  "findings_export",
+			Format:     format,
+			Scope:      scope,
+			FindingIDs: findingIDs,
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
+	}
 	setDownload := func(contentType, filename string) {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		stampExportHeaders(w, dec.Redacted)
+	}
+	exportOpts := report.ExportOptions{Redact: dec.Redacted}
+	redactor := traffic.DefaultExportRedactor()
+	if !dec.Redacted {
+		redactor = traffic.NoopExportRedactor()
 	}
 
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, _ = w.Write([]byte(report.FindingsMarkdownWithOptions(fs, now, exportOpts)))
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZip(path, fs, stage, now, dec.Redacted); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -2218,16 +2280,20 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write(report.FindingsCSVWithOptions(fs, exportOpts))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
-		out := make([]FindingDTO, 0, len(fs))
-		for _, f := range fs {
+		redactedFS, redactedAssets := redactor.RedactFindings(fs, assets)
+		out := make([]FindingDTO, 0, len(redactedFS))
+		for _, f := range redactedFS {
+			if f == nil {
+				continue
+			}
 			for i := range f.TrafficBindings {
 				f.TrafficBindings[i].Snapshot.ReqHead = ""
 				f.TrafficBindings[i].Snapshot.RespHead = ""
 			}
-			out = append(out, findingFromDB(f, assets))
+			out = append(out, findingFromDB(f, redactedAssets))
 		}
 		setDownload("application/json; charset=utf-8", "findings-"+stamp+".json")
 		enc := json.NewEncoder(w)
@@ -2235,7 +2301,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(out)
 	case "sarif":
 		assets := s.resolveFindingAssets(fs)
-		out, err := report.FindingsSARIF(fs, assets, now, BuildVersion)
+		out, err := report.FindingsSARIFWithOptions(fs, assets, now, BuildVersion, exportOpts)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -2244,7 +2310,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 	case "html":
 		assets := s.resolveFindingAssets(fs)
-		out, err := report.FindingsHTML(fs, assets, now)
+		out, err := report.FindingsHTMLWithOptions(fs, assets, now, exportOpts)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -3688,6 +3754,59 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.LLMRecord != nil {
 		updates[settingLLMRecord] = strconv.FormatBool(*req.LLMRecord)
 	}
+	var compiledRedactor *redact.Redactor
+	if req.LLMRecordRedactPatterns != nil {
+		r, err := redact.New(redact.ParsePatterns(*req.LLMRecordRedactPatterns))
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		compiledRedactor = r
+		updates[settingLLMRecordRedactPatterns] = *req.LLMRecordRedactPatterns
+	}
+	if req.LLMRecordMaxCaptureBytes != nil {
+		if *req.LLMRecordMaxCaptureBytes < minLLMRecordMaxCaptureBytes {
+			writeErr(w, 400, fmt.Sprintf("llm_record_max_capture_bytes 必须 >= %d", minLLMRecordMaxCaptureBytes))
+			return
+		}
+		updates[settingLLMRecordMaxCaptureBytes] = strconv.Itoa(*req.LLMRecordMaxCaptureBytes)
+	}
+	if req.ArchiveIncludeLLMRecords != nil {
+		updates[settingArchiveIncludeLLMRecords] = strconv.FormatBool(*req.ArchiveIncludeLLMRecords)
+	}
+	retentionUpdated := false
+	if req.LLMRecordsRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.LLMRecordsRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingLLMRecordsRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingLLMRecordsRetentionDays] = strconv.Itoa(*req.LLMRecordsRetentionDays)
+		retentionUpdated = true
+	}
+	if req.LLMUsageRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.LLMUsageRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingLLMUsageRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingLLMUsageRetentionDays] = strconv.Itoa(*req.LLMUsageRetentionDays)
+		retentionUpdated = true
+	}
+	if req.ServerLogsRetentionDays != nil {
+		if err := db.ValidateRetentionDays(*req.ServerLogsRetentionDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingServerLogsRetentionDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingServerLogsRetentionDays] = strconv.Itoa(*req.ServerLogsRetentionDays)
+		retentionUpdated = true
+	}
+	if req.RetentionPruneIntervalMin != nil {
+		if *req.RetentionPruneIntervalMin < 1 || *req.RetentionPruneIntervalMin > 24*60 {
+			writeErr(w, 400, "retention_prune_interval_minutes 需在 1 到 1440 分钟之间")
+			return
+		}
+		updates[settingRetentionPruneInterval] = strconv.Itoa(*req.RetentionPruneIntervalMin)
+		retentionUpdated = true
+	}
 	if req.LLMPoolEnabled != nil {
 		updates[settingLLMPoolOn] = strconv.FormatBool(*req.LLMPoolEnabled)
 	}
@@ -3722,6 +3841,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if req.WebSearchBackend != nil {
 			backend = *req.WebSearchBackend
 		}
+		backend = strings.TrimSpace(backend)
+		if backend == "" {
+			backend = defaultWebSearchBackend
+		}
 		wsOn, wsBackend = on, backend
 		updates[settingWebSearchOn] = strconv.FormatBool(wsOn)
 		updates[settingWebSearchBackend] = wsBackend
@@ -3746,77 +3869,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Now apply in-memory runtime side effects after the audited DB transaction committed.
-	if req.NoaCompaction != nil {
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	if req.Workers != nil {
-		if err := s.m.SetWorkers(*req.Workers); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		if err := s.m.SetConcurrency(concOn, concLimit); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
 		go s.reconcileConcurrency()
 	}
 	if req.LLMRecord != nil {
-		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyLLMRecordEnabled(*req.LLMRecord)
 	}
 	if req.LLMRecordRedactPatterns != nil {
-		if err := s.m.SetLLMRecordRedactPatterns(*req.LLMRecordRedactPatterns); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
+		s.m.applyLLMRecordRedactPatterns(compiledRedactor, *req.LLMRecordRedactPatterns)
 	}
 	if req.LLMRecordMaxCaptureBytes != nil {
-		if err := s.m.SetLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-	}
-	if req.ArchiveIncludeLLMRecords != nil {
-		if err := s.m.SetArchiveIncludeLLMRecords(*req.ArchiveIncludeLLMRecords); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
-	retentionUpdated := false
-	if req.LLMRecordsRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingLLMRecordsRetentionDays, *req.LLMRecordsRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.LLMUsageRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingLLMUsageRetentionDays, *req.LLMUsageRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.ServerLogsRetentionDays != nil {
-		if err := s.m.SetRetentionDays(settingServerLogsRetentionDays, *req.ServerLogsRetentionDays); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
-	}
-	if req.RetentionPruneIntervalMin != nil {
-		if err := s.m.SetRetentionPruneIntervalMinutes(*req.RetentionPruneIntervalMin); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		retentionUpdated = true
+		s.m.applyLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes)
 	}
 	if retentionUpdated {
 		s.notifyRetentionPruner()
@@ -3832,25 +3895,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.invalidateProfileAgents()
 	}
 	if req.TrafficCapture != nil {
-		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyTrafficEnabled(*req.TrafficCapture)
 		changed = true
 	}
 	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(resolvedGlobal); err != nil {
+		if err := s.m.applyGlobalProxy(resolvedGlobal); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
 		changed = true
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		if err := s.m.SetWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		s.m.applyWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy)
 		changed = true
 	}
 	if changed {
@@ -4152,10 +4208,27 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 }
 
 func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
-	t := s.m.ResolveTask(r.URL.Query().Get("task"))
+	q := r.URL.Query()
+	dec, status, msg := s.resolveExportRedaction(r, q.Get("redaction"), q.Get("reason"))
+	if status != 0 {
+		writeErr(w, status, msg)
+		return
+	}
+	t := s.m.ResolveTask(q.Get("task"))
 	if t == nil {
 		writeErr(w, 404, "no active task")
 		return
+	}
+	if !dec.Redacted {
+		if err := s.recordUnredactedAudit(r, dec, exportRedactionRequest{
+			Operation: "task_report",
+			Format:    "markdown",
+			Scope:     "task",
+			TaskIDs:   []string{t.ID},
+		}); err != nil {
+			writeErr(w, 500, "failed to record redaction audit log: "+err.Error())
+			return
+		}
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
 	counts := map[string]int{}
@@ -4165,11 +4238,12 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			counts[ty] = len(ns)
 		}
 	}
-	md := report.Markdown(report.Input{
+	md := report.MarkdownWithOptions(report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings,
-	})
+	}, report.ExportOptions{Redact: dec.Redacted})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	stampExportHeaders(w, dec.Redacted)
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))
 }

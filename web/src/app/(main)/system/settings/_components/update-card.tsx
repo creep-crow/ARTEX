@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,6 +23,7 @@ import type { UpdateCheck, UpdateProgress } from "@/lib/types";
 import { createUpdateLifecycle, type UpdateStreamLike } from "@/lib/update-lifecycle";
 
 export function UpdateCard() {
+  const confirm = useConfirm();
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
   const [checking, setChecking] = React.useState(true);
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
@@ -97,30 +99,37 @@ export function UpdateCard() {
     check(true);
   }, [check]);
 
-  const doUpdate = () => {
+  const doUpdate = async () => {
     if (!info) return;
     const from = info.current;
-    const ok = window.confirm(
-      `确定更新到 ${info.latest}？\n\n` +
-        "更新会重启程序，正在运行的任务会被中断。\n" +
-        (info.mode === "docker"
-          ? "\n注意：容器内更新只替换程序本身，不会更新镜像里的 playwright / nmap 等工具链；" +
-            "若新版本依赖新工具，请改用 docker compose pull。"
-          : ""),
-    );
+    const impacts = ["更新会重启程序，正在运行的任务会被中断。"];
+    if (info.mode === "docker") {
+      impacts.push(
+        "容器内更新只替换程序本身，不会更新镜像里的 playwright / nmap 等工具链；若新版本依赖新工具，请改用 docker compose pull。",
+      );
+    }
+    const ok = await confirm({
+      title: `更新 ARTEX 到 ${info.latest}？`,
+      description: "即将下载并安装新版本，校验通过后自动重启服务。",
+      impacts,
+      confirmLabel: "确认更新",
+      variant: "default",
+    });
     if (!ok) return;
 
     void lifecycle.startUpdate(from);
   };
 
-  const doRollback = () => {
+  const doRollback = async () => {
     if (!info) return;
-    if (
-      !window.confirm(
-        "回滚到上一版本？\n\n程序会重启，正在运行的任务会被中断。\n注意：数据库结构不会回退，旧版本可能无法识别新版写入的数据。",
-      )
-    )
-      return;
+    const ok = await confirm({
+      title: "回滚到上一版本？",
+      description: "即将恢复上一版本的程序备份并重启服务。",
+      impacts: ["程序会重启，正在运行的任务会被中断。", "数据库结构不会回退，旧版本可能无法识别新版写入的数据。"],
+      confirmLabel: "确认回滚",
+      variant: "destructive",
+    });
+    if (!ok) return;
     void lifecycle.startRollback(info.current);
   };
 
@@ -243,14 +252,14 @@ export function UpdateCard() {
           </Button>
           <Button
             size="sm"
-            onClick={doUpdate}
+            onClick={() => void doUpdate()}
             disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
           >
             <DownloadIcon className="size-4" />
             {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
           </Button>
           {info?.has_backup && (
-            <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
+            <Button variant="ghost" size="sm" onClick={() => void doRollback()} disabled={busy || restarting}>
               <RotateCcwIcon className="size-4" />
               回滚到上一版本
             </Button>

@@ -8,6 +8,7 @@ import {
   isCompanyScopeKind,
   normalizeCompanyScopeValue,
 } from "../company-scope";
+import { formatRewriteMatchSummary, isSensitiveRewriteRule, sanitizeRewriteRuleFields } from "../rewrite-rules";
 import { redactBody, redactUrl } from "../traffic-utils";
 import type {
   Activity,
@@ -2682,17 +2683,31 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
+  const redactMockRewriteRule = (r: ProxyRewriteRule): ProxyRewriteRule => {
+    const sensitive = isSensitiveRewriteRule(r);
+    return {
+      ...r,
+      sensitive,
+      has_match_pattern: Boolean(r.match_pattern),
+      has_replace_value: Boolean(r.replace_value),
+      match_pattern: sensitive ? "" : r.match_pattern,
+      replace_value: sensitive ? "" : r.replace_value,
+      masked_summary: sensitive ? formatRewriteMatchSummary(r, false) : undefined,
+    };
+  };
   if (path === "/traffic/rewrite-rules" && m === "GET") {
     const active = mockGlobalRewriteRules.filter((r) => r.enabled).length;
     return {
-      rules: [...mockGlobalRewriteRules].sort((a, b2) => a.priority - b2.priority || a.id - b2.id),
+      rules: [...mockGlobalRewriteRules]
+        .sort((a, b2) => a.priority - b2.priority || a.id - b2.id)
+        .map(redactMockRewriteRule),
       traffic_capture: mockSettings.traffic_capture,
       active_rewrite_rules: active,
     };
   }
   if (path === "/traffic/rewrite-rules" && m === "POST") {
     const now = new Date().toISOString();
-    const created: ProxyRewriteRule = {
+    const created: ProxyRewriteRule = sanitizeRewriteRuleFields({
       id: ++mockRewriteNextId,
       name: String(b.name ?? ""),
       priority: Number(b.priority ?? 100),
@@ -2708,9 +2723,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       replace_value: String(b.replace_value ?? ""),
       created_at: now,
       updated_at: now,
-    };
+    });
     mockGlobalRewriteRules.push(created);
-    return created;
+    return redactMockRewriteRule(created);
   }
   if (path === "/traffic/rewrite-rules/reorder" && m === "POST") {
     const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
@@ -2719,7 +2734,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (rule) rule.priority = (idx + 1) * 10;
     });
     mockGlobalRewriteRules.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
-    return { ok: true, rules: mockGlobalRewriteRules };
+    return { ok: true, rules: mockGlobalRewriteRules.map(redactMockRewriteRule) };
   }
   if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "toggle" && m === "POST") {
     const id = Number(seg[2]);
@@ -2727,17 +2742,41 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (rule) rule.enabled = Boolean(b.enabled);
     return { ok: true, enabled: Boolean(b.enabled) };
   }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "reveal" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+    if (!rule) return { error: "not found" };
+    return { id: rule.id, match_pattern: rule.match_pattern, replace_value: rule.replace_value };
+  }
   if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "PUT") {
     const id = Number(seg[2]);
     const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
     if (idx >= 0) {
-      mockGlobalRewriteRules[idx] = {
-        ...mockGlobalRewriteRules[idx],
+      const existing = mockGlobalRewriteRules[idx];
+      const nextSection = String(b.section ?? existing.section) as ProxyRewriteRule["section"];
+      const nextAction = String(b.action ?? existing.action) as ProxyRewriteRule["action"];
+      const updated = sanitizeRewriteRuleFields({
+        ...existing,
         ...b,
+        section: nextSection,
+        action: nextAction,
+        match_pattern:
+          b.match_pattern !== undefined
+            ? String(b.match_pattern)
+            : nextSection === existing.section
+              ? existing.match_pattern
+              : "",
+        replace_value:
+          b.replace_value !== undefined
+            ? String(b.replace_value)
+            : nextSection === existing.section
+              ? existing.replace_value
+              : "",
         id,
         updated_at: new Date().toISOString(),
-      };
-      return mockGlobalRewriteRules[idx];
+      });
+      mockGlobalRewriteRules[idx] = updated;
+      return redactMockRewriteRule(updated);
     }
     return { error: "not found" };
   }
@@ -2752,11 +2791,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (!mockTaskRewriteRules.has(taskId)) mockTaskRewriteRules.set(taskId, []);
     const list = mockTaskRewriteRules.get(taskId)!;
     if (seg.length === 3 && m === "GET") {
-      return { rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id) };
+      return {
+        rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id).map(redactMockRewriteRule),
+      };
     }
     if (seg.length === 3 && m === "POST") {
       const now = new Date().toISOString();
-      const created: ProxyRewriteRule = {
+      const created: ProxyRewriteRule = sanitizeRewriteRuleFields({
         id: ++mockRewriteNextId,
         task_id: taskId,
         name: String(b.name ?? ""),
@@ -2773,9 +2814,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         replace_value: String(b.replace_value ?? ""),
         created_at: now,
         updated_at: now,
-      };
+      });
       list.push(created);
-      return created;
+      return redactMockRewriteRule(created);
     }
     if (seg.length === 4 && seg[3] === "reorder" && m === "POST") {
       const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
@@ -2784,7 +2825,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         if (rule) rule.priority = (idx + 1) * 10;
       });
       list.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
-      return { ok: true, rules: list };
+      return { ok: true, rules: list.map(redactMockRewriteRule) };
     }
     if (seg.length === 5 && seg[4] === "toggle" && m === "POST") {
       const rid = Number(seg[3]);
@@ -2792,12 +2833,42 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (rule) rule.enabled = Boolean(b.enabled);
       return { ok: true, enabled: Boolean(b.enabled) };
     }
+    if (seg.length === 5 && seg[4] === "reveal" && m === "POST") {
+      const rid = Number(seg[3]);
+      const rule = list.find((r) => r.id === rid);
+      if (!rule) return { error: "not found" };
+      return { id: rule.id, match_pattern: rule.match_pattern, replace_value: rule.replace_value };
+    }
     if (seg.length === 4 && m === "PUT") {
       const rid = Number(seg[3]);
       const idx = list.findIndex((r) => r.id === rid);
       if (idx >= 0) {
-        list[idx] = { ...list[idx], ...b, id: rid, task_id: taskId, updated_at: new Date().toISOString() };
-        return list[idx];
+        const existing = list[idx];
+        const nextSection = String(b.section ?? existing.section) as ProxyRewriteRule["section"];
+        const nextAction = String(b.action ?? existing.action) as ProxyRewriteRule["action"];
+        const updated = sanitizeRewriteRuleFields({
+          ...existing,
+          ...b,
+          section: nextSection,
+          action: nextAction,
+          match_pattern:
+            b.match_pattern !== undefined
+              ? String(b.match_pattern)
+              : nextSection === existing.section
+                ? existing.match_pattern
+                : "",
+          replace_value:
+            b.replace_value !== undefined
+              ? String(b.replace_value)
+              : nextSection === existing.section
+                ? existing.replace_value
+                : "",
+          id: rid,
+          task_id: taskId,
+          updated_at: new Date().toISOString(),
+        });
+        list[idx] = updated;
+        return redactMockRewriteRule(updated);
       }
       return { error: "not found" };
     }
@@ -2931,59 +3002,69 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/traffic/export/har" && m === "POST") {
-    const ids = Array.isArray(b.ids) ? (b.ids as string[]) : [];
+    const rawIds = Array.isArray(b.ids)
+      ? (b.ids as unknown[]).filter((id): id is string => typeof id === "string")
+      : [];
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const raw of rawIds) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ids.push(id);
+    }
+    if (ids.length === 0) throw new Error("请选择至少一条流量记录");
     const isBinaryMime = (ct: string) =>
       /^(?:image\/|audio\/|video\/|font\/|application\/(?:octet-stream|pdf|zip|gzip|x-gzip|x-tar|x-7z-compressed|x-rar|x-msdownload|msword|vnd\.ms-|vnd\.openxmlformats-officedocument\.|protobuf|x-protobuf|grpc|msgpack|cbor|bson|wasm))/i.test(
         ct.split(";")[0]?.trim() ?? "",
       );
     let omittedBodies = 0;
-    const entries = ids
-      .map((id) => mockExchangeById.get(id))
-      .filter((e): e is NonNullable<typeof e> => Boolean(e))
-      .map((e) => {
-        const mimeType = e.content_type || "application/octet-stream";
-        const binaryResp = e.resp_len > 0 && isBinaryMime(mimeType);
-        const omitComment = "Body omitted from redacted HAR export: binary content cannot be reliably redacted";
-        if (binaryResp) omittedBodies += 1;
-        return {
-          startedDateTime: new Date(e.ts).toISOString(),
-          time: 0,
-          request: {
-            method: e.method,
-            url: redactUrl(e.url),
-            httpVersion: "HTTP/1.1",
-            cookies: [],
-            headers: [{ name: "Host", value: e.host }],
-            queryString: [],
-            headersSize: -1,
-            bodySize: 0,
-          },
-          response: {
-            status: e.status,
-            statusText: "",
-            httpVersion: "HTTP/1.1",
-            cookies: [],
-            headers: [{ name: "Content-Type", value: mimeType }],
-            content: binaryResp
-              ? {
-                  size: e.resp_len,
-                  mimeType,
-                  comment: omitComment,
-                }
-              : {
-                  size: e.resp_len,
-                  mimeType,
-                  text: redactBody(D.trafficDetail.resp, e.content_type),
-                },
-            redirectURL: "",
-            headersSize: -1,
-            bodySize: e.resp_len,
-          },
-          cache: {},
-          timings: { send: 0, wait: 0, receive: 0 },
-          ...(binaryResp ? { comment: `response ${omitComment}` } : {}),
-        };
-      });
+    const matched = ids.map((id) => mockExchangeById.get(id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
+    if (matched.length === 0) throw new Error("未找到可导出的流量记录");
+    const entries = matched.map((e) => {
+      const mimeType = e.content_type || "application/octet-stream";
+      const binaryResp = e.resp_len > 0 && isBinaryMime(mimeType);
+      const omitComment = "Body omitted from redacted HAR export: binary content cannot be reliably redacted";
+      if (binaryResp) omittedBodies += 1;
+      return {
+        startedDateTime: new Date(e.ts).toISOString(),
+        time: 0,
+        request: {
+          method: e.method,
+          url: redactUrl(e.url),
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Host", value: e.host }],
+          queryString: [],
+          headersSize: -1,
+          bodySize: 0,
+        },
+        response: {
+          status: e.status,
+          statusText: "",
+          httpVersion: "HTTP/1.1",
+          cookies: [],
+          headers: [{ name: "Content-Type", value: mimeType }],
+          content: binaryResp
+            ? {
+                size: e.resp_len,
+                mimeType,
+                comment: omitComment,
+              }
+            : {
+                size: e.resp_len,
+                mimeType,
+                text: redactBody(D.trafficDetail.resp, e.content_type),
+              },
+          redirectURL: "",
+          headersSize: -1,
+          bodySize: e.resp_len,
+        },
+        cache: {},
+        timings: { send: 0, wait: 0, receive: 0 },
+        ...(binaryResp ? { comment: `response ${omitComment}` } : {}),
+      };
+    });
     return {
       log: {
         version: "1.2",
@@ -3215,13 +3296,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const rid = q.get("resource_id") || "";
     const act = q.get("action") || "";
     const actor = (q.get("actor") || "").toLowerCase();
-    const filtered = mockGovernanceAuditEvents.filter(
-      (ev) =>
-        (!rt || ev.resource_type === rt) &&
-        (!rid || ev.resource_id === rid) &&
-        (!act || ev.action === act) &&
-        (!actor || ev.actor.toLowerCase().includes(actor)),
-    );
+    const fromMs = q.get("from") ? Date.parse(q.get("from")!) : Number.NaN;
+    const toMs = q.get("to") ? Date.parse(q.get("to")!) : Number.NaN;
+    const toBeforeMs = q.get("to_before") ? Date.parse(q.get("to_before")!) : Number.NaN;
+    const filtered = mockGovernanceAuditEvents.filter((ev) => {
+      if (rt && ev.resource_type !== rt) return false;
+      if (rid && ev.resource_id !== rid) return false;
+      if (act && ev.action !== act) return false;
+      if (actor && !ev.actor.toLowerCase().includes(actor)) return false;
+      const evMs = Date.parse(ev.decided_at);
+      if (!Number.isNaN(fromMs) && evMs < fromMs) return false;
+      if (!Number.isNaN(toMs) && evMs > toMs) return false;
+      if (!Number.isNaN(toBeforeMs) && evMs >= toBeforeMs) return false;
+      return true;
+    });
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;
