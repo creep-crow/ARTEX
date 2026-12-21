@@ -10,7 +10,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -43,38 +42,19 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 // only exit for folded cold nodes. Shared by the current task overview and the
 // read-only related-task overview (§2 cross-task reuse).
 func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]any, moreIDs []int64) {
-	ads, err := store.ActiveDigests()
-	if err != nil || len(ads) == 0 {
+	items, err := store.ActiveDigestSummaries()
+	if err != nil || len(items) == 0 {
 		return nil, nil
 	}
-	type dg struct {
-		id        int64
-		entry     map[string]any
-		freshness int64 // max member id (ids are monotonic ≈ creation time)
-	}
-	items := make([]dg, 0, len(ads))
-	for _, d := range ads {
-		var p struct {
-			Body string `json:"body"`
-		}
-		_ = json.Unmarshal(d.Payload, &p)
-		ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
-		var fresh int64
-		if len(ms) > 0 {
-			fresh = ms[len(ms)-1]
-		}
-		items = append(items, dg{
-			id:        d.ID,
-			entry:     map[string]any{"id": d.ID, "body": p.Body, "member_count": len(ms)},
-			freshness: fresh,
-		})
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].freshness > items[j].freshness })
 	for i, it := range items {
 		if i < cap {
-			shown = append(shown, it.entry)
+			shown = append(shown, map[string]any{
+				"id":           it.ID,
+				"body":         it.Body,
+				"member_count": it.MemberCount,
+			})
 		} else {
-			moreIDs = append(moreIDs, it.id)
+			moreIDs = append(moreIDs, it.ID)
 		}
 	}
 	return shown, moreIDs
@@ -92,10 +72,34 @@ func hiddenMembersFor(store *db.ExplorationStore) func(int64) bool {
 		return func(int64) bool { return false }
 	}
 	var hot map[int64]bool
-	if cg, _, err := loadColdGraph(store); err == nil {
+	if cg, _, err := loadColdGraphMeta(store); err == nil {
 		hot = cg.hotSet()
 	}
 	return func(id int64) bool { _, c := covered[id]; return c && !hot[id] }
+}
+
+// hiddenMembersAndEdges computes the render-time hidden predicate, the list of
+// currently hidden node IDs (covered && !hot), and the store's exploration edges
+// while querying exploration_edges at most once. When there are no active digest
+// covers, it skips loading node metadata and fetches edges once directly.
+func hiddenMembersAndEdges(store *db.ExplorationStore) (hidden func(int64) bool, hiddenIDs []int64, edges []db.Edge) {
+	covered, err := store.CoveredMembers()
+	if err != nil || len(covered) == 0 {
+		edges, _ = store.Edges(5000)
+		return func(int64) bool { return false }, nil, edges
+	}
+	var hot map[int64]bool
+	if cg, es, err := loadColdGraphMeta(store); err == nil {
+		hot = cg.hotSet()
+		edges = es
+	}
+	hiddenIDs = make([]int64, 0, len(covered))
+	for id := range covered {
+		if !hot[id] {
+			hiddenIDs = append(hiddenIDs, id)
+		}
+	}
+	return func(id int64) bool { _, c := covered[id]; return c && !hot[id] }, hiddenIDs, edges
 }
 
 // resolveDigest finds a digest node by id in the current task, else in a direct
