@@ -92,6 +92,15 @@ func TestInterceptDetailHTTP(t *testing.T) {
 	if err := d.DeleteConversation(conv.ID); err != nil {
 		t.Fatal(err)
 	}
+	retainedDetailReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d", sourceID), "", true)
+	var retainedDetail db.InterceptDetail
+	if retainedDetailReply.Code != 200 || json.Unmarshal(retainedDetailReply.Body.Bytes(), &retainedDetail) != nil || retainedDetail.ConversationID != nil || retainedDetail.ConvTitle != "approval navigation" || retainedDetail.Audit == nil {
+		t.Fatalf("retained detail after conversation delete: %d %s", retainedDetailReply.Code, retainedDetailReply.Body.String())
+	}
+	deletedNoQueryReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d/execution", sourceID), "", true)
+	if deletedNoQueryReply.Code != 410 || !strings.Contains(deletedNoQueryReply.Body.String(), "对话已被删除") {
+		t.Fatalf("deleted conversation without query param: %d %s", deletedNoQueryReply.Code, deletedNoQueryReply.Body.String())
+	}
 	deletedReply := do(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d/execution?conversation=%d", sourceID, conv.ID), "", true)
 	if deletedReply.Code != 410 || !strings.Contains(deletedReply.Body.String(), "对话已被删除") {
 		t.Fatalf("deleted conversation: %d %s", deletedReply.Code, deletedReply.Body.String())
@@ -111,10 +120,10 @@ func TestInterceptDetailHTTP(t *testing.T) {
 		}
 	}
 	decisionPath := fmt.Sprintf("/api/intercept/pending/%d/decide", id)
-	if r := do(http.MethodPost, decisionPath, `{"decision":"denied"}`, true); r.Code != 200 {
+	if r := do(http.MethodPost, decisionPath, `{"decision":"denied","rationale":"denied in detail test"}`, true); r.Code != 200 {
 		t.Fatalf("decide: %d %s", r.Code, r.Body.String())
 	}
-	if r := do(http.MethodPost, decisionPath, `{"decision":"allowed"}`, true); r.Code != 409 {
+	if r := do(http.MethodPost, decisionPath, `{"decision":"allowed","rationale":"duplicate attempt"}`, true); r.Code != 409 {
 		t.Fatalf("duplicate decision: %d", r.Code)
 	}
 }

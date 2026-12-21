@@ -12,6 +12,7 @@ import {
   isNotFoundError,
 } from "@/lib/api-error";
 import type { ChatMention } from "@/lib/chat-mentions";
+import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
 import type {
@@ -22,6 +23,8 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetImportFormat,
+  AssetImportResponse,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -74,6 +77,7 @@ import type {
   MCPServer,
   MCPTool,
   MissingSkill,
+  ModelPricing,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
@@ -81,6 +85,9 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyRewriteRule,
+  ProxyRewriteRuleInput,
+  ProxyRewriteRulesResp,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -267,10 +274,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
 }
 
 function interceptPageQuery(page: number, size: number, filter: InterceptApprovalFilter) {
-  const query = new URLSearchParams({ page: String(page), size: String(size) });
-  if (filter.status) query.set("status", filter.status);
-  if (filter.decision_source) query.set("decision_source", filter.decision_source);
-  return query.toString();
+  return buildInterceptFilterParams(filter, { page: String(page), size: String(size) }).toString();
 }
 
 export const api = {
@@ -301,6 +305,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    rewriteRules?: ProxyRewriteRuleInput[];
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -315,6 +320,7 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      rewrite_rules: input.rewriteRules ?? [], // 任务级代理 Match & Replace 规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
@@ -369,9 +375,13 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
-  archiveTasks: (taskIds: string[]) =>
-    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
+  archiveTask: (id: string, options?: { include_llm_records?: boolean }) =>
+    post<TaskArchive>(`/tasks/${id}/archive`, options),
+  archiveTasks: (taskIds: string[], options?: { include_llm_records?: boolean }) =>
+    post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", {
+      task_ids: taskIds,
+      ...(options?.include_llm_records !== undefined ? { include_llm_records: options.include_llm_records } : {}),
+    }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
   restoreTaskArchives: (archiveIds: number[]) =>
     post<{ items: ArchiveBatchItem[] }>("/task-archives/restore/batch", { archive_ids: archiveIds }),
@@ -462,6 +472,20 @@ export const api = {
   toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
 
+  // ---- 任务级代理 Match & Replace 规则（总览）----
+  taskRewriteRules: (id: string) =>
+    get<{ rules: ProxyRewriteRule[] | null }>(`/tasks/${id}/rewrite-rules`).then((r) => arr(r.rules)),
+  createTaskRewriteRule: (id: string, rule: ProxyRewriteRuleInput) =>
+    post<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules`, rule),
+  updateTaskRewriteRule: (id: string, ruleId: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/tasks/${id}/rewrite-rules/${ruleId}`, rule),
+  deleteTaskRewriteRule: (id: string, ruleId: number) =>
+    del<{ deleted: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}`),
+  toggleTaskRewriteRule: (id: string, ruleId: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
+  reorderTaskRewriteRules: (id: string, ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
+
   // 本任务测试范围列表（含继承自来源任务的范围）。
   taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
@@ -528,6 +552,120 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
+  importAssets: async (opts: {
+    file?: File | null;
+    content?: string;
+    url?: string;
+    filename?: string;
+    format?: AssetImportFormat;
+    baseUrl?: string;
+    companyId?: number;
+    dryRun: boolean;
+  }): Promise<AssetImportResponse> => {
+    if (MOCK) {
+      const base = opts.baseUrl?.trim() || "https://api.acme.com";
+      const cleanBase = base.replace(/\/+$/, "");
+      return {
+        dry_run: opts.dryRun,
+        committed: !opts.dryRun,
+        detected_format: opts.format && opts.format !== "auto" ? opts.format : "openapi",
+        detected_label:
+          opts.format === "swagger"
+            ? "Swagger 2.0"
+            : opts.format === "postman"
+              ? "Postman v2.1"
+              : opts.format === "urls"
+                ? "URL 列表"
+                : opts.format === "csv"
+                  ? "CSV 列表"
+                  : "OpenAPI 3.0",
+        filename: opts.file?.name ?? opts.filename ?? "acme-api-openapi.yaml",
+        services_total: 1,
+        endpoints_total: 4,
+        total_assets: 5,
+        new_count: 3,
+        existing_count: 2,
+        error_count: 0,
+        truncated: false,
+        total_before_cap: 5,
+        imported_services: opts.dryRun ? undefined : 1,
+        imported_endpoints: opts.dryRun ? undefined : 4,
+        company_id: opts.companyId,
+        items: [
+          { type: "service", url: cleanBase, param_count: 0, status: "existing" },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "query", name: "page", type: "integer" },
+              { location: "query", name: "status", type: "string" },
+            ],
+            param_count: 2,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "POST",
+            url: `${cleanBase}/v1/orders`,
+            params: [
+              { location: "body", name: "sku", type: "string" },
+              { location: "body", name: "quantity", type: "integer" },
+              { location: "body", name: "currency", type: "string" },
+              { location: "body", name: "coupon", type: "string" },
+            ],
+            param_count: 4,
+            status: "new",
+          },
+          {
+            type: "endpoint",
+            method: "GET",
+            url: `${cleanBase}/v1/users/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "existing",
+          },
+          {
+            type: "endpoint",
+            method: "DELETE",
+            url: `${cleanBase}/v1/sessions/{id}`,
+            params: [{ location: "path", name: "id", type: "string" }],
+            param_count: 1,
+            status: "new",
+          },
+        ],
+        errors: [],
+      };
+    }
+
+    const token = getToken();
+    if (opts.file) {
+      const fd = new FormData();
+      fd.append("file", opts.file);
+      if (opts.format && opts.format !== "auto") fd.append("format", opts.format);
+      if (opts.baseUrl?.trim()) fd.append("base_url", opts.baseUrl.trim());
+      if (opts.companyId && opts.companyId > 0) fd.append("company_id", String(opts.companyId));
+      fd.append("dry_run", opts.dryRun ? "true" : "false");
+      const r = await fetch("/api/assets/import", {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: fd,
+      });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body?.error || `导入失败 (${r.status})`);
+      return body as AssetImportResponse;
+    }
+
+    return post<AssetImportResponse>("/assets/import", {
+      content: opts.content ?? "",
+      url: opts.url ?? "",
+      filename: opts.filename ?? "",
+      format: opts.format ?? "auto",
+      base_url: opts.baseUrl?.trim() ?? "",
+      company_id: opts.companyId ?? 0,
+      dry_run: opts.dryRun,
+    });
+  },
   // task-scoped view of the same endpoint — server-side paginated like `assets`
   taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(
@@ -892,6 +1030,20 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // ---- 全局代理 Match & Replace 规则 ----
+  trafficRewriteRules: () =>
+    get<ProxyRewriteRulesResp>(`/traffic/rewrite-rules`).then((r) => ({
+      ...r,
+      rules: arr(r.rules),
+    })),
+  createTrafficRewriteRule: (rule: ProxyRewriteRuleInput) => post<ProxyRewriteRule>(`/traffic/rewrite-rules`, rule),
+  updateTrafficRewriteRule: (id: number, rule: ProxyRewriteRuleInput) =>
+    put<ProxyRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
+  deleteTrafficRewriteRule: (id: number) => del<{ deleted: boolean }>(`/traffic/rewrite-rules/${id}`),
+  toggleTrafficRewriteRule: (id: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+  reorderTrafficRewriteRules: (ids: number[]) =>
+    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/traffic/rewrite-rules/reorder`, { ids }),
   trafficBlob: async (hash: string): Promise<Uint8Array | null> => {
     if (MOCK) return null;
     const token = getToken();
@@ -1132,6 +1284,10 @@ export const api = {
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
+  // 可配置的模型单价表（USD / 1M tokens，用于仪表盘费用估算）。
+  llmPricing: () => get<{ pricing: ModelPricing[] }>("/llm/pricing").then((r) => arr(r?.pricing)),
+  saveLLMPricing: (pricing: ModelPricing[]) =>
+    put<{ pricing: ModelPricing[] }>("/llm/pricing", { pricing }).then((r) => arr(r?.pricing)),
   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
     post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
       provider,
@@ -1339,29 +1495,180 @@ export const api = {
 
   // ---- intercept rules ----
   interceptRules: () => get<{ rules: InterceptRule[] }>("/intercept/rules").then((r) => arr(r.rules)),
-  createInterceptRule: (rule: Omit<InterceptRule, "id" | "created_at" | "updated_at">) =>
-    post<InterceptRule>("/intercept/rules", rule),
-  updateInterceptRule: (id: number, rule: Omit<InterceptRule, "id" | "created_at" | "updated_at">) =>
-    put<InterceptRule>(`/intercept/rules/${id}`, rule),
-  deleteInterceptRule: (id: number) => del<{ deleted: number }>(`/intercept/rules/${id}`),
-  toggleInterceptRule: (id: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, { enabled }),
+  createInterceptRule: (
+    rule: Omit<
+      InterceptRule,
+      "id" | "created_at" | "updated_at" | "status" | "revoked_at" | "revoked_by" | "revocation_reason"
+    > & { reason?: string },
+  ) => post<InterceptRule>("/intercept/rules", rule),
+  updateInterceptRule: (
+    id: number,
+    rule: Omit<
+      InterceptRule,
+      "id" | "created_at" | "updated_at" | "status" | "revoked_at" | "revoked_by" | "revocation_reason"
+    > & { reason?: string },
+  ) => put<InterceptRule>(`/intercept/rules/${id}`, rule),
+  deleteInterceptRule: (id: number, reason?: string) =>
+    reason
+      ? post<{ deleted: number; revoked?: boolean; rule?: InterceptRule }>(`/intercept/rules/${id}/revoke`, { reason })
+      : del<{ deleted: number; revoked?: boolean; rule?: InterceptRule }>(`/intercept/rules/${id}`),
+  revokeInterceptRule: (id: number, reason: string) =>
+    post<{ deleted: number; revoked: boolean; rule: InterceptRule }>(`/intercept/rules/${id}/revoke`, { reason }),
+  toggleInterceptRule: (id: number, enabled: boolean, reason?: string) =>
+    post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, {
+      enabled,
+      ...(reason ? { reason } : {}),
+    }),
 
   // ---- asset intercept rules（资产拦截：全局黑名单） ----
   assetInterceptRules: () => get<{ rules: AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
-  createAssetInterceptRule: (rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
-    post<AssetInterceptRule>("/asset-intercept/rules", rule),
-  updateAssetInterceptRule: (id: number, rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
-    put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
-  deleteAssetInterceptRule: (id: number) => del<{ deleted: number }>(`/asset-intercept/rules/${id}`),
-  toggleAssetInterceptRule: (id: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
+  createAssetInterceptRule: (
+    rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note"> & { reason?: string },
+  ) => post<AssetInterceptRule>("/asset-intercept/rules", rule),
+  updateAssetInterceptRule: (
+    id: number,
+    rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note"> & { reason?: string },
+  ) => put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
+  deleteAssetInterceptRule: (id: number, reason?: string) =>
+    reason
+      ? post<{ deleted: number; revoked?: boolean; rule?: AssetInterceptRule }>(`/asset-intercept/rules/${id}/revoke`, {
+          reason,
+        })
+      : del<{ deleted: number; revoked?: boolean; rule?: AssetInterceptRule }>(`/asset-intercept/rules/${id}`),
+  revokeAssetInterceptRule: (id: number, reason: string) =>
+    post<{ deleted: number; revoked: boolean; rule: AssetInterceptRule }>(`/asset-intercept/rules/${id}/revoke`, {
+      reason,
+    }),
+  toggleAssetInterceptRule: (id: number, enabled: boolean, reason?: string) =>
+    post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, {
+      enabled,
+      ...(reason ? { reason } : {}),
+    }),
+
+  // ---- governance audit log (只读不可变策略审计日志) ----
+  governanceAuditEvents: (
+    page = 1,
+    size = 20,
+    filter: import("@/lib/types").GovernanceAuditFilter = {},
+  ): Promise<import("@/lib/types").GovernanceAuditPage> => {
+    const sp = new URLSearchParams();
+    sp.set("page", String(page));
+    sp.set("size", String(size));
+    if (filter.resource_type) sp.set("resource_type", filter.resource_type);
+    if (filter.resource_id) sp.set("resource_id", filter.resource_id);
+    if (filter.action) sp.set("action", filter.action);
+    if (filter.actor) sp.set("actor", filter.actor);
+    if (filter.from) sp.set("from", filter.from);
+    if (filter.to) sp.set("to", filter.to);
+    return get<import("@/lib/types").GovernanceAuditPage>(`/governance/audit-events?${sp}`).then((r) => ({
+      events: arr(r.events),
+      total: r.total ?? 0,
+      page: r.page ?? page,
+      page_size: r.page_size ?? size,
+    }));
+  },
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
-  interceptDecide: (id: number, decision: "allowed" | "denied") =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptDecide: (id: number, decision: "allowed" | "denied", rationale: string) =>
+    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision, rationale }),
+  interceptExport: async (
+    format: "csv" | "json",
+    filter: InterceptApprovalFilter = {},
+    taskId?: string,
+  ): Promise<Blob> => {
+    const query = buildInterceptFilterParams(filter, { format, task_id: taskId }).toString();
+    if (MOCK) {
+      const mockPath = taskId
+        ? `/intercept/task/${encodeURIComponent(taskId)}?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`
+        : `/intercept/history?${buildInterceptFilterParams(filter, { page: "1", size: "100" }).toString()}`;
+      const res = (await mockHandle("GET", mockPath)) as { items?: InterceptApprovalRow[] };
+      const rows = arr(res?.items);
+      if (format === "json") {
+        const records = rows.map((row) => ({
+          approval_id: row.id,
+          task_id: row.task_id ?? "",
+          conversation_id: row.conversation_id ?? null,
+          agent_name: row.agent_name,
+          tool_name: row.tool_name,
+          status: row.status,
+          decision_source:
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          resolution_type: row.resolution_type ?? "",
+          decided_by: row.decided_by ?? "",
+          decided_at: row.decided_at ?? null,
+          created_at: row.created_at,
+          reason: row.reason,
+          rationale: row.rationale ?? "",
+          rule_name: row.rule_name ?? "",
+        }));
+        return new Blob([JSON.stringify(records, null, 2)], { type: "application/json;charset=utf-8" });
+      }
+      const csvEscape = (v: string) => {
+        const safe = sanitizeCsvCell(v);
+        return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+      };
+      const header = [
+        "approval_id",
+        "task_id",
+        "conversation_id",
+        "agent_name",
+        "tool_name",
+        "status",
+        "decision_source",
+        "resolution_type",
+        "decided_by",
+        "decided_at",
+        "created_at",
+        "reason",
+        "rationale",
+        "rule_name",
+      ].join(",");
+      const lines = rows.map((row) =>
+        [
+          String(row.id),
+          csvEscape(row.task_id ?? ""),
+          row.conversation_id ? String(row.conversation_id) : "",
+          csvEscape(row.agent_name ?? ""),
+          csvEscape(row.tool_name ?? ""),
+          csvEscape(row.status),
+          csvEscape(
+            row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown"),
+          ),
+          csvEscape(row.resolution_type ?? ""),
+          csvEscape(row.decided_by ?? ""),
+          row.decided_at ?? "",
+          row.created_at ?? "",
+          csvEscape(row.reason ?? ""),
+          csvEscape(row.rationale ?? ""),
+          csvEscape(row.rule_name ?? ""),
+        ].join(","),
+      );
+      return new Blob([[header, ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    }
+    const token = getToken();
+    const r = await fetch(`/api/intercept/history/export?${query}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      let message = defaultMessageForStatus(r.status);
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        if (parsed.error) message = parsed.error;
+      } catch {
+        if (text.trim()) message = text.trim();
+      }
+      throw new ApiError({
+        message,
+        status: r.status,
+        path: `/intercept/history/export?${query}`,
+        method: "GET",
+      });
+    }
+    return r.blob();
+  },
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
@@ -1395,7 +1702,7 @@ export const api = {
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   },
-  interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
+  interceptSetToolConfig: async (enabledTools: string[], reason?: string): Promise<void> => {
     if (MOCK) return;
     const token = getToken();
     const r = await fetch("/api/intercept/tool-config", {
@@ -1404,14 +1711,14 @@ export const api = {
         "Content-Type": "application/json",
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
+      body: JSON.stringify({ enabled_tools: enabledTools, ...(reason ? { reason } : {}) }),
     });
     if (!r.ok) throw new Error(await r.text());
   },
 
   // ---- intercept LLM judge (模型兜底审批,全局配置) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),
-  interceptSetJudgeConfig: (cfg: JudgeConfig) => put<{ ok: boolean }>("/intercept/judge", cfg),
+  interceptSetJudgeConfig: (cfg: JudgeConfig & { reason?: string }) => put<{ ok: boolean }>("/intercept/judge", cfg),
   interceptJudgeUsage: (days = 30) => get<JudgeUsage>(`/intercept/judge/usage?days=${days}`),
 
   // ---- commands (tool execution history, any tool) ----
@@ -1457,6 +1764,6 @@ export const api = {
   // 留给用户显式点「检查更新」时用。
   checkUpdate: (force = false) => get<UpdateCheck>(`/update/check${force ? "?force=1" : ""}`),
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
-  applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
+  applyUpdate: () => post<{ ok: boolean; target: string; run_id?: number }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
 };

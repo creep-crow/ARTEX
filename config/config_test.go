@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -74,5 +75,64 @@ func TestAuditConfigPrecedence(t *testing.T) {
 	}
 	if !AuditRedactSecrets() {
 		t.Fatalf("env redact_secrets=true should override file")
+	}
+}
+
+func TestRedact(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		want      string
+		forbidSub []string
+	}{
+		{
+			name:      "valid_dsn_with_password",
+			in:        "postgres://artex:supersecret@127.0.0.1:5432/artex?sslmode=disable",
+			want:      "postgres://artex:****@127.0.0.1:5432/artex?sslmode=disable",
+			forbidSub: []string{"supersecret"},
+		},
+		{
+			name: "valid_dsn_without_password",
+			in:   "postgres://artex@127.0.0.1:5432/artex?sslmode=disable",
+			want: "postgres://artex@127.0.0.1:5432/artex?sslmode=disable",
+		},
+		{
+			name:      "malformed_dsn_invalid_escape",
+			in:        "postgres://artex:s3cr3t%zz@127.0.0.1:5432/artex?sslmode=disable",
+			want:      "postgres://artex:****@127.0.0.1:5432/artex?sslmode=disable",
+			forbidSub: []string{"s3cr3t%zz"},
+		},
+		{
+			name:      "malformed_dsn_invalid_port_and_at_in_password",
+			in:        "postgres://artex:p@ss:word@127.0.0.1:badport/artex",
+			want:      "postgres://artex:****@127.0.0.1:badport/artex",
+			forbidSub: []string{"p@ss:word"},
+		},
+		{
+			name:      "malformed_dsn_userinfo_without_colon",
+			in:        "postgres://rawtokenonly@127.0.0.1:badport/artex",
+			want:      "postgres://****@127.0.0.1:badport/artex",
+			forbidSub: []string{"rawtokenonly"},
+		},
+		{
+			name:      "libpq_key_value_dsn",
+			in:        "host=127.0.0.1 port=5432 user=artex password=kv_secret_123 dbname=artex",
+			want:      "host=127.0.0.1 port=5432 user=artex password=**** dbname=artex",
+			forbidSub: []string{"kv_secret_123"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Redact(tc.in)
+			if got != tc.want {
+				t.Fatalf("Redact(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			for _, f := range tc.forbidSub {
+				if f != "" && strings.Contains(got, f) {
+					t.Errorf("Redact(%q) leaked %q in %q", tc.in, f, got)
+				}
+			}
+		})
 	}
 }

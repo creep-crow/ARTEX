@@ -22,6 +22,8 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  ModelPricing,
+  ProxyRewriteRule,
   ScopeRow,
   Task,
   TaskArchive,
@@ -46,6 +48,146 @@ const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
+const mockInterceptRules = D.interceptRules.map((r) => ({
+  ...structuredClone(r),
+  status: "active" as "active" | "revoked",
+  revoked_at: undefined as string | undefined,
+  revoked_by: undefined as string | undefined,
+  revocation_reason: undefined as string | undefined,
+}));
+const mockAssetInterceptRules = [
+  {
+    id: 1,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".gov",
+    note: "内置：禁止对政府域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 2,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".gov.cn",
+    note: "内置：禁止对政府域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 3,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".edu",
+    note: "内置：禁止对教育域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 4,
+    enabled: true,
+    kind: "fuzzy_domain",
+    pattern: ".edu.cn",
+    note: "内置：禁止对教育域名执行测试",
+    builtin: true,
+    status: "active" as "active" | "revoked",
+    revoked_at: undefined as string | undefined,
+    revoked_by: undefined as string | undefined,
+    revocation_reason: undefined as string | undefined,
+    created_at: "2026-04-01T00:00:00Z",
+    updated_at: "2026-04-01T00:00:00Z",
+  },
+  {
+    id: 5,
+    enabled: false,
+    kind: "cidr",
+    pattern: "10.250.0.0/16",
+    note: "旧隔离网段（已撤销示例）",
+    builtin: false,
+    status: "revoked" as "active" | "revoked",
+    revoked_at: "2026-04-12T08:15:00Z",
+    revoked_by: "sec.admin@corp.internal",
+    revocation_reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    created_at: "2026-04-02T00:00:00Z",
+    updated_at: "2026-04-12T08:15:00Z",
+  },
+];
+const mockGovernanceAuditEvents: Array<{
+  id: number;
+  event_id: string;
+  resource_type: string;
+  resource_id: string;
+  action: string;
+  actor: string;
+  actor_role: string;
+  decided_at: string;
+  reason: string;
+  before_snapshot: unknown;
+  after_snapshot: unknown;
+}> = [
+  {
+    id: 103,
+    event_id: "evt-gov-20260412-03",
+    resource_type: "asset_intercept_rule",
+    resource_id: "5",
+    action: "rule.revoked",
+    actor: "sec.admin@corp.internal",
+    actor_role: "security_admin",
+    decided_at: "2026-04-12T08:15:00Z",
+    reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    before_snapshot: { id: 5, kind: "cidr", pattern: "10.250.0.0/16", enabled: true, status: "active" },
+    after_snapshot: {
+      id: 5,
+      kind: "cidr",
+      pattern: "10.250.0.0/16",
+      enabled: false,
+      status: "revoked",
+      revoked_by: "sec.admin@corp.internal",
+      revocation_reason: "网段已迁出生产边界，改由新 CIDR 规则覆盖",
+    },
+  },
+  {
+    id: 102,
+    event_id: "evt-gov-20260411-02",
+    resource_type: "intercept_rule",
+    resource_id: "1",
+    action: "rule.updated",
+    actor: "ARTEX",
+    actor_role: "admin",
+    decided_at: "2026-04-11T14:32:10Z",
+    reason: "收紧高危破坏性命令拦截优先级至 100",
+    before_snapshot: { id: 1, name: "禁止高危删除", priority: 50, action: "deny", enabled: true, status: "active" },
+    after_snapshot: { id: 1, name: "禁止高危删除", priority: 100, action: "deny", enabled: true, status: "active" },
+  },
+  {
+    id: 101,
+    event_id: "evt-gov-20260410-01",
+    resource_type: "settings",
+    resource_id: "global",
+    action: "config.updated",
+    actor: "ARTEX",
+    actor_role: "admin",
+    decided_at: "2026-04-10T09:05:00Z",
+    reason: "更新全局出站代理配置（凭据已脱敏）",
+    before_snapshot: { global_proxy: "" },
+    after_snapshot: { global_proxy: "http://[REDACTED]:[REDACTED]@proxy.corp.internal:8080" },
+  },
+];
 
 const nowISO = new Date().toISOString();
 const mockTrafficPresets: TrafficFilterPreset[] = [
@@ -150,6 +292,88 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+const mockSettings = structuredClone(D.settings);
+let mockRewriteNextId = 100;
+const mockGlobalRewriteRules: ProxyRewriteRule[] = [
+  {
+    id: 1,
+    name: "Acme API Bearer 认证",
+    priority: 10,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "api.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Authorization",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "Bearer eyJhbGciOiJIUzI1NiJ9.mock-token-value",
+    created_at: "2026-12-20T08:00:00Z",
+    updated_at: "2026-12-20T08:00:00Z",
+  },
+  {
+    id: 2,
+    name: "Bug Bounty 标识头",
+    priority: 20,
+    enabled: true,
+    scope_type: "wildcard_host",
+    scope_pattern: "*.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "add",
+    match_key: "X-Bug-Bounty",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "researcher-01",
+    created_at: "2026-12-20T08:05:00Z",
+    updated_at: "2026-12-20T08:05:00Z",
+  },
+  {
+    id: 3,
+    name: "Admin 会话 Cookie",
+    priority: 30,
+    enabled: false,
+    scope_type: "exact_host",
+    scope_pattern: "admin.acme.com",
+    methods: [],
+    section: "request_header",
+    action: "set",
+    match_key: "Cookie",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "sid=s3cr3t-admin-session-99",
+    created_at: "2026-12-20T08:10:00Z",
+    updated_at: "2026-12-20T08:10:00Z",
+  },
+  {
+    id: 4,
+    name: "移除响应 CSP 限制",
+    priority: 40,
+    enabled: true,
+    scope_type: "exact_host",
+    scope_pattern: "www.acme.com",
+    methods: [],
+    section: "response_header",
+    action: "remove",
+    match_key: "Content-Security-Policy",
+    match_mode: "string",
+    match_pattern: "",
+    replace_value: "",
+    created_at: "2026-12-20T08:15:00Z",
+    updated_at: "2026-12-20T08:15:00Z",
+  },
+];
+const mockTaskRewriteRules = new Map<number, ProxyRewriteRule[]>();
+let mockModelPricing: ModelPricing[] = [
+  {
+    model: "claude-opus-4-8",
+    input_per_million: 15,
+    output_per_million: 75,
+    cache_read_per_million: 1.5,
+    cache_write_per_million: 18.75,
+  },
+];
 
 // ── 关联流量证据(finding traffic) ─────────────────────────────────────────────
 // 后端把请求/响应快照独立存到 evidence 表,前端详情页用 FindingTrafficPanel 展示。
@@ -1648,44 +1872,141 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { ok: true };
   }
 
+  // ── 可配置的模型定价（demo）──
+  if (path === "/llm/pricing" && m === "GET") return { pricing: structuredClone(mockModelPricing) };
+  if (path === "/llm/pricing" && m === "PUT") {
+    const incoming = Array.isArray(b.pricing) ? (b.pricing as ModelPricing[]) : [];
+    mockModelPricing = incoming.map((item) => ({
+      model: String(item.model ?? "").trim(),
+      input_per_million: Number(item.input_per_million ?? 0),
+      output_per_million: Number(item.output_per_million ?? 0),
+      cache_read_per_million: Number(item.cache_read_per_million ?? 0),
+      cache_write_per_million: Number(item.cache_write_per_million ?? 0),
+    }));
+    return { pricing: structuredClone(mockModelPricing) };
+  }
+
   // ── 全局 llm_usage 聚合（仪表盘新版视图，demo）──
-  if (path === "/tokens/usage")
+  if (path === "/tokens/usage") {
+    const dayOffset = (delta: number) => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - delta);
+      return d.toISOString().slice(0, 10);
+    };
     return {
       by_profile: [
         {
-          profile_name: "default",
-          calls: 60,
-          tasks: 4,
-          input_tokens: 1570000,
-          output_tokens: 110000,
-          cache_read_tokens: 1120000,
-          cache_write_tokens: 140000,
+          profile_name: "Claude Opus 4.8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
       daily: [
         {
-          profile_name: "default",
-          date: "2026-08-18",
-          input_tokens: 520000,
-          output_tokens: 38000,
-          cache_read_tokens: 370000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(2),
+          input_tokens: 420000,
+          output_tokens: 30000,
+          cache_read_tokens: 310000,
+          cache_write_tokens: 45000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-19",
-          input_tokens: 640000,
-          output_tokens: 45000,
-          cache_read_tokens: 460000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(1),
+          input_tokens: 510000,
+          output_tokens: 36000,
+          cache_read_tokens: 390000,
+          cache_write_tokens: 48000,
         },
         {
-          profile_name: "default",
-          date: "2026-08-20",
-          input_tokens: 410000,
-          output_tokens: 27000,
-          cache_read_tokens: 290000,
+          profile_name: "Claude Opus 4.8",
+          date: dayOffset(0),
+          input_tokens: 320000,
+          output_tokens: 20000,
+          cache_read_tokens: 240000,
+          cache_write_tokens: 27000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(1),
+          input_tokens: 190000,
+          output_tokens: 14000,
+          cache_read_tokens: 110000,
+          cache_write_tokens: 12000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          date: dayOffset(0),
+          input_tokens: 130000,
+          output_tokens: 10000,
+          cache_read_tokens: 70000,
+          cache_write_tokens: 8000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          date: dayOffset(2),
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
+        },
+      ],
+      by_model: [
+        {
+          profile_name: "Claude Opus 4.8",
+          model: "claude-opus-4-8",
+          calls: 42,
+          tasks: 3,
+          input_tokens: 1250000,
+          output_tokens: 86000,
+          cache_read_tokens: 940000,
+          cache_write_tokens: 120000,
+        },
+        {
+          profile_name: "DeepSeek V4",
+          model: "deepseek-v4-flash",
+          calls: 18,
+          tasks: 1,
+          input_tokens: 320000,
+          output_tokens: 24000,
+          cache_read_tokens: 180000,
+          cache_write_tokens: 20000,
+        },
+        {
+          profile_name: "legacy-sonnet",
+          model: "claude-sonnet-4-legacy",
+          calls: 9,
+          tasks: 1,
+          input_tokens: 180000,
+          output_tokens: 15000,
+          cache_read_tokens: 95000,
+          cache_write_tokens: 18000,
         },
       ],
     };
+  }
 
   // ── 按模型 token 用量（demo：一条示例）──
   if (path === "/llm/records/by-model")
@@ -2366,6 +2687,132 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
+  if (path === "/traffic/rewrite-rules" && m === "GET") {
+    const active = mockGlobalRewriteRules.filter((r) => r.enabled).length;
+    return {
+      rules: [...mockGlobalRewriteRules].sort((a, b2) => a.priority - b2.priority || a.id - b2.id),
+      traffic_capture: mockSettings.traffic_capture,
+      active_rewrite_rules: active,
+    };
+  }
+  if (path === "/traffic/rewrite-rules" && m === "POST") {
+    const now = new Date().toISOString();
+    const created: ProxyRewriteRule = {
+      id: ++mockRewriteNextId,
+      name: String(b.name ?? ""),
+      priority: Number(b.priority ?? 100),
+      enabled: b.enabled !== false,
+      scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+      scope_pattern: String(b.scope_pattern ?? ""),
+      methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+      section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+      action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+      match_key: String(b.match_key ?? ""),
+      match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+      match_pattern: String(b.match_pattern ?? ""),
+      replace_value: String(b.replace_value ?? ""),
+      created_at: now,
+      updated_at: now,
+    };
+    mockGlobalRewriteRules.push(created);
+    return created;
+  }
+  if (path === "/traffic/rewrite-rules/reorder" && m === "POST") {
+    const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+    ids.forEach((id, idx) => {
+      const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+      if (rule) rule.priority = (idx + 1) * 10;
+    });
+    mockGlobalRewriteRules.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+    return { ok: true, rules: mockGlobalRewriteRules };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 4 && seg[3] === "toggle" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockGlobalRewriteRules.find((r) => r.id === id);
+    if (rule) rule.enabled = Boolean(b.enabled);
+    return { ok: true, enabled: Boolean(b.enabled) };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "PUT") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) {
+      mockGlobalRewriteRules[idx] = {
+        ...mockGlobalRewriteRules[idx],
+        ...b,
+        id,
+        updated_at: new Date().toISOString(),
+      };
+      return mockGlobalRewriteRules[idx];
+    }
+    return { error: "not found" };
+  }
+  if (seg[0] === "traffic" && seg[1] === "rewrite-rules" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const idx = mockGlobalRewriteRules.findIndex((r) => r.id === id);
+    if (idx >= 0) mockGlobalRewriteRules.splice(idx, 1);
+    return { deleted: idx >= 0 };
+  }
+  if (seg[0] === "tasks" && seg[2] === "rewrite-rules") {
+    const taskId = Number(seg[1]);
+    if (!mockTaskRewriteRules.has(taskId)) mockTaskRewriteRules.set(taskId, []);
+    const list = mockTaskRewriteRules.get(taskId)!;
+    if (seg.length === 3 && m === "GET") {
+      return { rules: [...list].sort((a, b2) => a.priority - b2.priority || a.id - b2.id) };
+    }
+    if (seg.length === 3 && m === "POST") {
+      const now = new Date().toISOString();
+      const created: ProxyRewriteRule = {
+        id: ++mockRewriteNextId,
+        task_id: taskId,
+        name: String(b.name ?? ""),
+        priority: Number(b.priority ?? (list.length + 1) * 10),
+        enabled: b.enabled !== false,
+        scope_type: String(b.scope_type ?? "exact_host") as ProxyRewriteRule["scope_type"],
+        scope_pattern: String(b.scope_pattern ?? ""),
+        methods: Array.isArray(b.methods) ? (b.methods as string[]) : [],
+        section: String(b.section ?? "request_header") as ProxyRewriteRule["section"],
+        action: String(b.action ?? "set") as ProxyRewriteRule["action"],
+        match_key: String(b.match_key ?? ""),
+        match_mode: String(b.match_mode ?? "string") as ProxyRewriteRule["match_mode"],
+        match_pattern: String(b.match_pattern ?? ""),
+        replace_value: String(b.replace_value ?? ""),
+        created_at: now,
+        updated_at: now,
+      };
+      list.push(created);
+      return created;
+    }
+    if (seg.length === 4 && seg[3] === "reorder" && m === "POST") {
+      const ids = Array.isArray(b.ids) ? (b.ids as number[]) : [];
+      ids.forEach((id, idx) => {
+        const rule = list.find((r) => r.id === id);
+        if (rule) rule.priority = (idx + 1) * 10;
+      });
+      list.sort((a, b2) => a.priority - b2.priority || a.id - b2.id);
+      return { ok: true, rules: list };
+    }
+    if (seg.length === 5 && seg[4] === "toggle" && m === "POST") {
+      const rid = Number(seg[3]);
+      const rule = list.find((r) => r.id === rid);
+      if (rule) rule.enabled = Boolean(b.enabled);
+      return { ok: true, enabled: Boolean(b.enabled) };
+    }
+    if (seg.length === 4 && m === "PUT") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...b, id: rid, task_id: taskId, updated_at: new Date().toISOString() };
+        return list[idx];
+      }
+      return { error: "not found" };
+    }
+    if (seg.length === 4 && m === "DELETE") {
+      const rid = Number(seg[3]);
+      const idx = list.findIndex((r) => r.id === rid);
+      if (idx >= 0) list.splice(idx, 1);
+      return { deleted: idx >= 0 };
+    }
+  }
   if (path === "/traffic/presets" && m === "GET") {
     return { presets: structuredClone(mockTrafficPresets) };
   }
@@ -2489,6 +2936,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const size = Number(q.get("size") ?? "50") || 50;
     return {
       ...D.traffic,
+      enabled: mockSettings.traffic_capture,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
       total: filtered.length,
       page,
       size,
@@ -2563,8 +3012,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       },
     };
   }
-  if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "GET") {
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
+  if (path === "/settings" && m === "PUT") {
+    Object.assign(mockSettings, b);
+    return {
+      ...mockSettings,
+      active_rewrite_rules: mockGlobalRewriteRules.filter((r) => r.enabled).length,
+    };
+  }
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
@@ -2586,12 +3046,34 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── LLM ──
-  if (path === "/llm/records" && m === "GET") return { records: mockLLMRecords, total: mockLLMRecords.length };
-  if (path === "/llm/records" && m === "DELETE") return { deleted: 0 };
+  if (path === "/llm/records" && m === "GET") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    const filtered = mockLLMRecords.filter((record) => {
+      if (unassigned) return !record.task_id;
+      if (rawTask) return record.task_id === rawTask;
+      return true;
+    });
+    return { records: filtered, total: filtered.length };
+  }
+  if (path === "/llm/records" && m === "DELETE") {
+    const rawTask = (q.get("task") ?? "").trim();
+    const unassigned = q.get("unassigned") === "true" || q.get("unassigned") === "1" || rawTask === "unassigned";
+    let deleted = 0;
+    for (let i = mockLLMRecords.length - 1; i >= 0; i--) {
+      const match = unassigned ? !mockLLMRecords[i].task_id : rawTask !== "" && mockLLMRecords[i].task_id === rawTask;
+      if (match) {
+        mockLLMRecords.splice(i, 1);
+        deleted++;
+      }
+    }
+    return { deleted };
+  }
   if (path === "/llm/records/tasks") {
     const counts = new Map<string, number>();
     for (const record of mockLLMRecords) {
-      if (record.task_id) counts.set(record.task_id, (counts.get(record.task_id) ?? 0) + 1);
+      const key = record.task_id || "unassigned";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
     }
     return { tasks: [...counts].map(([task_id, count]) => ({ task_id, count })) };
   }
@@ -2742,10 +3224,171 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── visibility ──
   if (seg[0] === "visibility" && m === "GET") return { agents: [] };
 
+  // ── governance audit log ──
+  if (path === "/governance/audit-events" && m === "GET") {
+    const rt = q.get("resource_type") || "";
+    const rid = q.get("resource_id") || "";
+    const act = q.get("action") || "";
+    const actor = (q.get("actor") || "").toLowerCase();
+    const filtered = mockGovernanceAuditEvents.filter(
+      (ev) =>
+        (!rt || ev.resource_type === rt) &&
+        (!rid || ev.resource_id === rid) &&
+        (!act || ev.action === act) &&
+        (!actor || ev.actor.toLowerCase().includes(actor)),
+    );
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
+    const offset = (page - 1) * size;
+    return {
+      events: filtered.slice(offset, offset + size),
+      total: filtered.length,
+      page,
+      page_size: size,
+    };
+  }
+
+  // ── asset intercept rules ──
+  if (path === "/asset-intercept/rules" && m === "GET") return { rules: mockAssetInterceptRules };
+  if (path === "/asset-intercept/rules" && m === "POST") {
+    const nextId = Math.max(0, ...mockAssetInterceptRules.map((r) => r.id)) + 1;
+    const now = new Date().toISOString();
+    const created = {
+      id: nextId,
+      enabled: b.enabled !== undefined ? Boolean(b.enabled) : true,
+      kind: String(b.kind ?? "fuzzy_domain"),
+      pattern: String(b.pattern ?? ""),
+      note: String(b.note ?? ""),
+      builtin: false,
+      status: "active" as const,
+      revoked_at: undefined,
+      revoked_by: undefined,
+      revocation_reason: undefined,
+      created_at: now,
+      updated_at: now,
+    };
+    mockAssetInterceptRules.push(created);
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(nextId),
+      action: "rule.created",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: String(b.reason ?? ""),
+      before_snapshot: null,
+      after_snapshot: created,
+    });
+    return created;
+  }
+  if (seg[0] === "asset-intercept" && seg[1] === "rules" && seg[3] === "revoke" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockAssetInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (!String(b.reason ?? "").trim()) throw new Error("撤销规则必须填写变更原因");
+    const before = structuredClone(rule);
+    const now = new Date().toISOString();
+    rule.status = "revoked";
+    rule.enabled = false;
+    rule.revoked_at = now;
+    rule.revoked_by = "ARTEX";
+    rule.revocation_reason = String(b.reason).trim();
+    rule.updated_at = now;
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(id),
+      action: "rule.revoked",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: rule.revocation_reason,
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { deleted: id, revoked: true, rule };
+  }
+  if (seg[0] === "asset-intercept" && seg[1] === "rules" && seg[3] === "toggle" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockAssetInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (rule.builtin && !b.enabled && !String(b.reason ?? "").trim()) {
+      throw new Error("停用内置保护规则必须填写变更原因");
+    }
+    const before = structuredClone(rule);
+    rule.enabled = !!b.enabled;
+    rule.updated_at = new Date().toISOString();
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "asset_intercept_rule",
+      resource_id: String(id),
+      action: "rule.toggled",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: rule.updated_at,
+      reason: String(b.reason ?? "").trim(),
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { ok: true, enabled: rule.enabled };
+  }
+
   // ── intercept ──
-  if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
-  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
+  if (path === "/intercept/rules" && m === "GET") return { rules: mockInterceptRules };
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "revoke" && m === "POST") {
+    const id = Number(seg[2]);
+    const rule = mockInterceptRules.find((r) => r.id === id);
+    if (!rule) throw new Error("规则不存在");
+    if (!String(b.reason ?? "").trim()) throw new Error("撤销规则必须填写变更原因");
+    const before = structuredClone(rule);
+    const now = new Date().toISOString();
+    rule.status = "revoked";
+    rule.enabled = false;
+    rule.revoked_at = now;
+    rule.revoked_by = "ARTEX";
+    rule.revocation_reason = String(b.reason).trim();
+    rule.updated_at = now;
+    mockGovernanceAuditEvents.unshift({
+      id: Date.now(),
+      event_id: `evt-mock-${Date.now()}`,
+      resource_type: "intercept_rule",
+      resource_id: String(id),
+      action: "rule.revoked",
+      actor: "ARTEX",
+      actor_role: "admin",
+      decided_at: now,
+      reason: rule.revocation_reason,
+      before_snapshot: before,
+      after_snapshot: structuredClone(rule),
+    });
+    return { deleted: id, revoked: true, rule };
+  }
+  if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle") {
+    const id = Number(seg[2]);
+    const rule = mockInterceptRules.find((r) => r.id === id);
+    if (rule) {
+      const before = structuredClone(rule);
+      rule.enabled = b.enabled !== undefined ? Boolean(b.enabled) : true;
+      mockGovernanceAuditEvents.unshift({
+        id: Date.now(),
+        event_id: `evt-mock-${Date.now()}`,
+        resource_type: "intercept_rule",
+        resource_id: String(id),
+        action: "rule.toggled",
+        actor: "ARTEX",
+        actor_role: "admin",
+        decided_at: new Date().toISOString(),
+        reason: String(b.reason ?? "").trim(),
+        before_snapshot: before,
+        after_snapshot: structuredClone(rule),
+      });
+    }
     return { ok: true, enabled: b.enabled ?? true };
+  }
   if (path === "/intercept/pending" && m === "GET")
     return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {
@@ -2753,12 +3396,22 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
     if (row?.status !== "pending") throw new Error("审批已处理或不存在，请刷新记录");
     if (b.decision !== "allowed" && b.decision !== "denied") throw new Error("无效审批动作");
+    const rationale = typeof b.rationale === "string" ? b.rationale.trim() : "";
+    if (!rationale) throw new Error("rationale 不能为空");
+    if (Array.from(rationale).length > 1000) throw new Error("rationale 长度不能超过 1000 个字符");
+    const resolutionType = b.decision === "allowed" ? "human_approved" : "human_denied";
     row.status = b.decision;
     row.decided_at = new Date().toISOString();
+    row.resolution_type = resolutionType;
+    row.decided_by = "ARTEX";
+    row.rationale = rationale;
     const detail = mockInterceptDetails[id];
     if (detail) {
       detail.effective_action = b.decision === "allowed" ? "allow" : "deny";
-      detail.decision_reason = b.decision === "allowed" ? "人工允许执行" : "人工拒绝执行";
+      detail.decision_reason = rationale;
+      detail.resolution_type = resolutionType;
+      detail.decided_by = "ARTEX";
+      detail.rationale = rationale;
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "演示模式未执行工具。" : "";
     }
@@ -2774,19 +3427,40 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";
+    const resolutionType = q.get("resolution_type") || "";
+    const toolName = (q.get("tool_name") || "").trim();
+    const decidedBy = (q.get("decided_by") || "").trim();
+    const from = (q.get("from") || "").trim();
+    const to = (q.get("to") || "").trim();
     if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("无效审批状态");
     if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("无效判定来源");
+    if (
+      resolutionType &&
+      !["human_approved", "human_denied", "auto_allowed", "auto_denied", "timeout", "canceled"].includes(resolutionType)
+    ) {
+      throw new Error("无效裁决类型");
+    }
+    const fromMs = from ? Date.parse(from) : Number.NaN;
+    const toMs = to ? Date.parse(to) : Number.NaN;
+    if (from && Number.isNaN(fromMs)) throw new Error("无效起始时间");
+    if (to && Number.isNaN(toMs)) throw new Error("无效结束时间");
     const filtered = mockInterceptHistory.filter((row) => {
       const source =
         row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown");
+      const createdMs = Date.parse(row.created_at);
       return (
         (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
         (!status || row.status === status) &&
-        (!decisionSource || source === decisionSource)
+        (!decisionSource || source === decisionSource) &&
+        (!resolutionType || row.resolution_type === resolutionType) &&
+        (!toolName || row.tool_name === toolName) &&
+        (!decidedBy || row.decided_by === decidedBy) &&
+        (!from || (!Number.isNaN(createdMs) && createdMs >= fromMs)) &&
+        (!to || (!Number.isNaN(createdMs) && createdMs <= toMs))
       );
     });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource)
-      return { items: filtered, total: filtered.length };
+    const hasFilter = Boolean(status || decisionSource || resolutionType || toolName || decidedBy || from || to);
+    if (!q.has("page") && !q.has("size") && !hasFilter) return { items: filtered, total: filtered.length };
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;

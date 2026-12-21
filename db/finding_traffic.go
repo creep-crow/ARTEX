@@ -268,6 +268,79 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	return out, rows.Err()
 }
 
+// FindingExportEvidence holds the point-in-time version, report, and ordered
+// traffic bindings for one finding staged for export.
+type FindingExportEvidence struct {
+	FindingID     int64
+	Version       int64
+	ReportVersion int64
+	Report        string
+	Bindings      []FindingTrafficBinding
+}
+
+// FindingsExportEvidenceTx loads versions, reports, and ordered traffic
+// bindings for all requested findingIDs using two batched ANY($1::bigint[])
+// queries inside the caller's transaction. Returns ErrFindingNotFound if any
+// requested finding ID does not exist.
+func FindingsExportEvidenceTx(ctx context.Context, tx *sql.Tx, findingIDs []int64) (map[int64]*FindingExportEvidence, error) {
+	byID := make(map[int64]*FindingExportEvidence, len(findingIDs))
+	if len(findingIDs) == 0 {
+		return byID, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id, evidence_version, report_evidence_version, COALESCE(report, '')
+FROM findings WHERE id = ANY($1::bigint[])`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		item := &FindingExportEvidence{Bindings: []FindingTrafficBinding{}}
+		if err := rows.Scan(&item.FindingID, &item.Version, &item.ReportVersion, &item.Report); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		byID[item.FindingID] = item
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, id := range findingIDs {
+		if _, ok := byID[id]; !ok {
+			return nil, ErrFindingNotFound
+		}
+	}
+
+	bRows, err := tx.QueryContext(ctx, `SELECT b.id, b.finding_id, b.snapshot_id, b.role, b.note, b.position, b.created_at, to_jsonb(s)
+FROM finding_traffic_bindings b
+JOIN traffic_evidence_snapshots s ON s.id = b.snapshot_id
+WHERE b.finding_id = ANY($1::bigint[])
+ORDER BY b.finding_id, b.position, b.id`, findingIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer bRows.Close()
+	for bRows.Next() {
+		var b FindingTrafficBinding
+		var raw []byte
+		if err := bRows.Scan(&b.ID, &b.FindingID, &b.SnapshotID, &b.Role, &b.Note, &b.Position, &b.CreatedAt, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &b.Snapshot); err != nil {
+			return nil, err
+		}
+		if item, ok := byID[b.FindingID]; ok {
+			item.Bindings = append(item.Bindings, b)
+		}
+	}
+	if err := bRows.Err(); err != nil {
+		return nil, err
+	}
+	return byID, nil
+}
+
 func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
 	return

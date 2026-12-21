@@ -16,6 +16,16 @@ import (
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
 // as minimal ID stubs; all heavyweight task-owned rows move into the package.
+func snapshotIncludesLLMRecords(snapshot *TaskArchiveSnapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	if snapshot.StreamedTables["llm_records"] != "" {
+		return true
+	}
+	return rawRowCount(snapshot.Tables["llm_records"]) > 0
+}
+
 func (d *DB) CompleteTaskArchive(
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
@@ -68,8 +78,10 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
-		return err
+	if snapshotIncludesLLMRecords(snapshot) {
+		if _, err := tx.Exec(`DELETE FROM llm_records WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2`, strconv.FormatInt(taskID, 10), expID); err != nil {
 		return err
@@ -292,8 +304,10 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if err := restoreInterceptRows(tx, remappedTables["intercept_pending"]); err != nil {
+	if warning, err := restoreInterceptRows(tx, remappedTables["intercept_pending"]); err != nil {
 		return nil, err
+	} else {
+		warnings = append(warnings, warning...)
 	}
 	warningsRaw, _ := json.Marshal(warnings)
 	if _, err := tx.Exec(`UPDATE task_archives SET warnings=$2,phase='database_restored',progress=85,error='' WHERE id=$1`, archiveID, string(warningsRaw)); err != nil {
@@ -354,7 +368,7 @@ func decodeArchiveRows(raw json.RawMessage) ([]map[string]any, error) {
 }
 
 func rowExists(tx *sql.Tx, table string, id int64) bool {
-	if table != "task_categories" && table != "llm_profiles" && table != "companies" && table != "tasks" && table != "assets" {
+	if table != "task_categories" && table != "llm_profiles" && table != "companies" && table != "tasks" && table != "assets" && table != "intercept_rules" && table != "conversations" {
 		return false
 	}
 	var exists bool
@@ -665,11 +679,23 @@ func restoreTaskLLMProfiles(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	return warnings, nil
 }
 
-func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
+func ensureInterceptAuditMap(row map[string]any) map[string]any {
+	if audit, ok := row["audit"].(map[string]any); ok {
+		return audit
+	}
+	audit := map[string]any{}
+	row["audit"] = audit
+	return audit
+}
+
+func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 	rows, err := decodeArchiveRows(raw)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	warnings := []string{}
+	warnedRules := map[int64]bool{}
+	warnedConvs := map[int64]bool{}
 	for _, row := range rows {
 		// Archives predating approval snapshots lack this NOT NULL column.
 		if source, _ := row["decision_source"].(string); source == "" {
@@ -681,13 +707,40 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 			}
 			row["decision_source"] = source
 		}
+		if _, ok := row["decided_by"].(string); !ok {
+			row["decided_by"] = ""
+		}
+		if _, ok := row["resolution_type"].(string); !ok {
+			row["resolution_type"] = ""
+		}
+		if _, ok := row["rationale"].(string); !ok {
+			row["rationale"] = ""
+		}
+		if ruleID, _ := jsonInt64(row["rule_id"]); ruleID > 0 && !rowExists(tx, "intercept_rules", ruleID) {
+			row["rule_id"] = nil
+			ensureInterceptAuditMap(row)["original_rule_id"] = ruleID
+			if !warnedRules[ruleID] {
+				warnedRules[ruleID] = true
+				warnings = append(warnings, fmt.Sprintf("拦截规则 %d 已删除，审批记录已解除规则关联", ruleID))
+			}
+		}
+		if convID, _ := jsonInt64(row["conversation_id"]); convID > 0 && !rowExists(tx, "conversations", convID) {
+			row["conversation_id"] = nil
+			ensureInterceptAuditMap(row)["original_conversation_id"] = convID
+			if !warnedConvs[convID] {
+				warnedConvs[convID] = true
+				warnings = append(warnings, fmt.Sprintf("会话 %d 已删除，审批记录已解除会话关联", convID))
+			}
+		}
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"
+			row["resolution_type"] = ResolutionTimeout
 			row["reason"] = "任务归档期间审批已超时"
 			row["decided_at"] = time.Now().UTC()
 			if audit, ok := row["audit"].(map[string]any); ok {
 				audit["effective_action"] = "deny"
 				audit["decision_reason"] = "任务归档期间审批已超时"
+				audit["resolution_type"] = ResolutionTimeout
 				audit["execution_status"] = "not_executed"
 			}
 		} else if audit, ok := row["audit"].(map[string]any); ok && audit["execution_status"] == "awaiting_result" {
@@ -696,11 +749,11 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 		}
 	}
 	if len(rows) == 0 {
-		return nil
+		return warnings, nil
 	}
 	encoded, _ := json.Marshal(rows)
 	_, err = tx.Exec(`INSERT INTO intercept_pending SELECT * FROM json_populate_recordset(NULL::intercept_pending,$1::json)`, string(encoded))
-	return err
+	return warnings, err
 }
 
 func liveTaskExists(tx *sql.Tx, id int64) bool {

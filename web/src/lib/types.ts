@@ -108,6 +108,7 @@ export interface TaskArchive {
   error?: string;
   warnings?: string[];
   format_version: number;
+  include_llm_records?: boolean;
   sha256?: string;
   original_size: number;
   compressed_size: number;
@@ -842,12 +843,35 @@ export interface ProfileDayUsage {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+}
+
+// Global per-(profile, model) token spend from the llm_usage ledger.
+export interface ProfileModelUsage {
+  profile_name: string;
+  model: string;
+  calls: number;
+  tasks: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+// Operator-configured per-model USD pricing rates (per 1M tokens).
+export interface ModelPricing {
+  model: string;
+  input_per_million: number;
+  output_per_million: number;
+  cache_read_per_million: number;
+  cache_write_per_million: number;
 }
 
 // Response of GET /api/tokens/usage — the dashboard's "new" (llm_usage) token view.
 export interface UsageStats {
   by_profile: ProfileUsage[];
   daily: ProfileDayUsage[];
+  by_model?: ProfileModelUsage[];
 }
 
 // Per-model token usage for one task (GET /api/llm/records/by-model), from the
@@ -910,6 +934,7 @@ export interface TrafficResp {
   page?: number;
   size?: number;
   exchanges?: TrafficExchange[];
+  active_rewrite_rules?: number;
 }
 
 // Full raw request/response of one exchange (lazy-loaded on row select).
@@ -922,6 +947,45 @@ export interface TrafficDetail {
 export interface TrafficHost {
   host: string;
   count: number;
+}
+
+export type ProxyRewriteScopeType = "exact_host" | "wildcard_host" | "url_regex";
+export type ProxyRewriteSection =
+  | "request_header"
+  | "request_query"
+  | "request_body"
+  | "response_header"
+  | "response_body";
+export type ProxyRewriteAction = "add" | "set" | "replace" | "remove";
+export type ProxyRewriteMatchMode = "string" | "regex";
+
+export interface ProxyRewriteRuleInput {
+  name: string;
+  priority: number;
+  enabled: boolean;
+  scope_type: ProxyRewriteScopeType;
+  scope_pattern: string;
+  methods?: string[];
+  section: ProxyRewriteSection;
+  action: ProxyRewriteAction;
+  match_key: string;
+  match_mode: ProxyRewriteMatchMode;
+  match_pattern: string;
+  replace_value: string;
+}
+
+export interface ProxyRewriteRule extends ProxyRewriteRuleInput {
+  id: number;
+  task_id?: number;
+  methods: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProxyRewriteRulesResp {
+  rules: ProxyRewriteRule[];
+  traffic_capture: boolean;
+  active_rewrite_rules: number;
 }
 
 export interface TrafficFilterConfig {
@@ -957,12 +1021,19 @@ export interface TrafficFilterPreset {
   created_at: string;
   updated_at: string;
 }
-
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  active_rewrite_rules?: number;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
+  llm_record_redact_patterns?: string; // 自定义审计脱敏正则（换行分隔）
+  llm_record_max_capture_bytes?: number; // HTTP 原文单次抓包字节上限
+  archive_include_llm_records?: boolean; // 任务归档是否显式导出脱敏后的 llm_records（默认 false）
+  llm_records_retention_days?: number; // llm_records 留存天数（0=不自动清理）
+  llm_usage_retention_days?: number; // llm_usage 留存天数（0=不自动清理）
+  server_logs_retention_days?: number; // server_logs 留存天数（0=不自动清理）
+  retention_prune_interval_minutes?: number; // 后台留存清理周期（分钟）
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
@@ -1059,7 +1130,7 @@ export interface NotificationDelivery {
   id: number;
   finding_id: string;
   event_kind: string; // finding_created | finding_status_changed
-  channel_id: number;
+  channel_id: number | null;
   channel_name: string;
   channel_kind: string;
   state: "pending" | "sending" | "sent" | "failed" | "skipped";
@@ -1306,6 +1377,8 @@ export type InterceptAction = "allow" | "deny" | "ask";
 export type InterceptMatchTarget = "tool_name" | "tool_input";
 export type InterceptMatchType = "string" | "regex";
 
+export type RuleLifecycleStatus = "active" | "revoked";
+
 export interface InterceptRule {
   id: number;
   name: string;
@@ -1319,6 +1392,10 @@ export interface InterceptRule {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  status?: RuleLifecycleStatus;
+  revoked_at?: string;
+  revoked_by?: string;
+  revocation_reason?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1353,12 +1430,58 @@ export interface AssetInterceptRule {
   pattern: string;
   note: string;
   builtin: boolean;
+  status?: RuleLifecycleStatus;
+  revoked_at?: string;
+  revoked_by?: string;
+  revocation_reason?: string;
   created_at: string;
   updated_at: string;
 }
 
+// ---- Governance Audit Log（不可变策略变更审计日志） ----
+export interface GovernanceAuditEvent {
+  id: number;
+  event_id: string;
+  resource_type: string;
+  resource_id: string;
+  action: string;
+  actor: string;
+  actor_role: string;
+  decided_at: string;
+  reason: string;
+  before_snapshot: unknown;
+  after_snapshot: unknown;
+}
+
+export interface GovernanceAuditFilter {
+  resource_type?: string;
+  resource_id?: string;
+  action?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface GovernanceAuditPage {
+  events: GovernanceAuditEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type InterceptResolutionType =
+  | "human_approved"
+  | "human_denied"
+  | "auto_allowed"
+  | "auto_denied"
+  | "timeout"
+  | "canceled";
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1403,6 +1526,11 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  resolution_type?: InterceptResolutionType;
+  tool_name?: string;
+  decided_by?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1550,6 +1678,9 @@ export interface InterceptAudit {
   initial_reason: string;
   effective_action?: "allow" | "deny";
   decision_reason?: string;
+  decided_by?: string;
+  resolution_type?: InterceptResolutionType | "";
+  rationale?: string;
   rule_name?: string;
   config_digest?: string;
   profile_id?: number;
@@ -1646,6 +1777,8 @@ export interface UpdateCheck {
 
 /** /api/update/stream 推送的一条更新进度。 */
 export interface UpdateProgress {
+  /** 单调递增的更新运行 ID，用于过滤旧尝试遗留的失败快照。 */
+  run_id?: number;
   phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
   /** 仅下载阶段有意义（0-100）；其余阶段为 -1。 */
   percent: number;
@@ -1661,4 +1794,53 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+// ---- Multi-format asset import (OpenAPI / Swagger / Postman / URL / CSV) ----
+
+export type AssetImportFormat = "auto" | "openapi" | "swagger" | "postman" | "urls" | "csv";
+
+export interface AssetImportParam {
+  location: string;
+  name: string;
+  type?: string;
+  value?: string;
+}
+
+export interface AssetImportItem {
+  type: "service" | "endpoint";
+  method?: string;
+  url: string;
+  page_title?: string;
+  params?: AssetImportParam[];
+  param_count: number;
+  status: "new" | "existing";
+}
+
+export interface AssetImportError {
+  location: string;
+  line?: number;
+  message: string;
+}
+
+export interface AssetImportResponse {
+  dry_run: boolean;
+  committed: boolean;
+  detected_format: string;
+  detected_label: string;
+  filename?: string;
+  services_total: number;
+  endpoints_total: number;
+  total_assets: number;
+  new_count: number;
+  existing_count: number;
+  error_count: number;
+  truncated: boolean;
+  total_before_cap: number;
+  imported_services?: number;
+  imported_endpoints?: number;
+  company_id?: number;
+  company_name?: string;
+  items: AssetImportItem[];
+  errors: AssetImportError[];
 }

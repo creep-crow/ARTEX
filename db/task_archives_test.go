@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 type archiveJSONTestRows struct {
@@ -464,5 +466,276 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 	}
 	if !foundClass {
 		t.Fatalf("archive finding class %q missing", vulnclass)
+	}
+}
+
+func TestTaskArchiveExcludesLLMRecordsByDefaultAndRedactsOptIn(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTask("archive redact task", "verify default exclude and opt-in redact", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_, _ = d.Exec(`DELETE FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID))
+		_ = d.DeleteTask(task.ID)
+	})
+
+	// Insert a pre-existing unredacted row directly to prove archive export scrubs legacy rows too.
+	if err := d.InsertLLMRecord(&LLMRecord{
+		TaskID:       fmt.Sprint(task.ID),
+		Model:        "archive-redact-model",
+		SessionID:    "archive-redact-session",
+		Status:       "ok",
+		RequestBody:  `{"prompt":"Authorization: Bearer legacy-secret-99999 SSN 123-45-6789"}`,
+		ResponseBody: `{"text":"sk-ant-api03-legacysecret123456"}`,
+		RawRequest:   `{"api_key":"raw-legacy-api-key","user":"alice@corp.internal"}`,
+		RawResponse:  `data: {"token":"ghp_1234567890abcdefghij123456"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default SnapshotTaskArchive excludes llm_records completely.
+	defaultSnap, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultSnap.DataCounts["llm_records"] != 0 || rawRowCount(defaultSnap.Tables["llm_records"]) != 0 {
+		t.Fatalf("default archive should exclude llm_records: count=%d raw=%s", defaultSnap.DataCounts["llm_records"], string(defaultSnap.Tables["llm_records"]))
+	}
+	if _, ok := defaultSnap.StreamedTables["llm_records"]; ok {
+		t.Fatal("default archive must not register streamed llm_records")
+	}
+
+	// Explicit opt-in exports redacted NDJSON rows.
+	customRedactor, err := redact.New([]string{`\b\d{3}-\d{2}-\d{4}\b`, `[A-Za-z0-9._%+-]+@corp\.internal`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ndjson bytes.Buffer
+	optInSnap, err := d.SnapshotTaskArchiveWithOptions(task.ID, TaskArchiveSnapshotOptions{
+		IncludeLLMRecords: true,
+		LLMRecordsWriter:  &ndjson,
+		Redactor:          customRedactor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if optInSnap.DataCounts["llm_records"] != 1 || optInSnap.StreamedTables["llm_records"] != TaskArchiveLLMRecordsPath {
+		t.Fatalf("unexpected opt-in metadata: counts=%v streamed=%v", optInSnap.DataCounts, optInSnap.StreamedTables)
+	}
+	exported := ndjson.String()
+	for _, secret := range []string{
+		"legacy-secret-99999",
+		"123-45-6789",
+		"sk-ant-api03-legacysecret123456",
+		"raw-legacy-api-key",
+		"alice@corp.internal",
+		"ghp_1234567890abcdefghij123456",
+	} {
+		if strings.Contains(exported, secret) {
+			t.Errorf("exported llm_records.ndjson leaked secret %q: %s", secret, exported)
+		}
+	}
+	if !strings.Contains(exported, redact.Placeholder) {
+		t.Fatalf("exported llm_records.ndjson missing redaction placeholder: %s", exported)
+	}
+
+	// Full archive -> restore round-trip under the default policy (llm_records excluded):
+	// CompleteTaskArchive must NOT delete online llm_records when they are not captured
+	// in the archive snapshot, and RestoreTaskArchive must succeed with online llm_records intact.
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='snapshot_database',progress=10 WHERE id=$1`, queued.ID, Archiving); err != nil {
+		t.Fatal(err)
+	}
+	defaultCommitSnap, err := d.SnapshotTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(queued.ID, defaultCommitSnap, "/tmp/test-default-policy.tar.zst", "sha256-default", 100, 50); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := d.GetTask(task.ID); err != nil || live != nil {
+		t.Fatalf("archived task must be hidden after default archive, got %+v, %v", live, err)
+	}
+	var onlineCountAfterArchive int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&onlineCountAfterArchive); err != nil {
+		t.Fatal(err)
+	}
+	if onlineCountAfterArchive != 1 {
+		t.Fatalf("default archive deleted unarchived online llm_records: count=%d, want 1", onlineCountAfterArchive)
+	}
+
+	if _, err := d.QueueTaskArchiveRestore(queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='restore_database',progress=40 WHERE id=$1`, queued.ID, Restoring); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.RestoreTaskArchive(queued.ID, defaultCommitSnap, 0); err != nil {
+		t.Fatalf("RestoreTaskArchive under default policy failed: %v", err)
+	}
+	if err := d.CompleteTaskArchiveRestore(queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	restoredTask, err := d.GetTask(task.ID)
+	if err != nil || restoredTask == nil {
+		t.Fatalf("restored task missing after default archive restore: task=%+v err=%v", restoredTask, err)
+	}
+	var onlineCountAfterRestore int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM llm_records WHERE task_id=$1`, fmt.Sprint(task.ID)).Scan(&onlineCountAfterRestore); err != nil {
+		t.Fatal(err)
+	}
+	if onlineCountAfterRestore != 1 {
+		t.Fatalf("online llm_records missing after default archive restore: count=%d, want 1", onlineCountAfterRestore)
+	}
+}
+
+func TestTaskArchiveRestoreWithDeletedInterceptRuleAndConversation(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTaskWithOptions("archive intercept fk", "restore with deleted rule", TaskCreateOptions{Name: "intercept-archive-task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule, err := d.CreateInterceptRule("temp-archive-rule", "tool_input", "string", "echo", "deny", "denied by temp rule", 10, true, false, 60, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := d.CreateConversation("temp-archive-conv", "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingID, err := d.CreateDecidedIntercept(rule.ID, conv.ID, fmt.Sprint(task.ID), "worker", "bash", []byte(`{"cmd":"echo hi"}`), "denied", "denied by temp rule", &InterceptAudit{
+		InitialAction:   "deny",
+		RuleName:        rule.Name,
+		ExecutionStatus: "not_executed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, pendingID)
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+		_, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID)
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID)
+	})
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='snapshot_database',progress=10 WHERE id=$1`, queued.ID, Archiving); err != nil {
+		t.Fatal(err)
+	}
+	var llmRecords bytes.Buffer
+	snap, err := d.SnapshotTaskArchiveWithLLMRecords(task.ID, &llmRecords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(queued.ID, snap, "/tmp/test-intercept-archive.tar.zst", "sha256", 123, 64); err != nil {
+		t.Fatal(err)
+	}
+	// Hard-delete the intercept rule row directly (DeleteInterceptRule now soft-deletes)
+	// and delete the conversation while the task is archived to exercise missing-FK restore.
+	if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteConversation(conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.QueueTaskArchiveRestore(queued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state=$2,phase='restore_database',progress=40 WHERE id=$1`, queued.ID, Restoring); err != nil {
+		t.Fatal(err)
+	}
+	warnings, err := d.RestoreTaskArchiveWithLLMRecords(queued.ID, snap, 0, bytes.NewReader(llmRecords.Bytes()))
+	if err != nil {
+		t.Fatalf("RestoreTaskArchive failed after deleting rule/conversation: %v", err)
+	}
+	if len(warnings) < 2 {
+		t.Fatalf("expected warnings for deleted rule and conversation, got %v", warnings)
+	}
+	archiveRow, err := d.GetTaskArchive(queued.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(archiveRow.Warnings) < 2 {
+		t.Fatalf("expected task_archives.warnings to persist warnings, got %v", archiveRow.Warnings)
+	}
+	detail, err := d.GetInterceptDetail(pendingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail == nil {
+		t.Fatal("restored intercept_pending row missing")
+	}
+	if detail.RuleID != nil || detail.ConversationID != nil {
+		t.Fatalf("expected nil rule_id and conversation_id, got rule_id=%v conv_id=%v", detail.RuleID, detail.ConversationID)
+	}
+	if detail.Audit == nil || detail.Audit.OriginalRuleID != rule.ID || detail.Audit.OriginalConversationID != conv.ID {
+		t.Fatalf("expected original IDs preserved in audit, got %+v", detail.Audit)
+	}
+}
+
+func TestDeleteConversationPreservesInterceptPendingAudit(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	conv, err := d.CreateConversation("audit-retention-conv", "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := d.CreateDecidedIntercept(0, conv.ID, "conv-delete-audit", "agent", "bash", []byte(`{"cmd":"id"}`), "allowed", "ok", &InterceptAudit{
+		InitialAction:   "allow",
+		ExecutionStatus: "succeeded",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id)
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID)
+	})
+	if err := d.DeleteConversation(conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.GetInterceptDetail(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("intercept_pending row was cascaded instead of preserved")
+	}
+	if got.ConversationID != nil {
+		t.Fatalf("expected conversation_id=nil after conversation deletion, got %v", *got.ConversationID)
 	}
 }

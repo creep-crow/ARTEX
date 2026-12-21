@@ -158,29 +158,87 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	return d.SaveProfileAudited(context.Background(), p, GovernanceAuditInput{})
+}
+
+// SaveProfileAudited inserts or updates an LLM profile and appends a redacted
+// governance audit event in the same SQL transaction.
+func (d *DB) SaveProfileAudited(ctx context.Context, p *LLMProfile, audit GovernanceAuditInput) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
 	r := p.Retry.Clamped()
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var beforeSnap []byte
+	action := "profile.created"
+	var id int64
 	if p.ID == 0 {
-		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
+		err := tx.QueryRowContext(ctx, `INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id`,
 			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS).Scan(&id)
-		return id, err
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		action = "profile.updated"
+		id = p.ID
+		var before LLMProfile
+		if err := scanProfile(tx.QueryRowContext(ctx, `SELECT `+profileCols+` FROM llm_profiles WHERE id=$1 FOR UPDATE`, p.ID), &before.APIKeyHint, &before); err == nil {
+			if raw, merr := marshalSnapshot(RedactLLMProfile(&before)); merr == nil {
+				beforeSnap = raw
+			}
+		} else if err != sql.ErrNoRows {
+			return 0, err
+		}
+		if p.APIKey == "" {
+			_, err = tx.ExecContext(ctx, `UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
+				p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+				r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
+				p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+				r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+		}
+		if err != nil {
+			return 0, err
+		}
 	}
-	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
-		return p.ID, err
+
+	var after LLMProfile
+	var afterSnap []byte
+	if err := scanProfile(tx.QueryRowContext(ctx, `SELECT `+profileCols+` FROM llm_profiles WHERE id=$1`, id), &after.APIKeyHint, &after); err == nil {
+		afterSnap, err = marshalSnapshot(RedactLLMProfile(&after))
+		if err != nil {
+			return 0, err
+		}
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
-	return p.ID, err
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "llm_profile",
+		ResourceID:     fmt.Sprintf("%d", id),
+		Action:         action,
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 var (
@@ -199,6 +257,10 @@ func (d *DB) DeleteProfile(id int64) error {
 // the profile row lock. A bound prevents a continuously changing workload from
 // keeping an HTTP request alive forever.
 func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
+	return d.DeleteProfileContextAudited(ctx, id, GovernanceAuditInput{})
+}
+
+func (d *DB) DeleteProfileContextAudited(ctx context.Context, id int64, audit GovernanceAuditInput) error {
 	const (
 		maxAttempts = 8
 		maxDuration = 15 * time.Second
@@ -209,7 +271,7 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		retry, err := d.deleteProfile(ctx, id)
+		retry, err := d.deleteProfile(ctx, id, audit)
 		if err != nil || !retry {
 			return err
 		}
@@ -217,7 +279,7 @@ func (d *DB) DeleteProfileContext(ctx context.Context, id int64) error {
 	return fmt.Errorf("%w: profile %d", ErrLLMProfileReferencesChanged, id)
 }
 
-func (d *DB) deleteProfile(ctx context.Context, id int64) (bool, error) {
+func (d *DB) deleteProfile(ctx context.Context, id int64, audit GovernanceAuditInput) (bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -257,14 +319,14 @@ FOR UPDATE`, id)
 		return false, err
 	}
 
-	var isDefault bool
-	if err := tx.QueryRowContext(ctx, `SELECT is_default FROM llm_profiles WHERE id=$1 FOR UPDATE`, id).Scan(&isDefault); err != nil {
+	var beforeProfile LLMProfile
+	if err := scanProfile(tx.QueryRowContext(ctx, `SELECT `+profileCols+` FROM llm_profiles WHERE id=$1 FOR UPDATE`, id), &beforeProfile.APIKeyHint, &beforeProfile); err != nil {
 		if err == sql.ErrNoRows {
 			return false, ErrLLMProfileNotFound
 		}
 		return false, err
 	}
-	if isDefault {
+	if beforeProfile.IsDefault {
 		return false, ErrActiveLLMProfileDelete
 	}
 
@@ -389,6 +451,21 @@ WHERE id=$1`, task.id, next); err != nil {
 			return false, err
 		}
 	}
+	beforeSnap, err := marshalSnapshot(RedactLLMProfile(&beforeProfile))
+	if err != nil {
+		return false, err
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "llm_profile",
+		ResourceID:     fmt.Sprintf("%d", id),
+		Action:         "profile.deleted",
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+	}); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -417,20 +494,45 @@ func lockProfileReferenceRows(ctx context.Context, tx *sql.Tx, query string, pro
 
 // SetActiveProfile makes one profile the global default (single-default invariant).
 func (d *DB) SetActiveProfile(id int64) error {
-	tx, err := d.Begin()
+	return d.SetActiveProfileAudited(context.Background(), id, GovernanceAuditInput{})
+}
+
+// SetActiveProfileAudited switches the active LLM profile and records a
+// profile.activated audit event in the same SQL transaction.
+func (d *DB) SetActiveProfileAudited(ctx context.Context, id int64, audit GovernanceAuditInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
+	var prevID int64
+	_ = tx.QueryRowContext(ctx, `SELECT id FROM llm_profiles WHERE is_default LIMIT 1`).Scan(&prevID)
+	if _, err := tx.ExecContext(ctx, `UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
+	res, err := tx.ExecContext(ctx, `UPDATE llm_profiles SET is_default=true WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrLLMProfileNotFound
+	}
+	beforeSnap, _ := marshalSnapshot(map[string]any{"active_profile_id": prevID})
+	afterSnap, _ := marshalSnapshot(map[string]any{"active_profile_id": id})
+	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "llm_profile",
+		ResourceID:     fmt.Sprintf("%d", id),
+		Action:         "profile.activated",
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -817,6 +919,22 @@ type MCPServer struct {
 	Enabled   bool            `json:"enabled"`
 	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+}
+
+// MCPByID returns one MCP server by id, or nil if not found.
+func (d *DB) MCPByID(id int64) (*MCPServer, error) {
+	var m MCPServer
+	var args, env []byte
+	err := d.QueryRow(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers WHERE id=$1`, id).
+		Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+	return &m, nil
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {

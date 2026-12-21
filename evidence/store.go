@@ -115,32 +115,59 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	return hash, d.Sync()
 }
 
-// StageFindingsExport freezes bindings/report versions and makes private body
-// copies before the HTTP response is started. The caller owns and removes dest.
+// StageFindingsExport freezes bindings/report versions in a read-only
+// REPEATABLE READ snapshot and makes private body copies outside the
+// transaction before the HTTP response is started. Copying blobs after commit
+// is safe for the same reason as Binding/OpenBody: blobs are content-addressed
+// and GC only reaps unreferenced files after a 24h grace period. The caller
+// owns and removes dest.
 func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFinding, dest string, copyBodies bool) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var snapshots []db.TrafficEvidenceSnapshot
-		for _, f := range findings {
-			list, err := db.FindingTrafficTx(tx, f.ID)
-			if err != nil {
-				return err
-			}
-			f.TrafficBindings = list.Bindings
-			f.TrafficCount = len(list.Bindings)
-			f.EvidenceVersion = list.Version
-			f.ReportEvidenceVersion = list.ReportVersion
-			if err = tx.QueryRow(`SELECT report FROM findings WHERE id=$1`, f.ID).Scan(&f.Report); err != nil {
-				return err
-			}
-			for _, b := range list.Bindings {
-				snapshots = append(snapshots, b.Snapshot)
-			}
-		}
-		if copyBodies {
-			return s.copySnapshots(snapshots, dest)
-		}
+	if len(findings) == 0 {
 		return nil
+	}
+	ids := make([]int64, len(findings))
+	for i, f := range findings {
+		ids[i] = f.ID
+	}
+
+	tx, err := s.DB.BeginTx(ctx, &sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
 	})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	byID, err := db.FindingsExportEvidenceTx(ctx, tx, ids)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	var snapshots []db.TrafficEvidenceSnapshot
+	for _, f := range findings {
+		item, ok := byID[f.ID]
+		if !ok {
+			return db.ErrFindingNotFound
+		}
+		bindings := make([]db.FindingTrafficBinding, len(item.Bindings))
+		copy(bindings, item.Bindings)
+		f.TrafficBindings = bindings
+		f.TrafficCount = len(bindings)
+		f.EvidenceVersion = item.Version
+		f.ReportEvidenceVersion = item.ReportVersion
+		f.Report = item.Report
+		for _, b := range bindings {
+			snapshots = append(snapshots, b.Snapshot)
+		}
+	}
+	if copyBodies {
+		return s.copySnapshots(snapshots, dest)
+	}
+	return nil
 }
 
 func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {

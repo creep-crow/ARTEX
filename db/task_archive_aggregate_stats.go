@@ -3,22 +3,33 @@ package db
 import (
 	"encoding/json"
 	"sort"
+	"sync/atomic"
 )
+
+var archivedTaskAggregatesLoadCount atomic.Int64
+
+// ArchivedTaskAggregatesLoadCount returns the number of times
+// archivedTaskAggregates has been invoked in the current process.
+func ArchivedTaskAggregatesLoadCount() int64 {
+	return archivedTaskAggregatesLoadCount.Load()
+}
 
 // taskArchiveAggregate is the compact, non-sensitive statistics section of a
 // cold archive manifest. Fields are additive so older archive formats remain
 // readable when new dashboard dimensions are introduced.
 type taskArchiveAggregate struct {
-	TokenProfiles     []ProfileUsage    `json:"token_profiles"`
-	TokenDaily        []ProfileDayUsage `json:"token_daily"`
-	Skills            map[string]int    `json:"skills"`
-	SkillStats        []SkillStat       `json:"skill_stats"`
-	MissingSkillStats []SkillStat       `json:"missing_skill_stats"`
-	Tools             map[string]int    `json:"tools"`
-	FindingStats      FindingStats      `json:"finding_stats"`
+	TokenProfiles     []ProfileUsage      `json:"token_profiles"`
+	TokenDaily        []ProfileDayUsage   `json:"token_daily"`
+	TokenModels       []ProfileModelUsage `json:"token_models"`
+	Skills            map[string]int      `json:"skills"`
+	SkillStats        []SkillStat         `json:"skill_stats"`
+	MissingSkillStats []SkillStat         `json:"missing_skill_stats"`
+	Tools             map[string]int      `json:"tools"`
+	FindingStats      FindingStats        `json:"finding_stats"`
 }
 
 func (d *DB) archivedTaskAggregates() ([]taskArchiveAggregate, error) {
+	archivedTaskAggregatesLoadCount.Add(1)
 	rawItems, err := d.ArchivedAggregateStats()
 	if err != nil {
 		return nil, err

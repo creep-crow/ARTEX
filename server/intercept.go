@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -125,9 +129,9 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.CreateInterceptRuleAudited(r.Context(), req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -153,9 +157,9 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.UpdateInterceptRuleAudited(r.Context(), id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, s.auditInput(r, req.Reason))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -163,6 +167,14 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
+	s.interceptRevokeRuleWithRequirement(w, r, false)
+}
+
+func (s *Server) interceptRevokeRule(w http.ResponseWriter, r *http.Request) {
+	s.interceptRevokeRuleWithRequirement(w, r, true)
+}
+
+func (s *Server) interceptRevokeRuleWithRequirement(w http.ResponseWriter, r *http.Request, requireReason bool) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
@@ -172,12 +184,26 @@ func (s *Server) interceptDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad rule id")
 		return
 	}
-	if err := pg.DeleteInterceptRule(id); err != nil {
-		writeErr(w, 500, err.Error())
+	bodyReason, err := decodeOptionalReason(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	audit := s.auditInput(r, bodyReason)
+	if requireReason && audit.Reason == "" {
+		writeErr(w, 400, "撤销规则必须填写变更原因")
+		return
+	}
+	if audit.Reason == "" {
+		audit.Reason = "revoked"
+	}
+	rule, err := pg.RevokeInterceptRuleAudited(r.Context(), id, audit)
+	if err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
-	writeJSON(w, 200, map[string]any{"deleted": id})
+	writeJSON(w, 200, map[string]any{"deleted": id, "revoked": true, "rule": rule})
 }
 
 func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
@@ -191,14 +217,15 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled bool `json:"enabled"`
+		Enabled bool   `json:"enabled"`
+		Reason  string `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.ToggleInterceptRule(id, req.Enabled); err != nil {
-		writeErr(w, 500, err.Error())
+	if _, err := pg.ToggleInterceptRuleAudited(r.Context(), id, req.Enabled, s.auditInput(r, req.Reason)); err != nil {
+		writeGovernanceErr(w, err)
 		return
 	}
 	s.m.interceptor.Invalidate()
@@ -261,7 +288,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListTaskIntercepts(taskID)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -296,7 +323,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if q.Get("page") == "" && q.Get("size") == "" && filter == (db.InterceptApprovalFilter{}) {
+	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListAllIntercepts(200)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -320,8 +347,20 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
 
+const (
+	maxRationaleRunes      = 1000
+	maxFilterParamRunes    = 200
+	maxInterceptExportRows = 5000
+)
+
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
-	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source")}
+	filter := db.InterceptApprovalFilter{
+		Status:         q.Get("status"),
+		DecisionSource: q.Get("decision_source"),
+		ResolutionType: q.Get("resolution_type"),
+		ToolName:       strings.TrimSpace(q.Get("tool_name")),
+		DecidedBy:      strings.TrimSpace(q.Get("decided_by")),
+	}
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
@@ -331,6 +370,36 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	case "", "model", "rule", "unknown":
 	default:
 		return filter, fmt.Errorf("decision_source 必须是 model、rule 或 unknown")
+	}
+	switch filter.ResolutionType {
+	case "", db.ResolutionHumanApproved, db.ResolutionHumanDenied,
+		db.ResolutionAutoAllowed, db.ResolutionAutoDenied,
+		db.ResolutionTimeout, db.ResolutionCanceled:
+	default:
+		return filter, fmt.Errorf("resolution_type 必须是 human_approved、human_denied、auto_allowed、auto_denied、timeout 或 canceled")
+	}
+	if utf8.RuneCountInString(filter.ToolName) > maxFilterParamRunes {
+		return filter, fmt.Errorf("tool_name 长度不能超过 %d 个字符", maxFilterParamRunes)
+	}
+	if utf8.RuneCountInString(filter.DecidedBy) > maxFilterParamRunes {
+		return filter, fmt.Errorf("decided_by 长度不能超过 %d 个字符", maxFilterParamRunes)
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		t, err := time.Parse(time.RFC3339Nano, rawFrom)
+		if err != nil {
+			return filter, fmt.Errorf("from 必须是合法的 RFC3339 时间戳")
+		}
+		filter.From = &t
+	}
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		t, err := time.Parse(time.RFC3339Nano, rawTo)
+		if err != nil {
+			return filter, fmt.Errorf("to 必须是合法的 RFC3339 时间戳")
+		}
+		filter.To = &t
+	}
+	if filter.From != nil && filter.To != nil && filter.From.After(*filter.To) {
+		return filter, fmt.Errorf("from 不能晚于 to")
 	}
 	return filter, nil
 }
@@ -350,6 +419,16 @@ func interceptPageParams(q url.Values) (int, int) {
 	return page, size
 }
 
+func reviewerIdentity(r *http.Request) string {
+	if label := strings.TrimSpace(os.Getenv("ARTEX_REVIEWER_LABEL")); label != "" {
+		return label
+	}
+	if sub := strings.TrimSpace(authSubjectFromContext(r.Context())); sub != "" {
+		return sub
+	}
+	return "ARTEX"
+}
+
 func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt(r, "id")
 	if !ok {
@@ -357,7 +436,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Decision string `json:"decision"` // "allowed" | "denied"
+		Decision  string `json:"decision"` // "allowed" | "denied"
+		Rationale string `json:"rationale"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -367,7 +447,17 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+	rationale := strings.TrimSpace(req.Rationale)
+	if rationale == "" {
+		writeErr(w, 400, "rationale 不能为空")
+		return
+	}
+	if utf8.RuneCountInString(rationale) > maxRationaleRunes {
+		writeErr(w, 400, fmt.Sprintf("rationale 长度不能超过 %d 个字符", maxRationaleRunes))
+		return
+	}
+	decidedBy := reviewerIdentity(r)
+	if err := s.m.interceptor.Decide(id, req.Decision == "allowed", decidedBy, rationale); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -376,6 +466,152 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// interceptExportRecord is the default audit export projection. Raw tool_input
+// is intentionally omitted so credentials, tokens, or passwords inside tool
+// arguments are not exposed when audit files are shared.
+type interceptExportRecord struct {
+	ApprovalID     int64      `json:"approval_id"`
+	TaskID         string     `json:"task_id,omitempty"`
+	ConversationID *int64     `json:"conversation_id,omitempty"`
+	AgentName      string     `json:"agent_name"`
+	ToolName       string     `json:"tool_name"`
+	Status         string     `json:"status"`
+	DecisionSource string     `json:"decision_source"`
+	ResolutionType string     `json:"resolution_type"`
+	DecidedBy      string     `json:"decided_by"`
+	DecidedAt      *time.Time `json:"decided_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	Reason         string     `json:"reason"`
+	Rationale      string     `json:"rationale"`
+	RuleName       string     `json:"rule_name,omitempty"`
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection prefixes (=, +, -, @, tab, CR).
+func sanitizeCSVCell(value string) string {
+	if value == "" {
+		return value
+	}
+	first := value[0]
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+		return "'" + value
+	}
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if trimmed != "" {
+		tf := trimmed[0]
+		if tf == '=' || tf == '+' || tf == '-' || tf == '@' {
+			return "'" + value
+		}
+	}
+	return value
+}
+
+func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "csv"
+	}
+	if format != "csv" && format != "json" {
+		writeErr(w, 400, "format 必须是 csv 或 json")
+		return
+	}
+	filter, err := interceptFilterParams(q)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	limit := atoiDefault(q.Get("limit"), maxInterceptExportRows)
+	if limit < 1 || limit > maxInterceptExportRows {
+		limit = maxInterceptExportRows
+	}
+	taskID := strings.TrimSpace(q.Get("task_id"))
+	rows, err := pg.ListInterceptsForExport(taskID, filter, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	if format == "json" {
+		records := make([]interceptExportRecord, 0, len(rows))
+		for _, row := range rows {
+			task := ""
+			if row.TaskID != nil {
+				task = *row.TaskID
+			}
+			records = append(records, interceptExportRecord{
+				ApprovalID:     row.ID,
+				TaskID:         task,
+				ConversationID: row.ConversationID,
+				AgentName:      row.AgentName,
+				ToolName:       row.ToolName,
+				Status:         row.Status,
+				DecisionSource: row.DecisionSource,
+				ResolutionType: row.ResolutionType,
+				DecidedBy:      row.DecidedBy,
+				DecidedAt:      row.DecidedAt,
+				CreatedAt:      row.CreatedAt,
+				Reason:         row.Reason,
+				Rationale:      row.Rationale,
+				RuleName:       row.RuleName,
+			})
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="approval-audit-export.json"`)
+		w.WriteHeader(http.StatusOK)
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(records)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="approval-audit-export.csv"`)
+	w.WriteHeader(http.StatusOK)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{
+		"approval_id", "task_id", "conversation_id", "agent_name", "tool_name",
+		"status", "decision_source", "resolution_type",
+		"decided_by", "decided_at", "created_at", "reason", "rationale", "rule_name",
+	})
+	for _, row := range rows {
+		task := ""
+		if row.TaskID != nil {
+			task = *row.TaskID
+		}
+		convID := ""
+		if row.ConversationID != nil {
+			convID = strconv.FormatInt(*row.ConversationID, 10)
+		}
+		decidedAt := ""
+		if row.DecidedAt != nil {
+			decidedAt = row.DecidedAt.UTC().Format(time.RFC3339)
+		}
+		_ = cw.Write([]string{
+			strconv.FormatInt(row.ID, 10),
+			sanitizeCSVCell(task),
+			convID,
+			sanitizeCSVCell(row.AgentName),
+			sanitizeCSVCell(row.ToolName),
+			sanitizeCSVCell(row.Status),
+			sanitizeCSVCell(row.DecisionSource),
+			sanitizeCSVCell(row.ResolutionType),
+			sanitizeCSVCell(row.DecidedBy),
+			decidedAt,
+			row.CreatedAt.UTC().Format(time.RFC3339),
+			sanitizeCSVCell(row.Reason),
+			sanitizeCSVCell(row.Rationale),
+			sanitizeCSVCell(row.RuleName),
+		})
+	}
+	cw.Flush()
 }
 
 // --- tool-config (全局工具拦截范围) ---
@@ -396,6 +632,7 @@ func (s *Server) interceptGetToolConfig(w http.ResponseWriter, r *http.Request) 
 func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		EnabledTools []string `json:"enabled_tools"`
+		Reason       string   `json:"reason"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -404,7 +641,7 @@ func (s *Server) interceptSetToolConfig(w http.ResponseWriter, r *http.Request) 
 	if req.EnabledTools == nil {
 		req.EnabledTools = []string{}
 	}
-	if err := s.m.interceptor.SetEnabledTools(req.EnabledTools); err != nil {
+	if err := s.m.interceptor.SetEnabledToolsAudited(r.Context(), req.EnabledTools, s.auditInput(r, req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -421,7 +658,10 @@ func (s *Server) interceptGetJudgeConfig(w http.ResponseWriter, r *http.Request)
 
 // interceptSetJudgeConfig persists the judge configuration.
 func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request) {
-	var req intercept.JudgeConfig
+	var req struct {
+		intercept.JudgeConfig
+		Reason string `json:"reason"`
+	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -438,7 +678,7 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "ask_timeout_action 必须是 allow 或 deny")
 		return
 	}
-	if err := s.m.interceptor.SetJudgeConfig(req); err != nil {
+	if err := s.m.interceptor.SetJudgeConfigAudited(r.Context(), req.JudgeConfig, s.auditInput(r, req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -476,6 +716,7 @@ type interceptRuleReq struct {
 	TimeoutEnabled bool   `json:"timeout_enabled"`
 	TimeoutSeconds int    `json:"timeout_seconds"`
 	TimeoutAction  string `json:"timeout_action"`
+	Reason         string `json:"reason"`
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {
@@ -541,12 +782,32 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad approval id")
 		return
 	}
+	checkDeletedConversation := func() bool {
+		// Conversation deletion now preserves approval audit rows with conversation_id=NULL.
+		// A stale source link still carries its conversation ID, allowing a precise 410 Gone
+		// message without retaining deleted conversations.
+		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
+			conv, getErr := pg.GetConversation(convID)
+			if getErr != nil {
+				writeErr(w, 500, getErr.Error())
+				return true
+			}
+			if conv == nil {
+				writeErr(w, http.StatusGone, db.ErrInterceptConversationDeleted.Error())
+				return true
+			}
+		}
+		return false
+	}
 	target, err := pg.GetInterceptExecution(id)
-	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) {
+	if errors.Is(err, db.ErrInterceptTaskDeleted) || errors.Is(err, db.ErrInterceptSessionDeleted) || errors.Is(err, db.ErrInterceptConversationDeleted) {
 		writeErr(w, http.StatusGone, err.Error())
 		return
 	}
 	if errors.Is(err, db.ErrInterceptExecutionUnavailable) {
+		if checkDeletedConversation() {
+			return
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}
@@ -555,19 +816,8 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if target == nil {
-		// Conversation deletion cascades approval rows. A stale source link still
-		// carries its conversation ID, allowing a precise message without retaining
-		// deleted conversations or changing their deletion semantics.
-		if convID, parseErr := strconv.ParseInt(r.URL.Query().Get("conversation"), 10, 64); parseErr == nil && convID > 0 {
-			conv, getErr := pg.GetConversation(convID)
-			if getErr != nil {
-				writeErr(w, 500, getErr.Error())
-				return
-			}
-			if conv == nil {
-				writeErr(w, http.StatusGone, "对话已被删除")
-				return
-			}
+		if checkDeletedConversation() {
+			return
 		}
 		writeErr(w, 404, "审批记录已被删除或不存在")
 		return

@@ -41,7 +41,7 @@ type notifyDeliveryDTO struct {
 	ID          int64      `json:"id"`
 	FindingID   int64      `json:"finding_id,string"`
 	EventKind   string     `json:"event_kind"`
-	ChannelID   int64      `json:"channel_id"`
+	ChannelID   *int64     `json:"channel_id"`
 	ChannelName string     `json:"channel_name"`
 	ChannelKind string     `json:"channel_kind"`
 	State       string     `json:"state"`
@@ -173,6 +173,7 @@ type notifyChannelRequest struct {
 	Config     map[string]any `json:"config"`
 	Filter     *notify.Filter `json:"filter"`
 	RatePerMin *int           `json:"rate_per_min"`
+	Reason     string         `json:"reason"`
 }
 
 func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
@@ -243,7 +244,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 	rawCfg, _ := json.Marshal(req.Config)
 	ch.Config = rawCfg
 
-	id, err := pg.SaveNotificationChannel(r.Context(), ch)
+	id, err := pg.SaveNotificationChannelAudited(r.Context(), ch, channel.SecretKeys(), s.auditInput(r, req.Reason))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -352,22 +353,14 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	// 一批已过时的积压消息。
 	enabledChanged := ch.Enabled != nil && current.Enabled != nil && *ch.Enabled != *current.Enabled
 	if enabledChanged {
-		// 先把配置更新落库（此时 enabled 用旧值，避免提前触发跳过逻辑），
-		// 再单独切开关。两步之间没有并发窗口：本接口是唯一改这两个字段的入口。
-		prev := ch.Enabled
-		ch.Enabled = current.Enabled
-		if _, err := pg.SaveNotificationChannel(r.Context(), ch); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if err := pg.SetNotificationChannelEnabled(r.Context(), id, *prev); err != nil {
+		if err := pg.UpdateNotificationChannelWithEnabledAudited(r.Context(), ch, *ch.Enabled, channel.SecretKeys(), s.auditInput(r, req.Reason)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 		writeJSON(w, 200, map[string]any{"id": id})
 		return
 	}
-	if _, err := pg.SaveNotificationChannel(r.Context(), ch); err != nil {
+	if _, err := pg.SaveNotificationChannelAudited(r.Context(), ch, channel.SecretKeys(), s.auditInput(r, req.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -384,7 +377,14 @@ func (s *Server) notifyDeleteChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "渠道 id 无效")
 		return
 	}
-	if err := pg.DeleteNotificationChannel(r.Context(), id); err != nil {
+	reason, _ := decodeOptionalReason(r)
+	var secretKeys []string
+	if ch, err := pg.NotificationChannelByID(r.Context(), id); err == nil && ch != nil {
+		if c, ok := notify.Get(ch.Kind); ok {
+			secretKeys = c.SecretKeys()
+		}
+	}
+	if err := pg.DeleteNotificationChannelAudited(r.Context(), id, secretKeys, s.auditInput(r, reason)); err != nil {
 		notifyChannelLookupErr(w, err)
 		return
 	}

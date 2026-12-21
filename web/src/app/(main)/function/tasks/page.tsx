@@ -48,7 +48,9 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { QueryErrorState, StaleDataBanner, TableSkeleton } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskArchiveConfirmDialog } from "@/components/task-archive-confirm-dialog";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskRewriteRulesEditor } from "@/components/task-rewrite-rules-editor";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
   AlertDialog,
@@ -131,6 +133,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   LLMProfile,
+  ProxyRewriteRuleInput,
   Task,
   TaskArchive,
   TaskArchiveState,
@@ -553,9 +556,9 @@ export default function TasksPage() {
   );
 
   const queueTaskArchive = React.useCallback(
-    async (task: Task) => {
+    async (task: Task, includeLLMRecords: boolean) => {
       try {
-        await api.archiveTask(task.id);
+        await api.archiveTask(task.id, { include_llm_records: includeLLMRecords });
         toast.success(`任务 #${task.id} 已进入归档队列`);
         setActiveTab("archived");
         load();
@@ -640,24 +643,27 @@ export default function TasksPage() {
     [selectedTasks],
   );
 
-  const archiveSelectedTasks = React.useCallback(async () => {
-    if (archivableTaskIDs.length === 0) return;
-    const result = await api.archiveTasks(archivableTaskIDs);
-    const succeeded = result.items.filter((item) => item.ok);
-    const failed = result.items.filter((item) => !item.ok);
-    if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
-    if (failed.length > 0) {
-      toast.error(
-        `${failed.length} 个任务无法归档：${failed
-          .slice(0, 3)
-          .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
-          .join("；")}`,
-      );
-    }
-    setSelectedIds(new Set());
-    setActiveTab("archived");
-    load();
-  }, [archivableTaskIDs, load]);
+  const archiveSelectedTasks = React.useCallback(
+    async (includeLLMRecords: boolean) => {
+      if (archivableTaskIDs.length === 0) return;
+      const result = await api.archiveTasks(archivableTaskIDs, { include_llm_records: includeLLMRecords });
+      const succeeded = result.items.filter((item) => item.ok);
+      const failed = result.items.filter((item) => !item.ok);
+      if (succeeded.length > 0) toast.success(`已将 ${succeeded.length} 个任务加入归档队列`);
+      if (failed.length > 0) {
+        toast.error(
+          `${failed.length} 个任务无法归档：${failed
+            .slice(0, 3)
+            .map((item) => `#${item.id}（${item.error || "状态已变化"}）`)
+            .join("；")}`,
+        );
+      }
+      setSelectedIds(new Set());
+      setActiveTab("archived");
+      load();
+    },
+    [archivableTaskIDs, load],
+  );
 
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
@@ -1150,7 +1156,7 @@ const TaskRow = React.memo(function TaskRow({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
   onTogglePinned: (task: Task) => Promise<void>;
-  onArchive: (task: Task) => Promise<void>;
+  onArchive: (task: Task, includeLLMRecords: boolean) => Promise<void>;
   selected: boolean;
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
@@ -1455,45 +1461,24 @@ function ArchiveConfirmDialog({
 }: {
   count: number;
   trigger: React.ReactNode;
-  onConfirm: () => Promise<void>;
+  onConfirm: (includeLLMRecords: boolean) => Promise<void>;
 }) {
-  const [open, setOpen] = React.useState(false);
-  const [pending, setPending] = React.useState(false);
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !pending && setOpen(next)}>
-      <AlertDialogTrigger asChild>{trigger}</AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{count === 1 ? "归档任务" : `归档 ${count} 个任务`}</AlertDialogTitle>
-          <AlertDialogDescription className="[overflow-wrap:anywhere]">
-            归档会停止任务调度，将图谱、LLM 历史、文件以及独占资产和流量压缩到本地冷存储。归档完成后可从“已归档”中还原。
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel disabled={pending}>取消</AlertDialogCancel>
-          <AlertDialogAction
-            disabled={pending}
-            onClick={async (event) => {
-              event.preventDefault();
-              setPending(true);
-              try {
-                await onConfirm();
-                setOpen(false);
-              } finally {
-                setPending(false);
-              }
-            }}
-          >
-            {pending && <Spinner data-icon="inline-start" />}
-            确认归档
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <TaskArchiveConfirmDialog
+      title={count === 1 ? "归档任务" : `归档 ${count} 个任务`}
+      trigger={trigger}
+      onConfirm={onConfirm}
+    />
   );
 }
 
-function TaskArchiveAction({ task, onArchive }: { task: Task; onArchive: (task: Task) => Promise<void> }) {
+function TaskArchiveAction({
+  task,
+  onArchive,
+}: {
+  task: Task;
+  onArchive: (task: Task, includeLLMRecords: boolean) => Promise<void>;
+}) {
   const reason = archiveBlockReason(task);
   const trigger = (
     <Button size="icon" variant="ghost" disabled={Boolean(reason)} aria-label={`归档任务 #${task.id}`}>
@@ -1510,7 +1495,13 @@ function TaskArchiveAction({ task, onArchive }: { task: Task; onArchive: (task: 
       </Tooltip>
     );
   }
-  return <ArchiveConfirmDialog count={1} trigger={trigger} onConfirm={() => onArchive(task)} />;
+  return (
+    <ArchiveConfirmDialog
+      count={1}
+      trigger={trigger}
+      onConfirm={(includeLLMRecords) => onArchive(task, includeLLMRecords)}
+    />
+  );
 }
 
 const ARCHIVE_PROCESSING_STATES = new Set<TaskArchiveState>([
@@ -1737,7 +1728,12 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   async function retry(archive: TaskArchive) {
     try {
-      if (archive.state === "archive_failed") await api.archiveTask(String(archive.task_id));
+      if (archive.state === "archive_failed") {
+        await api.archiveTask(
+          String(archive.task_id),
+          archive.include_llm_records !== undefined ? { include_llm_records: archive.include_llm_records } : undefined,
+        );
+      }
       if (archive.state === "restore_failed") await api.restoreTaskArchive(archive.id);
       if (archive.state === "delete_failed") await api.deleteTaskArchive(archive.id);
       toast.success("已重新加入处理队列");
@@ -1983,7 +1979,7 @@ const emptyDeleteOptions = (): DeleteTaskOptions => ({
   delete_traffic: false,
   delete_files: false,
   delete_findings: false,
-  delete_llm_records: false,
+  delete_llm_records: true,
 });
 
 const deleteOptionKeys: (keyof DeleteTaskOptions)[] = [
@@ -3055,6 +3051,7 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
+  const [rewriteRules, setRewriteRules] = React.useState<ProxyRewriteRuleInput[]>([]); // 任务级代理 Match & Replace 规则(仅任务活跃时生效)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3124,6 +3121,14 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
+        rewriteRules: rewriteRules
+          .map((r) => ({
+            ...r,
+            name: r.name.trim(),
+            scope_pattern: r.scope_pattern.trim(),
+            match_key: r.match_key.trim(),
+          }))
+          .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
       setName("");
@@ -3139,6 +3144,7 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
+      setRewriteRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3283,6 +3289,14 @@ function CreateTaskSheet({
               <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
               <FieldDescription>
                 仅对本任务生效，不写入全局规则。判定顺序：先按「拦截」规则（含全局）匹配，命中即禁止测试；未命中且本任务配置了「允许」规则时，须命中某条允许规则才放行，否则同样不允许测试；未配置任何允许规则则不启用白名单。
+              </FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="task-rewrite-rules">任务级代理替换规则（Match &amp; Replace，可选）</FieldLabel>
+              <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
+              <FieldDescription>
+                仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie 或改写请求，所有
+                Bash / curl / WebFetch 流量均透明受益。
               </FieldDescription>
             </Field>
             <Field>

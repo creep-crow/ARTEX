@@ -117,9 +117,10 @@ type Server struct {
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
-	archiveWake chan struct{}
-	archiveWG   sync.WaitGroup
-	side        *sideQuestionState
+	archiveWake   chan struct{}
+	archiveWG     sync.WaitGroup
+	retentionWake chan struct{}
+	side          *sideQuestionState
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -151,7 +152,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		retentionWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -227,6 +229,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
+		s.startRetentionPruner()
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
@@ -445,7 +448,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).
+			WithRedactor(s.m.LLMRedactor).
+			WithMaxCaptureBytes(s.m.LLMRecordMaxCaptureBytes)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -579,7 +584,9 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).
+			WithRedactor(s.m.LLMRedactor).
+			WithMaxCaptureBytes(s.m.LLMRecordMaxCaptureBytes)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	s.provCacheMu.Lock()
@@ -690,7 +697,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
 	mux.HandleFunc("PUT /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/revoke", s.taskInterceptRevokeRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
+	// 任务级代理 Match & Replace 规则
+	mux.HandleFunc("GET /api/tasks/{id}/rewrite-rules", s.taskListRewriteRules)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules", s.taskCreateRewriteRule)
+	mux.HandleFunc("PUT /api/tasks/{id}/rewrite-rules/{rid}", s.taskUpdateRewriteRule)
+	mux.HandleFunc("DELETE /api/tasks/{id}/rewrite-rules/{rid}", s.taskDeleteRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/{rid}/toggle", s.taskToggleRewriteRule)
+	mux.HandleFunc("POST /api/tasks/{id}/rewrite-rules/reorder", s.taskReorderRewriteRules)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
@@ -743,6 +758,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
+	mux.HandleFunc("POST /api/assets/import", s.importAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
 
 	// company system
@@ -798,6 +814,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/traffic/presets", s.pgCreateTrafficPreset)
 	mux.HandleFunc("PATCH /api/traffic/presets/{id}", s.pgUpdateTrafficPreset)
 	mux.HandleFunc("DELETE /api/traffic/presets/{id}", s.pgDeleteTrafficPreset)
+	// 全局代理 Match & Replace 规则
+	mux.HandleFunc("GET /api/traffic/rewrite-rules", s.trafficListRewriteRules)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules", s.trafficCreateRewriteRule)
+	mux.HandleFunc("PUT /api/traffic/rewrite-rules/{id}", s.trafficUpdateRewriteRule)
+	mux.HandleFunc("DELETE /api/traffic/rewrite-rules/{id}", s.trafficDeleteRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/toggle", s.trafficToggleRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/reorder", s.trafficReorderRewriteRules)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -909,6 +932,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/profiles/active", s.pgActivateProfile)
 	mux.HandleFunc("GET /api/llm/retry-policy", s.pgGetLLMRetryPolicy)
 	mux.HandleFunc("POST /api/llm/retry-policy", s.pgSaveLLMRetryPolicy)
+	mux.HandleFunc("GET /api/llm/pricing", s.pgGetLLMPricing)
+	mux.HandleFunc("PUT /api/llm/pricing", s.pgSaveLLMPricing)
 	mux.HandleFunc("GET /api/llm/pool", s.pgLLMPoolStatus)
 	mux.HandleFunc("POST /api/llm/pool/reset", s.pgLLMPoolReset)
 	mux.HandleFunc("POST /api/llm/models", s.pgListModels)
@@ -918,6 +943,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/intercept/rules", s.interceptCreateRule)
 	mux.HandleFunc("PUT /api/intercept/rules/{id}", s.interceptUpdateRule)
 	mux.HandleFunc("DELETE /api/intercept/rules/{id}", s.interceptDeleteRule)
+	mux.HandleFunc("POST /api/intercept/rules/{id}/revoke", s.interceptRevokeRule)
 	mux.HandleFunc("POST /api/intercept/rules/{id}/toggle", s.interceptToggleRule)
 
 	// 资产拦截规则管理（全局黑名单：域名/IP/URL/CIDR）
@@ -925,12 +951,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/asset-intercept/rules", s.assetInterceptCreateRule)
 	mux.HandleFunc("PUT /api/asset-intercept/rules/{id}", s.assetInterceptUpdateRule)
 	mux.HandleFunc("DELETE /api/asset-intercept/rules/{id}", s.assetInterceptDeleteRule)
+	mux.HandleFunc("POST /api/asset-intercept/rules/{id}/revoke", s.assetInterceptRevokeRule)
 	mux.HandleFunc("POST /api/asset-intercept/rules/{id}/toggle", s.assetInterceptToggleRule)
+
+	// 治理审计日志（只读，禁止任何写/删接口）
+	mux.HandleFunc("GET /api/governance/audit-events", s.governanceListAuditEvents)
 
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
+	mux.HandleFunc("GET /api/intercept/history/export", s.interceptHistoryExport)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
 	mux.HandleFunc("GET /api/intercept/task/{taskID}", s.interceptListTaskItems)
@@ -1288,7 +1319,7 @@ func (s *Server) getLLM(w http.ResponseWriter, r *http.Request) {
 		"provider":         s.llmCfg.Provider(),
 		"model":            s.llmCfg.Model,
 		"base_url":         s.llmCfg.BaseURL,
-		"proxy":            s.llmCfg.Proxy,
+		"proxy":            maskProxyURL(s.llmCfg.Proxy),
 		"key_set":          s.llmCfg.APIKey != "",
 		"rate_per_second":  s.llmCfg.RatePerSecond,
 		"rate_per_minute":  s.llmCfg.RatePerMinute,
@@ -1316,6 +1347,11 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	s.cfgMu.Lock()
+	storedAPIKey := s.llmCfg.APIKey
+	storedProxy := s.llmCfg.Proxy
+	s.cfgMu.Unlock()
+	req.Proxy = resolveProxyURL(req.Proxy, storedProxy)
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
@@ -1327,9 +1363,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.ContextWindowK = k
 	}
 	if cfg.APIKey == "" {
-		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
-		s.cfgMu.Unlock()
+		cfg.APIKey = storedAPIKey // keep existing key if not re-entered
 	}
 	if cfg.APIKey == "" {
 		writeErr(w, 400, "api_key required")
@@ -1391,22 +1425,28 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	cfg.SessionHeaderKey = req.SessionHeaderKey
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名同理：表单未带时用已存 profile 的值兜底。
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
+	// 会话头名与脱敏代理同理：从对应 profile 或全局配置兜底恢复。
+	var profileResolved bool
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+			profileResolved = true
 			if cfg.APIKey == "" {
 				cfg.APIKey = p.APIKey
 			}
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
 			}
+			cfg.Proxy = resolveProxyURL(cfg.Proxy, p.Proxy)
 		}
 	}
+	s.cfgMu.Lock()
 	if cfg.APIKey == "" {
-		s.cfgMu.Lock()
 		cfg.APIKey = s.llmCfg.APIKey
-		s.cfgMu.Unlock()
 	}
+	if !profileResolved {
+		cfg.Proxy = resolveProxyURL(cfg.Proxy, s.llmCfg.Proxy)
+	}
+	s.cfgMu.Unlock()
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
@@ -1452,6 +1492,8 @@ type createTaskReq struct {
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	// RewriteRules 任务级代理 Match & Replace 规则(创建时录入,存 proxy_rewrite_rules)。
+	RewriteRules []proxyRewriteRuleReq `json:"rewrite_rules,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1503,12 +1545,18 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "任务级拦截规则无效："+err.Error())
 		return
 	}
+	rewriteRules, err := buildTaskRewriteRules(req.RewriteRules)
+	if err != nil {
+		writeErr(w, 400, "任务级替换规则无效："+err.Error())
+		return
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
+		RewriteRules:    rewriteRules,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -3052,7 +3100,7 @@ func (s *Server) getLogsHistory(w http.ResponseWriter, r *http.Request) {
 			TS:    r.CreatedAt.Format(time.RFC3339),
 			Level: r.Level,
 			Tag:   r.Tag,
-			Text:  r.Text,
+			Text:  scrubLogText(r.Text),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "has_more": len(rows) == limit})
@@ -3275,14 +3323,19 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"enabled":              s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":                s.m.ProxyAddr(),
+		"count":                count,   // total recorded (unfiltered)
+		"total":                matched, // rows matching the current filter (for pagination)
+		"page":                 page,
+		"size":                 size,
+		"exchanges":            trafficDTOs(ex),
+		"active_rewrite_rules": activeRewriteRules,
 	})
 }
 
@@ -3444,20 +3497,33 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	activeRewriteRules := 0
+	if s.m.pg != nil {
+		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
+	}
+	retPolicy := s.m.RetentionPolicy()
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
+		"traffic_capture":                  s.m.TrafficEnabled(),
+		"active_rewrite_rules":             activeRewriteRules,
+		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"llm_record":                       s.m.LLMRecordEnabled(),
+		"llm_record_redact_patterns":       s.m.LLMRecordRedactPatterns(),
+		"llm_record_max_capture_bytes":     s.m.LLMRecordMaxCaptureBytes(),
+		"archive_include_llm_records":      s.m.ArchiveIncludeLLMRecords(),
+		"llm_records_retention_days":       retPolicy.LLMRecordsTTLDays,
+		"llm_usage_retention_days":         retPolicy.LLMUsageTTLDays,
+		"server_logs_retention_days":       retPolicy.ServerLogsTTLDays,
+		"retention_prune_interval_minutes": s.m.RetentionPruneIntervalMinutes(),
+		"web_search_enabled":               on,
+		"web_search_backend":               backend,
+		"brave_key_set":                    strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":                   strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":                 maskProxyURL(proxy),             // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                     maskProxyURL(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"python_interpreter":               strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
+		"workers":                          s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled":         concOn,                          // 任务并发上限开关(默认关)
+		"task_concurrency_limit":           concLimit,                       // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -3515,9 +3581,16 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
-		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
-		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		TrafficCapture            *bool   `json:"traffic_capture"`
+		AgentTrafficBinding       *bool   `json:"agent_traffic_binding"`
+		LLMRecord                 *bool   `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		LLMRecordRedactPatterns   *string `json:"llm_record_redact_patterns"`
+		LLMRecordMaxCaptureBytes  *int    `json:"llm_record_max_capture_bytes"`
+		ArchiveIncludeLLMRecords  *bool   `json:"archive_include_llm_records"`
+		LLMRecordsRetentionDays   *int    `json:"llm_records_retention_days"`
+		LLMUsageRetentionDays     *int    `json:"llm_usage_retention_days"`
+		ServerLogsRetentionDays   *int    `json:"server_logs_retention_days"`
+		RetentionPruneIntervalMin *int    `json:"retention_prune_interval_minutes"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
@@ -3545,57 +3618,136 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		Reason           string  `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// Validate and collect all requested setting updates first so the entire
+	// settings change + redacted governance audit event commit atomically.
+	updates := map[string]string{}
 	if req.ConstraintsInjectPlanner != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingConstraintsInjectPlanner] = strconv.FormatBool(*req.ConstraintsInjectPlanner)
 	}
 	if req.ConstraintsInjectWorker != nil {
-		if err := s.m.pg.SetBool(settingConstraintsInjectWorker, *req.ConstraintsInjectWorker); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingConstraintsInjectWorker] = strconv.FormatBool(*req.ConstraintsInjectWorker)
 	}
 	if req.NoaCompaction != nil {
-		// 每 run 读的解析器,切换即时对之后启动的 run 生效,无需 applyLLM 重建。
-		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNoaCompaction] = strconv.FormatBool(*req.NoaCompaction)
 	}
-	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
 	if req.NotifyEnabled != nil {
-		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNotifyEnabled] = strconv.FormatBool(*req.NotifyEnabled)
 	}
 	if req.NotifyBaseURL != nil {
-		// 统一裁掉尾部斜杠:回链拼接用的是 fmt.Sprintf("%s/function/..."),
-		// 留着尾部斜杠会产出 "//function/..." 这种双斜杠路径。
 		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))
 		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 			writeErr(w, 400, "回链地址需以 http:// 或 https:// 开头")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyPublicBaseURL, base); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		updates[settingNotifyPublicBaseURL] = base
 	}
 	if req.NotifyDigestMins != nil {
-		// 下限 1 分钟:更短的周期等于实时推送,那样应该直接把渠道改成 realtime 模式。
 		if *req.NotifyDigestMins < 1 || *req.NotifyDigestMins > 24*60 {
 			writeErr(w, 400, "汇总周期需在 1 到 1440 分钟之间")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingNotifyDigestMinutes, strconv.Itoa(*req.NotifyDigestMins)); err != nil {
+		updates[settingNotifyDigestMinutes] = strconv.Itoa(*req.NotifyDigestMins)
+	}
+	if req.Workers != nil {
+		if *req.Workers < 1 {
+			writeErr(w, 400, "并发数必须大于 0")
+			return
+		}
+		updates[settingWorkers] = strconv.Itoa(*req.Workers)
+	}
+	var concOn bool
+	var concLimit int
+	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
+		curOn, curLimit := s.m.ConcurrencyLimit()
+		if curLimit == 0 {
+			curLimit = defaultConcurrencyLimit
+		}
+		concOn, concLimit = curOn, curLimit
+		if req.ConcurrencyEnabled != nil {
+			concOn = *req.ConcurrencyEnabled
+		}
+		if req.ConcurrencyLimit != nil {
+			concLimit = *req.ConcurrencyLimit
+		}
+		if concLimit < 1 {
+			writeErr(w, 400, "任务并发上限必须大于 0")
+			return
+		}
+		updates[settingConcurrencyOn] = strconv.FormatBool(concOn)
+		updates[settingConcurrencyLimit] = strconv.Itoa(concLimit)
+	}
+	if req.PythonInterp != nil {
+		updates[settingPythonInterp] = strings.TrimSpace(*req.PythonInterp)
+	}
+	if req.LLMRecord != nil {
+		updates[settingLLMRecord] = strconv.FormatBool(*req.LLMRecord)
+	}
+	if req.LLMPoolEnabled != nil {
+		updates[settingLLMPoolOn] = strconv.FormatBool(*req.LLMPoolEnabled)
+	}
+	if req.LLMPoolBindFallback != nil {
+		updates[settingLLMPoolBindFallback] = strconv.FormatBool(*req.LLMPoolBindFallback)
+	}
+	if req.AgentTrafficBinding != nil {
+		updates[settingAgentTrafficBinding] = strconv.FormatBool(*req.AgentTrafficBinding)
+	}
+	if req.TrafficCapture != nil {
+		updates[settingTrafficCapture] = strconv.FormatBool(*req.TrafficCapture)
+	}
+	var resolvedGlobal string
+	if req.GlobalProxy != nil {
+		resolvedGlobal = strings.TrimSpace(resolveProxyURL(*req.GlobalProxy, s.m.GlobalProxy()))
+		if resolvedGlobal != "" {
+			if _, err := traffic.ValidateProxyURL(resolvedGlobal); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+		updates[settingGlobalProxy] = resolvedGlobal
+	}
+	var wsOn bool
+	var wsBackend string
+	var webSearchProxy *string
+	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
+		on, backend, _, _, storedProxy := s.m.WebSearch()
+		if req.WebSearchEnabled != nil {
+			on = *req.WebSearchEnabled
+		}
+		if req.WebSearchBackend != nil {
+			backend = *req.WebSearchBackend
+		}
+		wsOn, wsBackend = on, backend
+		updates[settingWebSearchOn] = strconv.FormatBool(wsOn)
+		updates[settingWebSearchBackend] = wsBackend
+		if req.BraveKey != nil {
+			updates[settingBraveKey] = *req.BraveKey
+		}
+		if req.TavilyKey != nil {
+			updates[settingTavilyKey] = *req.TavilyKey
+		}
+		if req.WebSearchProxy != nil {
+			resolved := strings.TrimSpace(resolveProxyURL(*req.WebSearchProxy, storedProxy))
+			webSearchProxy = &resolved
+			updates[settingWebSearchProxy] = resolved
+		}
+	}
+
+	if len(updates) > 0 {
+		if err := s.m.pg.SetSettingsAudited(r.Context(), updates, s.auditInput(r, req.Reason)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+
+	// Now apply in-memory runtime side effects after the audited DB transaction committed.
+	if req.NoaCompaction != nil {
+		if err := s.m.SetNoaCompaction(*req.NoaCompaction); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3607,63 +3759,77 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.ConcurrencyEnabled != nil || req.ConcurrencyLimit != nil {
-		// 部分 PUT:未给的字段用当前值兜底,避免只改一个把另一个重置。
-		curOn, curLimit := s.m.ConcurrencyLimit()
-		if curLimit == 0 {
-			curLimit = defaultConcurrencyLimit
-		}
-		on, limit := curOn, curLimit
-		if req.ConcurrencyEnabled != nil {
-			on = *req.ConcurrencyEnabled
-		}
-		if req.ConcurrencyLimit != nil {
-			limit = *req.ConcurrencyLimit
-		}
-		if err := s.m.SetConcurrency(on, limit); err != nil {
+		if err := s.m.SetConcurrency(concOn, concLimit); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		// 立即协调一次:关闭时放行全部排队,调高上限时补位启动,不必等下一个 tick。
 		go s.reconcileConcurrency()
 	}
-	if req.PythonInterp != nil {
-		if err := s.m.pg.SetSetting(settingPythonInterp, strings.TrimSpace(*req.PythonInterp)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-	}
 	if req.LLMRecord != nil {
-		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
 		if err := s.m.SetLLMRecordEnabled(*req.LLMRecord); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
+	if req.LLMRecordRedactPatterns != nil {
+		if err := s.m.SetLLMRecordRedactPatterns(*req.LLMRecordRedactPatterns); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.LLMRecordMaxCaptureBytes != nil {
+		if err := s.m.SetLLMRecordMaxCaptureBytes(*req.LLMRecordMaxCaptureBytes); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.ArchiveIncludeLLMRecords != nil {
+		if err := s.m.SetArchiveIncludeLLMRecords(*req.ArchiveIncludeLLMRecords); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	retentionUpdated := false
+	if req.LLMRecordsRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingLLMRecordsRetentionDays, *req.LLMRecordsRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.LLMUsageRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingLLMUsageRetentionDays, *req.LLMUsageRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.ServerLogsRetentionDays != nil {
+		if err := s.m.SetRetentionDays(settingServerLogsRetentionDays, *req.ServerLogsRetentionDays); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if req.RetentionPruneIntervalMin != nil {
+		if err := s.m.SetRetentionPruneIntervalMinutes(*req.RetentionPruneIntervalMin); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		retentionUpdated = true
+	}
+	if retentionUpdated {
+		s.notifyRetentionPruner()
+	}
 	changed := false
 	if req.LLMPoolEnabled != nil {
-		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		changed = true // the provider chain itself changes shape → rebuild
+		changed = true
 	}
 	if req.LLMPoolBindFallback != nil {
-		if err := s.m.SetLLMPoolBindFallback(*req.LLMPoolBindFallback); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
 		changed = true
 	}
 	if req.LLMPoolEnabled != nil || req.LLMPoolBindFallback != nil {
-		// Pinned tasks' planner/worker and per-profile chat agents hold providers
-		// built under the OLD switch state — drop them so they pick up the new one.
 		s.invalidateProfileAgents()
-	}
-	if req.AgentTrafficBinding != nil {
-		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
 	}
 	if req.TrafficCapture != nil {
 		if err := s.m.SetTrafficEnabled(*req.TrafficCapture); err != nil {
@@ -3674,22 +3840,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
+		if err := s.m.SetGlobalProxy(resolvedGlobal); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
+		changed = true
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
-		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
-		if req.WebSearchEnabled != nil {
-			on = *req.WebSearchEnabled
-		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+		if err := s.m.SetWebSearch(wsOn, wsBackend, req.BraveKey, req.TavilyKey, webSearchProxy); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3727,13 +3885,13 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
-	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
-	// what's shown — including an intentional "clear proxy to test direct" before saving.
-	proxy := strings.TrimSpace(req.Proxy)
+	// Proxy is taken from the form as-is (empty = direct), except an unchanged
+	// redacted placeholder restores the stored proxy credentials.
+	proxy := resolveProxyURL(req.Proxy, storedProxy)
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {

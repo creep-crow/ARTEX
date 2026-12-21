@@ -581,6 +581,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     error                      TEXT NOT NULL DEFAULT '',
     warnings                   JSONB NOT NULL DEFAULT '[]',
     format_version             INTEGER NOT NULL DEFAULT 2,
+    include_llm_records        BOOLEAN NOT NULL DEFAULT false,
     archive_path               TEXT NOT NULL DEFAULT '',
     sha256                     TEXT NOT NULL DEFAULT '',
     original_size              BIGINT NOT NULL DEFAULT 0,
@@ -601,6 +602,7 @@ CREATE TABLE IF NOT EXISTS task_archives (
     updated_at                 TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE task_archives ALTER COLUMN format_version SET DEFAULT 2;
+ALTER TABLE task_archives ADD COLUMN IF NOT EXISTS include_llm_records BOOLEAN NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS idx_task_archives_state ON task_archives(state, requested_at, id);
 CREATE INDEX IF NOT EXISTS idx_task_archives_archived ON task_archives(archived_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_task_archives_sources ON task_archives USING GIN(source_task_ids);
@@ -1043,9 +1045,17 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     timeout_enabled BOOLEAN NOT NULL DEFAULT true,
     timeout_seconds INTEGER NOT NULL DEFAULT 60,
     timeout_action  TEXT    NOT NULL DEFAULT 'deny',
+    status          TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at      TIMESTAMPTZ,
+    revoked_by      TEXT    NOT NULL DEFAULT '',
+    revocation_reason TEXT  NOT NULL DEFAULT '',
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1053,7 +1063,7 @@ CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id              BIGSERIAL PRIMARY KEY,
     rule_id         BIGINT REFERENCES intercept_rules(id) ON DELETE SET NULL,
-    conversation_id BIGINT REFERENCES conversations(id) ON DELETE CASCADE,
+    conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
     task_id         TEXT,
     agent_name      TEXT NOT NULL DEFAULT '',
     tool_name       TEXT NOT NULL,
@@ -1065,6 +1075,36 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     decided_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- Retain approval audit rows when a linked conversation is deleted (migrates existing ON DELETE CASCADE FKs).
+DO $$
+DECLARE
+    con RECORD;
+BEGIN
+    FOR con IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'intercept_pending'::regclass
+          AND confrelid = 'conversations'::regclass
+          AND contype = 'f'
+          AND confdeltype <> 'n'
+    LOOP
+        EXECUTE format('ALTER TABLE intercept_pending DROP CONSTRAINT %I', con.conname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'intercept_pending'::regclass
+          AND confrelid = 'conversations'::regclass
+          AND contype = 'f'
+          AND confdeltype = 'n'
+    ) THEN
+        ALTER TABLE intercept_pending
+            ADD CONSTRAINT intercept_pending_conversation_id_fkey
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE SET NULL NOT VALID;
+        ALTER TABLE intercept_pending
+            VALIDATE CONSTRAINT intercept_pending_conversation_id_fkey;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
 -- 补旧库:reason 列(已发版,加列要带 IF NOT EXISTS)。
@@ -1074,6 +1114,12 @@ ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
 UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 'rule'
  WHEN reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS resolution_type TEXT NOT NULL DEFAULT '';
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS rationale TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_resolution_type ON intercept_pending(resolution_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_tool_name       ON intercept_pending(tool_name, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_created_at      ON intercept_pending(created_at DESC);
 
 -- =====================================================================
 -- L. 漏洞发现持久化
@@ -1184,6 +1230,7 @@ CREATE TABLE IF NOT EXISTS server_logs (
     text       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_server_logs_id ON server_logs(id DESC);
+CREATE INDEX IF NOT EXISTS idx_server_logs_created_at ON server_logs(created_at);
 
 -- Independent /btw history and the latest provider-ready main checkpoint.
 CREATE TABLE IF NOT EXISTS side_question_sessions (
@@ -1248,9 +1295,17 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     pattern     TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
     builtin     BOOLEAN NOT NULL DEFAULT false,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at  TIMESTAMPTZ,
+    revoked_by  TEXT NOT NULL DEFAULT '',
+    revocation_reason TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_asset_intercept_enabled ON asset_intercept_rules(enabled);
 DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
 CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
@@ -1275,12 +1330,20 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
                     'cidr')),
     pattern     TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at  TIMESTAMPTZ,
+    revoked_by  TEXT NOT NULL DEFAULT '',
+    revocation_reason TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
 -- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)。
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revoked_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS revocation_reason TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1355,11 +1418,14 @@ CREATE INDEX IF NOT EXISTS idx_notification_events_pending
 -- 投递任务：一条事件 × 一个启用渠道 = 一行。fan-out 在事务外做，所以渠道
 -- 后开不会补历史(与 agent_triggers 的「迟开 trigger 不补历史」语义一致，
 -- 避免启用渠道时一次性刷屏历史积压)。
--- channel_id 级联删除：渠道配置都没了，其投递历史无意义。
+-- channel_id 设为可空并 ON DELETE SET NULL：删除渠道立即移除敏感配置，
+-- 同时保留投递审计历史，并通过 channel_name / channel_kind 快照保持可读。
 CREATE TABLE IF NOT EXISTS notification_deliveries (
     id          BIGSERIAL PRIMARY KEY,
     event_id    BIGINT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
-    channel_id  BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    channel_id  BIGINT REFERENCES notification_channels(id) ON DELETE SET NULL,
+    channel_name TEXT NOT NULL DEFAULT '',
+    channel_kind TEXT NOT NULL DEFAULT '',
     -- pending 待发 / sent 已发 / failed 重试耗尽(可手动重发) / skipped 渠道停用或批次取消
     -- pending 待发 / sending 已被某 dispatcher 领取(租约未到期) / sent 已发 /
     -- failed 重试耗尽或永久失败(可手动重发) / skipped 渠道停用。取值不加 CHECK，
@@ -1376,6 +1442,44 @@ CREATE TABLE IF NOT EXISTS notification_deliveries (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     sent_at     TIMESTAMPTZ
 );
+-- 补旧库：先新增并回填渠道快照列，再放开 channel_id 可空并切换为 ON DELETE SET NULL。
+ALTER TABLE notification_deliveries ADD COLUMN IF NOT EXISTS channel_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE notification_deliveries ADD COLUMN IF NOT EXISTS channel_kind TEXT NOT NULL DEFAULT '';
+UPDATE notification_deliveries d
+SET channel_name = CASE WHEN d.channel_name = '' THEN c.name ELSE d.channel_name END,
+    channel_kind = CASE WHEN d.channel_kind = '' THEN c.kind ELSE d.channel_kind END
+FROM notification_channels c
+WHERE c.id = d.channel_id
+  AND (d.channel_name = '' OR d.channel_kind = '');
+DO $$
+DECLARE
+    cname text;
+    replaced boolean := false;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'notification_deliveries'::regclass
+          AND attname = 'channel_id'
+          AND attnotnull
+    ) THEN
+        ALTER TABLE notification_deliveries ALTER COLUMN channel_id DROP NOT NULL;
+    END IF;
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'notification_deliveries'::regclass
+          AND contype = 'f'
+          AND confrelid = 'notification_channels'::regclass
+          AND confdeltype <> 'n'
+    LOOP
+        EXECUTE 'ALTER TABLE notification_deliveries DROP CONSTRAINT ' || quote_ident(cname);
+        replaced := true;
+    END LOOP;
+    IF replaced THEN
+        ALTER TABLE notification_deliveries
+            ADD CONSTRAINT notification_deliveries_channel_id_fkey
+            FOREIGN KEY (channel_id) REFERENCES notification_channels(id) ON DELETE SET NULL;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_due
     ON notification_deliveries(next_attempt_at) WHERE state='pending';
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_history
@@ -1439,3 +1543,79 @@ CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_visibility_owner
 DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
 CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- P. 代理 Match & Replace 替换规则（全局 + 任务级）
+-- task_id IS NULL 表示全局规则；task_id 非空表示任务级规则（随任务级联删除）。
+-- 每次增删改/启停/排序后由 Manager 原子重载到运行中的 go-mitmproxy 实例。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS proxy_rewrite_rules (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL DEFAULT '',
+    priority      INTEGER NOT NULL DEFAULT 100,
+    enabled       BOOLEAN NOT NULL DEFAULT true,
+    scope_type    TEXT NOT NULL CHECK (scope_type IN ('exact_host', 'wildcard_host', 'url_regex')),
+    scope_pattern TEXT NOT NULL,
+    methods       JSONB NOT NULL DEFAULT '[]',
+    section       TEXT NOT NULL CHECK (section IN (
+                      'request_header', 'request_query', 'request_body',
+                      'response_header', 'response_body'
+                  )),
+    action        TEXT NOT NULL CHECK (action IN ('add', 'set', 'replace', 'remove')),
+    match_key     TEXT NOT NULL DEFAULT '',
+    match_mode    TEXT NOT NULL DEFAULT 'string' CHECK (match_mode IN ('string', 'regex')),
+    match_pattern TEXT NOT NULL DEFAULT '',
+    replace_value TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_proxy_rewrite_rules_scope
+    ON proxy_rewrite_rules(task_id, priority, id);
+CREATE INDEX IF NOT EXISTS idx_proxy_rewrite_rules_enabled
+    ON proxy_rewrite_rules(priority, id) WHERE enabled = true;
+DROP TRIGGER IF EXISTS trg_proxy_rewrite_rules_upd ON proxy_rewrite_rules;
+CREATE TRIGGER trg_proxy_rewrite_rules_upd BEFORE UPDATE ON proxy_rewrite_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- Q. 治理审计日志（Append-Only Governance Audit Events）
+-- =====================================================================
+-- 记录所有安全策略规则与系统配置的变更事实。
+-- 与业务变更处于同一 SQL 事务内，审计写入失败则整笔事务回滚（fail-closed）。
+-- 数据库级触发器禁止任何 UPDATE / DELETE，确保审计日志不可篡改。
+CREATE TABLE IF NOT EXISTS governance_audit_events (
+    id              BIGSERIAL PRIMARY KEY,
+    event_id        TEXT NOT NULL UNIQUE,
+    resource_type   TEXT NOT NULL,
+    resource_id     TEXT NOT NULL,
+    action          TEXT NOT NULL,
+    actor           TEXT NOT NULL,
+    actor_role      TEXT NOT NULL DEFAULT 'admin',
+    decided_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    reason          TEXT NOT NULL DEFAULT '',
+    before_snapshot JSONB,
+    after_snapshot  JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_decided_at
+    ON governance_audit_events(decided_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_resource
+    ON governance_audit_events(resource_type, resource_id, decided_at DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_action
+    ON governance_audit_events(action, decided_at DESC);
+CREATE INDEX IF NOT EXISTS idx_governance_audit_actor
+    ON governance_audit_events(actor, decided_at DESC);
+
+CREATE OR REPLACE FUNCTION reject_governance_audit_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'governance_audit_events is append-only; % is not allowed', TG_OP;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_governance_audit_no_update ON governance_audit_events;
+CREATE TRIGGER trg_governance_audit_no_update
+    BEFORE UPDATE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+DROP TRIGGER IF EXISTS trg_governance_audit_no_delete ON governance_audit_events;
+CREATE TRIGGER trg_governance_audit_no_delete
+    BEFORE DELETE ON governance_audit_events
+    FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();

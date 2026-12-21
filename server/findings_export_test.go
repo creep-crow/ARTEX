@@ -1,9 +1,13 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -117,5 +121,193 @@ func TestFindingsExportSARIFAndHTML(t *testing.T) {
 	w = req("GET", "/api/exploration/findings/export?format=unknown&scope=all", "")
 	if w.Code != 400 {
 		t.Fatalf("unknown format: status %d, want 400", w.Code)
+	}
+}
+
+func TestFindingsExportAllFormats(t *testing.T) {
+	s, f, req := trafficEvidenceServer(t)
+	ctx := context.Background()
+
+	// Seed two traffic flows and bind them to finding f, then reorder them.
+	bodyA := []byte("first-traffic-response-body")
+	bodyB := bytes.Repeat([]byte{0x00, 0xff, 'A', 'Z'}, 1024)
+	seedServerEvidenceFlow(t, s, "exp-flow-a", bodyA)
+	seedServerEvidenceFlow(t, s, "exp-flow-b", bodyB)
+
+	bound, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{
+		{TrafficID: "exp-flow-a", Role: "baseline", Note: "flow A"},
+		{TrafficID: "exp-flow-b", Role: "proof", Note: "flow B"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reordered := []int64{bound.Bindings[1].ID, bound.Bindings[0].ID}
+	if err := s.m.pg.EditFindingTraffic(ctx, f.FindingID, 0, bound.Version, nil, nil, false, reordered); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.m.pg.GetFindingTraffic(ctx, f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver := updated.Version
+	if _, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, f.NodeID, "## Bound Report\nDetails here.", &ver); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second finding with zero traffic bindings.
+	finding, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := s.m.pg.GetTask(*finding.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.m.pg.DeleteFindingsByTask(task.ID) })
+	zeroFinding, err := s.evidenceStore().Record(ctx, db.RecordFindingInput{
+		TaskID:        task.ID,
+		ExplorationID: task.ExplorationID,
+		Worker:        "test",
+		VulnClass:     "IDOR",
+		Name:          "Zero Binding Finding",
+		Severity:      db.SeverityHigh,
+		Summary:       "finding without traffic bindings",
+		Evidence:      "GET /api/item/2",
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroVer := zeroFinding.Traffic.Version
+	if _, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, zeroFinding.NodeID, "## Zero Report", &zeroVer); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty exports (task_id + severity=critical matches zero findings) across all 6 formats.
+	emptyFormats := []struct {
+		format      string
+		contentType string
+	}{
+		{"md-single", "text/markdown; charset=utf-8"},
+		{"md-zip", "application/zip"},
+		{"csv", "text/csv; charset=utf-8"},
+		{"json", "application/json; charset=utf-8"},
+		{"sarif", "application/sarif+json"},
+		{"html", "text/html; charset=utf-8"},
+	}
+	for _, tc := range emptyFormats {
+		w := req("GET", fmt.Sprintf("/api/exploration/findings/export?format=%s&scope=filtered&task_id=%d&severity=critical", tc.format, task.ID), "")
+		if w.Code != 200 {
+			t.Fatalf("empty %s: status %d body=%s", tc.format, w.Code, w.Body.String())
+		}
+		if ct := w.Header().Get("Content-Type"); ct != tc.contentType {
+			t.Fatalf("empty %s Content-Type = %q, want %q", tc.format, ct, tc.contentType)
+		}
+		if tc.format == "json" {
+			var arr []FindingDTO
+			if err := json.Unmarshal(w.Body.Bytes(), &arr); err != nil || len(arr) != 0 {
+				t.Fatalf("empty json: err=%v len=%d", err, len(arr))
+			}
+		}
+	}
+
+	// 2. md-single (scope=all)
+	w := req("GET", "/api/exploration/findings/export?format=md-single&scope=all", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "## Bound Report") || !strings.Contains(w.Body.String(), "## Zero Report") {
+		t.Fatalf("md-single: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 3. md-zip (scope=filtered&task_id=...): verify ZIP entries and binary body integrity.
+	// Scoped to this test's task so leftover findings from earlier tests in the
+	// shared Postgres DB (whose t.TempDir() blob dirs were already removed) are excluded.
+	w = req("GET", fmt.Sprintf("/api/exploration/findings/export?format=md-zip&scope=filtered&task_id=%d", task.ID), "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("md-zip: status=%d ct=%q body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatalf("md-zip invalid archive: %v", err)
+	}
+	zipFiles := map[string][]byte{}
+	for _, zf := range zr.File {
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		zipFiles[zf.Name] = data
+	}
+	for idx, bindingID := range reordered {
+		prefix := fmt.Sprintf("evidence/%d/%d/", f.FindingID, bindingID)
+		if _, ok := zipFiles[prefix+"manifest.json"]; !ok {
+			t.Fatalf("md-zip missing %smanifest.json", prefix)
+		}
+		wantBody := bodyB
+		if idx == 1 {
+			wantBody = bodyA
+		}
+		if gotBody := zipFiles[prefix+"response.bin"]; !bytes.Equal(gotBody, wantBody) {
+			t.Fatalf("md-zip %sresponse.bin mismatch: got %d bytes, want %d bytes", prefix, len(gotBody), len(wantBody))
+		}
+	}
+
+	// 4. csv (scope=all)
+	w = req("GET", "/api/exploration/findings/export?format=csv&scope=all", "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "text/csv; charset=utf-8" {
+		t.Fatalf("csv: status=%d ct=%q", w.Code, w.Header().Get("Content-Type"))
+	}
+	rows, err := csv.NewReader(bytes.NewReader(w.Body.Bytes())).ReadAll()
+	if err != nil || len(rows) < 3 {
+		t.Fatalf("csv: err=%v rows=%d", err, len(rows))
+	}
+
+	// 5. json (scope=all): verify ordered bindings and zero-binding empty slice.
+	w = req("GET", "/api/exploration/findings/export?format=json&scope=all", "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Fatalf("json: status=%d ct=%q", w.Code, w.Header().Get("Content-Type"))
+	}
+	var dtos []FindingDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dtos); err != nil {
+		t.Fatalf("json decode failed: %v", err)
+	}
+	var foundBound, foundZero bool
+	for _, dto := range dtos {
+		switch dto.ID {
+		case fmt.Sprint(f.FindingID):
+			foundBound = true
+			if len(dto.TrafficBindings) != 2 {
+				t.Fatalf("json bound finding bindings len=%d, want 2", len(dto.TrafficBindings))
+			}
+			if dto.TrafficBindings[0].ID != reordered[0] || dto.TrafficBindings[1].ID != reordered[1] {
+				t.Fatalf("json bindings order = [%d, %d], want %v", dto.TrafficBindings[0].ID, dto.TrafficBindings[1].ID, reordered)
+			}
+			if dto.Report != "## Bound Report\nDetails here." {
+				t.Fatalf("json bound report = %q", dto.Report)
+			}
+		case fmt.Sprint(zeroFinding.FindingID):
+			foundZero = true
+			if dto.TrafficBindings != nil && len(dto.TrafficBindings) != 0 {
+				t.Fatalf("json zero finding expected 0 bindings, got %d", len(dto.TrafficBindings))
+			}
+			if dto.Report != "## Zero Report" {
+				t.Fatalf("json zero report = %q", dto.Report)
+			}
+		}
+	}
+	if !foundBound || !foundZero {
+		t.Fatalf("json export missing findings: foundBound=%v foundZero=%v", foundBound, foundZero)
+	}
+
+	// 6. sarif and html (scope=all)
+	w = req("GET", "/api/exploration/findings/export?format=sarif&scope=all", "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/sarif+json" {
+		t.Fatalf("sarif: status=%d ct=%q", w.Code, w.Header().Get("Content-Type"))
+	}
+	w = req("GET", "/api/exploration/findings/export?format=html&scope=all", "")
+	if w.Code != 200 || w.Header().Get("Content-Type") != "text/html; charset=utf-8" || !strings.Contains(w.Body.String(), "Zero Binding Finding") {
+		t.Fatalf("html: status=%d ct=%q", w.Code, w.Header().Get("Content-Type"))
 	}
 }
