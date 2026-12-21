@@ -14,7 +14,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func createGovernanceAuditTestToken(t *testing.T, d *db.DB, jwtKey []byte, username, email, displayName, role, sessID string) string {
+func createGovernanceAuditTestToken(t *testing.T, d *db.DB, _ []byte, username, email, displayName, role, sessID string) string {
 	t.Helper()
 	user, err := d.CreateUser("", username, email, displayName, role, "$2a$10$abcdefghijklmnopqrstuv", true)
 	if err != nil {
@@ -24,11 +24,11 @@ func createGovernanceAuditTestToken(t *testing.T, d *db.DB, jwtKey []byte, usern
 		_, _ = d.Exec(`DELETE FROM user_sessions WHERE user_id = $1`, user.ID)
 		_, _ = d.Exec(`DELETE FROM users WHERE id = $1`, user.ID)
 	})
-	if _, err := d.CreateUserSession(sessID, user.ID, time.Now().UTC().Add(time.Hour), "test-agent", "127.0.0.1"); err != nil {
+	token, err := generateOpaqueToken()
+	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := signJWT(jwtKey, user, sessID)
-	if err != nil {
+	if _, err := d.CreateUserSessionWithTokenHash(sessID, user.ID, hashSessionToken(token), time.Now().UTC().Add(time.Hour), "test-agent", "127.0.0.1"); err != nil {
 		t.Fatal(err)
 	}
 	return token

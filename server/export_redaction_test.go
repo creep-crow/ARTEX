@@ -513,26 +513,19 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 
 	operatorToken, operatorUser := testAuthToken(t, s, db.RoleOperator)
 	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
-	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
-		Username:     "legacy-no-role",
-		Email:        "legacy-no-role@example.invalid",
-		TokenVersion: 1,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        "ses-missing-role",
-			Subject:   "usr-missing-role",
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
+	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		ID:        "ses-missing-role",
+		Subject:   "usr-missing-role",
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyNoRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
-		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   "legacy-no-role",
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
+	legacyNoRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		Subject:   "legacy-no-role",
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -613,8 +606,10 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 		{"missing-role-legacy-claim", legacyNoRoleToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, ok := verifyAdminJWT(tc.token, s.jwtKey); ok {
-				t.Fatalf("verifyAdminJWT unexpectedly accepted %s", tc.name)
+			probeReq := httptest.NewRequest(http.MethodGet, exportURL, nil)
+			probeReq.Header.Set("Authorization", "Bearer "+tc.token)
+			if _, ok := s.verifyAdminActor(probeReq); ok {
+				t.Fatalf("verifyAdminActor unexpectedly accepted %s", tc.name)
 			}
 			for _, ep := range []struct {
 				method string

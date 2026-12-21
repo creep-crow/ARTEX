@@ -135,7 +135,7 @@ func doAuthJSON(t *testing.T, h http.Handler, token, method, path string, body a
 }
 
 func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
-	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), allowStatelessTestAuth: true}
+	s := &Server{}
 	rr := s.buildAPIRouter()
 	policies := rr.RoutePolicies()
 	if len(policies) < 259 {
@@ -192,7 +192,7 @@ func TestAllProtectedRoutesDeclareExplicitPolicies(t *testing.T) {
 }
 
 func TestDenyByDefaultRejectsRouteWithoutRolePolicy(t *testing.T) {
-	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), allowStatelessTestAuth: true}
+	s := &Server{}
 	rr := s.buildAPIRouter()
 	// Register a route directly on mux WITHOUT calling rr.Handle or rr.Public.
 	rr.mux.HandleFunc("GET /api/unregistered-policy-probe", func(w http.ResponseWriter, r *http.Request) {

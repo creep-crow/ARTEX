@@ -1596,17 +1596,25 @@ CREATE TRIGGER trg_users_upd BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE IF NOT EXISTS user_sessions (
-    id           TEXT PRIMARY KEY,
-    user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    revoked_at   TIMESTAMPTZ,
-    expires_at   TIMESTAMPTZ NOT NULL,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_seen_at TIMESTAMPTZ,
-    user_agent   TEXT NOT NULL DEFAULT '',
-    ip_address   TEXT NOT NULL DEFAULT ''
+    id             TEXT PRIMARY KEY,
+    user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash     TEXT NOT NULL DEFAULT '',
+    revoked_at     TIMESTAMPTZ,
+    revoked_reason TEXT NOT NULL DEFAULT '',
+    expires_at     TIMESTAMPTZ NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at   TIMESTAMPTZ,
+    user_agent     TEXT NOT NULL DEFAULT '',
+    ip_address     TEXT NOT NULL DEFAULT ''
 );
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS token_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS revoked_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_user_sessions_user    ON user_sessions(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_user_sessions_token_hash
+    ON user_sessions(token_hash) WHERE token_hash <> '';
+CREATE INDEX IF NOT EXISTS idx_user_sessions_token_hash_active
+    ON user_sessions(token_hash) WHERE revoked_at IS NULL AND token_hash <> '';
 
 CREATE TABLE IF NOT EXISTS governance_audit_logs (
     id            BIGSERIAL PRIMARY KEY,
@@ -1680,3 +1688,23 @@ DROP TRIGGER IF EXISTS trg_governance_audit_logs_no_delete ON governance_audit_l
 CREATE TRIGGER trg_governance_audit_logs_no_delete
     BEFORE DELETE ON governance_audit_logs
     FOR EACH ROW EXECUTE FUNCTION reject_governance_audit_mutation();
+
+-- =====================================================================
+-- S. Auth: structured authentication & session audit events
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS auth_audit_events (
+    id          BIGSERIAL PRIMARY KEY,
+    event       TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT '',
+    subject     TEXT NOT NULL DEFAULT '',
+    session_id  TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    revoked_at  TIMESTAMPTZ,
+    source_ip   TEXT NOT NULL DEFAULT '',
+    transport   TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_events_created_at
+    ON auth_audit_events(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_audit_events_event
+    ON auth_audit_events(event, created_at DESC);

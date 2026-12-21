@@ -2,50 +2,144 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
 
 const (
-	jwtKeyFilename    = "jwt.key"
-	minJWTKeyLen      = 32
-	authPassKey       = "auth.password_hash"
-	sessionCookieName = "artex_token"
-	jwtTTL            = 7 * 24 * time.Hour
-	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	jwtKeyFilename            = "jwt.key"
+	minJWTKeyLen              = 32
+	authPassKey               = "auth.password_hash"
+	sessionCookieName         = "artex_token"
+	sessionTTL                = 7 * 24 * time.Hour
+	authSubject               = "ARTEX"
+	unauthenticatedAuditActor = "unauthenticated"
+	defaultAuthRole           = db.RoleAdmin
+	keyChars                  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
 	// ErrPasswordTooLong，提前挡掉好过让用户收到一句含义不明的「密码加密失败」。
 	minPasswordRunes = 8
 	maxPasswordBytes = 72
+
+	defaultLoginMaxFailures = 5
+	defaultLoginWindow      = 5 * time.Minute
+
+	// envTrustedProxies configures comma-separated IP addresses or CIDRs
+	// (e.g. "127.0.0.1,::1,10.0.0.0/8") whose forwarded headers
+	// (X-Forwarded-For, X-Real-IP, X-Forwarded-Proto) are trusted.
+	// When unset/empty, ARTEX assumes direct connections and ignores forwarded headers.
+	envTrustedProxies = "ARTEX_TRUSTED_PROXIES"
 )
 
-// errDataSourceUnavailable 是密码相关读操作失败时统一的回复。这些 handler 绝不能
-// 把"读不到"当成"没有设置"：authInit 曾因此在数据库报错时放行，让未认证请求覆盖
-// 掉已有的管理员密码。
+// errDataSourceUnavailable 是密码/会话相关读操作失败时统一的回复。这些 handler 绝不能
+// 把"读不到"当成"没有设置"或放行认证：authInit 曾因此在数据库报错时放行，让未认证请求
+// 覆盖掉已有的管理员密码。
 const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
 
-// authClaims is the JWT payload issued for an individual user session.
-type authClaims struct {
-	Username     string `json:"username"`
-	Email        string `json:"email"`
-	Role         string `json:"role"`
-	TokenVersion int64  `json:"ver"`
-	jwt.RegisteredClaims
+// authSessionStore abstracts in-memory multi-user session and audit persistence
+// for DB-less unit tests (such as filesystem-only workspace tests or router-only
+// RBAC tests) while production always uses PostgreSQL (*db.DB user_sessions).
+type authSessionStore interface {
+	CreateUserSessionForActor(sessionID, tokenHash string, actor Actor, expiresAt time.Time) error
+	ValidateUserSessionByTokenHash(tokenHash string) (*Actor, error)
+	RevokeUserSessionByTokenHash(tokenHash, reason string) (*db.UserSession, error)
+	RecordAuthAuditEvent(ev db.AuthAuditEvent) (*db.AuthAuditEvent, error)
+}
+
+// loginRateLimiter enforces per-IP failed-login throttling using a sliding window.
+type loginRateLimiter struct {
+	mu          sync.Mutex
+	maxFailures int
+	window      time.Duration
+	attempts    map[string][]time.Time
+}
+
+func newLoginRateLimiter(maxFailures int, window time.Duration) *loginRateLimiter {
+	if maxFailures <= 0 {
+		maxFailures = defaultLoginMaxFailures
+	}
+	if window <= 0 {
+		window = defaultLoginWindow
+	}
+	return &loginRateLimiter{
+		maxFailures: maxFailures,
+		window:      window,
+		attempts:    make(map[string][]time.Time),
+	}
+}
+
+func (l *loginRateLimiter) pruneLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-l.window)
+	list := l.attempts[ip]
+	keep := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			keep = append(keep, ts)
+		}
+	}
+	if len(keep) == 0 {
+		delete(l.attempts, ip)
+		return nil
+	}
+	l.attempts[ip] = keep
+	return keep
+}
+
+func (l *loginRateLimiter) allow(ip string, now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	list := l.pruneLocked(ip, now)
+	if len(list) < l.maxFailures {
+		return true, 0
+	}
+	retryAfter := list[0].Add(l.window).Sub(now)
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	return false, retryAfter
+}
+
+func (l *loginRateLimiter) recordFailure(ip string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	list := l.pruneLocked(ip, now)
+	l.attempts[ip] = append(list, now)
+}
+
+func (l *loginRateLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.attempts, ip)
+}
+
+func (s *Server) getLoginLimiter() *loginRateLimiter {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if s.loginLimiter == nil {
+		s.loginLimiter = newLoginRateLimiter(defaultLoginMaxFailures, defaultLoginWindow)
+	}
+	return s.loginLimiter
 }
 
 // validatePassword 返回空串表示通过，否则返回可直接展示给用户的中文原因。
@@ -88,13 +182,9 @@ func validateEmail(email string) string {
 	return ""
 }
 
-// loadOrCreateJWTKey reads the 32-byte signing key from keyDir/jwt.key. keyDir is
-// the project base dir (next to the executable), NOT the browsable workspace root
-// (dataDir) — the signing key must never be listable/downloadable via the file
-// manager. Legacy installs kept it at dataDir/jwt.key; if present there and not yet
-// at the new location, it is migrated (key preserved, so sessions stay valid) and
-// the old file removed so it disappears from the workspace. On first run a random
-// key is generated and persisted.
+// loadOrCreateJWTKey reads the 32-byte key from keyDir/jwt.key (migrating any
+// legacy file out of the browsable dataDir). Retained for backward-compatible
+// key directory hygiene on existing deployments.
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	path := filepath.Join(keyDir, jwtKeyFilename)
 	// one-time migration out of the old in-workspace location.
@@ -141,62 +231,161 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 		}
 		buf[i] = keyChars[n.Int64()]
 	}
-	if err := os.WriteFile(path, buf, 0600); err != nil {
+	if err := os.WriteFile(path, buf, 0o600); err != nil {
 		return nil, fmt.Errorf("write jwt key: %w", err)
 	}
 	log.Printf("[auth] 新 JWT key 已写入 %s", path)
 	return buf, nil
 }
 
-// signJWT issues a 7-day HS256 token bound to a specific user and session.
-func signJWT(key []byte, user *db.User, sessionID string) (string, error) {
-	if user == nil || user.ID == "" || sessionID == "" {
-		return "", fmt.Errorf("invalid user or session for jwt")
+func generateOpaqueToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
 	}
-	now := time.Now()
-	claims := authClaims{
-		Username:     user.Username,
-		Email:        user.Email,
-		Role:         user.Role,
-		TokenVersion: user.TokenVersion,
-		RegisteredClaims: jwt.RegisteredClaims{
-			ID:        sessionID,
-			Subject:   user.ID,
-			ExpiresAt: jwt.NewNumericDate(now.Add(jwtTTL)),
-			IssuedAt:  jwt.NewNumericDate(now),
-		},
-	}
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(key)
+	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// verifyJWT parses and validates an HS256 token and returns its claims.
-// Legacy shared "ARTEX" tokens or tokens missing session/user claims are rejected.
-func verifyJWT(tokenStr string, key []byte) (*authClaims, error) {
-	claims := &authClaims{}
-	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method")
+func generateSessionID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return "ses_" + hex.EncodeToString(buf), nil
+}
+
+func hashSessionToken(rawToken string) string {
+	sum := sha256.Sum256([]byte(rawToken))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseTrustedProxyEntry(entry string) (netip.Prefix, error) {
+	entry = strings.TrimSpace(entry)
+	if entry == "" {
+		return netip.Prefix{}, fmt.Errorf("empty trusted proxy entry")
+	}
+	if strings.Contains(entry, "/") {
+		p, err := netip.ParsePrefix(entry)
+		if err != nil {
+			return netip.Prefix{}, err
 		}
-		return key, nil
-	})
-	if err != nil || !t.Valid {
-		return nil, fmt.Errorf("invalid token")
+		return p.Masked(), nil
 	}
-	if claims.Subject == "" || strings.EqualFold(claims.Subject, "ARTEX") {
-		return nil, fmt.Errorf("legacy or empty subject")
+	addr, err := netip.ParseAddr(entry)
+	if err != nil {
+		return netip.Prefix{}, err
 	}
-	if claims.ID == "" || claims.TokenVersion <= 0 || !db.ValidRole(claims.Role) {
-		return nil, fmt.Errorf("incomplete session claims")
-	}
-	return claims, nil
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
-func isSecureRequest(r *http.Request) bool {
+func parseTrustedProxiesCSV(raw string) ([]netip.Prefix, []string) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	var invalid []string
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		p, err := parseTrustedProxyEntry(trimmed)
+		if err != nil {
+			invalid = append(invalid, trimmed)
+			continue
+		}
+		prefixes = append(prefixes, p)
+	}
+	return prefixes, invalid
+}
+
+// SetTrustedProxies configures the trusted reverse-proxy IPs/CIDRs for this
+// Server instance. Calling SetTrustedProxies() with no entries explicitly
+// disables forwarded-header trust (direct deployment mode).
+func (s *Server) SetTrustedProxies(entries ...string) error {
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, entry := range entries {
+		for _, part := range strings.Split(entry, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			p, err := parseTrustedProxyEntry(trimmed)
+			if err != nil {
+				return fmt.Errorf("invalid trusted proxy %q: %w", trimmed, err)
+			}
+			prefixes = append(prefixes, p)
+		}
+	}
+	s.authMu.Lock()
+	s.trustedProxies = prefixes
+	s.trustedProxiesInit = true
+	s.authMu.Unlock()
+	return nil
+}
+
+func (s *Server) trustedProxyPrefixes() []netip.Prefix {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if !s.trustedProxiesInit {
+		prefixes, invalid := parseTrustedProxiesCSV(os.Getenv(envTrustedProxies))
+		if len(invalid) > 0 {
+			log.Printf("[auth] ignoring invalid %s entries: %v", envTrustedProxies, invalid)
+		}
+		s.trustedProxies = prefixes
+		s.trustedProxiesInit = true
+	}
+	return s.trustedProxies
+}
+
+func peerAddr(r *http.Request) (netip.Addr, string) {
+	if r == nil {
+		return netip.Addr{}, ""
+	}
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if raw == "" {
+		return netip.Addr{}, ""
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil && h != "" {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		return addr, addr.String()
+	}
+	return netip.Addr{}, host
+}
+
+func isTrustedProxyAddr(addr netip.Addr, trusted []netip.Prefix) bool {
+	if !addr.IsValid() || len(trusted) == 0 {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
+	peer, _ := peerAddr(r)
+	return isTrustedProxyAddr(peer, s.trustedProxyPrefixes())
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	if !s.isTrustedProxyRequest(r) {
+		return false
 	}
 	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
 		first := strings.TrimSpace(strings.Split(proto, ",")[0])
@@ -207,29 +396,167 @@ func isSecureRequest(r *http.Request) bool {
 	return false
 }
 
-// verifyAdminJWT validates tokenStr as an HS256 session JWT and requires both a
-// non-empty non-legacy subject and an explicit "admin" role claim. Tokens with
-// missing or non-admin roles fail closed so privileged opt-outs cannot bypass
-// role checks.
-func verifyAdminJWT(tokenStr string, key []byte) (*authClaims, bool) {
-	if strings.TrimSpace(tokenStr) == "" || len(key) == 0 {
-		return nil, false
+func (s *Server) cookieTransport(r *http.Request) string {
+	if s.isSecureRequest(r) {
+		return "cookie_httponly_secure"
 	}
-	claims, err := verifyJWT(tokenStr, key)
+	return "cookie_httponly"
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, rawToken string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    rawToken,
+		Path:     "/",
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+	})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   s.isSecureRequest(r),
+	})
+}
+
+// clientIP resolves the caller's IP address for login rate limiting and auth
+// audit logging. For direct connections (or peers outside trustedProxies), it
+// always uses the TCP peer address from r.RemoteAddr and ignores forwarded
+// headers. Only when the peer matches a configured trusted proxy does it read
+// X-Forwarded-For (selecting the rightmost untrusted IP to resist client-side
+// header spoofing) or X-Real-IP.
+func (s *Server) clientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	peer, peerStr := peerAddr(r)
+	trusted := s.trustedProxyPrefixes()
+	if !isTrustedProxyAddr(peer, trusted) {
+		return peerStr
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var lastValid string
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			if candidate == "" {
+				continue
+			}
+			addr, err := netip.ParseAddr(candidate)
+			if err != nil {
+				break
+			}
+			addr = addr.Unmap()
+			lastValid = addr.String()
+			if !isTrustedProxyAddr(addr, trusted) {
+				return lastValid
+			}
+		}
+		if lastValid != "" {
+			return lastValid
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		if addr, err := netip.ParseAddr(xri); err == nil {
+			return addr.Unmap().String()
+		}
+	}
+	return peerStr
+}
+
+// extractToken reads the opaque session token from the artex_token HttpOnly
+// cookie or Authorization: Bearer header. Query-string credentials (?token=)
+// are intentionally never accepted to prevent credential leakage in URLs/logs.
+func (s *Server) extractToken(r *http.Request) (token string, transport string, fromCookie bool) {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value, s.cookieTransport(r), true
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" {
+			return tok, "authorization_bearer", false
+		}
+	}
+	return "", "", false
+}
+
+// recordAuthAudit writes a structured JSON audit record to server logs and
+// persists it to auth_audit_events (or the injected test store). Raw session
+// tokens, passwords, password hashes, and unverified login input are never included.
+func (s *Server) recordAuthAudit(ev db.AuthAuditEvent) {
+	payload := map[string]any{
+		"event":      ev.Event,
+		"actor":      ev.Actor,
+		"subject":    ev.Subject,
+		"session_id": ev.SessionID,
+		"reason":     ev.Reason,
+		"source_ip":  ev.SourceIP,
+		"transport":  ev.Transport,
+	}
+	if ev.RevokedAt != nil {
+		payload["revoked_at"] = ev.RevokedAt.UTC().Format(time.RFC3339)
+	}
+	if b, err := json.Marshal(payload); err == nil {
+		log.Printf("[auth_audit] %s", string(b))
+	}
+	if s.authStore != nil {
+		if _, err := s.authStore.RecordAuthAuditEvent(ev); err != nil {
+			log.Printf("[auth_audit] persist failed (%s): %v", ev.Event, err)
+		}
+		return
+	}
+	if s.m != nil && s.m.pg != nil {
+		if _, err := s.m.pg.RecordAuthAuditEvent(ev); err != nil {
+			log.Printf("[auth_audit] persist failed (%s): %v", ev.Event, err)
+		}
+	}
+}
+
+// lookupActorByToken validates an opaque session token against PostgreSQL
+// user_sessions (or the injected in-memory store for DB-less unit tests).
+// Returns (nil, nil) if the token is unknown, expired, revoked, or belongs to
+// a disabled user; returns a non-nil error if the backing store is unavailable.
+func (s *Server) lookupActorByToken(rawToken string) (*Actor, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, nil
+	}
+	tokenHash := hashSessionToken(rawToken)
+	if s.authStore != nil {
+		return s.authStore.ValidateUserSessionByTokenHash(tokenHash)
+	}
+	if s.m == nil || s.m.pg == nil {
+		return nil, errors.New("session store unavailable")
+	}
+	sess, user, err := s.m.pg.ValidateUserSessionByTokenHash(tokenHash)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	if strings.TrimSpace(claims.Subject) == "" || !strings.EqualFold(strings.TrimSpace(claims.Role), db.RoleAdmin) {
-		return nil, false
+	if sess == nil || user == nil || !user.IsActive {
+		return nil, nil
 	}
-	return claims, true
+	return &Actor{
+		ID:          user.ID,
+		Username:    user.Username,
+		Email:       user.Email,
+		DisplayName: user.DisplayName,
+		Role:        user.Role,
+		SessionID:   sess.ID,
+	}, nil
 }
 
 // verifyAdminActor enforces that r carries an authenticated administrator
 // identity. When requireAuth has attached a live Actor to the request context,
 // its role must explicitly be "admin". For direct handler calls outside
-// requireAuth, the bearer/cookie JWT is validated via verifyAdminJWT and, when
-// backed by PostgreSQL, checked against live user and session state.
+// requireAuth, the opaque bearer/cookie session token is validated against
+// PostgreSQL (or the injected test store) and checked for an active admin user.
 func (s *Server) verifyAdminActor(r *http.Request) (*Actor, bool) {
 	if r == nil {
 		return nil, false
@@ -240,89 +567,22 @@ func (s *Server) verifyAdminActor(r *http.Request) (*Actor, bool) {
 		}
 		return &actor, true
 	}
-	claims, ok := verifyAdminJWT(extractToken(r), s.jwtKey)
-	if !ok {
+	tok, _, _ := s.extractToken(r)
+	if tok == "" {
 		return nil, false
 	}
-	if s != nil && s.m != nil && s.m.pg != nil && !s.allowStatelessTestAuth {
-		user, err := s.m.pg.GetUserByID(claims.Subject)
-		if err != nil || user == nil || !user.IsActive || user.TokenVersion != claims.TokenVersion {
-			return nil, false
-		}
-		if !strings.EqualFold(strings.TrimSpace(user.Role), db.RoleAdmin) {
-			return nil, false
-		}
-		sess, err := s.m.pg.GetActiveSession(claims.ID, user.ID)
-		if err != nil || sess == nil || sess.UserID != user.ID {
-			return nil, false
-		}
-		return &Actor{
-			ID:          user.ID,
-			Username:    user.Username,
-			Email:       user.Email,
-			DisplayName: user.DisplayName,
-			Role:        user.Role,
-			SessionID:   sess.ID,
-		}, true
+	actor, err := s.lookupActorByToken(tok)
+	if err != nil || actor == nil {
+		return nil, false
 	}
-	return &Actor{
-		ID:        claims.Subject,
-		Username:  claims.Username,
-		Email:     claims.Email,
-		Role:      claims.Role,
-		SessionID: claims.ID,
-	}, true
-}
-
-func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    token,
-		Path:     "/",
-		MaxAge:   int(jwtTTL.Seconds()),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
-	})
-}
-
-func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		Secure:   isSecureRequest(r),
-	})
-}
-
-// extractTokenWithSource reads the session token from the artex_token HttpOnly
-// cookie or Authorization: Bearer header. Query-string credentials (?token=)
-// are intentionally never accepted to prevent credential leakage in URLs/logs.
-func extractTokenWithSource(r *http.Request) (token string, fromCookie bool) {
-	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
-		return c.Value, true
+	if strings.TrimSpace(actor.ID) == "" || !strings.EqualFold(strings.TrimSpace(actor.Role), db.RoleAdmin) {
+		return nil, false
 	}
-	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" {
-			return tok, false
-		}
-	}
-	return "", false
+	return actor, true
 }
 
-// extractToken reads the session token from the artex_token HttpOnly cookie
-// or Authorization: Bearer header.
-func extractToken(r *http.Request) string {
-	tok, _ := extractTokenWithSource(r)
-	return tok
-}
-
-// requireAuth wraps rr with JWT verification, live PostgreSQL user/session checks,
-// actor context propagation, and deny-by-default RBAC enforcement.
+// requireAuth wraps rr with opaque PostgreSQL session validation, actor
+// context propagation, and deny-by-default RBAC enforcement.
 func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, pattern := rr.mux.Handler(r)
@@ -331,65 +591,22 @@ func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 			return
 		}
 
-		tok, fromCookie := extractTokenWithSource(r)
+		tok, _, fromCookie := s.extractToken(r)
 		if tok == "" {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		claims, err := verifyJWT(tok, s.jwtKey)
+
+		actor, err := s.lookupActorByToken(tok)
 		if err != nil {
-			if fromCookie {
-				clearSessionCookie(w, r)
-			}
-			writeErr(w, 401, "token 无效或已过期")
+			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
-
-		var actor Actor
-		if s.m != nil && s.m.pg != nil {
-			user, err := s.m.pg.GetUserByID(claims.Subject)
-			if err != nil {
-				writeErr(w, 503, errDataSourceUnavailable)
-				return
+		if actor == nil {
+			if fromCookie {
+				s.clearSessionCookie(w, r)
 			}
-			if user == nil || !user.IsActive || user.TokenVersion != claims.TokenVersion {
-				if fromCookie {
-					clearSessionCookie(w, r)
-				}
-				writeErr(w, 401, "账户已停用或凭证已失效")
-				return
-			}
-			sess, err := s.m.pg.GetActiveSession(claims.ID, user.ID)
-			if err != nil {
-				writeErr(w, 503, errDataSourceUnavailable)
-				return
-			}
-			if sess == nil {
-				if fromCookie {
-					clearSessionCookie(w, r)
-				}
-				writeErr(w, 401, "会话已失效，请重新登录")
-				return
-			}
-			actor = Actor{
-				ID:          user.ID,
-				Username:    user.Username,
-				Email:       user.Email,
-				DisplayName: user.DisplayName,
-				Role:        user.Role,
-				SessionID:   sess.ID,
-			}
-		} else if s.allowStatelessTestAuth {
-			actor = Actor{
-				ID:          claims.Subject,
-				Username:    claims.Username,
-				Email:       claims.Email,
-				DisplayName: claims.Username,
-				Role:        claims.Role,
-				SessionID:   claims.ID,
-			}
-		} else {
-			writeErr(w, 503, errDataSourceUnavailable)
+			writeErr(w, 401, "会话无效或已过期")
 			return
 		}
 
@@ -406,17 +623,56 @@ func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
 			}
 		}
 
-		rr.mux.ServeHTTP(w, r.WithContext(withActor(r.Context(), actor)))
+		rr.mux.ServeHTTP(w, r.WithContext(withActor(r.Context(), *actor)))
 	})
 }
 
-func (s *Server) issueSessionToken(pg *db.DB, user *db.User, r *http.Request) (string, error) {
-	sessionID := "ses-" + uuid.NewString()
-	expiresAt := time.Now().UTC().Add(jwtTTL)
-	if _, err := pg.CreateUserSession(sessionID, user.ID, expiresAt, r.UserAgent(), r.RemoteAddr); err != nil {
-		return "", err
+func userAuditSubject(user *db.User) string {
+	if user == nil {
+		return ""
 	}
-	return signJWT(s.jwtKey, user, sessionID)
+	if user.Email != "" {
+		return user.Email
+	}
+	if user.Username != "" {
+		return user.Username
+	}
+	return user.ID
+}
+
+// issueUserSession creates a new opaque PostgreSQL session row in user_sessions
+// (storing only the SHA-256 hash of the random token), sets the HttpOnly cookie,
+// and emits a structured session.created audit event.
+func (s *Server) issueUserSession(w http.ResponseWriter, r *http.Request, pg *db.DB, user *db.User, reason string) (*db.UserSession, error) {
+	if pg == nil || user == nil || user.ID == "" {
+		return nil, fmt.Errorf("invalid session context")
+	}
+	rawToken, err := generateOpaqueToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate session token: %w", err)
+	}
+	sessionID, err := generateSessionID()
+	if err != nil {
+		return nil, fmt.Errorf("generate session id: %w", err)
+	}
+	ip := s.clientIP(r)
+	expiresAt := time.Now().UTC().Add(sessionTTL)
+	sess, err := pg.CreateUserSessionWithTokenHash(sessionID, user.ID, hashSessionToken(rawToken), expiresAt, r.UserAgent(), ip)
+	if err != nil {
+		return nil, err
+	}
+	s.setSessionCookie(w, r, rawToken)
+	sub := userAuditSubject(user)
+	s.recordAuthAudit(db.AuthAuditEvent{
+		Event:     "session.created",
+		Actor:     sub,
+		Subject:   sub,
+		SessionID: sess.ID,
+		Reason:    reason,
+		SourceIP:  ip,
+		Transport: s.cookieTransport(r),
+	})
+	return sess, nil
 }
 
 func (s *Server) recordAudit(r *http.Request, action, resourceType, resourceID string, detail any) {
@@ -513,13 +769,11 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	tok, err := s.issueSessionToken(pg, user, r)
-	if err != nil {
-		writeErr(w, 500, "token 生成失败")
+	if _, err := s.issueUserSession(w, r, pg, user, "initial_setup"); err != nil {
+		writeErr(w, 500, "会话创建失败")
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
@@ -606,23 +860,38 @@ func (s *Server) authMigrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok, err := s.issueSessionToken(pg, user, r)
-	if err != nil {
-		writeErr(w, 500, "token 生成失败")
+	if _, err := s.issueUserSession(w, r, pg, user, "legacy_migration"); err != nil {
+		writeErr(w, 500, "会话创建失败")
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
-// POST /api/auth/login — validates per-user username/email and password and
-// returns a session-bound JWT plus the authoritative user profile.
+// POST /api/auth/login — validates per-user username/email and password with
+// per-IP sliding-window failed-login rate limiting, issues an HttpOnly opaque
+// PostgreSQL session cookie, and returns the authoritative user profile.
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
+	ip := s.clientIP(r)
+	limiter := s.getLoginLimiter()
+	now := time.Now()
+	if allowed, retryAfter := limiter.allow(ip, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.rate_limited",
+			Actor:     unauthenticatedAuditActor,
+			Reason:    "rate_limit_exceeded",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
+		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -647,6 +916,14 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 
 	identifier := strings.TrimSpace(req.Username)
 	if identifier == "" || req.Password == "" || strings.EqualFold(identifier, "ARTEX") {
+		limiter.recordFailure(ip, time.Now())
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     unauthenticatedAuditActor,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
@@ -656,20 +933,41 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if user == nil || !user.IsActive {
+		limiter.recordFailure(ip, time.Now())
+		subject := ""
+		if user != nil {
+			subject = user.ID
+		}
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     unauthenticatedAuditActor,
+			Subject:   subject,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
+		limiter.recordFailure(ip, time.Now())
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     unauthenticatedAuditActor,
+			Subject:   user.ID,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
 		writeErr(w, 401, "用户名或密码错误")
 		return
 	}
-	tok, err := s.issueSessionToken(pg, user, r)
-	if err != nil {
-		writeErr(w, 500, "token 生成失败")
+	limiter.reset(ip)
+	if _, err := s.issueUserSession(w, r, pg, user, "password_login"); err != nil {
+		writeErr(w, 500, "会话创建失败")
 		return
 	}
 	_ = pg.TouchUserLogin(user.ID)
-	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
@@ -687,15 +985,20 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if user == nil || !user.IsActive {
-			clearSessionCookie(w, r)
+			s.clearSessionCookie(w, r)
 			writeErr(w, 401, "账户已停用或不存在")
 			return
 		}
-		writeJSON(w, 200, map[string]any{"authenticated": true, "user": user})
+		writeJSON(w, 200, map[string]any{
+			"authenticated": true,
+			"user":          user,
+			"session_id":    actor.SessionID,
+		})
 		return
 	}
 	writeJSON(w, 200, map[string]any{
 		"authenticated": true,
+		"session_id":    actor.SessionID,
 		"user": map[string]any{
 			"id":           actor.ID,
 			"username":     actor.Username,
@@ -707,25 +1010,75 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// POST /api/auth/logout — revokes the caller's current session immediately and
-// clears the HttpOnly cookie only after server-side revocation succeeds.
+// POST /api/auth/logout — revokes the caller's current session immediately in
+// PostgreSQL, records a session.revoked audit event, and clears the HttpOnly
+// cookie only after server-side revocation succeeds.
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 	actor, ok := actorFromContext(r.Context())
 	if !ok {
 		writeErr(w, 401, "未授权")
 		return
 	}
-	if s.m != nil && s.m.pg != nil && actor.SessionID != "" {
-		if err := s.m.pg.RevokeSession(actor.SessionID); err != nil {
+	tok, transport, _ := s.extractToken(r)
+	if s.authStore != nil {
+		if tok != "" {
+			revoked, err := s.authStore.RevokeUserSessionByTokenHash(hashSessionToken(tok), "user_logout")
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if revoked != nil {
+				s.recordAuthAudit(db.AuthAuditEvent{
+					Event:     "session.revoked",
+					Actor:     actor.Label(),
+					Subject:   actor.Label(),
+					SessionID: revoked.ID,
+					Reason:    "user_logout",
+					RevokedAt: revoked.RevokedAt,
+					SourceIP:  s.clientIP(r),
+					Transport: transport,
+				})
+			}
+		}
+	} else if s.m != nil && s.m.pg != nil {
+		var revoked *db.UserSession
+		var err error
+		if tok != "" {
+			revoked, err = s.m.pg.RevokeUserSessionByTokenHash(hashSessionToken(tok), "user_logout")
+		} else if actor.SessionID != "" {
+			err = s.m.pg.RevokeSession(actor.SessionID)
+		}
+		if err != nil {
 			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
+		now := time.Now().UTC()
+		revokedAt := &now
+		sessionID := actor.SessionID
+		if revoked != nil {
+			sessionID = revoked.ID
+			if revoked.RevokedAt != nil {
+				revokedAt = revoked.RevokedAt
+			}
+		}
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "session.revoked",
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: sessionID,
+			Reason:    "user_logout",
+			RevokedAt: revokedAt,
+			SourceIP:  s.clientIP(r),
+			Transport: transport,
+		})
 	}
-	clearSessionCookie(w, r)
+	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// POST /api/auth/change-password — changes the authenticated user's own password.
+// POST /api/auth/change-password — changes the authenticated user's own
+// password, atomically revokes all active sessions for that user, clears the
+// cookie, and emits structured session.revoked audit events.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -736,6 +1089,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "未授权")
 		return
 	}
+	_, transport, _ := s.extractToken(r)
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -761,7 +1115,17 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "账户已停用或不存在")
 		return
 	}
+	ip := s.clientIP(r)
 	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.OldPassword)); err != nil {
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.password_change.failed",
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: actor.SessionID,
+			Reason:    "invalid_old_password",
+			SourceIP:  ip,
+			Transport: transport,
+		})
 		writeErr(w, 401, "当前密码错误")
 		return
 	}
@@ -770,7 +1134,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.ChangeUserPasswordAudited(user.ID, string(newHash), db.GovernanceAuditLogInput{
+	revokedSessions, err := pg.ChangeUserPasswordAuditedReturningSessions(user.ID, string(newHash), "password_changed", db.GovernanceAuditLogInput{
 		ActorID:      actor.ID,
 		ActorEmail:   actor.Email,
 		ActorRole:    actor.Role,
@@ -778,10 +1142,37 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		ResourceType: "user",
 		ResourceID:   user.ID,
 		Detail:       map[string]any{"username": user.Username},
-	}); err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+	})
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	clearSessionCookie(w, r)
+	if len(revokedSessions) == 0 {
+		now := time.Now().UTC()
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "session.revoked",
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: actor.SessionID,
+			Reason:    "password_changed",
+			RevokedAt: &now,
+			SourceIP:  ip,
+			Transport: transport,
+		})
+	} else {
+		for _, rs := range revokedSessions {
+			s.recordAuthAudit(db.AuthAuditEvent{
+				Event:     "session.revoked",
+				Actor:     actor.Label(),
+				Subject:   actor.Label(),
+				SessionID: rs.ID,
+				Reason:    "password_changed",
+				RevokedAt: rs.RevokedAt,
+				SourceIP:  ip,
+				Transport: transport,
+			})
+		}
+	}
+	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
