@@ -91,7 +91,11 @@ function Row({
         )}
         {f.finding_id && !f.inherited ? (
           <Select value={f.status} onValueChange={(v) => onStatus(f, v as FindingStatus)}>
-            <SelectTrigger size="sm" className="h-7 w-28 shrink-0 border-none px-1 shadow-none focus-visible:ring-0">
+            <SelectTrigger
+              size="sm"
+              aria-label="修改漏洞状态"
+              className="h-7 w-28 shrink-0 border-none px-1 shadow-none"
+            >
               <StatusBadge domain="finding" value={f.status} dot />
             </SelectTrigger>
             <SelectContent position="popper" align="end">
