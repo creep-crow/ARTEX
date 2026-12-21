@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -419,23 +420,55 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "缺少上传文件(表单字段 file)")
 		return
 	}
-	saved := 0
+	type uploadTarget struct {
+		hdr     *multipart.FileHeader
+		destRel string
+	}
+	targets := make([]uploadTarget, 0, len(files))
 	for _, hdr := range files {
-		name := path.Base(strings.ReplaceAll(hdr.Filename, "\\", "/")) // strip any path component
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-			continue
+		destRel, okd := s.wsUploadDest(dirRel, hdr)
+		if !okd {
+			writeErr(w, 400, "非法文件名")
+			return
 		}
-		destRel, okd := s.wsResolve(wsJoinRel(dirRel, name))
-		if !okd || destRel == "." {
-			continue
-		}
-		if err := saveWorkspaceUpload(root, hdr, destRel); err != nil {
+		targets = append(targets, uploadTarget{hdr: hdr, destRel: destRel})
+	}
+	saved := 0
+	for _, target := range targets {
+		if err := saveWorkspaceUpload(root, target.hdr, target.destRel); err != nil {
 			writeRootErr(w, err, "")
 			return
 		}
 		saved++
 	}
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
+}
+
+// wsUploadDest validates an uploaded multipart file header's filename without
+// rewriting path components, rejecting unsupported names (empty, ".", "..",
+// path separators, backslashes, NUL bytes, volume prefixes, or names that do
+// not round-trip unchanged through wsResolve).
+func (s *Server) wsUploadDest(dirRel string, hdr *multipart.FileHeader) (string, bool) {
+	name := hdr.Filename
+	if cd := hdr.Header.Get("Content-Disposition"); cd != "" {
+		if _, params, err := mime.ParseMediaType(cd); err == nil {
+			if rawName, has := params["filename"]; has {
+				name = rawName
+			}
+		}
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return "", false
+	}
+	if filepath.VolumeName(name) != "" || filepath.IsAbs(name) {
+		return "", false
+	}
+	expectedRel := wsJoinRel(dirRel, name)
+	destRel, ok := s.wsResolve(expectedRel)
+	if !ok || destRel == "." || destRel != expectedRel {
+		return "", false
+	}
+	return destRel, true
 }
 
 func saveWorkspaceUpload(root *os.Root, hdr *multipart.FileHeader, destRel string) error {

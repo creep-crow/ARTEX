@@ -500,3 +500,95 @@ func TestWorkspaceBackslashFilenameNoAliasing(t *testing.T) {
 	}
 	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
 }
+
+func TestWorkspaceUploadRejectsUnsupportedFilenames(t *testing.T) {
+	workDir, handler, auth := newWorkspaceTestServer(t)
+
+	const originalContent = "ORIGINAL_DRAFT_CONTENT"
+	rootDraft := filepath.Join(workDir, "draft.txt")
+	subDir := filepath.Join(workDir, "sub")
+	subDraft := filepath.Join(subDir, "draft.txt")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootDraft, []byte(originalContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subDraft, []byte(originalContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	assertUnchanged := func(path string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("ReadFile(%q): %v", path, err)
+		}
+		if string(got) != originalContent {
+			t.Fatalf("file %q was modified: got %q, want %q", path, string(got), originalContent)
+		}
+	}
+
+	badNames := []string{
+		`notes\draft.txt`,
+		`sub\notes\draft.txt`,
+		`notes/draft.txt`,
+		`../draft.txt`,
+		`..`,
+		`.`,
+		` draft.txt `,
+	}
+
+	for _, targetDir := range []struct {
+		query string
+		draft string
+	}{
+		{"", rootDraft},
+		{"sub", subDraft},
+	} {
+		for _, badName := range badNames {
+			mpBody, mpCT := makeMultipartUpload(t, map[string][]byte{
+				badName: []byte("TRUNCATED_BY_UNSUPPORTED_UPLOAD"),
+			})
+			rec := doWSRequest(t, handler, auth, "POST", "/api/workspace/upload?path="+url.QueryEscape(targetDir.query), mpBody, mpCT)
+			if rec.Code != 400 {
+				t.Fatalf("upload dir=%q filename=%q status=%d want 400 body=%s", targetDir.query, badName, rec.Code, rec.Body.String())
+			}
+			var errResp struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.Error == "" {
+				t.Fatalf("upload dir=%q filename=%q expected explicit JSON error, got %s", targetDir.query, badName, rec.Body.String())
+			}
+			assertUnchanged(targetDir.draft)
+		}
+	}
+
+	// Mixed batch containing a valid filename and an unsupported backslash filename must fail atomically.
+	mpBody, mpCT := makeMultipartUpload(t, map[string][]byte{
+		"atomic_check.txt": []byte("SHOULD_NOT_BE_WRITTEN"),
+		`notes\draft.txt`:  []byte("OVERWRITE_ATTEMPT"),
+	})
+	rec := doWSRequest(t, handler, auth, "POST", "/api/workspace/upload?path=", mpBody, mpCT)
+	if rec.Code != 400 {
+		t.Fatalf("mixed batch upload status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	assertUnchanged(rootDraft)
+	if _, err := os.Stat(filepath.Join(workDir, "atomic_check.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected atomic_check.txt not to be written when batch contains unsupported filename, stat err=%v", err)
+	}
+
+	// Control: normal valid upload still succeeds and leaves existing draft.txt intact.
+	mpBody, mpCT = makeMultipartUpload(t, map[string][]byte{
+		"valid.txt": []byte("VALID_UPLOAD_CONTENT"),
+	})
+	rec = doWSRequest(t, handler, auth, "POST", "/api/workspace/upload?path=sub", mpBody, mpCT)
+	if rec.Code != 200 {
+		t.Fatalf("valid upload status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	gotValid, err := os.ReadFile(filepath.Join(subDir, "valid.txt"))
+	if err != nil || string(gotValid) != "VALID_UPLOAD_CONTENT" {
+		t.Fatalf("valid.txt mismatch: err=%v data=%q", err, string(gotValid))
+	}
+	assertUnchanged(subDraft)
+}
