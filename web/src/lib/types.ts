@@ -548,6 +548,21 @@ export interface FindingDeepenResponse {
   queued: boolean;
 }
 
+export interface BatchFindingStatusResponse {
+  status: FindingStatus;
+  updated: number;
+  unchanged: number;
+  updated_ids: string[];
+  unchanged_ids: string[];
+  missing_ids: string[];
+}
+
+export interface BatchFindingDeleteResponse {
+  deleted: number;
+  deleted_ids: string[];
+  missing_ids: string[];
+}
+
 // FindingStats 是发现全表聚合(统计卡 + 漏洞类型下拉),服务端计算,不受分页影响。
 export interface FindingStats {
   total: number;

@@ -27,6 +27,8 @@ import type {
   Audit,
   BatchCategoryItem,
   BatchControlItem,
+  BatchFindingDeleteResponse,
+  BatchFindingStatusResponse,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -707,6 +709,12 @@ export const api = {
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  // 批量修改漏洞状态（单事务 + 原子通知事件，单次最多 200 条）。
+  batchSetFindingStatus: (ids: string[], status: FindingStatus) =>
+    patch<BatchFindingStatusResponse>("/exploration/findings/batch/status", { ids, status }),
+  // 批量删除漏洞与来源探索节点（单事务，单次最多 200 条）。
+  batchDeleteFindings: (ids: string[]) =>
+    post<BatchFindingDeleteResponse>("/exploration/findings/batch/delete", { ids }),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),

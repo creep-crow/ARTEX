@@ -40,6 +40,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
+import {
+  partitionSelectedIds,
+  pruneSelectionAfterBatchDelete,
+  pruneSelectionAfterBatchStatus,
+  syncSelectedSummaries,
+} from "@/lib/findings-bulk-triage";
 import { formatTimestamp } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
@@ -55,6 +61,12 @@ import type {
 import { cn } from "@/lib/utils";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
+import { BulkTriageBar } from "./_components/bulk-triage-bar";
+import {
+  BulkTriageConfirmDialog,
+  type BulkTriagePendingAction,
+  type SelectedFindingSummary,
+} from "./_components/bulk-triage-confirm-dialog";
 import {
   FINDING_STATUSES,
   type FindingEdit,
@@ -250,8 +262,12 @@ export default function FindingsPage() {
     });
   }, []);
 
-  // 勾选导出:按 finding_id(独立表 id)记选中项,跨页保留。
+  // 勾选导出 / 批量处置:按 finding_id(独立表 id)记选中项,跨页保留。
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
+  const [selectedSummaries, setSelectedSummaries] = React.useState<Record<string, SelectedFindingSummary>>({});
+  const [pendingBulkAction, setPendingBulkAction] = React.useState<BulkTriagePendingAction | null>(null);
+  const [bulkUpdatingStatus, setBulkUpdatingStatus] = React.useState(false);
+  const [bulkDeleting, setBulkDeleting] = React.useState(false);
   // 导出弹窗状态:范围(当前筛选/全部/选中) × 格式(md 单文件/md 分文件 zip/html/sarif/csv/json)。
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
@@ -259,6 +275,38 @@ export default function FindingsPage() {
     "md-single",
   );
   const [exporting, setExporting] = React.useState(false);
+
+  // 当前视图中实际渲染在屏幕上的发现列表，用于在批量操作前区分“当前可见”与“当前不可见”的已选项。
+  const visibleFindings = React.useMemo(() => {
+    if (view === "flat" || view === "asset") return flat.items;
+    const items: Finding[] = [];
+    for (const group of groups) {
+      const key = findingGroupKey(group);
+      if (!expandedGroups.has(key)) continue;
+      const state = groupFindings[key];
+      if (state?.items.length) items.push(...state.items);
+    }
+    return items;
+  }, [expandedGroups, flat.items, groupFindings, groups, view]);
+
+  const visibleIds = React.useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of visibleFindings) {
+      if (item.finding_id) ids.add(item.finding_id);
+    }
+    return ids;
+  }, [visibleFindings]);
+
+  const selectedIdList = React.useMemo(() => [...selectedIds], [selectedIds]);
+  const hiddenSelectedCount = React.useMemo(
+    () => partitionSelectedIds(selectedIdList, visibleIds).hiddenSelectedIds.length,
+    [selectedIdList, visibleIds],
+  );
+
+  // 同步已选项的元数据快照，便于在跨页/改筛选/刷新后于确认弹窗中展示每条待操作记录。
+  React.useEffect(() => {
+    setSelectedSummaries((prev) => syncSelectedSummaries(prev, selectedIds, visibleFindings));
+  }, [selectedIds, visibleFindings]);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -503,6 +551,107 @@ export default function FindingsPage() {
       }
     },
     [loadAssetTree, loadFlat, loadGroup, refreshGroups, view],
+  );
+
+  const refreshActiveRetestsNow = React.useCallback(() => {
+    const version = ++retestRefreshVersion.current;
+    api
+      .activeFindingRetests()
+      .then((rows) => {
+        if (version !== retestRefreshVersion.current) return;
+        setActiveRetests(Object.fromEntries(rows.map((item) => [item.finding_id, item])));
+      })
+      .catch(() => {
+        // Keep current snapshot until the next poll.
+      });
+  }, []);
+
+  const refreshAfterBatchMutation = React.useCallback(() => {
+    refreshStats();
+    refreshActiveRetestsNow();
+    if (view === "asset") {
+      void loadFlat();
+      void loadAssetTree();
+      return;
+    }
+    if (view === "flat") {
+      void loadFlat();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded) {
+        void loadGroup(key, state.page, state.pageSize);
+      }
+    }
+  }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, refreshStats, view]);
+
+  const handleBatchStatus = React.useCallback(
+    async (nextStatus: FindingStatus, ids: string[]) => {
+      if (ids.length === 0 || bulkUpdatingStatus) return;
+      setBulkUpdatingStatus(true);
+      try {
+        const result = await api.batchSetFindingStatus(ids, nextStatus);
+        const label = statusMeta("finding", nextStatus).label;
+        if (result.updated > 0 && result.unchanged > 0) {
+          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」（另有 ${result.unchanged} 条已为该状态）`);
+        } else if (result.updated > 0) {
+          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」`);
+        } else if (result.unchanged > 0) {
+          toast.info(`所选 ${result.unchanged} 条漏洞已为「${label}」`);
+        } else {
+          toast.info("未找到可更新的漏洞");
+        }
+        setSelectedIds((prev) => pruneSelectionAfterBatchStatus(prev, result, status, nextStatus));
+        setPendingBulkAction(null);
+        refreshAfterBatchMutation();
+      } catch (e) {
+        toast.error(`批量更新状态失败：${(e as Error).message}`);
+      } finally {
+        setBulkUpdatingStatus(false);
+      }
+    },
+    [bulkUpdatingStatus, refreshAfterBatchMutation, status],
+  );
+
+  const handleConfirmBatchDelete = React.useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0 || bulkDeleting) return;
+      setBulkDeleting(true);
+      try {
+        const result = await api.batchDeleteFindings(ids);
+        const removed = new Set<string>([...result.deleted_ids, ...result.missing_ids]);
+        setSelectedIds((prev) => pruneSelectionAfterBatchDelete(prev, result));
+        setExpanded((cur) => {
+          if (cur?.startsWith("finding:") && removed.has(cur.slice("finding:".length))) {
+            setEdit(null);
+            return null;
+          }
+          return cur;
+        });
+        setPendingBulkAction(null);
+        toast.success(result.deleted > 0 ? `已删除 ${result.deleted} 条漏洞` : "所选漏洞已不存在");
+        refreshAfterBatchMutation();
+      } catch (e) {
+        toast.error(`批量删除失败：${(e as Error).message}`);
+      } finally {
+        setBulkDeleting(false);
+      }
+    },
+    [bulkDeleting, refreshAfterBatchMutation],
+  );
+
+  const handleConfirmBulkAction = React.useCallback(
+    (targetIds: string[]) => {
+      if (!pendingBulkAction) return;
+      if (pendingBulkAction.type === "status") {
+        void handleBatchStatus(pendingBulkAction.status, targetIds);
+      } else {
+        void handleConfirmBatchDelete(targetIds);
+      }
+    },
+    [handleBatchStatus, handleConfirmBatchDelete, pendingBulkAction],
   );
 
   // Reset every view's pagination and expansion when a shared finding filter changes.
@@ -1123,6 +1272,31 @@ export default function FindingsPage() {
           </div>
         )}
       </div>
+
+      <BulkTriageBar
+        selectedCount={selectedIds.size}
+        hiddenCount={hiddenSelectedCount}
+        updatingStatus={bulkUpdatingStatus}
+        deleting={bulkDeleting}
+        onStatusChange={(nextStatus) => setPendingBulkAction({ type: "status", status: nextStatus })}
+        onExport={openExport}
+        onDelete={() => setPendingBulkAction({ type: "delete" })}
+        onClear={() => setSelectedIds(new Set())}
+      />
+
+      {pendingBulkAction ? (
+        <BulkTriageConfirmDialog
+          key={pendingBulkAction.type === "status" ? `status:${pendingBulkAction.status}` : "delete"}
+          action={pendingBulkAction}
+          selectedIds={selectedIdList}
+          visibleIds={visibleIds}
+          summaries={selectedSummaries}
+          submitting={bulkUpdatingStatus || bulkDeleting}
+          onExcludeId={(id) => toggleSelected(id, false)}
+          onConfirm={handleConfirmBulkAction}
+          onClose={() => setPendingBulkAction(null)}
+        />
+      ) : null}
 
       {retestFinding?.finding_id ? (
         <FindingRetestDialog

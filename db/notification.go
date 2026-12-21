@@ -470,6 +470,58 @@ func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status st
 	return from, found, notified, err
 }
 
+// BatchFindingStatusResult summarizes a transactional batch status update.
+type BatchFindingStatusResult struct {
+	UpdatedIDs      []int64
+	UnchangedIDs    []int64
+	MissingIDs      []int64
+	NotifyFailedIDs []int64
+}
+
+// BatchSetFindingStatusWithNotify updates multiple findings' triage status and
+// records notification events atomically in a single evidence-locked
+// transaction using SetFindingStatusTx.
+func (d *DB) BatchSetFindingStatusWithNotify(ctx context.Context, ids []int64, status string) (BatchFindingStatusResult, error) {
+	if !ValidFindingStatus(status) {
+		return BatchFindingStatusResult{}, fmt.Errorf("invalid finding status: %s", status)
+	}
+	sorted := uniqueSortedPositiveIDs(ids)
+	res := BatchFindingStatusResult{
+		UpdatedIDs:      make([]int64, 0, len(sorted)),
+		UnchangedIDs:    []int64{},
+		MissingIDs:      []int64{},
+		NotifyFailedIDs: []int64{},
+	}
+	if len(sorted) == 0 {
+		return res, nil
+	}
+	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		for _, id := range sorted {
+			_, found, changed, notified, txErr := SetFindingStatusTx(ctx, tx, id, status)
+			if txErr != nil {
+				return txErr
+			}
+			if !found {
+				res.MissingIDs = append(res.MissingIDs, id)
+				continue
+			}
+			if changed {
+				res.UpdatedIDs = append(res.UpdatedIDs, id)
+				if !notified {
+					res.NotifyFailedIDs = append(res.NotifyFailedIDs, id)
+				}
+			} else {
+				res.UnchangedIDs = append(res.UnchangedIDs, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return BatchFindingStatusResult{}, err
+	}
+	return res, nil
+}
+
 // SetFindingStatusTx 在**调用方的事务**内更新漏洞状态并登记状态变更推送事件。
 //
 // 抽成事务级函数是为了让所有改状态的路径共用同一套语义——此前只有

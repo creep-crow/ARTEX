@@ -764,6 +764,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/exploration/findings/{id}/deepen", s.deepenFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
+	mux.HandleFunc("PATCH /api/exploration/findings/batch/status", s.batchPatchFindingStatus)
+	mux.HandleFunc("POST /api/exploration/findings/batch/delete", s.batchDeleteFindings)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
 	mux.HandleFunc("PATCH /api/exploration/findings/{id}", s.patchFinding)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
@@ -2381,6 +2383,131 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
+}
+
+// parseBatchFindingIDs parses a JSON array of finding IDs (accepting either
+// JSON strings like "42" or positive JSON integers like 42), enforces the
+// 1..maxCount guardrail, rejects malformed or non-positive entries, and
+// deduplicates while preserving order.
+func parseBatchFindingIDs(raw []json.RawMessage, maxCount int) ([]int64, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("ids must contain at least 1 finding id")
+	}
+	if len(raw) > maxCount {
+		return nil, fmt.Errorf("ids must contain at most %d finding ids per request", maxCount)
+	}
+	seen := make(map[int64]struct{}, len(raw))
+	out := make([]int64, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(string(item))
+		if trimmed == "" || trimmed == "null" {
+			return nil, fmt.Errorf("bad finding id")
+		}
+		var id int64
+		if strings.HasPrefix(trimmed, `"`) {
+			var s string
+			if err := json.Unmarshal(item, &s); err != nil {
+				return nil, fmt.Errorf("bad finding id")
+			}
+			parsed, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+			if err != nil || parsed <= 0 {
+				return nil, fmt.Errorf("bad finding id: %s", s)
+			}
+			id = parsed
+		} else {
+			if err := json.Unmarshal(item, &id); err != nil || id <= 0 {
+				return nil, fmt.Errorf("bad finding id: %s", trimmed)
+			}
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func formatFindingIDs(ids []int64) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = strconv.FormatInt(id, 10)
+	}
+	return out
+}
+
+// batchPatchFindingStatus updates the triage status of up to 200 findings in a
+// single database transaction, emitting notification events atomically with the
+// status updates.
+func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		IDs    []json.RawMessage `json:"ids"`
+		Status string            `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if !db.ValidFindingStatus(body.Status) {
+		writeErr(w, 400, "bad status: "+body.Status)
+		return
+	}
+	ids, err := parseBatchFindingIDs(body.IDs, db.MaxFindingBatchSize)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	res, err := pg.BatchSetFindingStatusWithNotify(r.Context(), ids, body.Status)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	for _, id := range res.NotifyFailedIDs {
+		log.Printf("[notify] 状态变更事件未登记 finding=%d →%s（状态已更新）", id, body.Status)
+	}
+	writeJSON(w, 200, map[string]any{
+		"status":        body.Status,
+		"updated":       len(res.UpdatedIDs),
+		"unchanged":     len(res.UnchangedIDs),
+		"updated_ids":   formatFindingIDs(res.UpdatedIDs),
+		"unchanged_ids": formatFindingIDs(res.UnchangedIDs),
+		"missing_ids":   formatFindingIDs(res.MissingIDs),
+	})
+}
+
+// batchDeleteFindings removes up to 200 findings and their originating
+// exploration nodes inside a single evidence-locked transaction.
+func (s *Server) batchDeleteFindings(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		IDs []json.RawMessage `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	ids, err := parseBatchFindingIDs(body.IDs, db.MaxFindingBatchSize)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	deletedIDs, missingIDs, err := pg.DeleteFindingsBatch(r.Context(), ids)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"deleted":     len(deletedIDs),
+		"deleted_ids": formatFindingIDs(deletedIDs),
+		"missing_ids": formatFindingIDs(missingIDs),
+	})
 }
 
 func (s *Server) intents(w http.ResponseWriter, r *http.Request) {

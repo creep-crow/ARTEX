@@ -1918,6 +1918,53 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       page_size: pageSize,
     };
   }
+  if (path === "/exploration/findings/batch/status" && m === "PATCH") {
+    const rawIds = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : [];
+    const nextStatus = String(b.status ?? "");
+    if (rawIds.length === 0 || rawIds.length > 200) throw new Error("ids must contain 1-200 finding ids");
+    const uniqueIds = [...new Set(rawIds)];
+    const updated_ids: string[] = [];
+    const unchanged_ids: string[] = [];
+    const missing_ids: string[] = [];
+    for (const id of uniqueIds) {
+      const finding = mockFindings.find((item) => item.id === id);
+      if (!finding) {
+        missing_ids.push(id);
+        continue;
+      }
+      if (finding.status === nextStatus) {
+        unchanged_ids.push(id);
+      } else {
+        finding.status = nextStatus as typeof finding.status;
+        updated_ids.push(id);
+      }
+    }
+    return {
+      status: nextStatus,
+      updated: updated_ids.length,
+      unchanged: unchanged_ids.length,
+      updated_ids,
+      unchanged_ids,
+      missing_ids,
+    };
+  }
+  if (path === "/exploration/findings/batch/delete" && m === "POST") {
+    const rawIds = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : [];
+    if (rawIds.length === 0 || rawIds.length > 200) throw new Error("ids must contain 1-200 finding ids");
+    const uniqueIds = [...new Set(rawIds)];
+    const deleted_ids: string[] = [];
+    const missing_ids: string[] = [];
+    for (const id of uniqueIds) {
+      const idx = mockFindings.findIndex((item) => item.id === id);
+      if (idx === -1) {
+        missing_ids.push(id);
+        continue;
+      }
+      mockFindings.splice(idx, 1);
+      deleted_ids.push(id);
+    }
+    return { deleted: deleted_ids.length, deleted_ids, missing_ids };
+  }
   if (path === "/exploration/findings/retests/active" && m === "GET") {
     return {
       retests: mockRetests
