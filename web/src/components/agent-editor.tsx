@@ -426,12 +426,24 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                       {new Date(ver.ts).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })}
                     </span>
                   )}
-                  <Button variant="ghost" size="icon-sm" className="size-6 shrink-0" onClick={() => setViewVer(ver)}>
-                    <EyeIcon className="size-3" />
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6 shrink-0"
+                    aria-label={`查看版本 v${ver.version}`}
+                    onClick={() => setViewVer(ver)}
+                  >
+                    <EyeIcon className="size-3" aria-hidden="true" />
                   </Button>
                   {i > 0 && versions[0] && (
-                    <Button variant="ghost" size="icon-sm" className="size-6 shrink-0" onClick={() => setDiffVer(ver)}>
-                      <GitCompareIcon className="size-3" />
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="size-6 shrink-0"
+                      aria-label={`对比版本 v${ver.version} 与当前版本`}
+                      onClick={() => setDiffVer(ver)}
+                    >
+                      <GitCompareIcon className="size-3" aria-hidden="true" />
                     </Button>
                   )}
                 </li>
