@@ -225,4 +225,87 @@ chmod 600 "${BACKUP_1}/manifest.tsv"
 [ "$(stat -c '%u:%g:%a' "${DATA_DIR}/jwt.key")" = "0:0:600" ] || fail "用例 7：jwt.key 属主或权限未恢复"
 pass "用例 7：未被覆盖的原首次备份仍可正常完成 rollback --restore-files"
 
+# ── 用例 8：跨目录回滚保护（依次迁移两个独立目录后，误选备份时两边均不变） ──
+CROSS_WORK="${WORK_DIR}/cross-rollback"
+mkdir -p "$CROSS_WORK"
+DATA_DIR_A="${CROSS_WORK}/data dir A"
+DATA_DIR_B="${CROSS_WORK}/data-dir-B"
+setup_fixture_data "$DATA_DIR_A"
+setup_fixture_data "$DATA_DIR_B"
+printf 'distinct-secret-A-0123456789abcdef0123456789abcdef\n' > "${DATA_DIR_A}/jwt.key"
+printf 'distinct-secret-B-fedcba9876543210fedcba9876543210\n' > "${DATA_DIR_B}/jwt.key"
+printf 'only-in-A\n' > "${DATA_DIR_A}/tasks/1/marker-a.txt"
+printf 'only-in-B\n' > "${DATA_DIR_B}/tasks/1/marker-b.txt"
+chown 0:0 "${DATA_DIR_A}/jwt.key" "${DATA_DIR_A}/tasks/1/marker-a.txt" \
+  "${DATA_DIR_B}/jwt.key" "${DATA_DIR_B}/tasks/1/marker-b.txt"
+chmod 600 "${DATA_DIR_A}/jwt.key" "${DATA_DIR_B}/jwt.key"
+chmod 644 "${DATA_DIR_A}/tasks/1/marker-a.txt" "${DATA_DIR_B}/tasks/1/marker-b.txt"
+
+(
+  cd "$CROSS_WORK"
+  "$MIGRATE_SCRIPT" migrate --data-dir "$DATA_DIR_A" >/dev/null
+  BACKUP_A="$(cat "${CROSS_WORK}/.artex-uid-migration/LATEST")"
+  "$MIGRATE_SCRIPT" migrate --data-dir "$DATA_DIR_B" >/dev/null
+  BACKUP_B="$(cat "${CROSS_WORK}/.artex-uid-migration/LATEST")"
+
+  [ "$BACKUP_A" != "$BACKUP_B" ] || fail "用例 8：两次默认迁移不应共用同一备份目录: $BACKUP_A"
+
+  before_a="$(snapshot_tree "$DATA_DIR_A")"
+  before_b="$(snapshot_tree "$DATA_DIR_B")"
+  before_backup_a="$(snapshot_tree "$BACKUP_A")"
+  before_backup_b="$(snapshot_tree "$BACKUP_B")"
+
+  # 8a: 共享 LATEST 指向 B，对 A 执行默认属主回滚应中止且两边均不变
+  if out="$("$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_A" 2>&1)"; then
+    fail "用例 8a：LATEST 指向 B 时对 A 执行默认 rollback 应当失败"
+  fi
+  echo "$out" | grep -q "备份归属与目标数据目录不匹配" || fail "用例 8a：报错信息未说明归属不匹配: $out"
+  assert_eq "用例 8a 目录 A 快照" "$before_a" "$(snapshot_tree "$DATA_DIR_A")"
+  assert_eq "用例 8a 目录 B 快照" "$before_b" "$(snapshot_tree "$DATA_DIR_B")"
+  assert_eq "用例 8a 备份 A 快照" "$before_backup_a" "$(snapshot_tree "$BACKUP_A")"
+  assert_eq "用例 8a 备份 B 快照" "$before_backup_b" "$(snapshot_tree "$BACKUP_B")"
+
+  # 8b: 共享 LATEST 指向 B，对 A 执行默认 --restore-files 回滚应中止且无暂存/切换残留，两边均不变
+  if out="$("$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_A" --restore-files 2>&1)"; then
+    fail "用例 8b：LATEST 指向 B 时对 A 执行默认 rollback --restore-files 应当失败"
+  fi
+  echo "$out" | grep -q "备份归属与目标数据目录不匹配" || fail "用例 8b：报错信息未说明归属不匹配: $out"
+  assert_eq "用例 8b 目录 A 快照" "$before_a" "$(snapshot_tree "$DATA_DIR_A")"
+  assert_eq "用例 8b 目录 B 快照" "$before_b" "$(snapshot_tree "$DATA_DIR_B")"
+  if find "$CROSS_WORK" -maxdepth 1 \( -name '*.pre-rollback.*' -o -name '.*.rollback-stage.*' \) | grep -q .; then
+    fail "用例 8b：中止回滚后不应残留暂存或 pre-rollback 目录"
+  fi
+
+  # 8c: 显式传入错误的 --backup-dir（将 B 的备份用于 A）同样应中止且两边均不变
+  if out="$("$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_A" --backup-dir "$BACKUP_B" --restore-files 2>&1)"; then
+    fail "用例 8c：显式传入 B 的备份对 A 执行回滚应当失败"
+  fi
+  echo "$out" | grep -q "备份归属与目标数据目录不匹配" || fail "用例 8c：报错信息未说明归属不匹配: $out"
+  assert_eq "用例 8c 目录 A 快照" "$before_a" "$(snapshot_tree "$DATA_DIR_A")"
+  assert_eq "用例 8c 目录 B 快照" "$before_b" "$(snapshot_tree "$DATA_DIR_B")"
+
+  # 8d: 备份目录缺少 meta.env 时应 fail-closed 中止且两边均不变
+  NO_META_BACKUP="${CROSS_WORK}/backup-no-meta"
+  cp -a "$BACKUP_A" "$NO_META_BACKUP"
+  rm -f "${NO_META_BACKUP}/meta.env"
+  if out="$("$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_A" --backup-dir "$NO_META_BACKUP" 2>&1)"; then
+    fail "用例 8d：缺少 meta.env 的备份应当被拒绝"
+  fi
+  echo "$out" | grep -q "缺少元数据文件" || fail "用例 8d：报错信息未提示缺少元数据文件: $out"
+  assert_eq "用例 8d 目录 A 快照" "$before_a" "$(snapshot_tree "$DATA_DIR_A")"
+  assert_eq "用例 8d 目录 B 快照" "$before_b" "$(snapshot_tree "$DATA_DIR_B")"
+
+  # 8e: 显式指定 A 自身对应的备份可正常回滚 A（含路径带空格），同时 B 完全不变
+  "$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_A" --backup-dir "$BACKUP_A" >/dev/null
+  [ "$(stat -c '%u:%g:%a' "${DATA_DIR_A}/jwt.key")" = "0:0:600" ] || fail "用例 8e：目录 A 属主或权限未正确回滚"
+  [ -f "${DATA_DIR_A}/tasks/1/marker-a.txt" ] || fail "用例 8e：目录 A 原文件丢失"
+  assert_eq "用例 8e 目录 B 在回滚 A 后应完全不变" "$before_b" "$(snapshot_tree "$DATA_DIR_B")"
+
+  # 8f: 默认 LATEST 仍指向 B，对 B 执行默认回滚可正常成功
+  "$MIGRATE_SCRIPT" rollback --data-dir "$DATA_DIR_B" >/dev/null
+  [ "$(stat -c '%u:%g:%a' "${DATA_DIR_B}/jwt.key")" = "0:0:600" ] || fail "用例 8f：目录 B 默认回滚失败"
+  [ -f "${DATA_DIR_B}/tasks/1/marker-b.txt" ] || fail "用例 8f：目录 B 原文件丢失"
+)
+pass "用例 8：跨目录默认/显式误选回滚均在改动前中止且两边完全不变，匹配备份可正常回滚"
+
 echo "ALL TESTS PASSED"

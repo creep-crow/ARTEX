@@ -459,6 +459,56 @@ validate_migrate_backup_dir() {
   fi
 }
 
+read_meta_data_dir() {
+  local meta_file="$1"
+  [ -f "$meta_file" ] || return 1
+
+  local raw_val="" found=0 line=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      DATA_DIR=*)
+        raw_val="${line#DATA_DIR=}"
+        found=1
+        ;;
+    esac
+  done < "$meta_file"
+
+  [ "$found" -eq 1 ] && [ -n "$raw_val" ] || return 1
+
+  local parsed=""
+  if [[ "$raw_val" == \'*\' ]]; then
+    parsed="${raw_val#\'}"
+    parsed="${parsed%\'}"
+  elif [[ "$raw_val" == \"*\" ]]; then
+    parsed="${raw_val#\"}"
+    parsed="${parsed%\"}"
+  else
+    IFS= read parsed <<< "$raw_val" || true
+  fi
+
+  [ -n "$parsed" ] || return 1
+  printf '%s' "$parsed"
+}
+
+validate_rollback_backup_target() {
+  local data_dir="$1"
+  local backup_dir="$2"
+  local meta_file="${backup_dir}/meta.env"
+
+  [ -f "$meta_file" ] || die "备份目录缺少元数据文件，无法确认备份归属，已中止回滚: ${meta_file}（原数据目录未被修改）"
+
+  local recorded_data_dir=""
+  if ! recorded_data_dir="$(read_meta_data_dir "$meta_file")" || [ -z "$recorded_data_dir" ]; then
+    die "备份元数据缺少或无法解析 DATA_DIR，无法确认备份归属，已中止回滚: ${meta_file}（原数据目录未被修改）"
+  fi
+
+  local canonical_recorded=""
+  canonical_recorded="$(resolve_abs_path "$recorded_data_dir")"
+  if [ "$canonical_recorded" != "$data_dir" ]; then
+    die "备份归属与目标数据目录不匹配，已中止回滚以防跨目录误恢复：备份 ${backup_dir} 记录的 DATA_DIR 为 ${canonical_recorded}，当前目标为 ${data_dir}。请使用 --backup-dir 指定对应目录的备份。"
+  fi
+}
+
 cmd_migrate() {
   local data_dir="$DEFAULT_DATA_DIR"
   local target_uid="$DEFAULT_UID"
@@ -530,9 +580,13 @@ cmd_migrate() {
   fi
 
   if [ -z "$backup_dir" ]; then
-    local ts raw_backup_dir
+    local ts raw_backup_dir suffix=0
     ts="$(date -u +%Y%m%dT%H%M%SZ)"
     raw_backup_dir="${DEFAULT_BACKUP_ROOT}/${ts}"
+    while [ -e "$raw_backup_dir" ] || [ -L "$raw_backup_dir" ]; do
+      suffix=$((suffix + 1))
+      raw_backup_dir="${DEFAULT_BACKUP_ROOT}/${ts}-${suffix}"
+    done
     backup_dir="$(resolve_abs_path "$raw_backup_dir")"
     validate_migrate_backup_dir "$data_dir" "$backup_dir" "$raw_backup_dir"
   fi
@@ -639,12 +693,33 @@ cmd_verify() {
 
   if [ -z "$manifest_file" ]; then
     if [ -n "$backup_dir" ]; then
+      backup_dir="$(resolve_abs_path "$backup_dir")"
+      if [ -f "${backup_dir}/meta.env" ]; then
+        local recorded_dir=""
+        if recorded_dir="$(read_meta_data_dir "${backup_dir}/meta.env")" && [ -n "$recorded_dir" ]; then
+          recorded_dir="$(resolve_abs_path "$recorded_dir")"
+          if [ "$recorded_dir" != "$data_dir" ]; then
+            die "备份归属与目标数据目录不匹配：备份 ${backup_dir} 记录的 DATA_DIR 为 ${recorded_dir}，当前目标为 ${data_dir}"
+          fi
+        fi
+      fi
       manifest_file="${backup_dir}/manifest.tsv"
     elif [ -f "${DEFAULT_BACKUP_ROOT}/LATEST" ]; then
-      local latest_dir
+      local latest_dir="" latest_recorded=""
       latest_dir="$(cat "${DEFAULT_BACKUP_ROOT}/LATEST")"
       if [ -f "${latest_dir}/manifest.tsv" ]; then
-        manifest_file="${latest_dir}/manifest.tsv"
+        if [ -f "${latest_dir}/meta.env" ] \
+          && latest_recorded="$(read_meta_data_dir "${latest_dir}/meta.env")" \
+          && [ -n "$latest_recorded" ]; then
+          latest_recorded="$(resolve_abs_path "$latest_recorded")"
+          if [ "$latest_recorded" = "$data_dir" ]; then
+            manifest_file="${latest_dir}/manifest.tsv"
+          else
+            warn "LATEST 备份 (${latest_dir}) 归属 ${latest_recorded}，与目标目录 ${data_dir} 不一致，跳过该清单"
+          fi
+        else
+          manifest_file="${latest_dir}/manifest.tsv"
+        fi
       fi
     fi
   fi
@@ -683,6 +758,8 @@ cmd_rollback() {
 
   backup_dir="$(resolve_backup_dir "$backup_dir")"
   backup_dir="$(resolve_abs_path "$backup_dir")"
+
+  validate_rollback_backup_target "$data_dir" "$backup_dir"
 
   local manifest_file="${backup_dir}/manifest.tsv"
   local archive_file="${backup_dir}/data-backup.tar.gz"
