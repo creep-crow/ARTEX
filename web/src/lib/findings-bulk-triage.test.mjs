@@ -1,10 +1,12 @@
 import {
   buildBulkReviewChecklist,
   defaultBulkScopeMode,
+  hasSelectionVisibilityChanged,
   partitionSelectedIds,
   pruneSelectionAfterBatchDelete,
   pruneSelectionAfterBatchStatus,
   resolveBulkTargetIds,
+  snapshotSelectionVisibility,
   syncSelectedSummaries,
 } from "./findings-bulk-triage.ts";
 import assert from "node:assert/strict";
@@ -193,4 +195,55 @@ test("pruneSelectionAfterBatchStatus drops items that no longer match active sta
     "confirmed",
   );
   assert.deepEqual([...afterAllStatus], ["1", "2", "4"]);
+});
+
+test("polling refresh hiding a selected item while dialog is open invalidates initial 'all' scope until re-selected", () => {
+  const selectedIds = ["101", "102"];
+  const initialVisible = new Set(["101", "102"]);
+
+  // Dialog opens with all selected items visible -> initial scopeMode is "all".
+  const initialPartition = partitionSelectedIds(selectedIds, initialVisible);
+  const initialScopeMode = defaultBulkScopeMode(
+    initialPartition.visibleSelectedIds.length,
+    initialPartition.hiddenSelectedIds.length,
+  );
+  assert.equal(initialScopeMode, "all");
+  const acknowledgedAtOpen = snapshotSelectionVisibility(selectedIds, initialVisible);
+  assert.equal(hasSelectionVisibilityChanged(selectedIds, initialVisible, acknowledgedAtOpen), false);
+
+  // Background polling refreshes and #102 leaves the current list.
+  const visibleAfterPoll = new Set(["101"]);
+  assert.equal(hasSelectionVisibilityChanged(selectedIds, visibleAfterPoll, acknowledgedAtOpen), true);
+
+  // Because visibility drifted, effectiveScopeMode is null and targetIds MUST NOT silently include hidden #102.
+  const invalidated = resolveBulkTargetIds(selectedIds, visibleAfterPoll, null);
+  assert.deepEqual(invalidated.targetIds, []);
+  assert.equal(invalidated.hiddenInTarget, 0);
+
+  // Operator explicitly re-selects "visible" -> acknowledged snapshot updates and only #101 is targeted.
+  const acknowledgedAfterReselect = snapshotSelectionVisibility(selectedIds, visibleAfterPoll);
+  assert.equal(hasSelectionVisibilityChanged(selectedIds, visibleAfterPoll, acknowledgedAfterReselect), false);
+  const reselectedVisible = resolveBulkTargetIds(selectedIds, visibleAfterPoll, "visible");
+  assert.deepEqual(reselectedVisible.targetIds, ["101"]);
+  assert.equal(reselectedVisible.hiddenInTarget, 0);
+
+  // Or if operator explicitly re-selects "all", both #101 and hidden #102 are targeted intentionally.
+  const reselectedAll = resolveBulkTargetIds(selectedIds, visibleAfterPoll, "all");
+  assert.deepEqual(reselectedAll.targetIds, ["101", "102"]);
+  assert.equal(reselectedAll.hiddenInTarget, 1);
+});
+
+test("user-initiated exclusion does not trigger visibility drift, while polling making all items hidden or visible does", () => {
+  const initialSelected = ["201", "202"];
+  const visible = new Set(["201"]);
+  const acknowledged = snapshotSelectionVisibility(initialSelected, visible);
+
+  // User excludes #201 inside dialog -> remaining #202 still has the same visibility (false), so no drift.
+  assert.equal(hasSelectionVisibilityChanged(["202"], visible, acknowledged), false);
+
+  // Polling later makes #202 visible -> visibility flipped from false to true, so drift is detected.
+  assert.equal(hasSelectionVisibilityChanged(["202"], new Set(["202"]), acknowledged), true);
+
+  // Polling hiding #201 when both #201 and #202 are selected -> drift is detected.
+  assert.equal(hasSelectionVisibilityChanged(initialSelected, new Set(), acknowledged), true);
 });

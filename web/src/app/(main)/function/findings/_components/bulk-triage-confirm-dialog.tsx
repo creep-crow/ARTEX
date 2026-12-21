@@ -20,9 +20,11 @@ import {
   type BulkScopeMode,
   buildBulkReviewChecklist,
   defaultBulkScopeMode,
+  hasSelectionVisibilityChanged,
   partitionSelectedIds,
   resolveBulkTargetIds,
   type SelectedFindingSummary,
+  snapshotSelectionVisibility,
 } from "@/lib/findings-bulk-triage";
 import { statusMeta } from "@/lib/status";
 import type { FindingStatus } from "@/lib/types";
@@ -64,34 +66,77 @@ export function BulkTriageConfirmDialog({
   const [scopeMode, setScopeMode] = React.useState<BulkScopeMode>(() =>
     defaultBulkScopeMode(visibleSelectedIds.length, hiddenSelectedIds.length),
   );
+  const [acknowledgedVisibility, setAcknowledgedVisibility] = React.useState<ReadonlyMap<string, boolean>>(() =>
+    snapshotSelectionVisibility(selectedIds, visibleIds),
+  );
+
+  const visibilityChanged = React.useMemo(
+    () => !submitting && hasSelectionVisibilityChanged(selectedIds, visibleIds, acknowledgedVisibility),
+    [acknowledgedVisibility, selectedIds, submitting, visibleIds],
+  );
+  const effectiveScopeMode: BulkScopeMode | null = visibilityChanged ? null : scopeMode;
 
   const isDelete = action.type === "delete";
   const targetStatusLabel = action.type === "status" ? statusMeta("finding", action.status).label : "";
   const { targetIds, hiddenInTarget } = React.useMemo(
-    () => resolveBulkTargetIds(selectedIds, visibleIds, scopeMode),
-    [scopeMode, selectedIds, visibleIds],
+    () => resolveBulkTargetIds(selectedIds, visibleIds, effectiveScopeMode),
+    [effectiveScopeMode, selectedIds, visibleIds],
   );
+  const showScopeSelector =
+    hiddenSelectedIds.length > 0 && (visibleSelectedIds.length > 0 || effectiveScopeMode === "visible");
+  const checklistIds = visibilityChanged && !showScopeSelector ? selectedIds : targetIds;
   const reviewItems = React.useMemo(
-    () => buildBulkReviewChecklist(targetIds, visibleIds, summaries),
-    [summaries, targetIds, visibleIds],
+    () => buildBulkReviewChecklist(checklistIds, visibleIds, summaries),
+    [checklistIds, summaries, visibleIds],
   );
+  const hiddenInChecklist = visibilityChanged && !showScopeSelector ? hiddenSelectedIds.length : hiddenInTarget;
   const exceedsLimit = targetIds.length > MAX_BULK_MUTATION_SIZE;
-  const showScopeSelector = hiddenSelectedIds.length > 0 && (visibleSelectedIds.length > 0 || scopeMode === "visible");
 
-  let hiddenWarningText = "";
-  if (visibleSelectedIds.length > 0) {
-    hiddenWarningText = `当前已选共 ${selectedIds.length} 条，其中 ${hiddenSelectedIds.length} 条在当前视图/分页不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。默认仅操作当前可见的 ${visibleSelectedIds.length} 条，如需包含不可见记录请手动切换范围。`;
-  } else if (scopeMode === "visible") {
-    hiddenWarningText = `当前已选的 ${selectedIds.length} 条记录在当前视图/分页中均不可见。当前范围仅限可见记录（0 条），如需操作不可见记录请手动切换为「全部已选」并核对列表。`;
-  } else {
-    hiddenWarningText = `当前已选的 ${selectedIds.length} 条记录在当前视图/分页中均不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。请核对下方列表后再确认提交。`;
+  function handleScopeModeChange(nextMode: BulkScopeMode) {
+    setScopeMode(nextMode);
+    setAcknowledgedVisibility(snapshotSelectionVisibility(selectedIds, visibleIds));
+  }
+
+  function handleAcknowledgeScopeChange() {
+    setScopeMode(defaultBulkScopeMode(visibleSelectedIds.length, hiddenSelectedIds.length));
+    setAcknowledgedVisibility(snapshotSelectionVisibility(selectedIds, visibleIds));
+  }
+
+  let warningText = "";
+  if (visibilityChanged) {
+    if (showScopeSelector) {
+      warningText = `确认期间列表已刷新，部分已选记录的可见状态发生变化（当前共 ${selectedIds.length} 条，其中 ${visibleSelectedIds.length} 条可见、${hiddenSelectedIds.length} 条不可见）。请重新选择实际生效范围后再提交。`;
+    } else if (hiddenSelectedIds.length > 0) {
+      warningText = `确认期间列表已刷新，已选的 ${selectedIds.length} 条记录均已离开当前视图/分页（当前不可见）。请核对下方列表并点击「确认最新范围」后再提交。`;
+    } else {
+      warningText = `确认期间列表已刷新，已选记录的可见状态发生变化（当前全部 ${selectedIds.length} 条均在视图中可见）。请核对下方列表并点击「确认最新范围」后再提交。`;
+    }
+  } else if (hiddenSelectedIds.length > 0) {
+    if (visibleSelectedIds.length > 0 && effectiveScopeMode === "visible") {
+      warningText = `当前已选共 ${selectedIds.length} 条，其中 ${hiddenSelectedIds.length} 条在当前视图/分页不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。当前仅操作可见的 ${visibleSelectedIds.length} 条，如需包含不可见记录请手动切换为「全部已选」。`;
+    } else if (visibleSelectedIds.length > 0) {
+      warningText = `当前已选共 ${selectedIds.length} 条，其中 ${hiddenSelectedIds.length} 条在当前视图/分页不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。当前范围将包含这 ${hiddenSelectedIds.length} 条不可见记录，请核对下方列表后再确认提交。`;
+    } else if (effectiveScopeMode === "visible") {
+      warningText = `当前已选的 ${selectedIds.length} 条记录在当前视图/分页中均不可见。当前范围仅限可见记录（0 条），如需操作不可见记录请手动切换为「全部已选」并核对列表。`;
+    } else {
+      warningText = `当前已选的 ${selectedIds.length} 条记录在当前视图/分页中均不可见（可能来自其他分页、折叠分组、已变更的筛选条件或刷新前勾选）。当前范围将操作这 ${selectedIds.length} 条不可见记录，请核对下方列表后再确认提交。`;
+    }
+  }
+
+  let checklistHeading = `本次将${isDelete ? "删除" : "修改"}的记录（共 ${targetIds.length} 条）`;
+  if (visibilityChanged && showScopeSelector) {
+    checklistHeading = `本次将${isDelete ? "删除" : "修改"}的记录（待重新选择范围）`;
+  } else if (visibilityChanged) {
+    checklistHeading = `当前已选记录（共 ${checklistIds.length} 条，待确认最新范围）`;
   }
 
   let confirmLabel = `确认修改 ${targetIds.length} 条`;
-  if (isDelete) {
-    confirmLabel = submitting ? "删除中…" : `确认删除 ${targetIds.length} 条漏洞`;
-  } else if (submitting) {
-    confirmLabel = "更新中…";
+  if (submitting) {
+    confirmLabel = isDelete ? "删除中…" : "更新中…";
+  } else if (visibilityChanged) {
+    confirmLabel = showScopeSelector ? "请先重新选择范围" : "请先确认最新范围";
+  } else if (isDelete) {
+    confirmLabel = `确认删除 ${targetIds.length} 条漏洞`;
   }
 
   return (
@@ -112,10 +157,25 @@ export function BulkTriageConfirmDialog({
         </DialogHeader>
 
         <div className="flex flex-col gap-3">
-          {hiddenSelectedIds.length > 0 && (
+          {warningText && (
             <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-800 dark:text-amber-200">
               <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <p className="leading-relaxed">{hiddenWarningText}</p>
+              <div className="flex min-w-0 flex-1 flex-col gap-2">
+                <p className="leading-relaxed">{warningText}</p>
+                {visibilityChanged && !showScopeSelector && (
+                  <div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={submitting}
+                      onClick={handleAcknowledgeScopeChange}
+                    >
+                      确认最新范围
+                    </Button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -123,8 +183,8 @@ export function BulkTriageConfirmDialog({
             <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 px-3 py-2.5">
               <span className="text-xs font-medium text-muted-foreground">实际生效范围</span>
               <RadioGroup
-                value={scopeMode}
-                onValueChange={(value) => setScopeMode(value as BulkScopeMode)}
+                value={effectiveScopeMode ?? ""}
+                onValueChange={(value) => handleScopeModeChange(value as BulkScopeMode)}
                 className="gap-2"
               >
                 <label htmlFor="bulk-scope-visible" className="flex cursor-pointer items-center gap-2 text-sm">
@@ -143,19 +203,19 @@ export function BulkTriageConfirmDialog({
 
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span className="font-medium tabular-nums">
-                本次将{isDelete ? "删除" : "修改"}的记录（共 {targetIds.length} 条）
-              </span>
-              {hiddenInTarget > 0 && (
+              <span className="font-medium tabular-nums">{checklistHeading}</span>
+              {hiddenInChecklist > 0 && (
                 <span className="inline-flex items-center gap-1 text-amber-700 tabular-nums dark:text-amber-300">
-                  <EyeOffIcon className="size-3.5" aria-hidden="true" />含 {hiddenInTarget} 条当前不可见
+                  <EyeOffIcon className="size-3.5" aria-hidden="true" />含 {hiddenInChecklist} 条当前不可见
                 </span>
               )}
             </div>
 
             {reviewItems.length === 0 ? (
               <div className="rounded-md border border-dashed py-6 text-center text-xs text-muted-foreground">
-                当前范围内没有待处理的记录
+                {visibilityChanged && showScopeSelector
+                  ? "列表范围已变化，请先在上方重新选择实际生效范围"
+                  : "当前范围内没有待处理的记录"}
               </div>
             ) : (
               <ul className="max-h-56 divide-y overflow-y-auto rounded-md border">
@@ -206,7 +266,7 @@ export function BulkTriageConfirmDialog({
           </Button>
           <Button
             variant={isDelete ? "destructive" : "default"}
-            disabled={submitting || targetIds.length === 0 || exceedsLimit}
+            disabled={submitting || visibilityChanged || targetIds.length === 0 || exceedsLimit}
             onClick={() => onConfirm(targetIds)}
           >
             {submitting && <Spinner data-icon="inline-start" />}

@@ -54,6 +54,37 @@ export function partitionSelectedIds(
   return { visibleSelectedIds, hiddenSelectedIds };
 }
 
+export function snapshotSelectionVisibility(
+  selectedIds: readonly string[],
+  visibleIds: ReadonlySet<string>,
+): ReadonlyMap<string, boolean> {
+  const snapshot = new Map<string, boolean>();
+  for (const id of selectedIds) {
+    snapshot.set(id, visibleIds.has(id));
+  }
+  return snapshot;
+}
+
+/**
+ * Detects whether any currently selected item's visibility changed compared to
+ * the last snapshot acknowledged by the operator (e.g. due to background
+ * polling while the confirmation dialog is open). Removing an item via
+ * user-initiated exclusion does not trigger drift for the remaining items.
+ */
+export function hasSelectionVisibilityChanged(
+  selectedIds: readonly string[],
+  visibleIds: ReadonlySet<string>,
+  acknowledged: ReadonlyMap<string, boolean>,
+): boolean {
+  for (const id of selectedIds) {
+    const prevVisible = acknowledged.get(id);
+    if (prevVisible === undefined || prevVisible !== visibleIds.has(id)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * When both visible and invisible records are selected, default to "visible"
  * so operators do not accidentally mutate or delete hidden records after
@@ -66,8 +97,11 @@ export function defaultBulkScopeMode(visibleCount: number, hiddenCount: number):
 export function resolveBulkTargetIds(
   selectedIds: readonly string[],
   visibleIds: ReadonlySet<string>,
-  scopeMode: BulkScopeMode,
+  scopeMode: BulkScopeMode | null,
 ): BulkTargetScope {
+  if (scopeMode === null) {
+    return { targetIds: [], visibleInTarget: 0, hiddenInTarget: 0 };
+  }
   const { visibleSelectedIds } = partitionSelectedIds(selectedIds, visibleIds);
   const targetIds = scopeMode === "visible" ? visibleSelectedIds : [...selectedIds];
   let visibleInTarget = 0;
