@@ -974,10 +974,30 @@ export interface ProxyRewriteRuleInput {
   replace_value: string;
 }
 
+export type ProxyRewriteRuleUpdateInput = Omit<ProxyRewriteRuleInput, "match_pattern" | "replace_value"> & {
+  match_pattern?: string;
+  replace_value?: string;
+};
+
+export interface ProxyRewriteRuleRevealResp {
+  id: number;
+  match_pattern: string;
+  replace_value: string;
+}
+
+export interface ProxyRewriteRuleDeleteResp {
+  deleted: boolean;
+  reload_error?: string;
+}
+
 export interface ProxyRewriteRule extends ProxyRewriteRuleInput {
   id: number;
   task_id?: number;
   methods: string[];
+  sensitive?: boolean;
+  has_match_pattern?: boolean;
+  has_replace_value?: boolean;
+  masked_summary?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1460,6 +1480,7 @@ export interface GovernanceAuditFilter {
   actor?: string;
   from?: string;
   to?: string;
+  to_before?: string;
 }
 
 export interface GovernanceAuditPage {
@@ -1799,12 +1820,12 @@ export interface InterceptExecution {
 // ---- Multi-format asset import (OpenAPI / Swagger / Postman / URL / CSV) ----
 
 export type AssetImportFormat = "auto" | "openapi" | "swagger" | "postman" | "urls" | "csv";
+export type AssetImportCommitStatus = "success" | "partial" | "failed";
 
 export interface AssetImportParam {
   location: string;
   name: string;
   type?: string;
-  value?: string;
 }
 
 export interface AssetImportItem {
@@ -1826,6 +1847,7 @@ export interface AssetImportError {
 export interface AssetImportResponse {
   dry_run: boolean;
   committed: boolean;
+  commit_status?: AssetImportCommitStatus;
   detected_format: string;
   detected_label: string;
   filename?: string;
@@ -1839,8 +1861,15 @@ export interface AssetImportResponse {
   total_before_cap: number;
   imported_services?: number;
   imported_endpoints?: number;
+  failed_services?: number;
+  failed_endpoints?: number;
   company_id?: number;
   company_name?: string;
+  company_scope_saved?: boolean;
+  company_linked?: boolean;
+  company_linked_assets?: number;
+  company_unchanged_assets?: number;
+  company_link_error?: string;
   items: AssetImportItem[];
   errors: AssetImportError[];
 }

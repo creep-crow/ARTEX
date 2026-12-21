@@ -81,11 +81,6 @@ func taskRuleResourceID(taskID, ruleID int64) string {
 	return fmt.Sprintf("task:%d:rule:%d", taskID, ruleID)
 }
 
-// CreateTaskInterceptRule inserts a rule under a task.
-func (s *AssetStore) CreateTaskInterceptRule(taskID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	return s.CreateTaskInterceptRuleAudited(context.Background(), taskID, action, kind, pattern, note, enabled, GovernanceAuditInput{})
-}
-
 // CreateTaskInterceptRuleAudited inserts a task-level rule and writes an audit
 // event atomically in one transaction.
 func (s *AssetStore) CreateTaskInterceptRuleAudited(ctx context.Context, taskID int64, action, kind, pattern, note string, enabled bool, audit GovernanceAuditInput) (AssetInterceptRule, error) {
@@ -125,12 +120,6 @@ RETURNING `+taskInterceptRuleCols,
 		return AssetInterceptRule{}, err
 	}
 	return rule, nil
-}
-
-// UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
-// by task_id so a rule can only be edited through its owning task).
-func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
-	return s.UpdateTaskInterceptRuleAudited(context.Background(), taskID, ruleID, action, kind, pattern, note, enabled, GovernanceAuditInput{})
 }
 
 // UpdateTaskInterceptRuleAudited updates an active task-level rule and records
@@ -191,18 +180,6 @@ RETURNING `+taskInterceptRuleCols,
 	return afterRule, nil
 }
 
-// DeleteTaskInterceptRule soft-deletes (revokes) a task's rule. Returns false if not found.
-func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error) {
-	_, err := s.RevokeTaskInterceptRuleAudited(context.Background(), taskID, ruleID, GovernanceAuditInput{Reason: "revoked"})
-	if errors.Is(err, ErrRuleNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
 // RevokeTaskInterceptRuleAudited transitions an active task-level rule to
 // revoked state and records a rule.revoked audit event atomically.
 func (s *AssetStore) RevokeTaskInterceptRuleAudited(ctx context.Context, taskID, ruleID int64, audit GovernanceAuditInput) (AssetInterceptRule, error) {
@@ -259,12 +236,6 @@ RETURNING `+taskInterceptRuleCols, ruleID, taskID, in.Actor, in.Reason))
 		return AssetInterceptRule{}, err
 	}
 	return afterRule, nil
-}
-
-// ToggleTaskInterceptRule flips the enabled state of a task's rule.
-func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
-	_, err := s.ToggleTaskInterceptRuleAudited(context.Background(), taskID, ruleID, enabled, GovernanceAuditInput{})
-	return err
 }
 
 // ToggleTaskInterceptRuleAudited flips enabled on an active task-level rule and

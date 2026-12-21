@@ -5,6 +5,7 @@ import * as React from "react";
 import { PlayIcon, PlusIcon, RotateCcwIcon, SaveIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -534,6 +535,7 @@ function CustomToolDialog({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const confirm = useConfirm();
   const isNew = edit === "new";
   const tool = edit && edit !== "new" ? edit : null;
   const [key, setKey] = React.useState("");
@@ -685,13 +687,22 @@ function CustomToolDialog({
   }
   async function del() {
     if (!tool) return;
-    try {
-      await api.deleteCustomTool(tool.key);
-      toast.success("已删除");
-      onSaved();
-    } catch (e) {
-      toast.error("删除失败：" + (e as Error).message);
-    }
+    await confirm({
+      title: `删除自定义工具「${tool.key}」？`,
+      description:
+        "删除后将永久移除该工具的执行规格、参数 Schema 与 Agent 绑定关系，已绑定的 Agent 将无法继续调用此工具。此操作不可撤销。",
+      confirmLabel: "确认删除",
+      variant: "destructive",
+      onConfirm: async () => {
+        try {
+          await api.deleteCustomTool(tool.key);
+          toast.success("已删除");
+          onSaved();
+        } catch (e) {
+          toast.error("删除失败：" + (e as Error).message);
+        }
+      },
+    });
   }
   // runTest dry-runs the CURRENT form (unsaved) with the sample params, so a
   // template/script/request can be debugged before saving.
@@ -956,7 +967,7 @@ function CustomToolDialog({
             <SaveIcon /> {isNew ? "创建" : "保存"}
           </Button>
           {!isNew && (
-            <Button size="sm" variant="outline" className="text-destructive" onClick={del}>
+            <Button size="sm" variant="outline" className="text-destructive" onClick={() => void del()}>
               <Trash2Icon /> 删除
             </Button>
           )}

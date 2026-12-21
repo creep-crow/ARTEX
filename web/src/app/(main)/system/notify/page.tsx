@@ -2,12 +2,19 @@
 
 import * as React from "react";
 
-import { BellIcon, PlusIcon, SendIcon, Trash2Icon } from "lucide-react";
+import { BellIcon, MoreVerticalIcon, PencilIcon, PlusIcon, SendIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/confirm-dialog-provider";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -37,6 +44,7 @@ import { formatBacklog, StatTile } from "./_components/stat-tile";
 // _components/channel-form.tsx，投递记录在 _components/delivery-list.tsx——
 // 拆开是因为它们各自能被单独读懂，而挤在一个文件里时这个页面接近 1100 行。
 export default function NotifyPage() {
+  const confirm = useConfirm();
   const [meta, setMeta] = React.useState<NotificationMeta | null>(null);
   const [channels, setChannels] = React.useState<NotificationChannel[]>([]);
   const [tab, setTab] = React.useState<"channels" | "deliveries">("channels");
@@ -211,14 +219,23 @@ export default function NotifyPage() {
   }
 
   async function removeChannel(ch: NotificationChannel) {
-    try {
-      await api.notifyDeleteChannel(ch.id);
-      toast.success(`已删除：${ch.name}`);
-      setOpen(false);
-      load();
-    } catch (e) {
-      toast.error("删除失败：" + (e as Error).message);
-    }
+    const kindLabel = KIND_LABEL[ch.kind] ?? ch.kind;
+    await confirm({
+      title: `删除通知渠道「${ch.name}」？`,
+      description: `删除后将永久移除该 ${kindLabel} 渠道的凭据配置与过滤规则，后续漏洞告警将不再推送至此渠道。此操作不可撤销。`,
+      confirmLabel: "确认删除",
+      variant: "destructive",
+      onConfirm: async () => {
+        try {
+          await api.notifyDeleteChannel(ch.id);
+          toast.success(`已删除：${ch.name}`);
+          setOpen(false);
+          load();
+        } catch (e) {
+          toast.error("删除失败：" + (e as Error).message);
+        }
+      },
+    });
   }
 
   async function toggleEnabled(ch: NotificationChannel) {
@@ -363,33 +380,57 @@ export default function NotifyPage() {
                 className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
               >
                 <CardHeader>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <BellIcon className="text-muted-foreground size-4 shrink-0" />
-                    <CardTitle className="truncate text-base">{ch.name}</CardTitle>
+                    <CardTitle className="min-w-0 truncate text-base">{ch.name}</CardTitle>
                     {/* 卡片整体可点（进入编辑），所以这两个控件必须各自吞掉冒泡，
                         否则开关/删除会顺带触发编辑。把 stopPropagation 挂在控件自己
                         身上，而不是套一层 div：套 div 会造出一个「看起来可交互但没有
                         角色」的静态元素，既触发 a11y 告警，语义上也说不通。 */}
-                    <div className="ml-auto flex items-center gap-2">
+                    <div className="ml-auto flex shrink-0 items-center gap-1">
                       <Switch
                         checked={ch.enabled}
                         onCheckedChange={() => toggleEnabled(ch)}
                         onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => e.stopPropagation()}
                         aria-label="启用"
                       />
-                      <Button
-                        size="icon"
-                        variant="outline"
-                        aria-label="删除"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          // void 显式丢弃 Promise：removeChannel 自己 catch 并 toast，
-                          // 这里不需要 await（onClick 不是 async）。
-                          void removeChannel(ch);
-                        }}
-                      >
-                        <Trash2Icon className="text-destructive" />
-                      </Button>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label={`更多操作：${ch.name}`}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            <MoreVerticalIcon className="size-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent
+                          align="end"
+                          onClick={(e) => e.stopPropagation()}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <DropdownMenuItem
+                            onSelect={() => {
+                              openEdit(ch);
+                            }}
+                          >
+                            <PencilIcon />
+                            编辑
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onSelect={() => {
+                              void removeChannel(ch);
+                            }}
+                          >
+                            <Trash2Icon />
+                            删除
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
                   </div>
                 </CardHeader>

@@ -255,7 +255,7 @@ func TestFindingsHTMLSelfContainedAndXSSSafe(t *testing.T) {
 			AssetIDs:              []int64{1},
 			EvidenceVersion:       2,
 			ReportEvidenceVersion: 1,
-			Report: "## 复现步骤\n\n1. 发送恶意载荷 `<script>alert(3)</script>`\n2. 点击 [危险链接](javascript:alert(4)) 或 [参考](https://owasp.org)\n\n<script>alert(5)</script>\n\n| 参数 | 说明 |\n| --- | --- |\n| q | 存在 <b>XSS</b> |\n\n```http\nGET /?q=<script>alert(6)</script> HTTP/1.1\n```",
+			Report:                "## 复现步骤\n\n1. 发送恶意载荷 `<script>alert(3)</script>`\n2. 点击 [危险链接](javascript:alert(4)) 或 [参考](https://owasp.org)\n\n<script>alert(5)</script>\n\n| 参数 | 说明 |\n| --- | --- |\n| q | 存在 <b>XSS</b> |\n\n```http\nGET /?q=<script>alert(6)</script> HTTP/1.1\n```",
 			CreatedAt:             now,
 			TrafficBindings: []db.FindingTrafficBinding{
 				{
@@ -435,9 +435,9 @@ func TestExportRedactsSensitiveURLParts(t *testing.T) {
 		t.Fatalf("unexpected SARIF results count: %+v", doc.Runs)
 	}
 
-	wantAssetURL := "https://REDACTED@app.example.test/export?page=2&access_token=REDACTED&sig=REDACTED#access_token=REDACTED&tab=1"
-	wantTraffic1URL := "https://files.example.test/download?view=detail&X-Amz-Credential=REDACTED&X-Amz-Signature=REDACTED&session_id=REDACTED"
-	wantTraffic2URL := "https://REDACTED@api.example.test/hook?id=42&api_key=REDACTED&sign=REDACTED"
+	wantAssetURL := "https://%5BREDACTED%5D@app.example.test/export?page=2&access_token=[REDACTED]&sig=[REDACTED]#access_token=%5BREDACTED%5D&tab=1"
+	wantTraffic1URL := "https://files.example.test/download?view=detail&X-Amz-Credential=[REDACTED]&X-Amz-Signature=[REDACTED]&session_id=[REDACTED]"
+	wantTraffic2URL := "https://%5BREDACTED%5D@api.example.test/hook?id=42&api_key=[REDACTED]&sign=[REDACTED]"
 
 	r0 := doc.Runs[0].Results[0]
 	if got := r0.Locations[0].PhysicalLocation.ArtifactLocation.URI; got != wantAssetURL {
@@ -473,9 +473,9 @@ func TestExportRedactsSensitiveURLParts(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"GET https://REDACTED@app.example.test/export?page=2&amp;access_token=REDACTED&amp;sig=REDACTED#access_token=REDACTED&amp;tab=1",
-		"https://files.example.test/download?view=detail&amp;X-Amz-Credential=REDACTED&amp;X-Amz-Signature=REDACTED&amp;session_id=REDACTED",
-		"https://REDACTED@api.example.test/hook?id=42&amp;api_key=REDACTED&amp;sign=REDACTED",
+		"GET https://%5BREDACTED%5D@app.example.test/export?page=2&amp;access_token=[REDACTED]&amp;sig=[REDACTED]#access_token=%5BREDACTED%5D&amp;tab=1",
+		"https://files.example.test/download?view=detail&amp;X-Amz-Credential=[REDACTED]&amp;X-Amz-Signature=[REDACTED]&amp;session_id=[REDACTED]",
+		"https://%5BREDACTED%5D@api.example.test/hook?id=42&amp;api_key=[REDACTED]&amp;sign=[REDACTED]",
 	} {
 		if !strings.Contains(htmlStr, want) {
 			t.Fatalf("HTML export missing expected redacted URL %q", want)
@@ -483,11 +483,102 @@ func TestExportRedactsSensitiveURLParts(t *testing.T) {
 	}
 
 	// 3. Verify helper edge cases (password containing '@', SPA hash query, malformed URL fallback, non-sensitive params).
-	if got := sanitizeExportURL("https://u:p@ss@host.example.test/a b?token=fict_tok&author=alice&keyword=go#/cb?id_token=fict_id"); got != "https://REDACTED@host.example.test/a%20b?token=REDACTED&author=alice&keyword=go#/cb?id_token=REDACTED" {
+	if got := sanitizeExportURL("https://u:p@ss@host.example.test/a b?token=fict_tok&author=alice&keyword=go#/cb?id_token=fict_id"); got != "https://%5BREDACTED%5D@host.example.test/a%20b?token=[REDACTED]&author=alice&keyword=go#/cb?id_token=%5BREDACTED%5D" {
 		t.Fatalf("sanitizeExportURL with @ in password = %q", got)
 	}
-	if got := sanitizeExportURL("https://u:p@ss@host.example.test:badport/path?token=fict_tok&author=alice#/cb?id_token=fict_id"); got != "https://REDACTED@host.example.test:badport/path?token=REDACTED&author=alice#/cb?id_token=REDACTED" {
+	if got := sanitizeExportURL("https://u:p@ss@host.example.test:badport/path?token=fict_tok&author=alice#/cb?id_token=fict_id"); got != "https://[REDACTED]@host.example.test:badport/path?token=[REDACTED]&author=alice#/cb?id_token=[REDACTED]" {
 		t.Fatalf("sanitizeExportURL malformed fallback = %q", got)
+	}
+}
+
+func TestReportRenderersRedactSyntheticCredentials(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
+	secrets := []string{
+		"synthetic_bearer_token_1234567890",
+		"synthetic_session_value_abcdef",
+		"synthetic_new_session_987654",
+		"synthetic_query_token_777",
+		"synthetic_api_key_888",
+	}
+
+	assets := map[int64]*db.Asset{
+		1: {ID: 1, Type: "endpoint", Method: "POST", URL: "https://target.example.test/api?access_token=synthetic_query_token_777&page=1"},
+	}
+	f := &db.DBFinding{
+		ID:              901,
+		VulnClass:       "Auth Bypass",
+		Name:            "Token Leakage",
+		Severity:        db.SeverityHigh,
+		Status:          db.FindingConfirmed,
+		Summary:         "Leaked Authorization: Bearer synthetic_bearer_token_1234567890 and https://target.example.test/api?access_token=synthetic_query_token_777",
+		Evidence:        "Authorization: Bearer synthetic_bearer_token_1234567890\nCookie: session=synthetic_session_value_abcdef\nSet-Cookie: session=synthetic_new_session_987654; HttpOnly\n{\"api_key\":\"synthetic_api_key_888\"}",
+		Report:          "## Steps\n\nSend `Cookie: session=synthetic_session_value_abcdef` and `{\"api_key\":\"synthetic_api_key_888\"}`.",
+		TaskDescription: "Audit https://target.example.test/?access_token=synthetic_query_token_777",
+		AssetIDs:        []int64{1},
+		CreatedAt:       now,
+		TrafficBindings: []db.FindingTrafficBinding{
+			{
+				ID:   11,
+				Role: "proof",
+				Note: "Header Set-Cookie: session=synthetic_new_session_987654",
+				Snapshot: db.TrafficEvidenceSnapshot{
+					Method: "POST",
+					URL:    "https://target.example.test/api?access_token=synthetic_query_token_777",
+					Status: 200,
+				},
+			},
+		},
+	}
+
+	mdAll := FindingsMarkdown([]*db.DBFinding{f}, now)
+	mdSingle := SingleFindingMarkdown(f, now)
+	csvOut := string(FindingsCSV([]*db.DBFinding{f}))
+	sarifRaw, err := FindingsSARIF([]*db.DBFinding{f}, assets, now, "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	htmlRaw, err := FindingsHTML([]*db.DBFinding{f}, assets, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePayload, _ := json.Marshal(map[string]any{
+		"vulnclass": "Auth Bypass",
+		"name":      "Token Leakage",
+		"severity":  "high",
+		"summary":   f.Summary,
+		"evidence":  map[string]any{"poc": f.Evidence},
+	})
+	taskMD := Markdown(Input{
+		Title:       "Task with https://target.example.test/?access_token=synthetic_query_token_777",
+		Goal:        "Check {\"api_key\":\"synthetic_api_key_888\"}",
+		GeneratedAt: now,
+		AssetCounts: map[string]int{"endpoint": 1},
+		Findings:    []*db.Node{{ID: 1, Payload: nodePayload}},
+	})
+
+	outputs := map[string]string{
+		"md-single":   mdAll,
+		"single-md":   mdSingle,
+		"csv":         csvOut,
+		"sarif":       string(sarifRaw),
+		"html":        string(htmlRaw),
+		"task-report": taskMD,
+	}
+	for name, out := range outputs {
+		for _, secret := range secrets {
+			if strings.Contains(out, secret) {
+				t.Errorf("%s leaked synthetic secret %q", name, secret)
+			}
+		}
+		if !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("%s did not contain [REDACTED] placeholder", name)
+		}
+	}
+
+	// Verify opt-out preserves raw content when explicitly requested.
+	unredactedMD := FindingsMarkdownWithOptions([]*db.DBFinding{f}, now, ExportOptions{Redact: false})
+	if !strings.Contains(unredactedMD, "synthetic_bearer_token_1234567890") {
+		t.Fatalf("expected unredacted export to preserve raw token when Redact=false")
 	}
 }
 

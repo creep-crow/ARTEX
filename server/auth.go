@@ -180,6 +180,9 @@ func authSubjectFromContext(ctx context.Context) string {
 
 // parseJWT validates tokenStr and extracts the authenticated actor identity.
 func parseJWT(tokenStr string, key []byte) (authActor, bool) {
+	if strings.TrimSpace(tokenStr) == "" || len(key) == 0 {
+		return authActor{}, false
+	}
 	var claims authClaims
 	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -201,13 +204,29 @@ func parseJWT(tokenStr string, key []byte) (authActor, bool) {
 	return authActor{Actor: subject, Role: role}, true
 }
 
-// verifyJWTSubject validates tokenStr and returns its subject claim when valid.
-func verifyJWTSubject(tokenStr string, key []byte) (string, bool) {
-	actor, ok := parseJWT(tokenStr, key)
-	if !ok {
-		return "", false
+// verifyAdminJWT validates tokenStr as an HS256 JWT and requires both a
+// non-empty subject and an explicit "admin" role claim. Tokens with missing or
+// non-admin roles fail closed so privileged opt-outs cannot bypass role checks.
+func verifyAdminJWT(tokenStr string, key []byte) (authActor, bool) {
+	if strings.TrimSpace(tokenStr) == "" || len(key) == 0 {
+		return authActor{}, false
 	}
-	return actor.Actor, true
+	var claims authClaims
+	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
+		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, fmt.Errorf("unexpected signing method")
+		}
+		return key, nil
+	})
+	if err != nil || !t.Valid {
+		return authActor{}, false
+	}
+	subject := strings.TrimSpace(claims.Subject)
+	role := strings.TrimSpace(claims.Role)
+	if subject == "" || !strings.EqualFold(role, "admin") {
+		return authActor{}, false
+	}
+	return authActor{Actor: subject, Role: role}, true
 }
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.

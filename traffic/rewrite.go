@@ -169,6 +169,23 @@ func ValidateRewriteRule(r *RewriteRule) error {
 		return fmt.Errorf("不支持的匹配模式 %q（可选 string、regex）", r.MatchMode)
 	}
 
+	// Clear fields unused by the selected section/action so stale credentials
+	// from hidden form inputs are never persisted or compiled.
+	isBody := r.Section == SectionRequestBody || r.Section == SectionResponseBody
+	if isBody {
+		r.MatchKey = ""
+	}
+	if r.Action == ActionRemove {
+		r.ReplaceValue = ""
+		if !isBody {
+			r.MatchPattern = ""
+			r.MatchMode = MatchModeString
+		}
+	} else if r.Action == ActionSet || r.Action == ActionAdd {
+		r.MatchPattern = ""
+		r.MatchMode = MatchModeString
+	}
+
 	if r.MatchMode == MatchModeRegex && r.MatchPattern != "" {
 		if _, err := regexp.Compile(r.MatchPattern); err != nil {
 			return fmt.Errorf("匹配正则无效：%w", err)
