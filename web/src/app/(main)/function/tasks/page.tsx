@@ -45,6 +45,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { QueryErrorState, StaleDataBanner, TableSkeleton } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -118,6 +119,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingQuery } from "@/hooks/use-polling-query";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
@@ -302,11 +304,29 @@ function compareTasks(left: Task, right: Task, field: TaskSortField, direction: 
   return -compareTaskIDs(left.id, right.id);
 }
 
+const EMPTY_TASKS: Task[] = [];
+
+function tasksPayloadEqual(prev: Task[], next: Task[]): boolean {
+  return JSON.stringify(prev) === JSON.stringify(next);
+}
+
 export default function TasksPage() {
   const [activeTab, setActiveTab] = React.useState("current");
-  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
+
+  const fetchTasks = React.useCallback(async (): Promise<Task[]> => {
+    const r = await api.tasks();
+    return r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+  }, []);
+
+  const tasksQuery = usePollingQuery(fetchTasks, {
+    intervalMs: POLL_MS,
+    isEqual: tasksPayloadEqual,
+  });
+  const tasks = tasksQuery.data ?? EMPTY_TASKS;
+  const load = tasksQuery.retry;
+  const setTasks = tasksQuery.setData;
   const [query, setQuery] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<TaskStatus | "all">("all");
   const [categoryFilter, setCategoryFilter] = React.useState("all");
@@ -448,26 +468,6 @@ export default function TasksPage() {
     [pageIds],
   );
 
-  // lastRef holds the previous poll's serialized payload: the list is re-fetched every
-  // POLL_MS but usually comes back unchanged, and setTasks on an identical payload would
-  // re-render the whole page for nothing. Bail out when it matches.
-  const lastRef = React.useRef<string>("");
-
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
-        const sig = JSON.stringify(next);
-        if (sig === lastRef.current) return;
-        lastRef.current = sig;
-        setTasks(next);
-      })
-      .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
-      });
-  }, []);
-
   const loadCategories = React.useCallback(() => {
     api
       .taskCategories()
@@ -481,14 +481,10 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
-  }, [load, loadCategories]);
+  }, [loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
-    lastRef.current = "";
     loadCategories();
     load();
   }, [load, loadCategories]);
@@ -496,15 +492,14 @@ export default function TasksPage() {
   const applyTaskCategoryMove = React.useCallback(
     (taskID: string, category: TaskCategory | null) => {
       setTasks((current) => {
-        const next = current.map((task) =>
+        if (!current) return current;
+        return current.map((task) =>
           task.id === taskID ? { ...task, category_id: category?.id, category_name: category?.name } : task,
         );
-        lastRef.current = JSON.stringify(next);
-        return next;
       });
       loadCategories();
     },
-    [loadCategories],
+    [loadCategories, setTasks],
   );
 
   React.useEffect(() => {
@@ -557,7 +552,6 @@ export default function TasksPage() {
         toast.error(`${action === "pause" ? "暂停" : "继续"}失败：${(e as Error).message}`);
       } finally {
         // 无论成败都刷新:失败多半是状态已变化,重新拉取才能让按钮回到正确形态。
-        lastRef.current = "";
         load();
       }
     },
@@ -569,7 +563,6 @@ export default function TasksPage() {
       try {
         await api.renameTask(task.id, name);
         toast.success(`任务 #${task.id} 已重命名`);
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`重命名失败：${(error as Error).message}`);
@@ -585,7 +578,6 @@ export default function TasksPage() {
       try {
         await api.pinTask(task.id, !pinned);
         toast.success(pinned ? `任务 #${task.id} 已取消置顶` : `任务 #${task.id} 已置顶`);
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`${pinned ? "取消置顶" : "置顶"}失败：${(error as Error).message}`);
@@ -601,7 +593,6 @@ export default function TasksPage() {
         await api.archiveTask(task.id);
         toast.success(`任务 #${task.id} 已进入归档队列`);
         setActiveTab("archived");
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`归档失败：${(error as Error).message}`);
@@ -700,7 +691,6 @@ export default function TasksPage() {
     }
     setSelectedIds(new Set());
     setActiveTab("archived");
-    lastRef.current = "";
     load();
   }, [archivableTaskIDs, load]);
 
@@ -730,7 +720,6 @@ export default function TasksPage() {
             .join("；");
           toast.error(`${failed.length} 个任务操作失败：${details}${failed.length > 3 ? " 等" : ""}`);
         }
-        lastRef.current = "";
         load();
       } catch (error) {
         toast.error(`${action === "pause" ? "批量暂停" : "批量继续"}失败：${(error as Error).message}`);
@@ -912,7 +901,29 @@ export default function TasksPage() {
               />
             </div>
 
-            {tasks.length === 0 ? (
+            {Boolean(tasksQuery.refreshError) && (
+              <div className="mx-4 lg:mx-6">
+                <StaleDataBanner
+                  title="任务列表刷新失败，当前显示的是上次获取的数据"
+                  error={tasksQuery.refreshError}
+                  onRetry={load}
+                  retrying={tasksQuery.isRefreshing}
+                />
+              </div>
+            )}
+
+            {tasksQuery.status === "loading" && tasksQuery.data === null ? (
+              <TableSkeleton />
+            ) : tasksQuery.status === "error" && tasksQuery.data === null ? (
+              <div className="mx-4 lg:mx-6">
+                <QueryErrorState
+                  title="任务列表加载失败"
+                  error={tasksQuery.error}
+                  onRetry={load}
+                  retrying={tasksQuery.isRefreshing}
+                />
+              </div>
+            ) : tasks.length === 0 ? (
               <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
                 暂无任务，点击右上角「新建任务」开始。
               </div>
