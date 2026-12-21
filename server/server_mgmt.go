@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -846,10 +847,25 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"servers": mcpServerDTOs(ms)})
 }
 
+// parseMCPArgs decodes MCPServer.Args into its effective string slice.
+// Empty or null JSON represents an empty argument list; malformed or non-string-array
+// JSON returns an error.
+func parseMCPArgs(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var out []string
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil, fmt.Errorf("args 必须是字符串数组 JSON: %w", err)
+	}
+	return out, nil
+}
+
 // prepareMCPEnvUpdate merges incoming MCPServer.Env with stored values.
 // Unchanged masked placeholders keep stored secrets, empty strings clear keys,
-// and masked placeholders are rejected when URL or Command changes (or when no
-// stored record/key exists).
+// and masked placeholders are rejected when Transport, URL, Command, or effective
+// Args change (or when no stored record/key exists).
 func prepareMCPEnvUpdate(stored, incoming *db.MCPServer) (json.RawMessage, error) {
 	raw := bytes.TrimSpace(incoming.Env)
 	inMap := map[string]string{}
@@ -858,12 +874,20 @@ func prepareMCPEnvUpdate(stored, incoming *db.MCPServer) (json.RawMessage, error
 			return nil, fmt.Errorf("env 必须是字符串键值对 JSON 对象: %w", err)
 		}
 	}
+	inArgs, err := parseMCPArgs(incoming.Args)
+	if err != nil {
+		return nil, err
+	}
 
 	storedMap := map[string]string{}
 	destChanged := false
 	if stored != nil {
-		destChanged = strings.TrimSpace(incoming.URL) != strings.TrimSpace(stored.URL) ||
-			strings.TrimSpace(incoming.Command) != strings.TrimSpace(stored.Command)
+		storedArgs, storedArgsErr := parseMCPArgs(stored.Args)
+		destChanged = strings.TrimSpace(incoming.Transport) != strings.TrimSpace(stored.Transport) ||
+			strings.TrimSpace(incoming.URL) != strings.TrimSpace(stored.URL) ||
+			strings.TrimSpace(incoming.Command) != strings.TrimSpace(stored.Command) ||
+			storedArgsErr != nil ||
+			!slices.Equal(inArgs, storedArgs)
 		if len(stored.Env) > 0 {
 			var rawStored map[string]any
 			if err := json.Unmarshal(stored.Env, &rawStored); err == nil {
@@ -883,7 +907,7 @@ func prepareMCPEnvUpdate(stored, incoming *db.MCPServer) (json.RawMessage, error
 				return nil, fmt.Errorf("环境变量 %s 包含掩码占位符，新建配置请填写实际值", k)
 			}
 			if destChanged {
-				return nil, fmt.Errorf("目标地址或命令已变更，请重新填写环境变量 %s 或留空清除", k)
+				return nil, fmt.Errorf("目标传输类型、地址、命令或参数已变更，请重新填写环境变量 %s 或留空清除", k)
 			}
 			prev, ok := storedMap[k]
 			if !ok || prev == "" {
