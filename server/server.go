@@ -2192,6 +2192,24 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(out)
+	case "sarif":
+		assets := s.resolveFindingAssets(fs)
+		out, err := report.FindingsSARIF(fs, assets, now, BuildVersion)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("application/sarif+json", "findings-"+stamp+".sarif.json")
+		_, _ = w.Write(out)
+	case "html":
+		assets := s.resolveFindingAssets(fs)
+		out, err := report.FindingsHTML(fs, assets, now)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		setDownload("text/html; charset=utf-8", "findings-"+stamp+".html")
+		_, _ = w.Write(out)
 	default:
 		writeErr(w, 400, "bad format: "+format)
 	}
