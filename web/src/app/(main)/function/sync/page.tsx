@@ -16,6 +16,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type { SSProject, SSTask } from "@/lib/types";
 
+import { FileImportPanel } from "./file-import-panel";
+
 type SSStatus = {
   exists: boolean;
   configured: boolean;
@@ -34,18 +36,31 @@ const ASSET_TYPES: { key: string; label: string }[] = [
 ];
 
 export default function AssetSyncPage() {
+  const [activeTab, setActiveTab] = React.useState("scopesentry");
+
+  React.useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (tab === "import" || tab === "scopesentry") {
+      setActiveTab(tab);
+    }
+  }, []);
+
   return (
     <div className="p-4 md:p-6">
       <div className="mb-4">
         <h1 className="font-semibold text-xl">资产同步</h1>
         <p className="text-muted-foreground text-sm">从外部数据源同步资产入库</p>
       </div>
-      <Tabs defaultValue="scopesentry">
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>
           <TabsTrigger value="scopesentry">ScopeSentry</TabsTrigger>
+          <TabsTrigger value="import">文件导入</TabsTrigger>
         </TabsList>
         <TabsContent value="scopesentry" className="mt-4">
           <ScopeSentryPanel />
+        </TabsContent>
+        <TabsContent value="import" className="mt-4">
+          <FileImportPanel />
         </TabsContent>
       </Tabs>
     </div>
