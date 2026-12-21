@@ -26,7 +26,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok := issueTestSessionToken(t, s)
+	tok := testAdminToken(t, s)
 
 	reqJSON := func(handler http.Handler, token, method, path string, body any) (int, []byte) {
 		var r *http.Request
@@ -134,7 +134,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	defer cancel2()
 	s2 := New(ctx2, m2, td2, td2, td2)
 	h2 := s2.Handler()
-	tok2 := issueTestSessionToken(t, s2)
+	tok2 := testAdminToken(t, s2)
 
 	code, raw = reqJSON(h2, tok2, "GET", "/api/audit?task="+task.ID+"&limit=5", nil)
 	if code != 200 {

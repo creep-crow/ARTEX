@@ -1,12 +1,12 @@
 package server
 
 import (
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -32,7 +32,7 @@ const (
 	sessionCookieName = "artex_token"
 	sessionTTL        = 7 * 24 * time.Hour
 	authSubject       = "ARTEX"
-	defaultAuthRole   = "admin"
+	defaultAuthRole   = db.RoleAdmin
 	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
@@ -56,9 +56,9 @@ const (
 // 覆盖掉已有的管理员密码。
 const errDataSourceUnavailable = "数据源暂时不可用，请稍后重试"
 
-// authSessionStore abstracts PostgreSQL session and audit persistence so
-// non-database unit tests (such as filesystem-only workspace tests) can supply
-// an in-memory session store while production always uses *db.DB.
+// authSessionStore abstracts in-memory session and audit persistence for
+// DB-less unit tests (such as filesystem-only workspace tests or router-only
+// RBAC tests) while production always uses PostgreSQL (*db.DB).
 type authSessionStore interface {
 	CreateAuthSession(sessionID, tokenHash, subject, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
 	CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, sourceIP string, expiresAt time.Time) (*db.AuthSession, error)
@@ -143,16 +143,6 @@ func (s *Server) getLoginLimiter() *loginRateLimiter {
 	return s.loginLimiter
 }
 
-func (s *Server) sessionStore() authSessionStore {
-	if s.authStore != nil {
-		return s.authStore
-	}
-	if s.m != nil && s.m.pg != nil {
-		return s.m.pg
-	}
-	return nil
-}
-
 // validatePassword 返回空串表示通过，否则返回可直接展示给用户的中文原因。
 func validatePassword(pw string) string {
 	if utf8.RuneCountInString(pw) < minPasswordRunes {
@@ -160,6 +150,35 @@ func validatePassword(pw string) string {
 	}
 	if len(pw) > maxPasswordBytes {
 		return fmt.Sprintf("密码长度不能超过 %d 字节", maxPasswordBytes)
+	}
+	return ""
+}
+
+func validateUsername(username string) string {
+	u := strings.TrimSpace(username)
+	if u == "" {
+		return "用户名不能为空"
+	}
+	if utf8.RuneCountInString(u) < 2 || utf8.RuneCountInString(u) > 64 {
+		return "用户名长度需在 2 到 64 个字符之间"
+	}
+	if strings.EqualFold(u, "ARTEX") {
+		return "不能使用已废弃的共享用户名 ARTEX，请使用个人用户名"
+	}
+	if strings.ContainsAny(u, " \t\r\n") {
+		return "用户名不能包含空白字符"
+	}
+	return ""
+}
+
+func validateEmail(email string) string {
+	e := strings.TrimSpace(email)
+	if e == "" {
+		return "邮箱不能为空"
+	}
+	at := strings.IndexByte(e, '@')
+	if at <= 0 || at == len(e)-1 || strings.ContainsAny(e, " \t\r\n") || !strings.Contains(e[at+1:], ".") {
+		return "请输入有效的邮箱地址"
 	}
 	return ""
 }
@@ -220,67 +239,12 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
-// authActor represents the authenticated principal derived from a validated
-// PostgreSQL session.
-type authActor struct {
-	Actor string
-	Role  string
-}
-
-type authActorCtxKey struct{}
-
-func withAuthActor(ctx context.Context, actor authActor) context.Context {
-	return context.WithValue(ctx, authActorCtxKey{}, actor)
-}
-
-func authActorFromContext(ctx context.Context) (authActor, bool) {
-	if ctx == nil {
-		return authActor{}, false
-	}
-	a, ok := ctx.Value(authActorCtxKey{}).(authActor)
-	if !ok || strings.TrimSpace(a.Actor) == "" {
-		return authActor{}, false
-	}
-	return a, true
-}
-
-func authActorFromSession(sess *db.AuthSession) authActor {
-	if sess == nil {
-		return authActor{Actor: authSubject, Role: defaultAuthRole}
-	}
-	subject := strings.TrimSpace(sess.Subject)
-	if subject == "" {
-		subject = authSubject
-	}
-	role := strings.TrimSpace(sess.Role)
-	if role == "" {
-		role = defaultAuthRole
-	}
-	return authActor{Actor: subject, Role: role}
-}
-
 func generateOpaqueToken() (string, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-type authSubjectKey struct{}
-
-// authSubjectFromContext returns the authenticated session subject attached by requireAuth.
-func authSubjectFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	if sub, ok := ctx.Value(authSubjectKey{}).(string); ok && strings.TrimSpace(sub) != "" {
-		return sub
-	}
-	if actor, ok := authActorFromContext(ctx); ok {
-		return actor.Actor
-	}
-	return ""
 }
 
 func generateSessionID() (string, error) {
@@ -510,23 +474,9 @@ func (s *Server) clientIP(r *http.Request) string {
 	return peerStr
 }
 
-func currentUserPayload(subject string) map[string]any {
-	if subject == "" {
-		subject = authSubject
-	}
-	return map[string]any{
-		"id":       "1",
-		"name":     subject,
-		"username": subject,
-		"email":    "",
-		"avatar":   "",
-		"role":     "operator",
-	}
-}
-
 // extractToken reads the opaque session token from the artex_token HttpOnly
 // cookie or Authorization: Bearer header. Query-string credentials (?token=)
-// are intentionally never accepted.
+// are intentionally never accepted to prevent credential leakage in URLs/logs.
 func (s *Server) extractToken(r *http.Request) (token string, transport string, fromCookie bool) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		return c.Value, s.cookieTransport(r), true
@@ -539,53 +489,188 @@ func (s *Server) extractToken(r *http.Request) (token string, transport string, 
 	return "", "", false
 }
 
-// verifyAdminSession validates the request's PostgreSQL-backed session (from
-// HttpOnly cookie or Authorization: Bearer header) and requires both a
-// non-empty subject and an explicit "admin" role on the stored session row.
-// Sessions with missing, empty, or non-admin roles fail closed so privileged
-// opt-outs cannot bypass role checks.
-func (s *Server) verifyAdminSession(r *http.Request) (authActor, bool) {
-	tok, _, _ := s.extractToken(r)
-	if tok == "" {
-		return authActor{}, false
-	}
-	store := s.sessionStore()
-	if store == nil {
-		return authActor{}, false
-	}
-	sess, err := store.ValidateAuthSession(hashSessionToken(tok))
-	if err != nil || sess == nil {
-		return authActor{}, false
-	}
-	subject := strings.TrimSpace(sess.Subject)
-	role := strings.TrimSpace(sess.Role)
-	if subject == "" || !strings.EqualFold(role, "admin") {
-		return authActor{}, false
-	}
-	return authActor{Actor: subject, Role: role}, true
-}
-
-// recordAuthAudit logs a structured JSON authentication audit event and
-// persists it to auth_audit_events. Never pass raw session tokens, plaintext
-// passwords, or password hashes in ev.
+// recordAuthAudit writes a structured JSON audit record to server logs and
+// persists it to auth_audit_events (or the injected test store). Raw session
+// tokens, passwords, and password hashes are never included.
 func (s *Server) recordAuthAudit(ev db.AuthAuditEvent) {
-	if ev.CreatedAt.IsZero() {
-		ev.CreatedAt = time.Now().UTC()
+	payload := map[string]any{
+		"event":      ev.Event,
+		"actor":      ev.Actor,
+		"subject":    ev.Subject,
+		"session_id": ev.SessionID,
+		"reason":     ev.Reason,
+		"source_ip":  ev.SourceIP,
+		"transport":  ev.Transport,
 	}
-	if b, err := json.Marshal(ev); err == nil {
-		log.Printf("[auth.audit] %s", string(b))
+	if ev.RevokedAt != nil {
+		payload["revoked_at"] = ev.RevokedAt.UTC().Format(time.RFC3339)
 	}
-	if store := s.sessionStore(); store != nil {
-		if _, err := store.RecordAuthAuditEvent(ev); err != nil {
-			log.Printf("[auth.audit] persist failed (event=%s): %v", ev.Event, err)
+	if b, err := json.Marshal(payload); err == nil {
+		log.Printf("[auth_audit] %s", string(b))
+	}
+	if s.authStore != nil {
+		if _, err := s.authStore.RecordAuthAuditEvent(ev); err != nil {
+			log.Printf("[auth_audit] persist failed (%s): %v", ev.Event, err)
+		}
+		return
+	}
+	if s.m != nil && s.m.pg != nil {
+		if _, err := s.m.pg.RecordAuthAuditEvent(ev); err != nil {
+			log.Printf("[auth_audit] persist failed (%s): %v", ev.Event, err)
 		}
 	}
 }
 
-func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, reason string) (*db.AuthSession, error) {
-	store := s.sessionStore()
-	if store == nil {
-		return nil, fmt.Errorf("session store unavailable")
+func actorFromAuthSession(sess *db.AuthSession) Actor {
+	sub := strings.TrimSpace(sess.Subject)
+	role := strings.TrimSpace(sess.Role)
+	if role == "" {
+		role = db.RoleAdmin
+	}
+	return Actor{
+		ID:          sub,
+		Username:    sub,
+		Email:       sub,
+		DisplayName: sub,
+		Role:        role,
+		SessionID:   sess.SessionID,
+	}
+}
+
+// lookupActorByToken validates an opaque session token against PostgreSQL
+// user_sessions (or the injected in-memory store for DB-less unit tests).
+// Returns (nil, nil) if the token is unknown, expired, revoked, or belongs to
+// a disabled user; returns a non-nil error if the backing store is unavailable.
+func (s *Server) lookupActorByToken(rawToken string) (*Actor, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, nil
+	}
+	tokenHash := hashSessionToken(rawToken)
+	if s.authStore != nil {
+		sess, err := s.authStore.ValidateAuthSession(tokenHash)
+		if err != nil {
+			return nil, err
+		}
+		if sess == nil {
+			return nil, nil
+		}
+		actor := actorFromAuthSession(sess)
+		return &actor, nil
+	}
+	if s.m == nil || s.m.pg == nil {
+		return nil, errors.New("session store unavailable")
+	}
+	sess, user, err := s.m.pg.ValidateUserSessionByTokenHash(tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil || user == nil || !user.IsActive {
+		return nil, nil
+	}
+	return &Actor{
+		ID:          user.ID,
+		Username:    user.Username,
+		Email:       user.Email,
+		DisplayName: user.DisplayName,
+		Role:        user.Role,
+		SessionID:   sess.ID,
+	}, nil
+}
+
+// verifyAdminActor enforces that r carries an authenticated administrator
+// identity. When requireAuth has attached a live Actor to the request context,
+// its role must explicitly be "admin". For direct handler calls outside
+// requireAuth, the opaque bearer/cookie session token is validated against
+// PostgreSQL (or the injected test store) and checked for an active admin user.
+func (s *Server) verifyAdminActor(r *http.Request) (*Actor, bool) {
+	if r == nil {
+		return nil, false
+	}
+	if actor, ok := actorFromContext(r.Context()); ok {
+		if strings.TrimSpace(actor.ID) == "" || !strings.EqualFold(strings.TrimSpace(actor.Role), db.RoleAdmin) {
+			return nil, false
+		}
+		return &actor, true
+	}
+	tok, _, _ := s.extractToken(r)
+	if tok == "" {
+		return nil, false
+	}
+	actor, err := s.lookupActorByToken(tok)
+	if err != nil || actor == nil {
+		return nil, false
+	}
+	if strings.TrimSpace(actor.ID) == "" || !strings.EqualFold(strings.TrimSpace(actor.Role), db.RoleAdmin) {
+		return nil, false
+	}
+	return actor, true
+}
+
+// requireAuth wraps rr with opaque PostgreSQL session validation, actor
+// context propagation, and deny-by-default RBAC enforcement.
+func (s *Server) requireAuth(rr *rbacRouter) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pattern := rr.mux.Handler(r)
+		if rr.IsPublic(pattern) {
+			rr.mux.ServeHTTP(w, r)
+			return
+		}
+
+		tok, _, fromCookie := s.extractToken(r)
+		if tok == "" {
+			writeErr(w, 401, "未授权")
+			return
+		}
+
+		actor, err := s.lookupActorByToken(tok)
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		if actor == nil {
+			if fromCookie {
+				s.clearSessionCookie(w, r)
+			}
+			writeErr(w, 401, "会话无效或已过期")
+			return
+		}
+
+		// Deny by default: any matched protected /api/ route MUST declare an explicit role policy.
+		if pattern != "" {
+			allowed, ok := rr.routePolicies[pattern]
+			if !ok || len(allowed) == 0 {
+				writeErr(w, 403, "路由未配置访问权限策略")
+				return
+			}
+			if !allowed[actor.Role] {
+				writeErr(w, 403, "权限不足")
+				return
+			}
+		}
+
+		rr.mux.ServeHTTP(w, r.WithContext(withActor(r.Context(), *actor)))
+	})
+}
+
+func userAuditSubject(user *db.User) string {
+	if user == nil {
+		return ""
+	}
+	if user.Email != "" {
+		return user.Email
+	}
+	if user.Username != "" {
+		return user.Username
+	}
+	return user.ID
+}
+
+// issueUserSession creates a new opaque PostgreSQL session row in user_sessions
+// (storing only the SHA-256 hash of the random token), sets the HttpOnly cookie,
+// and emits a structured session.created audit event.
+func (s *Server) issueUserSession(w http.ResponseWriter, r *http.Request, pg *db.DB, user *db.User, reason string) (*db.UserSession, error) {
+	if pg == nil || user == nil || user.ID == "" {
+		return nil, fmt.Errorf("invalid session context")
 	}
 	rawToken, err := generateOpaqueToken()
 	if err != nil {
@@ -596,16 +681,18 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, r
 		return nil, fmt.Errorf("generate session id: %w", err)
 	}
 	ip := s.clientIP(r)
-	sess, err := store.CreateAuthSession(sessionID, hashSessionToken(rawToken), subject, ip, time.Now().Add(sessionTTL))
+	expiresAt := time.Now().UTC().Add(sessionTTL)
+	sess, err := pg.CreateUserSessionWithTokenHash(sessionID, user.ID, hashSessionToken(rawToken), expiresAt, r.UserAgent(), ip)
 	if err != nil {
 		return nil, err
 	}
 	s.setSessionCookie(w, r, rawToken)
+	sub := userAuditSubject(user)
 	s.recordAuthAudit(db.AuthAuditEvent{
 		Event:     "session.created",
-		Actor:     subject,
-		Subject:   subject,
-		SessionID: sess.SessionID,
+		Actor:     sub,
+		Subject:   sub,
+		SessionID: sess.ID,
 		Reason:    reason,
 		SourceIP:  ip,
 		Transport: s.cookieTransport(r),
@@ -613,182 +700,419 @@ func (s *Server) issueSession(w http.ResponseWriter, r *http.Request, subject, r
 	return sess, nil
 }
 
-// authenticateRequest validates the session token from cookie or Bearer header
-// against auth_sessions. Fails closed with HTTP 503 on database errors and HTTP
-// 401 on missing, expired, or revoked sessions.
-func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request) (*db.AuthSession, string, bool) {
-	tok, transport, fromCookie := s.extractToken(r)
-	if tok == "" {
-		writeErr(w, 401, "未授权")
-		return nil, "", false
+func (s *Server) recordAudit(r *http.Request, action, resourceType, resourceID string, detail any) {
+	if s.m == nil || s.m.pg == nil {
+		return
 	}
-	store := s.sessionStore()
-	if store == nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return nil, "", false
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		return
 	}
-	sess, err := store.ValidateAuthSession(hashSessionToken(tok))
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return nil, "", false
+	if err := s.m.pg.RecordGovernanceAudit(actor.ID, actor.Email, actor.Role, action, resourceType, resourceID, detail); err != nil {
+		log.Printf("[audit] record %s %s/%s: %v", action, resourceType, resourceID, err)
 	}
-	if sess == nil {
-		if fromCookie {
-			s.clearSessionCookie(w, r)
-		}
-		writeErr(w, 401, "会话无效或已过期")
-		return nil, "", false
-	}
-	return sess, transport, true
 }
 
-// requireAuth wraps h with PostgreSQL session validation and injects the
-// authenticated actor identity into the request context for downstream
-// governance and intercept audit logging.
-// /api/auth/* and /api/health are exempt (authenticated /api/auth/* endpoints
-// validate the session inside their handlers).
-func (s *Server) requireAuth(h http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
-			h.ServeHTTP(w, r)
-			return
-		}
-		sess, _, ok := s.authenticateRequest(w, r)
-		if !ok {
-			return
-		}
-		actor := authActorFromSession(sess)
-		ctx := withAuthActor(r.Context(), actor)
-		ctx = context.WithValue(ctx, authSubjectKey{}, actor.Actor)
-		h.ServeHTTP(w, r.WithContext(ctx))
-	})
-}
-
-// GET /api/auth/status — reports whether the admin password has been initialised.
-// 读失败必须回 503 而不是 initialized:false：前端在 initialized:false 时会把用户
-// 送到 /setup 去设置密码（login/page.tsx），把数据库故障包装成 200 等于把用户往
-// 覆盖已有密码的路上推。
+// GET /api/auth/status — reports whether multi-user auth is initialised and
+// whether a legacy settings.auth.password_hash requires migration.
+// 读失败必须回 503 而不是 initialized:false：避免数据库故障时将用户导向覆盖密码。
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	hash, _, err := pg.GetSetting(authPassKey)
+	initialized, needsMigration, err := pg.AuthInitState()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
-}
-
-// GET /api/auth/me — validates the current session cookie and returns operator identity.
-func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
-	sess, _, ok := s.authenticateRequest(w, r)
-	if !ok {
-		return
-	}
 	writeJSON(w, 200, map[string]any{
-		"authenticated": true,
-		"user":          currentUserPayload(sess.Subject),
-		"session_id":    sess.SessionID,
-		"expires_at":    sess.ExpiresAt.UTC().Format(time.RFC3339),
+		"initialized":     initialized,
+		"needs_migration": needsMigration,
 	})
 }
 
-// POST /api/auth/init — sets the password for the first time; rejected if already set.
+// POST /api/auth/init — creates the initial named administrator account on a
+// fresh installation. Rejected if any user already exists or if a legacy
+// auth.password_hash awaits migration.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	existing, _, err := pg.GetSetting(authPassKey)
+	initialized, needsMigration, err := pg.AuthInitState()
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if existing != "" {
-		writeErr(w, 403, "密码已设置")
+	if initialized {
+		writeErr(w, 403, "系统已完成初始化")
 		return
 	}
-	var req struct {
-		Password string `json:"password"`
+	if needsMigration {
+		writeErr(w, 403, db.ErrLegacyMigrationReq.Error())
+		return
 	}
-	if err := decode(r, &req); err != nil || req.Password == "" {
-		writeErr(w, 400, "密码不能为空")
+
+	var req struct {
+		Username    string `json:"username"`
+		Email       string `json:"email"`
+		DisplayName string `json:"display_name"`
+		Password    string `json:"password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if msg := validateUsername(req.Username); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if msg := validateEmail(req.Email); msg != "" {
+		writeErr(w, 400, msg)
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
 		writeErr(w, 400, msg)
 		return
 	}
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	// 用 INSERT ... ON CONFLICT DO NOTHING 而不是 upsert：上面那次 GetSetting 只是
-	// 快速失败路径，真正"仅首次可设"的保证落在主键约束上。bcrypt 要跑几十毫秒，
-	// 这期间别的请求完全可能先把密码设好，而读检查本身也可能因故障而失效。
-	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
+	user, err := pg.BootstrapInitialAdmin("", strings.TrimSpace(req.Username), strings.TrimSpace(req.Email), strings.TrimSpace(req.DisplayName), string(hash))
 	if err != nil {
-		writeErr(w, 500, "保存失败: "+err.Error())
+		switch {
+		case errors.Is(err, db.ErrAlreadyInitialized), errors.Is(err, db.ErrLegacyMigrationReq):
+			writeErr(w, 403, err.Error())
+		case errors.Is(err, db.ErrUserConflict):
+			writeErr(w, 409, err.Error())
+		default:
+			writeErr(w, 500, "保存失败: "+err.Error())
+		}
 		return
 	}
-	if !inserted {
-		writeErr(w, 403, "密码已设置")
-		return
-	}
-	if _, err := s.issueSession(w, r, authSubject, "initial_setup"); err != nil {
+	if _, err := s.issueUserSession(w, r, pg, user, "initial_setup"); err != nil {
 		writeErr(w, 500, "会话创建失败")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "user": currentUserPayload(authSubject)})
+	_ = pg.TouchUserLogin(user.ID)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
 }
 
-// POST /api/auth/logout — revokes the current session in PostgreSQL, clears the
-// HttpOnly cookie, and records a session.revoked audit event.
-func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
-	store := s.sessionStore()
-	if store == nil {
+// POST /api/auth/migrate — one-time migration converting a legacy
+// settings.auth.password_hash installation into a named administrator account
+// without overwriting existing credentials (unless new_password is supplied).
+func (s *Server) authMigrate(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	initialized, needsMigration, err := pg.AuthInitState()
+	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	tok, transport, _ := s.extractToken(r)
-	if tok != "" {
-		revoked, err := store.RevokeAuthSessionByHash(hashSessionToken(tok), "user_logout")
+	if initialized {
+		writeErr(w, 403, "系统已完成初始化")
+		return
+	}
+	if !needsMigration {
+		writeErr(w, 400, db.ErrMigrationNotNeeded.Error())
+		return
+	}
+
+	var req struct {
+		Username        string `json:"username"`
+		Email           string `json:"email"`
+		DisplayName     string `json:"display_name"`
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	if msg := validateUsername(req.Username); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if msg := validateEmail(req.Email); msg != "" {
+		writeErr(w, 400, msg)
+		return
+	}
+	if req.CurrentPassword == "" {
+		writeErr(w, 400, "请输入旧版管理员密码以验证身份")
+		return
+	}
+	var newHash string
+	if req.NewPassword != "" {
+		if msg := validatePassword(req.NewPassword); msg != "" {
+			writeErr(w, 400, msg)
+			return
+		}
+		h, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+		if err != nil {
+			writeErr(w, 500, "密码加密失败")
+			return
+		}
+		newHash = string(h)
+	}
+
+	user, err := pg.MigrateLegacyAdmin(
+		"",
+		strings.TrimSpace(req.Username),
+		strings.TrimSpace(req.Email),
+		strings.TrimSpace(req.DisplayName),
+		req.CurrentPassword,
+		newHash,
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrInvalidCredentials):
+			writeErr(w, 401, "旧版管理员密码错误")
+		case errors.Is(err, db.ErrAlreadyInitialized):
+			writeErr(w, 403, err.Error())
+		case errors.Is(err, db.ErrMigrationNotNeeded):
+			writeErr(w, 400, err.Error())
+		case errors.Is(err, db.ErrUserConflict):
+			writeErr(w, 409, err.Error())
+		default:
+			writeErr(w, 500, "迁移失败: "+err.Error())
+		}
+		return
+	}
+
+	if _, err := s.issueUserSession(w, r, pg, user, "legacy_migration"); err != nil {
+		writeErr(w, 500, "会话创建失败")
+		return
+	}
+	_ = pg.TouchUserLogin(user.ID)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
+}
+
+// POST /api/auth/login — validates per-user username/email and password with
+// per-IP sliding-window failed-login rate limiting, issues an HttpOnly opaque
+// PostgreSQL session cookie, and returns the authoritative user profile.
+func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	ip := s.clientIP(r)
+	limiter := s.getLoginLimiter()
+	now := time.Now()
+	if allowed, retryAfter := limiter.allow(ip, now); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.rate_limited",
+			Actor:     ip,
+			Reason:    "rate_limit_exceeded",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
+		writeErr(w, http.StatusTooManyRequests, "登录尝试过于频繁，请稍后再试")
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "请求格式错误")
+		return
+	}
+	initialized, needsMigration, err := pg.AuthInitState()
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if !initialized {
+		if needsMigration {
+			writeErr(w, 403, db.ErrLegacyMigrationReq.Error())
+			return
+		}
+		writeErr(w, 403, "系统尚未初始化，请先创建管理员账户")
+		return
+	}
+
+	identifier := strings.TrimSpace(req.Username)
+	if identifier == "" || req.Password == "" || strings.EqualFold(identifier, "ARTEX") {
+		limiter.recordFailure(ip, time.Now())
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     identifier,
+			Subject:   identifier,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	user, err := pg.GetUserByLogin(identifier)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	if user == nil || !user.IsActive {
+		limiter.recordFailure(ip, time.Now())
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     identifier,
+			Subject:   identifier,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Password)); err != nil {
+		limiter.recordFailure(ip, time.Now())
+		sub := userAuditSubject(user)
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "auth.login.failed",
+			Actor:     sub,
+			Subject:   sub,
+			Reason:    "invalid_credentials",
+			SourceIP:  ip,
+			Transport: s.cookieTransport(r),
+		})
+		writeErr(w, 401, "用户名或密码错误")
+		return
+	}
+	limiter.reset(ip)
+	if _, err := s.issueUserSession(w, r, pg, user, "password_login"); err != nil {
+		writeErr(w, 500, "会话创建失败")
+		return
+	}
+	_ = pg.TouchUserLogin(user.ID)
+	writeJSON(w, 200, map[string]any{"ok": true, "user": user})
+}
+
+// GET /api/auth/me — returns the authoritative authenticated user profile.
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	if s.m != nil && s.m.pg != nil {
+		user, err := s.m.pg.GetUserByID(actor.ID)
 		if err != nil {
 			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
-		if revoked != nil {
-			s.recordAuthAudit(db.AuthAuditEvent{
-				Event:     "session.revoked",
-				Actor:     revoked.Subject,
-				Subject:   revoked.Subject,
-				SessionID: revoked.SessionID,
-				Reason:    "user_logout",
-				RevokedAt: revoked.RevokedAt,
-				SourceIP:  s.clientIP(r),
-				Transport: transport,
-			})
+		if user == nil || !user.IsActive {
+			s.clearSessionCookie(w, r)
+			writeErr(w, 401, "账户已停用或不存在")
+			return
 		}
+		writeJSON(w, 200, map[string]any{
+			"authenticated": true,
+			"user":          user,
+			"session_id":    actor.SessionID,
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"authenticated": true,
+		"session_id":    actor.SessionID,
+		"user": map[string]any{
+			"id":           actor.ID,
+			"username":     actor.Username,
+			"email":        actor.Email,
+			"display_name": actor.DisplayName,
+			"role":         actor.Role,
+			"is_active":    true,
+		},
+	})
+}
+
+// POST /api/auth/logout — revokes the caller's current session immediately in
+// PostgreSQL, records a session.revoked audit event, and clears the HttpOnly
+// cookie only after server-side revocation succeeds.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	actor, ok := actorFromContext(r.Context())
+	if !ok {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	tok, transport, _ := s.extractToken(r)
+	if s.authStore != nil {
+		if tok != "" {
+			revoked, err := s.authStore.RevokeAuthSessionByHash(hashSessionToken(tok), "user_logout")
+			if err != nil {
+				writeErr(w, 503, errDataSourceUnavailable)
+				return
+			}
+			if revoked != nil {
+				s.recordAuthAudit(db.AuthAuditEvent{
+					Event:     "session.revoked",
+					Actor:     actor.Label(),
+					Subject:   actor.Label(),
+					SessionID: revoked.SessionID,
+					Reason:    "user_logout",
+					RevokedAt: revoked.RevokedAt,
+					SourceIP:  s.clientIP(r),
+					Transport: transport,
+				})
+			}
+		}
+	} else if s.m != nil && s.m.pg != nil {
+		var revoked *db.UserSession
+		var err error
+		if tok != "" {
+			revoked, err = s.m.pg.RevokeUserSessionByTokenHash(hashSessionToken(tok), "user_logout")
+		} else if actor.SessionID != "" {
+			err = s.m.pg.RevokeSession(actor.SessionID)
+		}
+		if err != nil {
+			writeErr(w, 503, errDataSourceUnavailable)
+			return
+		}
+		now := time.Now().UTC()
+		revokedAt := &now
+		sessionID := actor.SessionID
+		if revoked != nil {
+			sessionID = revoked.ID
+			if revoked.RevokedAt != nil {
+				revokedAt = revoked.RevokedAt
+			}
+		}
+		s.recordAuthAudit(db.AuthAuditEvent{
+			Event:     "session.revoked",
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: sessionID,
+			Reason:    "user_logout",
+			RevokedAt: revokedAt,
+			SourceIP:  s.clientIP(r),
+			Transport: transport,
+		})
 	}
 	s.clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// POST /api/auth/change-password — changes the admin password, revokes all
-// active sessions in PostgreSQL, clears the cookie, and records audit events.
+// POST /api/auth/change-password — changes the authenticated user's own
+// password, atomically revokes all active sessions for that user, clears the
+// cookie, and emits structured session.revoked audit events.
 func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
 		return
 	}
-	currentSess, transport, ok := s.authenticateRequest(w, r)
+	actor, ok := actorFromContext(r.Context())
 	if !ok {
+		writeErr(w, 401, "未授权")
 		return
 	}
+	_, transport, _ := s.extractToken(r)
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -805,22 +1129,22 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
+	user, err := pg.GetUserByID(actor.ID)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
+	if user == nil || !user.IsActive {
+		writeErr(w, 401, "账户已停用或不存在")
 		return
 	}
 	ip := s.clientIP(r)
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.OldPassword)); err != nil {
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "auth.password_change.failed",
-			Actor:     currentSess.Subject,
-			Subject:   currentSess.Subject,
-			SessionID: currentSess.SessionID,
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: actor.SessionID,
 			Reason:    "invalid_old_password",
 			SourceIP:  ip,
 			Transport: transport,
@@ -833,7 +1157,15 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	revokedSessions, err := pg.UpdatePasswordAndRevokeAllSessions(authPassKey, string(newHash), "password_changed")
+	revokedSessions, err := pg.ChangeUserPasswordAuditedReturningSessions(user.ID, string(newHash), "password_changed", db.GovernanceAuditLogInput{
+		ActorID:      actor.ID,
+		ActorEmail:   actor.Email,
+		ActorRole:    actor.Role,
+		Action:       "user.change_password",
+		ResourceType: "user",
+		ResourceID:   user.ID,
+		Detail:       map[string]any{"username": user.Username},
+	})
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
@@ -842,9 +1174,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		s.recordAuthAudit(db.AuthAuditEvent{
 			Event:     "session.revoked",
-			Actor:     currentSess.Subject,
-			Subject:   currentSess.Subject,
-			SessionID: currentSess.SessionID,
+			Actor:     actor.Label(),
+			Subject:   actor.Label(),
+			SessionID: actor.SessionID,
 			Reason:    "password_changed",
 			RevokedAt: &now,
 			SourceIP:  ip,
@@ -854,9 +1186,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		for _, rs := range revokedSessions {
 			s.recordAuthAudit(db.AuthAuditEvent{
 				Event:     "session.revoked",
-				Actor:     currentSess.Subject,
-				Subject:   rs.Subject,
-				SessionID: rs.SessionID,
+				Actor:     actor.Label(),
+				Subject:   actor.Label(),
+				SessionID: rs.ID,
 				Reason:    "password_changed",
 				RevokedAt: rs.RevokedAt,
 				SourceIP:  ip,
@@ -865,88 +1197,5 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.clearSessionCookie(w, r)
-	writeJSON(w, 200, map[string]any{"ok": true, "revoked_sessions": len(revokedSessions)})
-}
-
-// POST /api/auth/login — validates username/password with per-IP rate limiting,
-// creates a PostgreSQL session, sets an HttpOnly cookie, and emits audit events.
-func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
-	pg := s.pg(w)
-	if pg == nil {
-		return
-	}
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "请求格式错误")
-		return
-	}
-	ip := s.clientIP(r)
-	transport := s.cookieTransport(r)
-	now := time.Now()
-	limiter := s.getLoginLimiter()
-	if allowed, retryAfter := limiter.allow(ip, now); !allowed {
-		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
-		s.recordAuthAudit(db.AuthAuditEvent{
-			Event:     "auth.login.rate_limited",
-			Actor:     req.Username,
-			Subject:   authSubject,
-			Reason:    "rate_limit_exceeded",
-			SourceIP:  ip,
-			Transport: transport,
-		})
-		writeErr(w, 429, "登录尝试过于频繁，请稍后重试")
-		return
-	}
-	if req.Username != authSubject {
-		limiter.recordFailure(ip, now)
-		s.recordAuthAudit(db.AuthAuditEvent{
-			Event:     "auth.login.failed",
-			Actor:     req.Username,
-			Subject:   authSubject,
-			Reason:    "invalid_credentials",
-			SourceIP:  ip,
-			Transport: transport,
-		})
-		writeErr(w, 401, "用户名或密码错误")
-		return
-	}
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if !ok || hash == "" {
-		s.recordAuthAudit(db.AuthAuditEvent{
-			Event:     "auth.login.failed",
-			Actor:     req.Username,
-			Subject:   authSubject,
-			Reason:    "password_not_initialized",
-			SourceIP:  ip,
-			Transport: transport,
-		})
-		writeErr(w, 403, "密码未初始化，请先设置密码")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
-		limiter.recordFailure(ip, now)
-		s.recordAuthAudit(db.AuthAuditEvent{
-			Event:     "auth.login.failed",
-			Actor:     req.Username,
-			Subject:   authSubject,
-			Reason:    "invalid_credentials",
-			SourceIP:  ip,
-			Transport: transport,
-		})
-		writeErr(w, 401, "用户名或密码错误")
-		return
-	}
-	limiter.reset(ip)
-	if _, err := s.issueSession(w, r, authSubject, "login"); err != nil {
-		writeErr(w, 500, "会话创建失败")
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "user": currentUserPayload(authSubject)})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

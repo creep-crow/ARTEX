@@ -1,54 +1,77 @@
 package server
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
 )
 
-// issueTestSessionToken creates a real PostgreSQL-backed session (or uses an
-// injected authStore) for HTTP API tests that exercise protected endpoints.
-func issueTestSessionToken(t *testing.T, s *Server) string {
+// testAuthToken creates a real PostgreSQL user + opaque session (stored by
+// SHA-256 token_hash in user_sessions, cleaned up automatically when t finishes)
+// with the requested role and returns the raw opaque token.
+// For DB-less unit tests (s.m == nil || s.m.pg == nil), it attaches an
+// in-memory opaque session store (s.authStore) and issues an opaque token.
+func testAuthToken(t *testing.T, s *Server, role string) (string, *db.User) {
 	t.Helper()
-	return issueTestSessionTokenForSubject(t, s, authSubject)
-}
+	uid := "usr-test-" + uuid.NewString()[:8]
+	username := fmt.Sprintf("test_%s_%s", role, uid[len(uid)-6:])
+	email := username + "@example.invalid"
+	sessID := "ses-test-" + uuid.NewString()[:8]
 
-// issueTestSessionTokenForSubject creates a session token bound to a specific
-// subject (e.g. a synthetic reviewer identity in audit tests).
-func issueTestSessionTokenForSubject(t *testing.T, s *Server, subject string) string {
-	t.Helper()
-	return issueTestSessionTokenForActor(t, s, subject, defaultAuthRole)
-}
-
-// issueTestSessionTokenForActor creates a session token bound to a specific
-// subject and role in PostgreSQL (or the injected authStore).
-func issueTestSessionTokenForActor(t *testing.T, s *Server, subject, role string) string {
-	t.Helper()
-	store := s.sessionStore()
-	if store == nil {
-		t.Fatal("issueTestSessionTokenForActor: server has no session store")
-	}
 	rawToken, err := generateOpaqueToken()
 	if err != nil {
 		t.Fatalf("generateOpaqueToken: %v", err)
 	}
-	sessionID, err := generateSessionID()
-	if err != nil {
-		t.Fatalf("generateSessionID: %v", err)
-	}
 	tokenHash := hashSessionToken(rawToken)
-	if _, err := store.CreateAuthSessionWithRole(sessionID, tokenHash, subject, role, "127.0.0.1", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("CreateAuthSessionWithRole: %v", err)
+
+	if s.m == nil || s.m.pg == nil {
+		s.authMu.Lock()
+		if s.authStore == nil {
+			s.authStore = newMemoryAuthStore()
+		}
+		store := s.authStore
+		s.authMu.Unlock()
+		u := &db.User{
+			ID:           uid,
+			Username:     username,
+			Email:        email,
+			DisplayName:  username,
+			Role:         role,
+			IsActive:     true,
+			TokenVersion: 1,
+		}
+		if _, err := store.CreateAuthSessionWithRole(sessID, tokenHash, u.ID, role, "127.0.0.1", time.Now().UTC().Add(time.Hour)); err != nil {
+			t.Fatalf("CreateAuthSessionWithRole: %v", err)
+		}
+		return rawToken, u
 	}
-	if s.m != nil && s.m.pg != nil && s.authStore == nil {
-		pg := s.m.pg
-		t.Cleanup(func() {
-			_, _ = pg.Exec(`DELETE FROM auth_sessions WHERE session_id=$1`, sessionID)
-		})
+
+	hash, err := bcrypt.GenerateFromPassword([]byte("test-password-1234"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("bcrypt: %v", err)
 	}
-	return rawToken
+	u, err := s.m.pg.CreateUser(uid, username, email, username, role, string(hash), true)
+	if err != nil {
+		t.Fatalf("CreateUser(%s): %v", role, err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM users WHERE id=$1`, u.ID)
+	})
+	if _, err := s.m.pg.CreateUserSessionWithTokenHash(sessID, u.ID, tokenHash, time.Now().UTC().Add(time.Hour), "go-test", "127.0.0.1"); err != nil {
+		t.Fatalf("CreateUserSessionWithTokenHash: %v", err)
+	}
+	return rawToken, u
+}
+
+func testAdminToken(t *testing.T, s *Server) string {
+	t.Helper()
+	tok, _ := testAuthToken(t, s, db.RoleAdmin)
+	return tok
 }
 
 type memoryAuthStore struct {

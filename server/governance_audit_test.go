@@ -14,6 +14,26 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
+func createGovernanceAuditTestToken(t *testing.T, d *db.DB, _ []byte, username, email, displayName, role, sessID string) string {
+	t.Helper()
+	user, err := d.CreateUser("", username, email, displayName, role, "$2a$10$abcdefghijklmnopqrstuv", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM user_sessions WHERE user_id = $1`, user.ID)
+		_, _ = d.Exec(`DELETE FROM users WHERE id = $1`, user.ID)
+	})
+	token, err := generateOpaqueToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateUserSessionWithTokenHash(sessID, user.ID, hashSessionToken(token), time.Now().UTC().Add(time.Hour), "test-agent", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -31,8 +51,8 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("govhttp-%d", time.Now().UnixNano())
 	actor := "admin.bob." + tag + "@example.invalid"
-	role := "security_admin"
-	token := issueTestSessionTokenForActor(t, s, actor, role)
+	role := db.RoleAdmin
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-bob-"+tag, actor, "Admin Bob", role, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any, auth bool) *httptest.ResponseRecorder {
 		var body []byte
@@ -48,7 +68,7 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		if auth {
-			req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -137,9 +157,78 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 		t.Fatalf("expected status active->revoked in snapshots: before=%s after=%s", string(revEv.BeforeSnapshot), string(revEv.AfterSnapshot))
 	}
 
-	// 5. Verify GET /api/governance/audit-events requires auth and rejects write methods.
+	// 5. Verify GET /api/governance/audit-events requires auth, enforces RBAC
+	// (reviewer & admin allowed, operator denied), and rejects write methods.
 	if rec := doJSON(http.MethodGet, "/api/governance/audit-events", nil, false); rec.Code != 401 {
 		t.Fatalf("expected 401 for unauthenticated audit list, got %d", rec.Code)
+	}
+	reviewerTok, _ := testAuthToken(t, s, db.RoleReviewer)
+	operatorTok, operatorUser := testAuthToken(t, s, db.RoleOperator)
+	doWithToken := func(tok, method, path string, payload any) *httptest.ResponseRecorder {
+		var body []byte
+		if payload != nil {
+			var err error
+			body, err = json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := doWithToken(reviewerTok, http.MethodGet, "/api/governance/audit-events", nil); rec.Code != 200 {
+		t.Fatalf("expected 200 for reviewer audit list, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doWithToken(operatorTok, http.MethodGet, "/api/governance/audit-events", nil); rec.Code != 403 {
+		t.Fatalf("expected 403 for operator audit list, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Verify operator-scoped governance mutation records the actual logged-in operator email & role.
+	tk, err := d.CreateTask("gov-task-"+tag, "gov-audit-rbac", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := tk.ID
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM task_intercept_rules WHERE task_id = $1`, taskID)
+		_, _ = d.Exec(`DELETE FROM tasks WHERE id = $1`, taskID)
+	})
+	opRuleRec := doWithToken(operatorTok, http.MethodPost, fmt.Sprintf("/api/tasks/%d/intercept-rules", taskID), map[string]any{
+		"action":  "block",
+		"kind":    "fuzzy_domain",
+		"pattern": "*.op-" + tag + ".example",
+		"note":    "operator scope rule",
+		"enabled": true,
+		"reason":  "operator scoped block",
+	})
+	if opRuleRec.Code != 200 {
+		t.Fatalf("operator create task intercept rule failed: %d %s", opRuleRec.Code, opRuleRec.Body.String())
+	}
+	var opRule struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(opRuleRec.Body.Bytes(), &opRule); err != nil {
+		t.Fatal(err)
+	}
+	opAuditRec := doWithToken(reviewerTok, http.MethodGet, fmt.Sprintf("/api/governance/audit-events?resource_type=task_intercept_rule&resource_id=task:%d:rule:%d", taskID, opRule.ID), nil)
+	if opAuditRec.Code != 200 {
+		t.Fatalf("reviewer query operator audit event failed: %d %s", opAuditRec.Code, opAuditRec.Body.String())
+	}
+	var opAuditResp struct {
+		Events []db.GovernanceAuditEvent `json:"events"`
+	}
+	if err := json.Unmarshal(opAuditRec.Body.Bytes(), &opAuditResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(opAuditResp.Events) != 1 || opAuditResp.Events[0].Actor != operatorUser.Email || opAuditResp.Events[0].ActorRole != db.RoleOperator {
+		t.Fatalf("expected governance audit actor=%q role=%q, got %+v", operatorUser.Email, db.RoleOperator, opAuditResp.Events)
 	}
 	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		rec := doJSON(method, "/api/governance/audit-events", map[string]any{"reason": "tamper"}, true)
@@ -227,12 +316,11 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("settings-%d", time.Now().UnixNano())
 	actor := "admin.settings." + tag + "@example.invalid"
-	token := issueTestSessionTokenForActor(t, s, actor, "admin")
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-settings-"+tag, actor, "Admin Settings", db.RoleAdmin, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
 		var body []byte
 		if payload != nil {
-			var err error
 			body, err = json.Marshal(payload)
 			if err != nil {
 				t.Fatal(err)
@@ -242,7 +330,7 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+		req.Header.Set("Authorization", "Bearer "+token)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
@@ -349,7 +437,7 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("tz-%d", time.Now().UnixNano())
 	actor := "tz.auditor." + tag + "@example.invalid"
-	token := issueTestSessionTokenForActor(t, s, actor, "admin")
+	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "tz-auditor-"+tag, actor, "TZ Auditor", db.RoleAdmin, "ses-"+tag)
 
 	cst := time.FixedZone("Asia/Shanghai", 8*3600)
 	samples := []struct {
@@ -389,7 +477,7 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 	toBeforeParam := time.Date(2026, 12, 22, 0, 0, 0, 0, cst).UTC().Format(time.RFC3339)
 	req := httptest.NewRequest(http.MethodGet,
 		fmt.Sprintf("/api/governance/audit-events?actor=%s&from=%s&to_before=%s", actor, fromParam, toBeforeParam), nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+	req.Header.Set("Authorization", "Bearer "+token)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {

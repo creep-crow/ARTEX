@@ -16,7 +16,7 @@ import (
 
 var dbAuthTestSchemaSeq atomic.Uint64
 
-func isolatedAuthTestDSN(t *testing.T) (isolatedDSN, schema string) {
+func isolatedSessionTestDSN(t *testing.T) (isolatedDSN, schema string) {
 	t.Helper()
 	baseDSN := strings.TrimSpace(os.Getenv("ARTEX_TEST_PG_DSN"))
 	if baseDSN == "" {
@@ -60,9 +60,9 @@ func isolatedAuthTestDSN(t *testing.T) (isolatedDSN, schema string) {
 	return baseDSN + " search_path=" + schema, schema
 }
 
-func openIsolatedAuthTestDB(t *testing.T) (*DB, string) {
+func openIsolatedSessionTestDB(t *testing.T) (*DB, string) {
 	t.Helper()
-	dsn, schema := isolatedAuthTestDSN(t)
+	dsn, schema := isolatedSessionTestDSN(t)
 	d, err := Open(dsn)
 	if err != nil {
 		t.Fatalf("Open isolated auth schema %s: %v", schema, err)
@@ -84,7 +84,7 @@ func sha256Hex(v string) string {
 }
 
 func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
-	d, _ := openIsolatedAuthTestDB(t)
+	d, _ := openIsolatedSessionTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	sessID1 := "test-ses-1-" + suffix
@@ -179,7 +179,7 @@ func TestAuthSessionLifecycleAndRevocation(t *testing.T) {
 }
 
 func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
-	d, _ := openIsolatedAuthTestDB(t)
+	d, _ := openIsolatedSessionTestDB(t)
 
 	revokedAt := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	ev := AuthAuditEvent{
@@ -246,7 +246,7 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 }
 
 func TestUpdatePasswordAndRevokeAllSessionsRollbackOnRevokeFailure(t *testing.T) {
-	d, _ := openIsolatedAuthTestDB(t)
+	d, _ := openIsolatedSessionTestDB(t)
 
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
 	settingKey := "test.auth.password_hash." + suffix
@@ -318,7 +318,7 @@ CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
 }
 
 func TestSchemaRepeatedMigrationPreservesAuthAndGuardTablesAndIndexes(t *testing.T) {
-	_, dsn := openIsolatedAuthTestDB(t)
+	_, dsn := openIsolatedSessionTestDB(t)
 
 	// Re-apply schema.sql via a second Open to verify repeated migration is idempotent.
 	d2, err := Open(dsn)

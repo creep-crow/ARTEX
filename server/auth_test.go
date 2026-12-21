@@ -359,8 +359,8 @@ func setupAuthTestServer(t *testing.T, initialPassword string) (*Server, http.Ha
 		if err != nil {
 			t.Fatalf("bcrypt: %v", err)
 		}
-		if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
-			t.Fatalf("SetSetting: %v", err)
+		if _, err := m.pg.BootstrapInitialAdmin("", "admin", "admin@example.invalid", "Admin", string(hash)); err != nil {
+			t.Fatalf("BootstrapInitialAdmin: %v", err)
 		}
 	}
 
@@ -387,7 +387,7 @@ func TestAuthLoginSetsHttpOnlyCookieAndRejectsQueryToken(t *testing.T) {
 	if err := s.SetTrustedProxies("10.0.0.0/8"); err != nil {
 		t.Fatalf("SetTrustedProxies: %v", err)
 	}
-	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"correct-horse-1"}`))
 	loginReq.RemoteAddr = "10.0.0.10:43210"
 	loginReq.Header.Set("X-Forwarded-For", "198.51.100.10")
 	loginReq.Header.Set("X-Forwarded-Proto", "https")
@@ -415,7 +415,7 @@ func TestAuthLoginSetsHttpOnlyCookieAndRejectsQueryToken(t *testing.T) {
 	}
 
 	// Verify local HTTP login sets Secure=false so local dev works.
-	httpLoginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`))
+	httpLoginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"correct-horse-1"}`))
 	httpLoginReq.RemoteAddr = "127.0.0.1:43211"
 	httpLoginRec := httptest.NewRecorder()
 	h.ServeHTTP(httpLoginRec, httpLoginReq)
@@ -466,7 +466,7 @@ func TestAuthLoginSetsHttpOnlyCookieAndRejectsQueryToken(t *testing.T) {
 func TestAuthLogoutRevokesSessionAndBlocksReplay(t *testing.T) {
 	s, h := setupAuthTestServer(t, "correct-horse-2")
 
-	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-2"}`))
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"correct-horse-2"}`))
 	loginReq.RemoteAddr = "198.51.100.10:50000"
 	loginReq.TLS = &tls.ConnectionState{}
 	loginRec := httptest.NewRecorder()
@@ -523,7 +523,7 @@ func TestAuthChangePasswordRevokesAllSessionsAndWritesAuditEvent(t *testing.T) {
 	s, h := setupAuthTestServer(t, "old-password-123")
 
 	login := func(ip string) *http.Cookie {
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"old-password-123"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"old-password-123"}`))
 		req.RemoteAddr = ip + ":51000"
 		req.TLS = &tls.ConnectionState{}
 		rec := httptest.NewRecorder()
@@ -585,7 +585,7 @@ func TestAuthChangePasswordRollsBackOnSessionRevocationFailure(t *testing.T) {
 	s, h := setupAuthTestServer(t, "old-password-123")
 
 	login := func(password, ip string) (*httptest.ResponseRecorder, *http.Cookie) {
-		body := fmt.Sprintf(`{"username":"ARTEX","password":%q}`, password)
+		body := fmt.Sprintf(`{"username":"admin","password":%q}`, password)
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(body))
 		req.RemoteAddr = ip + ":51500"
 		req.Header.Set("X-Forwarded-Proto", "https")
@@ -607,7 +607,7 @@ func TestAuthChangePasswordRollsBackOnSessionRevocationFailure(t *testing.T) {
 	fnName := "fail_change_pw_revoke_" + suffix
 	trgName := "trg_fail_change_pw_revoke_" + suffix
 	t.Cleanup(func() {
-		_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+		_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON user_sessions`)
 		_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
 	})
 
@@ -620,7 +620,7 @@ BEGIN
 	RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
-CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
+CREATE TRIGGER %s BEFORE UPDATE ON user_sessions
 	FOR EACH ROW EXECUTE FUNCTION %s();`, fnName, trgName, fnName)); err != nil {
 		t.Fatalf("install failure trigger: %v", err)
 	}
@@ -639,7 +639,7 @@ CREATE TRIGGER %s BEFORE UPDATE ON auth_sessions
 	}
 
 	// Remove the trigger so normal auth operations can be inspected cleanly.
-	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON auth_sessions`)
+	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS ` + trgName + ` ON user_sessions`)
 	_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS ` + fnName + `()`)
 
 	// Both existing sessions MUST still be valid (session revocation rolled back).
@@ -670,7 +670,7 @@ func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
 	s, h := setupAuthTestServer(t, "real-password-999")
 
 	for i := 0; i < 3; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "198.51.100.10:52000"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -680,7 +680,7 @@ func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
 	}
 
 	// 4th attempt from the same IP must be rate-limited with 429.
-	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"real-password-999"}`))
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"real-password-999"}`))
 	limitedReq.RemoteAddr = "198.51.100.10:52001"
 	limitedRec := httptest.NewRecorder()
 	h.ServeHTTP(limitedRec, limitedReq)
@@ -692,7 +692,7 @@ func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
 	}
 
 	// A different IP is not blocked.
-	otherIPReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"real-password-999"}`))
+	otherIPReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"real-password-999"}`))
 	otherIPReq.RemoteAddr = "198.51.100.99:52002"
 	otherIPRec := httptest.NewRecorder()
 	h.ServeHTTP(otherIPRec, otherIPReq)
@@ -782,7 +782,7 @@ func TestClientIPAndRateLimitDirectConnectionIgnoresForwardedHeaders(t *testing.
 	// bypass per-IP login rate limiting or forge audit source_ip, and spoofed
 	// X-Forwarded-Proto MUST NOT mark cookies Secure without TLS.
 	for i := 0; i < 3; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "203.0.113.50:54000"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
 		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", i+10))
@@ -795,7 +795,7 @@ func TestClientIPAndRateLimitDirectConnectionIgnoresForwardedHeaders(t *testing.
 	}
 
 	// 4th attempt from the same peer IP with yet another spoofed XFF MUST be rate-limited.
-	blockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"direct-password-123"}`))
+	blockedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"direct-password-123"}`))
 	blockedReq.RemoteAddr = "203.0.113.50:54001"
 	blockedReq.Header.Set("X-Forwarded-For", "198.51.100.99")
 	blockedReq.Header.Set("X-Real-IP", "198.51.100.99")
@@ -806,7 +806,7 @@ func TestClientIPAndRateLimitDirectConnectionIgnoresForwardedHeaders(t *testing.
 	}
 
 	// A different direct peer IP succeeds, and spoofed X-Forwarded-Proto=https is ignored.
-	okReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"direct-password-123"}`))
+	okReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"direct-password-123"}`))
 	okReq.RemoteAddr = "203.0.113.51:54002"
 	okReq.Header.Set("X-Forwarded-For", "198.51.100.200")
 	okReq.Header.Set("X-Forwarded-Proto", "https")
@@ -852,7 +852,7 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 	// 1. Requests via trusted proxy 10.0.0.5: rightmost untrusted XFF IP is used
 	// even if client prepends a spoofed leftmost IP (192.0.2.1).
 	for i := 0; i < 3; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"wrong-password"}`))
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "10.0.0.5:55000"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d, 198.51.100.10, 10.0.0.2", i+1))
 		req.Header.Set("X-Forwarded-Proto", "https")
@@ -864,7 +864,7 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 	}
 
 	// 4th attempt for client 198.51.100.10 through trusted proxy is rate-limited (429).
-	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"proxy-password-123"}`))
 	limitedReq.RemoteAddr = "10.0.0.5:55001"
 	limitedReq.Header.Set("X-Forwarded-For", "192.0.2.99, 198.51.100.10")
 	limitedReq.Header.Set("X-Forwarded-Proto", "https")
@@ -876,7 +876,7 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 
 	// Another client (198.51.100.11 via X-Real-IP) behind the SAME trusted proxy
 	// is NOT blocked and gets Secure=true cookie from X-Forwarded-Proto: https.
-	otherClientReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	otherClientReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"proxy-password-123"}`))
 	otherClientReq.RemoteAddr = "10.0.0.5:55002"
 	otherClientReq.Header.Set("X-Real-IP", "198.51.100.11")
 	otherClientReq.Header.Set("X-Forwarded-Proto", "https")
@@ -892,7 +892,7 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 
 	// 2. Untrusted peer (203.0.113.77) attempting to spoof XFF/X-Forwarded-Proto
 	// while trusted proxies are configured MUST still have forwarded headers ignored.
-	untrustedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"proxy-password-123"}`))
+	untrustedReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"proxy-password-123"}`))
 	untrustedReq.RemoteAddr = "203.0.113.77:55003"
 	untrustedReq.Header.Set("X-Forwarded-For", "198.51.100.10")
 	untrustedReq.Header.Set("X-Forwarded-Proto", "https")
@@ -1080,7 +1080,7 @@ func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
 
 		// Login, change password (bulk revokes sessions inside the isolated schema),
 		// re-login with new password, and logout.
-		loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"isolated-pass-123"}`))
+		loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"isolated-pass-123"}`))
 		loginReq.RemoteAddr = "198.51.100.10:56000"
 		loginRec := httptest.NewRecorder()
 		h.ServeHTTP(loginRec, loginReq)
@@ -1101,7 +1101,7 @@ func TestSetupAuthTestServerIsolatesPreExistingAuthRecords(t *testing.T) {
 			t.Fatalf("isolated change-password status=%d want 200; body=%s", chRec.Code, chRec.Body.String())
 		}
 
-		login2Req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"isolated-pass-456"}`))
+		login2Req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"isolated-pass-456"}`))
 		login2Req.RemoteAddr = "198.51.100.10:56002"
 		login2Rec := httptest.NewRecorder()
 		h.ServeHTTP(login2Rec, login2Req)
@@ -1242,4 +1242,134 @@ CREATE TRIGGER trg_fail_midway_audit_insert BEFORE INSERT ON auth_audit_events
 		t.Fatalf("expected partialFixtures metadata to be populated")
 	}
 	assertNoSentinelRowsInPublicSchema(t, adminDB, partialFixtures)
+}
+
+func TestAuthLogoutFailsClosedWhenDataSourceUnavailable(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	if err := m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	req := httptest.NewRequest("POST", "/api/auth/logout", nil)
+	req = req.WithContext(withActor(req.Context(), Actor{
+		ID:        "usr-1",
+		Username:  "alice",
+		Email:     "alice@example.invalid",
+		Role:      "admin",
+		SessionID: "ses-1",
+	}))
+	w := httptest.NewRecorder()
+	s.authLogout(w, req)
+
+	if w.Code != 503 {
+		t.Fatalf("status=%d want 503 when session revocation fails; body=%s", w.Code, w.Body.String())
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			t.Fatalf("must not clear %s cookie when server-side revocation fails: %+v", sessionCookieName, c)
+		}
+	}
+}
+
+func TestSessionCookieLogoutAndPasswordChangeRevocation(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	if err := s.SetTrustedProxies("192.0.2.1"); err != nil {
+		t.Fatalf("SetTrustedProxies: %v", err)
+	}
+	tok, user := testAuthToken(t, s, "admin")
+
+	// Set a real bcrypt password for change-password testing.
+	rec := doAuthJSON(t, h, tok, "PATCH", "/api/users/"+user.ID, map[string]any{
+		"password": "InitialPass!2026",
+	})
+	if rec.Code != 200 {
+		t.Fatalf("set password status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Login over forwarded HTTPS behind trusted proxy -> Secure + HttpOnly + SameSite=Lax cookie.
+	loginReq := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"`+user.Email+`","password":"InitialPass!2026"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginReq.Header.Set("X-Forwarded-Proto", "https")
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != 200 {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	if strings.Contains(loginRec.Body.String(), `"token"`) {
+		t.Fatalf("login response must not leak raw token in JSON: %s", loginRec.Body.String())
+	}
+	var loginCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			loginCookie = c
+			break
+		}
+	}
+	if loginCookie == nil || !loginCookie.HttpOnly || !loginCookie.Secure || loginCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected Secure HttpOnly SameSite=Lax cookie, got %+v", loginCookie)
+	}
+
+	// Logout revokes session and clears cookie; replay returns 401.
+	logoutReq := httptest.NewRequest("POST", "/api/auth/logout", nil)
+	logoutReq.AddCookie(loginCookie)
+	logoutRec := httptest.NewRecorder()
+	h.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != 200 {
+		t.Fatalf("logout status=%d body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	var cleared bool
+	for _, c := range logoutRec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.MaxAge < 0 && c.HttpOnly {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("expected logout to clear %s cookie, got %+v", sessionCookieName, logoutRec.Result().Cookies())
+	}
+	replayReq := httptest.NewRequest("GET", "/api/auth/me", nil)
+	replayReq.AddCookie(loginCookie)
+	replayRec := httptest.NewRecorder()
+	h.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != 401 {
+		t.Fatalf("replaying logged-out session returned %d, want 401", replayRec.Code)
+	}
+
+	// Login again, change password -> revokes all sessions and clears cookie.
+	loginReq2 := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"`+user.Email+`","password":"InitialPass!2026"}`))
+	loginReq2.Header.Set("Content-Type", "application/json")
+	loginRec2 := httptest.NewRecorder()
+	h.ServeHTTP(loginRec2, loginReq2)
+	if loginRec2.Code != 200 {
+		t.Fatalf("second login status=%d body=%s", loginRec2.Code, loginRec2.Body.String())
+	}
+	var cookie2 *http.Cookie
+	for _, c := range loginRec2.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			cookie2 = c
+			break
+		}
+	}
+	if cookie2 == nil {
+		t.Fatalf("second login missing cookie")
+	}
+	cpReq := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"InitialPass!2026","new_password":"RotatedPass!2026"}`))
+	cpReq.Header.Set("Content-Type", "application/json")
+	cpReq.AddCookie(cookie2)
+	cpRec := httptest.NewRecorder()
+	h.ServeHTTP(cpRec, cpReq)
+	if cpRec.Code != 200 {
+		t.Fatalf("change-password status=%d body=%s", cpRec.Code, cpRec.Body.String())
+	}
+	replayReq2 := httptest.NewRequest("GET", "/api/auth/me", nil)
+	replayReq2.AddCookie(cookie2)
+	replayRec2 := httptest.NewRecorder()
+	h.ServeHTTP(replayRec2, replayReq2)
+	if replayRec2.Code != 401 {
+		t.Fatalf("replaying session after password change returned %d, want 401", replayRec2.Code)
+	}
 }

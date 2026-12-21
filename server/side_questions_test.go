@@ -154,7 +154,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	s.llmOn = true
 	s.llmDirect = bindSideProvider(p, cfg, 0, "fixture")
 	s.cfgMu.Unlock()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 	f := &sideHTTPFixture{s: s, m: m, provider: p, handler: s.Handler(), token: token}
 	t.Cleanup(func() {
 		cancel()

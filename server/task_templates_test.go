@@ -24,7 +24,7 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var data []byte
@@ -97,7 +97,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.pg.DeleteConversation(conversation.ID) })
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	body, _ := json.Marshal(map[string]any{"title": "  pinned title  ", "pinned": true})
 	req := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api/conversations/%d", conversation.ID), bytes.NewReader(body))

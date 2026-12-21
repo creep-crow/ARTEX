@@ -20,7 +20,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	request := func(path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"action":"pause"}`))

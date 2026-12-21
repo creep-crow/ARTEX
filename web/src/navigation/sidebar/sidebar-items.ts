@@ -20,6 +20,7 @@ import {
   Sparkles,
   Target,
   Terminal,
+  Users,
   Wrench,
 } from "lucide-react";
 
@@ -125,6 +126,7 @@ export const sidebarItems: NavGroup[] = [
         subItems: [
           { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },
           { id: "logs", title: "日志", url: "/system/logs", icon: ScrollText },
+          { id: "users", title: "用户管理", url: "/system/users", icon: Users },
           { id: "settings", title: "系统配置", url: "/system/settings", icon: Settings2 },
         ],
       },

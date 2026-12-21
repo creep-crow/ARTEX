@@ -91,7 +91,7 @@ INSERT INTO task_archives (
 	dataDir := t.TempDir()
 	s := New(ctx, m, dataDir, dataDir, dataDir)
 	s.archiveWG.Wait()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/tokens/usage?days=30", nil)
 	req.Header.Set("Authorization", "Bearer "+token)

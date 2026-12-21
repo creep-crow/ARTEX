@@ -1375,20 +1375,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
 
   // ── auth：让 demo 直接进主界面 ──
-  if (path === "/auth/status") return { initialized: true };
-  if (path === "/auth/me") {
-    return {
-      authenticated: true,
-      user: { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "operator" },
-    };
-  }
-  if (path === "/auth/login" || path === "/auth/init") {
-    return {
-      ok: true,
-      user: { id: "1", name: "ARTEX", username: "ARTEX", email: "", avatar: "", role: "operator" },
-    };
+  const mockAdminUser = {
+    id: "usr-mock-admin",
+    username: "admin",
+    email: "admin@example.invalid",
+    display_name: "Admin",
+    role: "admin",
+    is_active: true,
+    token_version: 1,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  if (path === "/auth/status") return { initialized: true, needs_migration: false };
+  if (path === "/auth/me") return { authenticated: true, user: mockAdminUser };
+  if (path === "/auth/login" || path === "/auth/init" || path === "/auth/migrate") {
+    return { ok: true, user: mockAdminUser };
   }
   if (path === "/auth/logout" || path === "/auth/change-password") return { ok: true };
+  if (path === "/users" && m === "GET") return { users: [mockAdminUser] };
+  if (path === "/audit/governance" && m === "GET") return { entries: [] };
 
   // ── task cold archives ──
   if (path === "/task-archives" && m === "GET") {

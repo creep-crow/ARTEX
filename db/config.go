@@ -873,11 +873,21 @@ func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
 // ResetPromptToDefault appends the code-default template as a new version and
 // points current at it — the explicit "恢复为内置默认" action.
 func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
-	return d.SavePrompt(agentID, tmpl, "恢复为内置默认", "system")
+	return d.SavePromptWithActor(agentID, tmpl, "恢复为内置默认", "system", "", "")
+}
+
+// ResetPromptToDefaultWithActor records the authenticated actor who reset the prompt.
+func (d *DB) ResetPromptToDefaultWithActor(agentID int64, tmpl, by, byID, byRole string) (int, error) {
+	return d.SavePromptWithActor(agentID, tmpl, "恢复为内置默认", by, byID, byRole)
 }
 
 // SavePrompt appends a new version and points current_prompt_id at it.
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
+	return d.SavePromptWithActor(agentID, template, note, by, "", "")
+}
+
+// SavePromptWithActor appends a new prompt version with verified actor attribution.
+func (d *DB) SavePromptWithActor(agentID int64, template, note, by, byID, byRole string) (int, error) {
 	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
@@ -888,8 +898,8 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 		return 0, err
 	}
 	var pid int64
-	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,'')) RETURNING id`,
-		agentID, ver, template, note, by).Scan(&pid); err != nil {
+	if err := tx.QueryRow(`INSERT INTO agent_prompts(agent_id,version,template_text,note,updated_by,updated_by_id,updated_by_role) VALUES ($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7) RETURNING id`,
+		agentID, ver, template, note, by, byID, byRole).Scan(&pid); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
@@ -899,14 +909,17 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 }
 
 type PromptVersion struct {
-	Version   int       `json:"version"`
-	Template  string    `json:"template_text"`
-	Note      string    `json:"note,omitempty"`
-	CreatedAt time.Time `json:"ts"`
+	Version       int       `json:"version"`
+	Template      string    `json:"template_text"`
+	Note          string    `json:"note,omitempty"`
+	UpdatedBy     string    `json:"updated_by,omitempty"`
+	UpdatedByID   string    `json:"updated_by_id,omitempty"`
+	UpdatedByRole string    `json:"updated_by_role,omitempty"`
+	CreatedAt     time.Time `json:"ts"`
 }
 
 func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
-	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
+	rows, err := d.Query(`SELECT version,template_text,COALESCE(note,''),COALESCE(updated_by,''),COALESCE(updated_by_id,''),COALESCE(updated_by_role,''),created_at FROM agent_prompts WHERE agent_id=$1 ORDER BY version DESC`, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -914,7 +927,7 @@ func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
 	out := []PromptVersion{}
 	for rows.Next() {
 		var v PromptVersion
-		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.CreatedAt); err != nil {
+		if err := rows.Scan(&v.Version, &v.Template, &v.Note, &v.UpdatedBy, &v.UpdatedByID, &v.UpdatedByRole, &v.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

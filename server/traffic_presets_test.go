@@ -21,7 +21,7 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var data []byte
@@ -111,7 +111,7 @@ func TestGetTrafficWithExclusionsHideStaticAndInScope(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	tr := m.Traffic()
 	if tr == nil {

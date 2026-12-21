@@ -25,7 +25,7 @@ func TestLLMRecordsUnassignedFilterAndDelete(t *testing.T) {
 	dataDir := t.TempDir()
 	s := New(ctx, m, dataDir, dataDir, dataDir)
 	s.archiveWG.Wait()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	req := func(method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -161,7 +161,7 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 	defer cancel()
 	dataDir := t.TempDir()
 	s := New(ctx, m, dataDir, dataDir, dataDir)
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	req := func(method, path, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))

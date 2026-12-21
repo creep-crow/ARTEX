@@ -707,14 +707,14 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
 			}
 			row["decision_source"] = source
 		}
-		if _, ok := row["decided_by"].(string); !ok {
-			row["decided_by"] = ""
-		}
-		if _, ok := row["resolution_type"].(string); !ok {
-			row["resolution_type"] = ""
-		}
-		if _, ok := row["rationale"].(string); !ok {
-			row["rationale"] = ""
+		// Archives predating multi-user actor attribution and approval audit columns lack these NOT NULL columns.
+		for _, col := range []string{
+			"decided_by_id", "decided_by_email", "decided_by_role", "decision_justification",
+			"decided_by", "resolution_type", "rationale",
+		} {
+			if _, ok := row[col].(string); !ok {
+				row[col] = ""
+			}
 		}
 		if ruleID, _ := jsonInt64(row["rule_id"]); ruleID > 0 && !rowExists(tx, "intercept_rules", ruleID) {
 			row["rule_id"] = nil

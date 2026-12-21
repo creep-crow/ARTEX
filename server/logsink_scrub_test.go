@@ -225,7 +225,7 @@ func TestLogSinkRestoreAndHistoryScrubLegacyRowsPG(t *testing.T) {
 	td := t.TempDir()
 	srv := New(ctx, m, td, td, td)
 	h := srv.Handler()
-	tok := issueTestSessionToken(t, srv)
+	tok := testAdminToken(t, srv)
 
 	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/logs/history?before=%d&limit=10", id2+1), nil)
 	req.Header.Set("Authorization", "Bearer "+tok)

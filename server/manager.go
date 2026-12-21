@@ -359,6 +359,14 @@ func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
 func NewManager(dir, proxyAddr string) (*Manager, error) {
+	dsn, source, err := pgdb.DSN()
+	if err != nil {
+		return nil, err
+	}
+	return newManagerWithDSN(dir, proxyAddr, dsn, source)
+}
+
+func newManagerWithDSN(dir, proxyAddr, dsn, source string) (*Manager, error) {
 	// Resolve the data dir to an ABSOLUTE path up front. Every data path derives
 	// from it — notably the MITM CA cert, whose path is injected into worker shells
 	// (SSL_CERT_FILE/CURL_CA_BUNDLE) and read by WebFetch. A relative path (the
@@ -369,10 +377,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		dir = abs
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	dsn, source, err := pgdb.DSN()
-	if err != nil {
 		return nil, err
 	}
 	log.Printf("[pg] 数据库配置来源: %s", source)

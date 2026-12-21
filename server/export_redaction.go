@@ -66,7 +66,7 @@ func (s *Server) exportAuditLogPath() string {
 }
 
 // resolveExportRedaction validates the requested redaction mode ("", "on", or
-// "off") and enforces server configuration, admin session authentication, and
+// "off") and enforces server configuration, admin JWT authentication, and
 // required audit justification before permitting an unredacted export/archive.
 //
 // Returns (decision, httpStatus, errMsg). When httpStatus != 0, the caller must
@@ -80,7 +80,7 @@ func (s *Server) resolveExportRedaction(r *http.Request, mode, reason string) (e
 		if !s.allowUnredactedExports {
 			return exportRedactionDecision{}, http.StatusForbidden, "unredacted export opt-out is disabled by server configuration"
 		}
-		actor, ok := s.verifyAdminSession(r)
+		actor, ok := s.verifyAdminActor(r)
 		if !ok {
 			return exportRedactionDecision{}, http.StatusForbidden, "valid administrator session is required to disable redaction"
 		}
@@ -90,7 +90,7 @@ func (s *Server) resolveExportRedaction(r *http.Request, mode, reason string) (e
 		}
 		return exportRedactionDecision{
 			Redacted: false,
-			Actor:    actor.Actor,
+			Actor:    actor.Label(),
 			Reason:   trimmedReason,
 		}, 0, ""
 	default:

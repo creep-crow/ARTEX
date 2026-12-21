@@ -1,57 +1,81 @@
+import type { UserAccount, UserRole } from "@/lib/types";
+
 export interface CurrentUser {
   id: string;
   name: string;
   username: string;
   email: string;
   avatar: string;
-  role: string;
+  role: UserRole;
 }
 
 const MOCK_USER: CurrentUser = {
-  id: "1",
-  name: "ARTEX",
-  username: "ARTEX",
-  email: "",
+  id: "usr-mock-admin",
+  name: "Admin",
+  username: "admin",
+  email: "admin@example.invalid",
   avatar: "",
-  role: "operator",
+  role: "admin",
 };
 
-const LEGACY_TOKEN_STORAGE_KEY = "artex_token";
+function isValidRole(value: unknown): value is UserRole {
+  return value === "reviewer" || value === "operator" || value === "admin";
+}
 
-let cachedUser: CurrentUser | null = null;
-let inflightMe: Promise<CurrentUser | null> | null = null;
+export function toCurrentUser(user: UserAccount | CurrentUser): CurrentUser {
+  const displayName = "display_name" in user ? user.display_name : user.name;
+  return {
+    id: user.id,
+    name: displayName || user.username,
+    username: user.username,
+    email: user.email ?? "",
+    avatar: "avatar" in user ? (user.avatar ?? "") : "",
+    role: isValidRole(user.role) ? user.role : "reviewer",
+  };
+}
 
-function clearLegacyTokenStorage(): void {
-  if (typeof window === "undefined") return;
+const LEGACY_TOKEN_KEY = "artex_token";
+
+// 升级隐私清理：移除旧版写入 localStorage 的遗留 artex_token 键。
+// 仅执行单键删除，不读回、不重新保存令牌，也不影响其他站点偏好；
+// 在 SSR 或浏览器禁用/限制 localStorage 时静默忽略。
+export function clearLegacyStoredToken(): void {
   try {
-    window.localStorage?.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+    if (typeof window === "undefined") return;
+    window.localStorage?.removeItem(LEGACY_TOKEN_KEY);
   } catch {
-    // Ignore storage errors when browser privacy settings disable localStorage.
+    // Ignore SecurityError / disabled storage environments.
   }
 }
 
-clearLegacyTokenStorage();
+// 升级后首次在浏览器加载认证模块时立即清理旧版遗留键。
+clearLegacyStoredToken();
+
+// In-memory UI display cache only; session credentials live exclusively in the
+// server-managed HttpOnly cookie and are never stored in browser-readable storage.
+let cachedUser: CurrentUser | null = null;
+let inflightMe: Promise<CurrentUser | null> | null = null;
 
 export const auth = {
-  clearLegacyTokenStorage,
+  clearLegacyStoredToken,
 
   getCachedUser(): CurrentUser | null {
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     return cachedUser;
   },
 
-  setCachedUser(user: CurrentUser | null): void {
-    cachedUser = user;
+  // 仅用于内存中的 UI 展示缓存；权限校验始终由后端服务端强制执行。
+  setCachedUser(user: UserAccount | CurrentUser | null): void {
+    cachedUser = user ? toCurrentUser(user) : null;
   },
 
   clearCachedUser(): void {
     cachedUser = null;
     inflightMe = null;
-    clearLegacyTokenStorage();
   },
 
   async fetchCurrentUser(force = false): Promise<CurrentUser | null> {
-    clearLegacyTokenStorage();
+    clearLegacyStoredToken();
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
     if (!force && cachedUser) return cachedUser;
     if (!force && inflightMe !== null) return inflightMe;
@@ -66,13 +90,17 @@ export const auth = {
           cachedUser = null;
           return null;
         }
-        const data = (await res.json()) as { authenticated?: boolean; user?: CurrentUser };
-        if (!data.authenticated || !data.user) {
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          user?: UserAccount | CurrentUser;
+        };
+        if (data.authenticated === false || !data.user) {
           cachedUser = null;
           return null;
         }
-        cachedUser = data.user;
-        return data.user;
+        const normalized = toCurrentUser(data.user);
+        cachedUser = normalized;
+        return normalized;
       })
       .catch(() => {
         cachedUser = null;
@@ -89,7 +117,7 @@ export const auth = {
     if (process.env.NEXT_PUBLIC_MOCK === "1") {
       cachedUser = null;
       inflightMe = null;
-      clearLegacyTokenStorage();
+      clearLegacyStoredToken();
       return;
     }
     let res: Response;
@@ -115,6 +143,6 @@ export const auth = {
     }
     cachedUser = null;
     inflightMe = null;
-    clearLegacyTokenStorage();
+    clearLegacyStoredToken();
   },
 };

@@ -26,7 +26,7 @@ func TestLLMPricingAndUsageStatsAPI(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	tok := issueTestSessionToken(t, s)
+	tok := testAdminToken(t, s)
 
 	beforePricing := m.pg.ModelPricing()
 	t.Cleanup(func() {

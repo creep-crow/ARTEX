@@ -18,11 +18,12 @@ import (
 func newWorkspaceTestServer(t *testing.T) (workDir string, handler http.Handler, authHeader string) {
 	t.Helper()
 	workDir = t.TempDir()
+	jwtKey := []byte("0123456789abcdef0123456789abcdef")
 	s := &Server{
-		m:         &Manager{dir: workDir},
-		authStore: newMemoryAuthStore(),
+		m:      &Manager{dir: workDir},
+		jwtKey: jwtKey,
 	}
-	tok := issueTestSessionToken(t, s)
+	tok := testAdminToken(t, s)
 	return workDir, s.Handler(), "Bearer " + tok
 }
 
@@ -258,8 +259,9 @@ func TestWorkspaceSymlinkEscapesBlocked(t *testing.T) {
 		}
 	}
 
-	s := &Server{m: &Manager{dir: workDir}, authStore: newMemoryAuthStore()}
-	tok := issueTestSessionToken(t, s)
+	jwtKey := []byte("0123456789abcdef0123456789abcdef")
+	s := &Server{m: &Manager{dir: workDir}, jwtKey: jwtKey}
+	tok := testAdminToken(t, s)
 	handler := s.Handler()
 	auth := "Bearer " + tok
 

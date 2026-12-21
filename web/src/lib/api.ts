@@ -11,7 +11,6 @@ import {
   isNetworkApiError,
   isNotFoundError,
 } from "@/lib/api-error";
-import type { CurrentUser } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { buildInterceptFilterParams, sanitizeCsvCell } from "@/lib/intercept-audit";
 import { MOCK } from "@/lib/mock/enabled";
@@ -34,6 +33,8 @@ import type {
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
+  AuthSessionResponse,
+  AuthStatusResponse,
   BatchCategoryItem,
   BatchControlItem,
   BatchFindingDeleteResponse,
@@ -65,6 +66,7 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  GovernanceAuditEntry,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -130,6 +132,8 @@ import type {
   TrafficResp,
   UpdateCheck,
   UsageStats,
+  UserAccount,
+  UserRole,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -278,14 +282,46 @@ export const api = {
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
 
   // ---- auth ----
-  authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  me: () => get<{ authenticated: boolean; user: CurrentUser; session_id?: string; expires_at?: string }>("/auth/me"),
-  login: (username: string, password: string) =>
-    post<{ ok: boolean; user?: CurrentUser }>("/auth/login", { username, password }),
-  logout: () => post<{ ok: boolean }>("/auth/logout"),
-  initPassword: (password: string) => post<{ ok: boolean; user?: CurrentUser }>("/auth/init", { password }),
+  authStatus: () => get<AuthStatusResponse>("/auth/status"),
+  authMe: () => get<{ user: UserAccount }>("/auth/me"),
+  login: (username: string, password: string) => post<AuthSessionResponse>("/auth/login", { username, password }),
+  logout: () => post<{ ok: boolean }>("/auth/logout", {}),
+  initAdmin: (input: { username: string; email: string; display_name?: string; password: string }) =>
+    post<AuthSessionResponse>("/auth/init", input),
+  migrateAdmin: (input: {
+    username: string;
+    email: string;
+    display_name?: string;
+    current_password: string;
+    new_password?: string;
+  }) => post<AuthSessionResponse>("/auth/migrate", input),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+
+  // ---- users (admin only) ----
+  listUsers: () => get<{ users: UserAccount[] }>("/users").then((r) => arr(r.users)),
+  createUser: (input: {
+    username: string;
+    email: string;
+    display_name?: string;
+    role: UserRole;
+    password: string;
+    is_active?: boolean;
+  }) => post<{ user: UserAccount }>("/users", input).then((r) => r.user),
+  updateUser: (
+    id: string,
+    input: {
+      display_name?: string;
+      email?: string;
+      role?: UserRole;
+      is_active?: boolean;
+      password?: string;
+    },
+  ) => patch<{ user: UserAccount }>(`/users/${encodeURIComponent(id)}`, input).then((r) => r.user),
+  deleteUser: (id: string) => del<{ deleted: string }>(`/users/${encodeURIComponent(id)}`),
+  revokeUserSessions: (id: string) => post<{ ok: boolean }>(`/users/${encodeURIComponent(id)}/revoke-sessions`, {}),
+  governanceAuditLogs: (limit = 100) =>
+    get<{ entries: GovernanceAuditEntry[] }>(`/audit/governance?limit=${limit}`).then((r) => arr(r.entries)),
 
   // ---- tasks ----
   tasks: () =>

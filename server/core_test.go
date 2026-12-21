@@ -33,7 +33,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	s.llmProv = &scriptedLLMProvider{err: errors.New("test stub")}
 	s.cfgMu.Unlock()
 	h := s.Handler()
-	tok := issueTestSessionToken(t, s)
+	tok := testAdminToken(t, s)
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var r *http.Request

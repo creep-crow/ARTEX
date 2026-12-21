@@ -611,7 +611,7 @@ func TestLogSink_DisposablePGShutdownRestartReadback(t *testing.T) {
 
 func mustPostAuthToken(t *testing.T, client *http.Client, endpoint, password string) string {
 	t.Helper()
-	body := fmt.Sprintf(`{"username":"ARTEX","password":%q}`, password)
+	body := fmt.Sprintf(`{"username":"audit-admin","email":"audit-admin@example.invalid","display_name":"Audit Admin","password":%q}`, password)
 	resp, err := client.Post(endpoint, "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("POST %s: %v", endpoint, err)
@@ -626,7 +626,7 @@ func mustPostAuthToken(t *testing.T, client *http.Client, endpoint, password str
 			return c.Value
 		}
 	}
-	t.Fatalf("POST %s missing %s session cookie (body=%s)", endpoint, sessionCookieName, string(raw))
+	t.Fatalf("POST %s missing %s session cookie: %s", endpoint, sessionCookieName, string(raw))
 	return ""
 }
 

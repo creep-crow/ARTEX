@@ -25,7 +25,7 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 	defer cancel()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
-	token := issueTestSessionToken(t, s)
+	token := testAdminToken(t, s)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/tasks/category/batch", strings.NewReader(body))
