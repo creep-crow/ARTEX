@@ -1757,7 +1757,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── stats ──
   if (path === "/stats") {
-    return D.stats(task, { tasks: mockTasks, findings: mockFindings, activeTask: mockActiveTask });
+    return {
+      ...D.stats(task, { tasks: mockTasks, findings: mockFindings, activeTask: mockActiveTask }),
+      asset_counts: mockAssetCounts(),
+    };
   }
 
   // ── assets ──

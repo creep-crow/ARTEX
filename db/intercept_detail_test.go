@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -136,7 +137,7 @@ func TestInterceptDetails(t *testing.T) {
 			if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id); err != nil {
 				t.Fatal(err)
 			}
-			if err := restoreInterceptRows(tx, archived); err != nil {
+			if _, err := restoreInterceptRows(tx, archived); err != nil {
 				t.Fatalf("legacy=%t: %v", legacy, err)
 			}
 			var status, source string
@@ -158,6 +159,90 @@ func TestInterceptDetails(t *testing.T) {
 				if a.InitialAction != "ask" || a.EffectiveAction != "deny" || a.ExecutionStatus != "not_executed" {
 					t.Fatalf("restored audit: %+v", a)
 				}
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	t.Run("deleted rule and conversation during archive restore", func(t *testing.T) {
+		for _, legacy := range []bool{true, false} {
+			rule, err := d.CreateInterceptRule("temp-restore-rule", "tool_input", "string", "rm", "deny", "blocked", 10, true, false, 60, "deny")
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv, err := d.CreateConversation("temp-restore-conv", "main", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var audit *InterceptAudit
+			if !legacy {
+				audit = &InterceptAudit{InitialAction: "deny", RuleName: rule.Name, ExecutionStatus: "not_executed"}
+			}
+			id, err := d.CreateDecidedIntercept(rule.ID, conv.ID, "restore-missing-fk", "agent", "bash", []byte(`{"cmd":"rm"}`), "denied", "blocked", audit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = d.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id)
+				_, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID)
+				_, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID)
+			})
+			var raw []byte
+			if err := d.QueryRow(`SELECT row_to_json(ip) FROM intercept_pending ip WHERE id=$1`, id).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var row map[string]any
+			if err := json.Unmarshal(raw, &row); err != nil {
+				t.Fatal(err)
+			}
+			if legacy {
+				delete(row, "audit")
+				delete(row, "decision_source")
+			}
+			archived, _ := json.Marshal([]map[string]any{row})
+			// Hard-delete the rule row directly to exercise missing-FK archive restore
+			// fallback (DeleteInterceptRule performs soft-delete revocation).
+			if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.DeleteConversation(conv.ID); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := d.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE id=$1`, id); err != nil {
+				t.Fatal(err)
+			}
+			warnings, err := restoreInterceptRows(tx, archived)
+			if err != nil {
+				t.Fatalf("legacy=%t: restore failed: %v", legacy, err)
+			}
+			if len(warnings) != 2 {
+				t.Fatalf("legacy=%t: expected 2 warnings, got %v", legacy, warnings)
+			}
+			var ruleID, convID sql.NullInt64
+			var source string
+			var auditJSON []byte
+			if err := tx.QueryRow(`SELECT rule_id, conversation_id, decision_source, audit FROM intercept_pending WHERE id=$1`, id).
+				Scan(&ruleID, &convID, &source, &auditJSON); err != nil {
+				t.Fatal(err)
+			}
+			if ruleID.Valid || convID.Valid {
+				t.Fatalf("legacy=%t: expected NULL FKs, got rule_id=%v conv_id=%v", legacy, ruleID, convID)
+			}
+			if source != "rule" {
+				t.Fatalf("legacy=%t: expected decision_source=rule, got %q", legacy, source)
+			}
+			var gotAudit InterceptAudit
+			if err := json.Unmarshal(auditJSON, &gotAudit); err != nil {
+				t.Fatalf("legacy=%t: unmarshal audit: %v", legacy, err)
+			}
+			if gotAudit.OriginalRuleID != rule.ID || gotAudit.OriginalConversationID != conv.ID {
+				t.Fatalf("legacy=%t: preserved IDs mismatch: %+v", legacy, gotAudit)
 			}
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)

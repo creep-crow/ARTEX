@@ -344,51 +344,63 @@ WHERE channel_id=$1 AND state IN ($4,$5)`,
 	})
 }
 
-// DeleteNotificationChannelAudited deletes a notification channel and appends
-// a redacted channel.deleted audit event in the same SQL transaction.
+// DeleteNotificationChannelAudited deletes a notification channel (preserving
+// delivery snapshots and marking pending/sending deliveries skipped) and
+// appends a redacted channel.deleted audit event in the same SQL transaction.
 func (d *DB) DeleteNotificationChannelAudited(ctx context.Context, id int64, secretKeys []string, audit GovernanceAuditInput) error {
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() //nolint:errcheck
-
-	var prev NotificationChannel
-	var prevEnabled bool
-	err = tx.QueryRowContext(ctx, `SELECT id,name,kind,enabled,config,mode,filter,rate_per_min,created_at,updated_at
+	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var prev NotificationChannel
+		var prevEnabled bool
+		err := tx.QueryRowContext(ctx, `SELECT id,name,kind,enabled,config,mode,filter,rate_per_min,created_at,updated_at
 FROM notification_channels WHERE id=$1 FOR UPDATE`, id).Scan(
-		&prev.ID, &prev.Name, &prev.Kind, &prevEnabled, &prev.Config, &prev.Mode, &prev.Filter, &prev.RatePerMin, &prev.CreatedAt, &prev.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotificationChannelNotFound
-	}
-	if err != nil {
-		return err
-	}
-	prev.Enabled = &prevEnabled
+			&prev.ID, &prev.Name, &prev.Kind, &prevEnabled, &prev.Config, &prev.Mode, &prev.Filter, &prev.RatePerMin, &prev.CreatedAt, &prev.UpdatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotificationChannelNotFound
+		}
+		if err != nil {
+			return err
+		}
+		prev.Enabled = &prevEnabled
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM notification_channels WHERE id=$1`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
+SET channel_name = CASE WHEN channel_name = '' THEN $2 ELSE channel_name END,
+    channel_kind = CASE WHEN channel_kind = '' THEN $3 ELSE channel_kind END
+WHERE channel_id=$1 AND (channel_name='' OR channel_kind='')`,
+			id, prev.Name, prev.Kind); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
+SET state=$2, last_error=$3
+WHERE channel_id=$1 AND state IN ($4,$5)`,
+			id, NotifyStateSkipped, "渠道已删除", NotifyStatePending, NotifyStateSending); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM notification_channels WHERE id=$1`, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrNotificationChannelNotFound
+		}
+		beforeSnap, err := marshalSnapshot(RedactNotificationChannel(&prev, secretKeys))
+		if err != nil {
+			return err
+		}
+		_, err = d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+			ResourceType:   "notify_channel",
+			ResourceID:     fmt.Sprintf("%d", id),
+			Action:         "channel.deleted",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+		})
 		return err
-	}
-	beforeSnap, err := marshalSnapshot(RedactNotificationChannel(&prev, secretKeys))
-	if err != nil {
-		return err
-	}
-	if _, err := d.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
-		ResourceType:   "notify_channel",
-		ResourceID:     fmt.Sprintf("%d", id),
-		Action:         "channel.deleted",
-		Actor:          audit.Actor,
-		ActorRole:      audit.ActorRole,
-		Reason:         audit.Reason,
-		BeforeSnapshot: beforeSnap,
-	}); err != nil {
-		return err
-	}
-	return tx.Commit()
+	})
 }
 
-// DeleteNotificationChannel 删除渠道。其投递历史随外键级联删除
-// （渠道配置都没了，历史无从解读）。
+// DeleteNotificationChannel 删除渠道配置（含敏感凭据），并在同一事务内把该渠道
+// 尚未完成的投递标记为 skipped；历史投递记录通过外键 ON DELETE SET NULL 保留。
 func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 	return d.DeleteNotificationChannelAudited(ctx, id, nil, GovernanceAuditInput{})
 }
@@ -508,8 +520,10 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	}
 
 	type pending struct {
-		eventID   int64
-		channelID int64
+		eventID     int64
+		channelID   int64
+		channelName string
+		channelKind string
 	}
 	var toInsert []pending
 	for i, snap := range parsedSnaps {
@@ -517,7 +531,12 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			if !notify.Match(notify.ParseFilter(ch.Filter), snap) {
 				continue
 			}
-			toInsert = append(toInsert, pending{eventID: events[i].ID, channelID: ch.ID})
+			toInsert = append(toInsert, pending{
+				eventID:     events[i].ID,
+				channelID:   ch.ID,
+				channelName: ch.Name,
+				channelKind: ch.Kind,
+			})
 		}
 	}
 	if len(toInsert) > 0 {
@@ -526,10 +545,10 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			args []any
 		)
 		for _, p := range toInsert {
-			vals = append(vals, fmt.Sprintf("($%d,$%d)", len(args)+1, len(args)+2))
-			args = append(args, p.eventID, p.channelID)
+			vals = append(vals, fmt.Sprintf("($%d,$%d,$%d,$%d)", len(args)+1, len(args)+2, len(args)+3, len(args)+4))
+			args = append(args, p.eventID, p.channelID, p.channelName, p.channelKind)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id) VALUES `+strings.Join(vals, ","), args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notification_deliveries(event_id,channel_id,channel_name,channel_kind) VALUES `+strings.Join(vals, ","), args...); err != nil {
 			return 0, 0, err
 		}
 	}
