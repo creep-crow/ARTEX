@@ -42,11 +42,11 @@ type sarifDriver struct {
 }
 
 type sarifRule struct {
-	ID                   string            `json:"id"`
-	Name                 string            `json:"name,omitempty"`
-	ShortDescription     *sarifMessage     `json:"shortDescription,omitempty"`
-	DefaultConfiguration *sarifRuleConfig  `json:"defaultConfiguration,omitempty"`
-	Properties           map[string]any    `json:"properties,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name,omitempty"`
+	ShortDescription     *sarifMessage    `json:"shortDescription,omitempty"`
+	DefaultConfiguration *sarifRuleConfig `json:"defaultConfiguration,omitempty"`
+	Properties           map[string]any   `json:"properties,omitempty"`
 }
 
 type sarifRuleConfig struct {
