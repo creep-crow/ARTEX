@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file documents local setup, Git hooks, and verification commands that match `.github/workflows/ci.yml` so contributors and coding agents can validate backend Go, PostgreSQL, and frontend web changes before pushing.
+This file documents local setup, Git hooks, and verification commands that match `.github/workflows/ci.yml` so contributors and coding agents can validate backend Go, PostgreSQL, shell upgrade scripts, and frontend web changes before pushing.
 
 ## Prerequisites
 
@@ -58,8 +58,49 @@ go build ./cmd/artex
 Notes:
 - Run `gofmt -w .` (or `gofmt -w <file>...`) to fix Go formatting drift locally before re-running the check.
 - Keep `ARTEX_REVIEW_LIVE_CONFIG` unset for standard local and CI runs so live external LLM tests (such as `server/intercept_live_test.go`) remain skipped.
-- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`.
+- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`. To verify the `-tags embedui` build path locally without a full frontend export (preserving any existing `server/webui/dist` files and cleaning up only temporary files created by this command):
+
+  ```bash
+  (
+    set -euo pipefail
+    created_dir=0
+    created_file=""
+    cleanup() {
+      if [ -n "$created_file" ]; then rm -f "$created_file"; fi
+      if [ "$created_dir" -eq 1 ]; then rmdir server/webui/dist 2>/dev/null || true; fi
+    }
+    trap cleanup EXIT
+
+    if [ ! -d server/webui/dist ]; then
+      mkdir -p server/webui/dist
+      created_dir=1
+    fi
+    if [ -z "$(find server/webui/dist -type f -print -quit)" ]; then
+      created_file="$(mktemp server/webui/dist/.embedui-placeholder.XXXXXX)"
+      printf '<!doctype html>\n' > "$created_file"
+    fi
+
+    go vet -tags embedui ./...
+    go build -tags embedui -o /dev/null ./cmd/artex
+  )
+  ```
+
 - Stop and remove the temporary container when finished: `docker rm -f artex-ci-pg`.
+
+## Shell Upgrade Tests
+
+Run the exact CI shell verification commands from the repository root:
+
+```bash
+bash -n scripts/migrate-data-uid_test.sh
+bash -n scripts/update_test.sh
+sudo ./scripts/migrate-data-uid_test.sh
+sudo ./scripts/update_test.sh
+```
+
+Notes:
+- Both test suites require root via `sudo` to verify real UID/GID ownership and permissions inside temporary directories (`mktemp -d`).
+- `scripts/update_test.sh` uses a self-contained mock `docker` binary and does not require a live Docker daemon.
 
 ## Web Verification
 
