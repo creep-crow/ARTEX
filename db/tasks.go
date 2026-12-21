@@ -156,6 +156,8 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	// RewriteRules 是任务级代理 Match & Replace 规则,创建时随任务在同一事务内写入 proxy_rewrite_rules。
+	RewriteRules []ProxyRewriteRuleInput
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -241,6 +243,9 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		return nil, err
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
+		return nil, err
+	}
+	if err := insertTaskProxyRewriteRules(tx, t.ID, opts.RewriteRules); err != nil {
 		return nil, err
 	}
 	if len(opts.LLMProfileIDs) == 0 {

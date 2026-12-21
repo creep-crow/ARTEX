@@ -1508,3 +1508,37 @@ CREATE INDEX IF NOT EXISTS idx_traffic_filter_presets_order
 DROP TRIGGER IF EXISTS trg_traffic_filter_presets_upd ON traffic_filter_presets;
 CREATE TRIGGER trg_traffic_filter_presets_upd BEFORE UPDATE ON traffic_filter_presets
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- =====================================================================
+-- P. 代理 Match & Replace 替换规则（全局 + 任务级）
+-- task_id IS NULL 表示全局规则；task_id 非空表示任务级规则（随任务级联删除）。
+-- 每次增删改/启停/排序后由 Manager 原子重载到运行中的 go-mitmproxy 实例。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS proxy_rewrite_rules (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL DEFAULT '',
+    priority      INTEGER NOT NULL DEFAULT 100,
+    enabled       BOOLEAN NOT NULL DEFAULT true,
+    scope_type    TEXT NOT NULL CHECK (scope_type IN ('exact_host', 'wildcard_host', 'url_regex')),
+    scope_pattern TEXT NOT NULL,
+    methods       JSONB NOT NULL DEFAULT '[]',
+    section       TEXT NOT NULL CHECK (section IN (
+                      'request_header', 'request_query', 'request_body',
+                      'response_header', 'response_body'
+                  )),
+    action        TEXT NOT NULL CHECK (action IN ('add', 'set', 'replace', 'remove')),
+    match_key     TEXT NOT NULL DEFAULT '',
+    match_mode    TEXT NOT NULL DEFAULT 'string' CHECK (match_mode IN ('string', 'regex')),
+    match_pattern TEXT NOT NULL DEFAULT '',
+    replace_value TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_proxy_rewrite_rules_scope
+    ON proxy_rewrite_rules(task_id, priority, id);
+CREATE INDEX IF NOT EXISTS idx_proxy_rewrite_rules_enabled
+    ON proxy_rewrite_rules(priority, id) WHERE enabled = true;
+DROP TRIGGER IF EXISTS trg_proxy_rewrite_rules_upd ON proxy_rewrite_rules;
+CREATE TRIGGER trg_proxy_rewrite_rules_upd BEFORE UPDATE ON proxy_rewrite_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
