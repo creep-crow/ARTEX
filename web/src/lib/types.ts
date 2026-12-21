@@ -1674,7 +1674,10 @@ export interface AssetImportResponse {
   failed_endpoints?: number;
   company_id?: number;
   company_name?: string;
+  company_scope_saved?: boolean;
   company_linked?: boolean;
+  company_linked_assets?: number;
+  company_unchanged_assets?: number;
   company_link_error?: string;
   items: AssetImportItem[];
   errors: AssetImportError[];

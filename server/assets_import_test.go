@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -824,19 +825,331 @@ func TestCommitImportAssetsExplicitCountsAndStatus(t *testing.T) {
 			CompanyName:    company.Name,
 			Errors:         []ImportError{},
 		}
+		var nextID int64 = 100
 		commitImportAssets(&resp, parsed, company, importCommitter{
 			addCompanyScope: func(companyID int64, inputs []db.ScopeInput, reason string) (int, int, int, []string, error) {
 				return len(inputs), 0, 0, nil, nil
 			},
-			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 1, nil },
-			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 1, nil },
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) {
+				nextID++
+				return nextID, nil
+			},
+			upsertEndpoint: func(req db.UpsertEndpointReq) (int64, error) {
+				nextID++
+				return nextID, nil
+			},
+			getAssetsByIDs: func(ids []int64) ([]*db.Asset, error) {
+				out := make([]*db.Asset, 0, len(ids))
+				for _, id := range ids {
+					c := cid
+					out = append(out, &db.Asset{ID: id, CompanyID: &c})
+				}
+				return out, nil
+			},
 		})
 
 		if !resp.Committed || resp.CommitStatus != "success" {
 			t.Fatalf("expected committed=true commit_status=success, got committed=%v status=%q", resp.Committed, resp.CommitStatus)
 		}
-		if !resp.CompanyLinked || resp.CompanyLinkError != "" {
-			t.Fatalf("expected company_linked=true with no error, got linked=%v err=%q", resp.CompanyLinked, resp.CompanyLinkError)
+		if !resp.CompanyScopeSaved || !resp.CompanyLinked || resp.CompanyLinkError != "" {
+			t.Fatalf("expected company_scope_saved=true company_linked=true with no error, got scope_saved=%v linked=%v err=%q",
+				resp.CompanyScopeSaved, resp.CompanyLinked, resp.CompanyLinkError)
+		}
+		if resp.CompanyLinkedAssets != 5 || resp.CompanyUnchangedAssets != 0 {
+			t.Fatalf("expected linked_assets=5 unchanged=0, got linked=%d unchanged=%d",
+				resp.CompanyLinkedAssets, resp.CompanyUnchangedAssets)
 		}
 	})
+
+	t.Run("zero writes with company selected never reports company_linked", func(t *testing.T) {
+		parsed := makeParsed()
+		cid := int64(42)
+		company := &db.Company{ID: cid, Name: "Acme Corp"}
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			CompanyID:      &cid,
+			CompanyName:    company.Name,
+			Errors:         []ImportError{},
+		}
+		commitImportAssets(&resp, parsed, company, importCommitter{
+			addCompanyScope: func(companyID int64, inputs []db.ScopeInput, reason string) (int, int, int, []string, error) {
+				return len(inputs), 0, 0, nil, nil
+			},
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) { return 0, errors.New("service write failed") },
+			upsertEndpoint:    func(req db.UpsertEndpointReq) (int64, error) { return 0, errors.New("endpoint write failed") },
+			getAssetsByIDs: func(ids []int64) ([]*db.Asset, error) {
+				t.Fatalf("getAssetsByIDs should not be called when 0 assets were written")
+				return nil, nil
+			},
+		})
+
+		if resp.Committed || resp.CommitStatus != "failed" {
+			t.Fatalf("expected committed=false commit_status=failed, got committed=%v status=%q", resp.Committed, resp.CommitStatus)
+		}
+		if !resp.CompanyScopeSaved {
+			t.Fatalf("expected company_scope_saved=true when scope rules were saved")
+		}
+		if resp.CompanyLinked {
+			t.Fatalf("expected company_linked=false when 0 assets were written")
+		}
+		if resp.CompanyLinkedAssets != 0 || resp.CompanyUnchangedAssets != 0 {
+			t.Fatalf("expected linked=0 unchanged=0, got linked=%d unchanged=%d", resp.CompanyLinkedAssets, resp.CompanyUnchangedAssets)
+		}
+	})
+
+	t.Run("existing explicit company ownership preserved reports company_linked=false", func(t *testing.T) {
+		parsed := makeParsed()
+		selectedCID := int64(42)
+		existingCID := int64(99)
+		company := &db.Company{ID: selectedCID, Name: "Target Corp"}
+		resp := assetImportResponse{
+			DryRun:         false,
+			ServicesTotal:  len(parsed.Services),
+			EndpointsTotal: len(parsed.Endpoints),
+			TotalAssets:    len(parsed.Services) + len(parsed.Endpoints),
+			CompanyID:      &selectedCID,
+			CompanyName:    company.Name,
+			Errors:         []ImportError{},
+		}
+		var nextID int64 = 200
+		commitImportAssets(&resp, parsed, company, importCommitter{
+			addCompanyScope: func(companyID int64, inputs []db.ScopeInput, reason string) (int, int, int, []string, error) {
+				return len(inputs), 0, 0, nil, nil
+			},
+			upsertHTTPService: func(req db.UpsertHTTPServiceReq) (int64, error) {
+				nextID++
+				return nextID, nil
+			},
+			upsertEndpoint: func(req db.UpsertEndpointReq) (int64, error) {
+				nextID++
+				return nextID, nil
+			},
+			getAssetsByIDs: func(ids []int64) ([]*db.Asset, error) {
+				out := make([]*db.Asset, 0, len(ids))
+				for _, id := range ids {
+					c := existingCID
+					out = append(out, &db.Asset{ID: id, CompanyID: &c})
+				}
+				return out, nil
+			},
+		})
+
+		if !resp.CompanyScopeSaved {
+			t.Fatalf("expected company_scope_saved=true")
+		}
+		if resp.CompanyLinked {
+			t.Fatalf("expected company_linked=false when existing records retain original explicit company ownership")
+		}
+		if resp.CompanyLinkedAssets != 0 || resp.CompanyUnchangedAssets != 5 {
+			t.Fatalf("expected linked=0 unchanged=5, got linked=%d unchanged=%d", resp.CompanyLinkedAssets, resp.CompanyUnchangedAssets)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestImportErrorSummariesHideRawURLsAndCredentialsOffline(t *testing.T) {
+	t.Run("OpenAPI invalid serverURL with credentials and query secret is not echoed in preview errors", func(t *testing.T) {
+		secrets := []string{
+			"DUMMY_OPENAPI_SRV_USER",
+			"DUMMY_OPENAPI_SRV_PASS",
+			"DUMMY_OPENAPI_SRV_TOKEN",
+			"secret.openapi.invalid",
+			"/relative/v1",
+		}
+		specs := []string{
+			`{
+				"openapi": "3.0.3",
+				"info": {"title": "Bad Server"},
+				"servers": [{"url": "ftp://DUMMY_OPENAPI_SRV_USER:DUMMY_OPENAPI_SRV_PASS@secret.openapi.invalid/v1?token=DUMMY_OPENAPI_SRV_TOKEN"}],
+				"paths": {"/health": {"get": {}}}
+			}`,
+			`{
+				"openapi": "3.0.3",
+				"info": {"title": "Relative Server With Token"},
+				"servers": [{"url": "/relative/v1?token=DUMMY_OPENAPI_SRV_TOKEN"}],
+				"paths": {"/health": {"get": {}}}
+			}`,
+		}
+		for _, spec := range specs {
+			res, err := parseImportContent([]byte(spec), "openapi", "spec.json", "")
+			if err != nil {
+				t.Fatalf("parseImportContent returned unexpected err: %v", err)
+			}
+			if len(res.Errors) == 0 {
+				t.Fatalf("expected preview error for invalid OpenAPI servers URL")
+			}
+			rawJSON, _ := json.Marshal(res)
+			for _, secret := range secrets {
+				if strings.Contains(string(rawJSON), secret) {
+					t.Fatalf("OpenAPI preview error leaked %q: %s", secret, string(rawJSON))
+				}
+			}
+		}
+	})
+
+	t.Run("remote fetch invalid URL and offline transport error strip raw URL and sensitive query string", func(t *testing.T) {
+		secrets := []string{
+			"DUMMY_FETCH_USER",
+			"DUMMY_FETCH_PASS",
+			"DUMMY_FETCH_QUERY_SECRET",
+			"DUMMY_FETCH_SIG",
+			"spec.offline.example",
+			"bad host",
+		}
+
+		// 1. Invalid URL rejected before network.
+		_, _, err := fetchRemoteSpec(context.Background(), "http://DUMMY_FETCH_USER:DUMMY_FETCH_PASS@bad host/spec.yaml?token=DUMMY_FETCH_QUERY_SECRET")
+		if err == nil {
+			t.Fatalf("expected error for invalid remote URL")
+		}
+		for _, secret := range secrets {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("invalid remote URL error leaked %q: %v", secret, err)
+			}
+		}
+
+		// 2. Offline RoundTripper error wrapped by http.Client.Do into *url.Error containing the full request URL.
+		prevRT := remoteSpecRoundTripperForTest
+		t.Cleanup(func() { remoteSpecRoundTripperForTest = prevRT })
+		remoteSpecRoundTripperForTest = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("connection refused")
+		})
+
+		rawRemoteURL := "https://DUMMY_FETCH_USER:DUMMY_FETCH_PASS@spec.offline.example/openapi.yaml?access_token=DUMMY_FETCH_QUERY_SECRET&sig=DUMMY_FETCH_SIG#frag"
+		_, _, err = fetchRemoteSpec(context.Background(), rawRemoteURL)
+		if err == nil {
+			t.Fatalf("expected offline transport error")
+		}
+		for _, secret := range secrets {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("remote fetch error leaked %q: %v", secret, err)
+			}
+		}
+		if !strings.Contains(err.Error(), "拉取远程规范失败") {
+			t.Fatalf("expected summarized fetch error, got: %v", err)
+		}
+
+		// 3. Offline RoundTripper returning an inner error that itself embeds the raw URL with credentials.
+		remoteSpecRoundTripperForTest = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("upstream failed for %s", req.URL.String())
+		})
+		_, _, err = fetchRemoteSpec(context.Background(), rawRemoteURL)
+		if err == nil {
+			t.Fatalf("expected offline transport error")
+		}
+		for _, secret := range secrets {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("inner URL error leaked %q: %v", secret, err)
+			}
+		}
+	})
+}
+
+func TestImportAssetsPreservesExplicitCompanyOwnershipInDB(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	stamp := time.Now().UnixNano()
+	host := fmt.Sprintf("owned-%d.importtest.example", stamp)
+	compAID, _, err := m.pg.Companies().UpsertCompany(fmt.Sprintf("ExplicitOwnerA-%d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	compBID, _, err := m.pg.Companies().UpsertCompany(fmt.Sprintf("TargetCompanyB-%d", stamp), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = m.pg.Assets().DeleteByHost(host)
+		_, _ = m.pg.Assets().DeleteByHost("importtest.example")
+		_ = m.pg.Companies().DeleteCompany(compAID)
+		_ = m.pg.Companies().DeleteCompany(compBID)
+	})
+
+	// Seed an existing HTTP service and endpoint, then explicitly assign them to Company A.
+	svcID, err := m.pg.Assets().UpsertHTTPService(db.UpsertHTTPServiceReq{URL: "https://" + host})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epID, err := m.pg.Assets().UpsertEndpoint(db.UpsertEndpointReq{URL: "https://" + host + "/v1/items", Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.pg.Exec(`UPDATE assets SET company_id = $1, company_source = 'explicit' WHERE id IN ($2, $3)`, compAID, svcID, epID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	payload, _ := json.Marshal(map[string]any{
+		"content":    fmt.Sprintf("GET https://%s/v1/items\n", host),
+		"format":     "urls",
+		"company_id": compBID,
+		"dry_run":    false,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/assets/import", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	s.importAssets(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("import status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp assetImportResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.CompanyScopeSaved {
+		t.Fatalf("expected company_scope_saved=true, got %+v", resp)
+	}
+	if resp.CompanyLinked {
+		t.Fatalf("expected company_linked=false when explicit ownership is preserved, got %+v", resp)
+	}
+	if resp.CompanyLinkedAssets != 0 || resp.CompanyUnchangedAssets != 2 {
+		t.Fatalf("expected linked=0 unchanged=2, got linked=%d unchanged=%d", resp.CompanyLinkedAssets, resp.CompanyUnchangedAssets)
+	}
+
+	// Verify DB rows truly retained Company A explicit ownership.
+	assets, err := m.pg.Assets().GetByIDs([]int64{svcID, epID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range assets {
+		if a.CompanyID == nil || *a.CompanyID != compAID {
+			t.Fatalf("expected asset %d to preserve company_id=%d, got %v", a.ID, compAID, a.CompanyID)
+		}
+	}
+
+	// Also verify offline remote fetch HTTP 400 response strips sensitive query string end-to-end.
+	prevRT := remoteSpecRoundTripperForTest
+	t.Cleanup(func() { remoteSpecRoundTripperForTest = prevRT })
+	remoteSpecRoundTripperForTest = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, errors.New("connection refused")
+	})
+	remotePayload, _ := json.Marshal(map[string]any{
+		"url":     "https://user:DUMMY_HTTP_PASS@spec.offline.example/openapi.yaml?api_key=DUMMY_HTTP_QUERY_SECRET",
+		"dry_run": true,
+	})
+	remoteReq := httptest.NewRequest(http.MethodPost, "/api/assets/import", bytes.NewReader(remotePayload))
+	remoteReq.Header.Set("Content-Type", "application/json")
+	remoteRec := httptest.NewRecorder()
+	s.importAssets(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on offline remote fetch failure, got %d body=%s", remoteRec.Code, remoteRec.Body.String())
+	}
+	for _, secret := range []string{"DUMMY_HTTP_PASS", "DUMMY_HTTP_QUERY_SECRET", "spec.offline.example"} {
+		if strings.Contains(remoteRec.Body.String(), secret) {
+			t.Fatalf("HTTP 400 remote fetch response leaked %q: %s", secret, remoteRec.Body.String())
+		}
+	}
 }

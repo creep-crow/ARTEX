@@ -569,7 +569,9 @@ export const api = {
         failed_services: 0,
         failed_endpoints: 0,
         company_id: opts.companyId && opts.companyId > 0 ? opts.companyId : undefined,
+        company_scope_saved: !opts.dryRun && Boolean(opts.companyId && opts.companyId > 0),
         company_linked: !opts.dryRun && Boolean(opts.companyId && opts.companyId > 0),
+        company_linked_assets: !opts.dryRun && opts.companyId && opts.companyId > 0 ? 5 : 0,
         items: [
           { type: "service", url: cleanBase, param_count: 0, status: "existing" },
           {
