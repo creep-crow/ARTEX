@@ -12,8 +12,8 @@ cd web && npm install
 
 The `web/.husky/pre-commit` hook runs from the repository root and:
 
-- Regenerates theme presets and runs `lint-staged` (Biome) inside `web/` when `web/` files are staged.
-- Runs `gofmt -l` and `go vet` on staged `.go` files and their packages when Go files are staged.
+- Regenerates `web/src/lib/preferences/theme.ts` from the staged index when theme preset inputs (`web/src/styles/presets/`, `web/src/app/globals.css`, `web/src/scripts/generate-theme-presets.ts`) are staged (preserving unstaged edits in `theme.ts`), and runs `lint-staged` (Biome) inside `web/` when `web/` files are staged.
+- Runs `gofmt -l` and `go vet` against the staged index snapshot for staged `.go` files and their packages when Go files are staged.
 
 ## Local Verification Commands
 
