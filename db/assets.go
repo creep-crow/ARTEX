@@ -233,7 +233,7 @@ func marshalPortServices(ps []PortService) (string, error) {
 }
 
 // nullableInt64 returns sql.NullInt64.
-func nullableInt(v int) interface{} {
+func nullableInt(v int) any {
 	if v == 0 {
 		return nil
 	}
@@ -487,7 +487,7 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		var ipStr string // first valid IP, used for the subdomain row itself
 		if req.RecordType == "A" || req.RecordType == "AAAA" {
 			for _, rv := range req.RecordValue {
-				for _, part := range strings.Split(rv, ",") {
+				for part := range strings.SplitSeq(rv, ",") {
 					candidate := strings.TrimSpace(part)
 					if candidate == "" || net.ParseIP(candidate) == nil {
 						continue

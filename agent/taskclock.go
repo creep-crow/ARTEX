@@ -39,10 +39,9 @@ func clampMaxDuration(deadlineUnix int64, ownBudget time.Duration) (eff time.Dur
 	if deadlineUnix <= 0 {
 		return ownBudget, false
 	}
-	remaining := time.Until(time.Unix(deadlineUnix, 0))
-	if remaining < time.Second {
-		remaining = time.Second // max(1, …): never pass ≤0 (harness treats 0 as unlimited)
-	}
+	remaining := max(time.Until(time.Unix(deadlineUnix, 0)),
+		// max(1, …): never pass ≤0 (harness treats 0 as unlimited)
+		time.Second)
 	// clamped when the task deadline binds this run's time: remaining ≤ own budget,
 	// or the agent has no own time budget (then remaining always binds).
 	clamped = ownBudget <= 0 || remaining <= ownBudget

@@ -761,7 +761,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		name := fmt.Sprintf("work#%d", i+1)
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
@@ -779,10 +779,9 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 // plannerHeartbeatInterval 解析任务的 planner 心跳间隔。db.CreateTask 已归一
 // (低于 600 一律抬到 600);这里再兜一次底,防内存态异常值。
 func plannerHeartbeatInterval(t *Task) time.Duration {
-	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // 下限=默认=600(10min)
-		sec = db.MinPlanHeartbeatSeconds
-	}
+	sec := max(t.PlanHeartbeatSeconds,
+		// 下限=默认=600(10min)
+		db.MinPlanHeartbeatSeconds)
 	return time.Duration(sec) * time.Second
 }
 
