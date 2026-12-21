@@ -52,6 +52,30 @@ jobs:
       - name: Build artex binary
         run: go build ./cmd/artex
 
+      - name: Verify embedded UI Go build
+        run: |
+          trap 'rm -rf server/webui/dist' EXIT
+          mkdir -p server/webui/dist
+          printf '<!doctype html>\n' > server/webui/dist/index.html
+          go vet -tags embedui ./...
+          go build -tags embedui -o /dev/null ./cmd/artex
+
+  shell:
+    name: Shell Upgrade Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check shell test syntax
+        run: bash -n scripts/migrate-data-uid_test.sh scripts/update_test.sh
+
+      - name: Run data UID migration tests
+        run: sudo ./scripts/migrate-data-uid_test.sh
+
+      - name: Run update script tests
+        run: sudo ./scripts/update_test.sh
+
   web:
     name: Web
     runs-on: ubuntu-latest

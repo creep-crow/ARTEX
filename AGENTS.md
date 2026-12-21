@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file documents local setup, Git hooks, and verification commands that match `.github/workflows/ci.yml` so contributors and coding agents can validate backend Go, PostgreSQL, and frontend web changes before pushing.
+This file documents local setup, Git hooks, and verification commands that match `.github/workflows/ci.yml` so contributors and coding agents can validate backend Go, PostgreSQL, shell upgrade scripts, and frontend web changes before pushing.
 
 ## Prerequisites
 
@@ -52,8 +52,31 @@ go build ./cmd/artex
 
 Notes:
 - Keep `ARTEX_REVIEW_LIVE_CONFIG` unset for standard local and CI runs so live external LLM tests (such as `server/intercept_live_test.go`) remain skipped.
-- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`.
+- `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`. To verify the `-tags embedui` build path locally without a full frontend export (matching CI):
+
+  ```bash
+  mkdir -p server/webui/dist
+  printf '<!doctype html>\n' > server/webui/dist/index.html
+  go vet -tags embedui ./...
+  go build -tags embedui -o /dev/null ./cmd/artex
+  rm -rf server/webui/dist
+  ```
+
 - Stop and remove the temporary container when finished: `docker rm -f artex-ci-pg`.
+
+## Shell Upgrade Tests
+
+Run the exact CI shell verification commands from the repository root:
+
+```bash
+bash -n scripts/migrate-data-uid_test.sh scripts/update_test.sh
+sudo ./scripts/migrate-data-uid_test.sh
+sudo ./scripts/update_test.sh
+```
+
+Notes:
+- Both test suites require root via `sudo` to verify real UID/GID ownership and permissions inside temporary directories (`mktemp -d`).
+- `scripts/update_test.sh` uses a self-contained mock `docker` binary and does not require a live Docker daemon.
 
 ## Web Verification
 
