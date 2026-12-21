@@ -227,14 +227,12 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("settings-%d", time.Now().UnixNano())
 	actor := "admin.settings." + tag + "@example.invalid"
-	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestSessionTokenForActor(t, s, actor, "admin")
 
 	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
 		var body []byte
 		if payload != nil {
+			var err error
 			body, err = json.Marshal(payload)
 			if err != nil {
 				t.Fatal(err)
@@ -244,7 +242,7 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
@@ -351,10 +349,7 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 
 	tag := fmt.Sprintf("tz-%d", time.Now().UnixNano())
 	actor := "tz.auditor." + tag + "@example.invalid"
-	token, err := signJWTWithActor(s.jwtKey, actor, "admin")
-	if err != nil {
-		t.Fatal(err)
-	}
+	token := issueTestSessionTokenForActor(t, s, actor, "admin")
 
 	cst := time.FixedZone("Asia/Shanghai", 8*3600)
 	samples := []struct {
@@ -394,7 +389,7 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 	toBeforeParam := time.Date(2026, 12, 22, 0, 0, 0, 0, cst).UTC().Format(time.RFC3339)
 	req := httptest.NewRequest(http.MethodGet,
 		fmt.Sprintf("/api/governance/audit-events?actor=%s&from=%s&to_before=%s", actor, fromParam, toBeforeParam), nil)
-	req.Header.Set("Authorization", "Bearer "+token)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
