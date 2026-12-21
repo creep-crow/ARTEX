@@ -128,4 +128,55 @@ func TestExportTrafficHARHandlerRedactsByDefault(t *testing.T) {
 			t.Errorf("expected redacted HAR to contain %q", want)
 		}
 	}
+
+	// Also verify binary request/response containing synthetic PII are omitted
+	// with explicit comments and neither plaintext nor base64 bytes leak.
+	const binID = "ex-synthetic-bin-1"
+	binReq := []byte("%PDF-1.7\n\x00Holder=ZhaoLiu_Synthetic_5501;ID=110105198808085555\n%%EOF")
+	binResp := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00}
+	binResp = append(binResp, []byte("Phone=13900139555;Email=zhaoliu.fake@example.invalid")...)
+	_, err = tr.DB().Exec(
+		`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		binID, time.Now().Unix(), "files.example.test", "POST", "/upload",
+		"https://files.example.test/upload",
+		200, "image/png", len(binReq), len(binResp), "",
+	)
+	if err != nil {
+		t.Fatalf("insert binary exchange: %v", err)
+	}
+	_, err = tr.DB().Exec(
+		`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body) VALUES(?,?,?,?,?)`,
+		binID,
+		"POST /upload HTTP/1.1\nHost: files.example.test\nContent-Type: application/pdf",
+		binReq,
+		"HTTP/1.1 200 OK\nContent-Type: image/png",
+		binResp,
+	)
+	if err != nil {
+		t.Fatalf("insert binary exchange_bodies: %v", err)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/traffic/export/har", strings.NewReader(`{"ids":["`+binID+`"]}`))
+	srv.exportTrafficHAR(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("binary export status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	binHAR := rec.Body.String()
+	for _, pii := range []string{
+		"ZhaoLiu_Synthetic_5501",
+		"110105198808085555",
+		"13900139555",
+		"zhaoliu.fake@example.invalid",
+	} {
+		if strings.Contains(binHAR, pii) {
+			t.Errorf("HTTP HAR export leaked synthetic binary PII %q", pii)
+		}
+	}
+	if strings.Contains(binHAR, `"encoding":"base64"`) {
+		t.Errorf("HTTP HAR export unexpectedly emitted base64 encoding for binary body")
+	}
+	if !strings.Contains(binHAR, traffic.BinaryOmitReason) {
+		t.Errorf("HTTP HAR export missing binary omission reason %q", traffic.BinaryOmitReason)
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,7 +112,7 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 			return err
 		}
 		summary := fmt.Sprintf(
-			"Default redaction omitted %d body(ies) that exceeded the %d-byte safe redaction limit or could not be reliably parsed; see entry comments for details.",
+			"Default redaction omitted %d body(ies) that were binary, exceeded the %d-byte safe redaction limit, or could not be reliably parsed; see entry comments for details.",
 			omittedBodies, MaxRedactBodyBytes,
 		)
 		if err := writeJSONField(bw, `,"comment":`, summary); err != nil {
@@ -279,45 +278,59 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) 
 	var entryComments []string
 	omittedCount := 0
 
-	reqBinary := src.reqLen > 0 && isBinaryBody(reqMime, src.reqPreview)
+	reqBinary := src.reqLen > 0 && isBinaryForRedaction(reqMime, src.reqPreview)
 	reqReader := src.reqReader
 	reqBodySize := src.reqLen
 	reqOmitted := false
 	reqOmitComment := ""
-	if src.reqLen > 0 && !reqBinary {
-		redactedRes, rerr := RedactStream(src.reqReader, reqMime)
-		if rerr != nil {
-			return false, 0, rerr
-		}
-		if redactedRes.Omitted {
+	if src.reqLen > 0 {
+		if reqBinary {
 			reqOmitted = true
-			reqOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+			reqOmitComment = "Body omitted from redacted HAR export: " + BinaryOmitReason
 			entryComments = append(entryComments, "request "+reqOmitComment)
 			omittedCount++
 		} else {
-			reqReader = redactedRes.Reader
-			reqBodySize = redactedRes.Size
+			redactedRes, rerr := RedactStream(src.reqReader, reqMime)
+			if rerr != nil {
+				return false, 0, rerr
+			}
+			if redactedRes.Omitted {
+				reqOmitted = true
+				reqOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+				entryComments = append(entryComments, "request "+reqOmitComment)
+				omittedCount++
+			} else {
+				reqReader = redactedRes.Reader
+				reqBodySize = redactedRes.Size
+			}
 		}
 	}
 
-	respBinary := src.respLen > 0 && isBinaryBody(respMime, src.respPreview)
+	respBinary := src.respLen > 0 && isBinaryForRedaction(respMime, src.respPreview)
 	respReader := src.respReader
 	respBodySize := src.respLen
 	respOmitted := false
 	respOmitComment := ""
-	if src.respLen > 0 && !respBinary {
-		redactedRes, rerr := RedactStream(src.respReader, respMime)
-		if rerr != nil {
-			return false, 0, rerr
-		}
-		if redactedRes.Omitted {
+	if src.respLen > 0 {
+		if respBinary {
 			respOmitted = true
-			respOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+			respOmitComment = "Body omitted from redacted HAR export: " + BinaryOmitReason
 			entryComments = append(entryComments, "response "+respOmitComment)
 			omittedCount++
 		} else {
-			respReader = redactedRes.Reader
-			respBodySize = redactedRes.Size
+			redactedRes, rerr := RedactStream(src.respReader, respMime)
+			if rerr != nil {
+				return false, 0, rerr
+			}
+			if redactedRes.Omitted {
+				respOmitted = true
+				respOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+				entryComments = append(entryComments, "response "+respOmitComment)
+				omittedCount++
+			} else {
+				respReader = redactedRes.Reader
+				respBodySize = redactedRes.Size
+			}
 		}
 	}
 
@@ -370,14 +383,8 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) 
 			if _, err := bw.WriteString(`,"text":`); err != nil {
 				return false, 0, err
 			}
-			if reqBinary {
-				if err := writeJSONBase64Reader(bw, reqReader); err != nil {
-					return false, 0, err
-				}
-			} else {
-				if err := writeJSONStringReader(bw, reqReader); err != nil {
-					return false, 0, err
-				}
+			if err := writeJSONStringReader(bw, reqReader); err != nil {
+				return false, 0, err
 			}
 		}
 		if err := bw.WriteByte('}'); err != nil {
@@ -412,13 +419,6 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) 
 	}
 	if respOmitted {
 		if err := writeJSONField(bw, `,"comment":`, respOmitComment); err != nil {
-			return false, 0, err
-		}
-	} else if respBinary {
-		if _, err := bw.WriteString(`,"encoding":"base64","text":`); err != nil {
-			return false, 0, err
-		}
-		if err := writeJSONBase64Reader(bw, respReader); err != nil {
 			return false, 0, err
 		}
 	} else {
@@ -460,21 +460,6 @@ func writeJSONField(bw *bufio.Writer, prefix string, v any) error {
 	}
 	_, err = bw.Write(b)
 	return err
-}
-
-func writeJSONBase64Reader(bw *bufio.Writer, r io.Reader) error {
-	if err := bw.WriteByte('"'); err != nil {
-		return err
-	}
-	enc := base64.NewEncoder(base64.StdEncoding, bw)
-	if _, err := io.Copy(enc, r); err != nil {
-		_ = enc.Close()
-		return err
-	}
-	if err := enc.Close(); err != nil {
-		return err
-	}
-	return bw.WriteByte('"')
 }
 
 func parseHARHead(head string, isReq bool, rawURL, fallbackHost string) (string, []harNameValue) {

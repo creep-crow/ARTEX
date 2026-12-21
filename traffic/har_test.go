@@ -25,7 +25,7 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 	f1.Response.Header.Add("Set-Cookie", "sid=xyz789; Path=/; HttpOnly")
 	tr.record(f1)
 
-	// 2) Binary response body (PNG magic + NUL bytes) to verify base64 encoding.
+	// 2) Binary response body (PNG magic + NUL bytes) must be omitted from default redacted HAR.
 	binBody := append([]byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02}, bytes.Repeat([]byte{0xff, 0x00}, 150*1024)...)
 	f2 := newFlow("cdn.example.test", "GET", "/logo.png", nil, binBody, withRespType("image/png"))
 	tr.record(f2)
@@ -51,11 +51,13 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 	var har struct {
 		Log struct {
 			Version string `json:"version"`
+			Comment string `json:"comment"`
 			Creator struct {
 				Name string `json:"name"`
 			} `json:"creator"`
 			Entries []struct {
 				StartedDateTime string `json:"startedDateTime"`
+				Comment         string `json:"comment"`
 				Request         struct {
 					Method      string         `json:"method"`
 					URL         string         `json:"url"`
@@ -66,6 +68,7 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 					PostData    *struct {
 						MimeType string `json:"mimeType"`
 						Text     string `json:"text"`
+						Comment  string `json:"comment"`
 					} `json:"postData"`
 				} `json:"request"`
 				Response struct {
@@ -77,6 +80,7 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 						MimeType string `json:"mimeType"`
 						Encoding string `json:"encoding"`
 						Text     string `json:"text"`
+						Comment  string `json:"comment"`
 					} `json:"content"`
 				} `json:"response"`
 			} `json:"entries"`
@@ -126,15 +130,24 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 	}
 
 	entry2 := har.Log.Entries[e2]
-	if entry2.Response.Content.Encoding != "base64" {
-		t.Fatalf("entry2 encoding = %q, want base64", entry2.Response.Content.Encoding)
+	if entry2.Response.Content.Encoding != "" || entry2.Response.Content.Text != "" {
+		t.Fatalf("entry2 binary body should be omitted, got encoding=%q textLen=%d", entry2.Response.Content.Encoding, len(entry2.Response.Content.Text))
 	}
-	decoded, err := base64.StdEncoding.DecodeString(entry2.Response.Content.Text)
-	if err != nil {
-		t.Fatalf("base64 decode failed: %v", err)
+	if entry2.Response.Content.Size != int64(len(binBody)) {
+		t.Fatalf("entry2 content.size = %d, want %d", entry2.Response.Content.Size, len(binBody))
 	}
-	if !bytes.Equal(decoded, binBody) {
-		t.Fatalf("binary blob mismatch: len=%d want=%d", len(decoded), len(binBody))
+	if !strings.Contains(entry2.Response.Content.Comment, BinaryOmitReason) {
+		t.Fatalf("entry2 content.comment = %q, want %q", entry2.Response.Content.Comment, BinaryOmitReason)
+	}
+	if !strings.Contains(entry2.Comment, BinaryOmitReason) {
+		t.Fatalf("entry2 entry.comment = %q, want %q", entry2.Comment, BinaryOmitReason)
+	}
+	if !strings.Contains(har.Log.Comment, "omitted 1 body(ies)") || !strings.Contains(har.Log.Comment, "binary") {
+		t.Fatalf("log.comment = %q, want binary omission summary", har.Log.Comment)
+	}
+	binHeadB64 := base64.StdEncoding.EncodeToString(binBody[:24])
+	if strings.Contains(buf.String(), binHeadB64) {
+		t.Fatalf("exported HAR leaked base64 bytes of binary response")
 	}
 
 	// Batch cap check.
@@ -540,5 +553,182 @@ func TestExportHARCrossChunkOversizedAndUnparseableBodies(t *testing.T) {
 	}
 	if !strings.Contains(e3.Comment, "JSON") || !strings.Contains(e3.Comment, "multipart") {
 		t.Errorf("ex3 entry.comment should note JSON and multipart omissions, got %q", e3.Comment)
+	}
+}
+
+func TestExportHAROmitsBinaryBodiesWithSyntheticPII(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// Synthetic personal information embedded inside binary payloads that must
+	// NEVER appear in the exported HAR file (neither raw nor base64-encoded).
+	syntheticPII := []string{
+		"ZhangSan_Synthetic_9901",
+		"11010119900101999X",
+		"13800138999",
+		"zhangsan.fake.pii@example.invalid",
+		"No.88 FakePrivacyRoad Apt 402",
+		"6222021001123456789",
+		"LiSi_Synthetic_8802",
+		"310101199202028888",
+		"lisi.passport.E98765432",
+		"WangWu_Multipart_7703",
+		"440301199503037777",
+	}
+
+	// 1) Binary request upload (application/pdf) + binary response download (image/png, spilled blob).
+	reqPDF := []byte("%PDF-1.7\n\x00\x01\x02Name: ZhangSan_Synthetic_9901\nID: 11010119900101999X\nPhone: 13800138999\nEmail: zhangsan.fake.pii@example.invalid\nAddress: No.88 FakePrivacyRoad Apt 402\n%%EOF")
+	respPNG := append(
+		[]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00},
+		[]byte("tEXtProfile\x00Card:6222021001123456789;Holder:ZhangSan_Synthetic_9901")...,
+	)
+	respPNG = append(respPNG, bytes.Repeat([]byte{0x00, 0xfe, 0xed}, 60*1024)...) // spilled binary blob
+	f1 := newFlow("files.example.test", "POST", "/v1/upload-id", reqPDF, respPNG, withRespType("image/png"))
+	f1.Request.Header.Set("Content-Type", "application/pdf")
+	tr.record(f1)
+
+	// 2) Mislabeled text/plain request & response containing NUL bytes + synthetic PII
+	// (tests both inline NUL detection and spilled binary detection).
+	mislabeledReq := append(bytes.Repeat([]byte("A"), 700), []byte("\x00User=LiSi_Synthetic_8802;GovID=310101199202028888")...)
+	mislabeledResp := append([]byte{0x50, 0x4b, 0x03, 0x04, 0x00}, []byte("Passport=lisi.passport.E98765432")...)
+	mislabeledResp = append(mislabeledResp, bytes.Repeat([]byte{0x00, 0x42}, 50*1024)...)
+	f2 := newFlow("files.example.test", "POST", "/v1/mislabeled-bin", mislabeledReq, mislabeledResp, withRespType("text/plain"))
+	f2.Request.Header.Set("Content-Type", "text/plain")
+	tr.record(f2)
+
+	// 3) Multipart form upload carrying a binary PDF attachment with synthetic PII.
+	mpBody := []byte(strings.Join([]string{
+		"--mpbound99",
+		`Content-Disposition: form-data; name="note"`,
+		"",
+		"normal_note",
+		"--mpbound99",
+		`Content-Disposition: form-data; name="attachment"; filename="id-scan.pdf"`,
+		"Content-Type: application/pdf",
+		"",
+		"%PDF-1.4\nOwner: WangWu_Multipart_7703\nGovID: 440301199503037777\n%%EOF",
+		"--mpbound99--",
+		"",
+	}, "\r\n"))
+	f3 := newFlow("files.example.test", "POST", "/v1/multipart-upload", mpBody, []byte(`{"status":"received"}`), withRespType("application/json"))
+	f3.Request.Header.Set("Content-Type", "multipart/form-data; boundary=mpbound99")
+	tr.record(f3)
+
+	rows, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "ts", Order: "asc"}, 0, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("Page() = %d, err=%v", len(rows), err)
+	}
+
+	var buf bytes.Buffer
+	if err := tr.ExportHAR(context.Background(), []string{rows[0].ID, rows[1].ID, rows[2].ID}, &buf); err != nil {
+		t.Fatalf("ExportHAR() error = %v", err)
+	}
+	rawHAR := buf.String()
+
+	// Check final HAR file contains NO synthetic PII in plaintext or base64 forms.
+	for _, pii := range syntheticPII {
+		if strings.Contains(rawHAR, pii) {
+			t.Errorf("exported HAR leaked plaintext synthetic PII %q", pii)
+		}
+		// Check standard & raw base64 encodings of the PII string (and shifted slices
+		// to catch base64 alignment offsets).
+		b := []byte(pii)
+		for offset := 0; offset < 3 && offset+6 <= len(b); offset++ {
+			sub := b[offset : len(b)-((len(b)-offset)%3)]
+			if len(sub) < 6 {
+				continue
+			}
+			enc := base64.StdEncoding.EncodeToString(sub)
+			if strings.Contains(rawHAR, enc) {
+				t.Errorf("exported HAR leaked base64-encoded synthetic PII %q (offset %d: %q)", pii, offset, enc)
+			}
+		}
+	}
+	// Also verify whole-payload base64 prefixes never appear.
+	for name, sample := range map[string][]byte{
+		"reqPDF":         reqPDF,
+		"respPNG":        respPNG[:64],
+		"mislabeledReq":  mislabeledReq[700:],
+		"mislabeledResp": mislabeledResp[:64],
+	} {
+		if b64 := base64.StdEncoding.EncodeToString(sample); strings.Contains(rawHAR, b64) {
+			t.Errorf("exported HAR leaked base64 bytes for %s", name)
+		}
+	}
+
+	var har struct {
+		Log struct {
+			Comment string `json:"comment"`
+			Entries []struct {
+				Comment string `json:"comment"`
+				Request struct {
+					URL      string `json:"url"`
+					PostData *struct {
+						MimeType string `json:"mimeType"`
+						Text     string `json:"text"`
+						Comment  string `json:"comment"`
+					} `json:"postData"`
+				} `json:"request"`
+				Response struct {
+					Content struct {
+						Size     int64  `json:"size"`
+						MimeType string `json:"mimeType"`
+						Encoding string `json:"encoding"`
+						Text     string `json:"text"`
+						Comment  string `json:"comment"`
+					} `json:"content"`
+				} `json:"response"`
+			} `json:"entries"`
+		} `json:"log"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &har); err != nil {
+		t.Fatalf("exported HAR is not valid JSON: %v", err)
+	}
+	if !strings.Contains(har.Log.Comment, "omitted 5 body(ies)") || !strings.Contains(har.Log.Comment, "binary") {
+		t.Errorf("expected top-level log.comment to note 5 omitted bodies including binary, got %q", har.Log.Comment)
+	}
+
+	byPath := make(map[string]int, 3)
+	for i, e := range har.Log.Entries {
+		switch {
+		case strings.Contains(e.Request.URL, "/v1/upload-id"):
+			byPath["upload-id"] = i
+		case strings.Contains(e.Request.URL, "/v1/mislabeled-bin"):
+			byPath["mislabeled-bin"] = i
+		case strings.Contains(e.Request.URL, "/v1/multipart-upload"):
+			byPath["multipart-upload"] = i
+		}
+	}
+	if len(byPath) != 3 {
+		t.Fatalf("missing expected HAR entries: %+v", byPath)
+	}
+
+	// Exchange 1: both binary request and binary response omitted with explicit comments.
+	e1 := har.Log.Entries[byPath["upload-id"]]
+	if e1.Request.PostData == nil || e1.Request.PostData.Text != "" || !strings.Contains(e1.Request.PostData.Comment, BinaryOmitReason) {
+		t.Errorf("ex1 binary request should be omitted with binary reason, got %+v", e1.Request.PostData)
+	}
+	if e1.Response.Content.Text != "" || e1.Response.Content.Encoding != "" || !strings.Contains(e1.Response.Content.Comment, BinaryOmitReason) {
+		t.Errorf("ex1 binary response should be omitted without base64 encoding, got %+v", e1.Response.Content)
+	}
+	if !strings.Contains(e1.Comment, "request") || !strings.Contains(e1.Comment, "response") || !strings.Contains(e1.Comment, BinaryOmitReason) {
+		t.Errorf("ex1 entry.comment should note omitted binary request and response, got %q", e1.Comment)
+	}
+
+	// Exchange 2: mislabeled text/plain with NUL bytes omitted for both request and response.
+	e2 := har.Log.Entries[byPath["mislabeled-bin"]]
+	if e2.Request.PostData == nil || e2.Request.PostData.Text != "" || !strings.Contains(e2.Request.PostData.Comment, BinaryOmitReason) {
+		t.Errorf("ex2 mislabeled binary request should be omitted, got %+v", e2.Request.PostData)
+	}
+	if e2.Response.Content.Text != "" || e2.Response.Content.Encoding != "" || !strings.Contains(e2.Response.Content.Comment, BinaryOmitReason) {
+		t.Errorf("ex2 mislabeled binary response should be omitted, got %+v", e2.Response.Content)
+	}
+
+	// Exchange 3: multipart with binary PDF attachment omitted, JSON text response preserved.
+	e3 := har.Log.Entries[byPath["multipart-upload"]]
+	if e3.Request.PostData == nil || e3.Request.PostData.Text != "" || !strings.Contains(e3.Request.PostData.Comment, BinaryOmitReason) {
+		t.Errorf("ex3 multipart binary upload should be omitted with binary reason, got %+v", e3.Request.PostData)
+	}
+	if e3.Response.Content.Text != `{"status":"received"}` {
+		t.Errorf("ex3 safe JSON response should be preserved, got %q", e3.Response.Content.Text)
 	}
 }

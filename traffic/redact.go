@@ -283,9 +283,46 @@ func RedactBody(mimeType string, body []byte) []byte {
 	return redacted
 }
 
+// BinaryOmitReason explains why binary bodies are omitted from default
+// shareable HAR exports.
+const BinaryOmitReason = "binary content cannot be reliably redacted"
+
+// extraBinaryTypes covers additional binary document and serialization formats
+// beyond traffic's preview binaryTypes list.
+var extraBinaryTypes = []string{
+	"application/msword",
+	"application/vnd.ms-",
+	"application/vnd.openxmlformats-officedocument.",
+	"application/protobuf",
+	"application/x-protobuf",
+	"application/grpc",
+	"application/msgpack",
+	"application/cbor",
+	"application/bson",
+}
+
+func isBinaryForRedaction(mimeType string, body []byte) bool {
+	if isBinaryBody(mimeType, body) {
+		return true
+	}
+	ct := strings.ToLower(strings.TrimSpace(mimeType))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	for _, p := range extraBinaryTypes {
+		if strings.HasPrefix(ct, p) {
+			return true
+		}
+	}
+	return bytes.IndexByte(body, 0) >= 0
+}
+
 func redactBodyReliable(mimeType string, body []byte) ([]byte, string) {
 	if len(body) == 0 {
 		return body, ""
+	}
+	if isBinaryForRedaction(mimeType, body) {
+		return nil, BinaryOmitReason
 	}
 	rawMime := strings.ToLower(strings.TrimSpace(mimeType))
 	mediaType, params, parseErr := mime.ParseMediaType(mimeType)
@@ -304,10 +341,11 @@ func redactBodyReliable(mimeType string, body []byte) ([]byte, string) {
 		if params["boundary"] == "" {
 			return nil, "multipart body missing boundary parameter and could not be reliably parsed for redaction"
 		}
-		if redacted, ok := redactMultipartBody(body, params["boundary"]); ok {
+		redacted, omitReason := redactMultipartBody(body, params["boundary"])
+		if omitReason == "" {
 			return redacted, ""
 		}
-		return nil, "malformed or truncated multipart body could not be reliably parsed for redaction"
+		return nil, omitReason
 	}
 
 	if mediaType == "application/x-www-form-urlencoded" {
@@ -397,12 +435,13 @@ func redactStringValue(s string) string {
 	return RedactTextPatterns(s)
 }
 
-func redactMultipartBody(body []byte, boundary string) ([]byte, bool) {
+func redactMultipartBody(body []byte, boundary string) ([]byte, string) {
+	const malformedReason = "malformed or truncated multipart body could not be reliably parsed for redaction"
 	mr := multipart.NewReader(bytes.NewReader(body), boundary)
 	var out bytes.Buffer
 	mw := multipart.NewWriter(&out)
 	if err := mw.SetBoundary(boundary); err != nil {
-		return nil, false
+		return nil, malformedReason
 	}
 	for {
 		p, err := mr.NextPart()
@@ -410,31 +449,31 @@ func redactMultipartBody(body []byte, boundary string) ([]byte, bool) {
 			break
 		}
 		if err != nil {
-			return nil, false
+			return nil, malformedReason
 		}
 		data, rerr := io.ReadAll(p)
 		_ = p.Close()
 		if rerr != nil {
-			return nil, false
+			return nil, malformedReason
 		}
 		pw, cerr := mw.CreatePart(p.Header)
 		if cerr != nil {
-			return nil, false
+			return nil, malformedReason
 		}
 		if isSensitiveKey(p.FormName()) {
 			_, _ = pw.Write([]byte(RedactedPlaceholder))
 		} else {
 			redactedPart, omitReason := redactBodyReliable(p.Header.Get("Content-Type"), data)
 			if omitReason != "" {
-				return nil, false
+				return nil, "multipart part omitted: " + omitReason
 			}
 			_, _ = pw.Write(redactedPart)
 		}
 	}
 	if err := mw.Close(); err != nil {
-		return nil, false
+		return nil, malformedReason
 	}
-	return out.Bytes(), true
+	return out.Bytes(), ""
 }
 
 // RedactedStreamResult describes the outcome of redacting a text body stream.
