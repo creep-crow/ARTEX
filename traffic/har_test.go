@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,7 +19,8 @@ func TestExportHARStreamingAndSpilledBlobs(t *testing.T) {
 	// 1) Text exchange with spilled request and response bodies, cookies, query string.
 	bigReq := bytes.Repeat([]byte("req-chunk-"), 30*1024)   // ~300 KiB
 	bigResp := bytes.Repeat([]byte("resp-chunk-"), 30*1024) // ~330 KiB
-	f1 := newFlow("api.example.test", "POST", "/v1/items?page=2&tag=a%20b", bigReq, bigResp, withRespType("application/json"))
+	f1 := newFlow("api.example.test", "POST", "/v1/items?page=2&tag=a%20b", bigReq, bigResp, withRespType("text/plain"))
+	f1.Request.Header.Set("Content-Type", "text/plain")
 	f1.Request.Header.Set("Cookie", "sid=abc123; theme=dark")
 	f1.Response.Header.Add("Set-Cookie", "sid=xyz789; Path=/; HttpOnly")
 	tr.record(f1)
@@ -243,5 +245,300 @@ func TestExportHARDefaultRedactionSyntheticSecrets(t *testing.T) {
 		if !strings.Contains(rawHAR, want) {
 			t.Errorf("expected redacted HAR to contain %q", want)
 		}
+	}
+}
+
+// chunkedTestReader forces small/fixed Read sizes to exercise cross-boundary
+// stream handling without relying on a single Read returning the whole payload.
+type chunkedTestReader struct {
+	r         io.Reader
+	chunkSize int
+}
+
+func (c *chunkedTestReader) Read(p []byte) (int, error) {
+	if len(p) > c.chunkSize {
+		p = p[:c.chunkSize]
+	}
+	return c.r.Read(p)
+}
+
+// buildSyntheticLongSecret constructs a deterministic synthetic secret of at
+// least targetLen bytes made of unique indexed segments, returning the full
+// secret and representative fragments (start, quarter, middle, three-quarter,
+// end) to verify neither the full secret nor any fragment leaks.
+func buildSyntheticLongSecret(tag string, targetLen int) (string, []string) {
+	var b strings.Builder
+	var segs []string
+	for i := 0; b.Len() < targetLen; i++ {
+		seg := fmt.Sprintf("FAKE_%s_SEG_%05d_", tag, i)
+		b.WriteString(seg)
+		segs = append(segs, seg)
+	}
+	full := b.String()
+	fragments := []string{
+		full,
+		segs[0],
+		segs[len(segs)/4],
+		segs[len(segs)/2],
+		segs[(3*len(segs))/4],
+		segs[len(segs)-1],
+	}
+	return full, fragments
+}
+
+func assertNoSecretFragments(t *testing.T, output string, label string, fragments []string) {
+	t.Helper()
+	for i, frag := range fragments {
+		if strings.Contains(output, frag) {
+			preview := frag
+			if len(preview) > 48 {
+				preview = preview[:48] + "..."
+			}
+			t.Errorf("%s leaked synthetic secret fragment #%d (%q)", label, i, preview)
+		}
+	}
+}
+
+func TestRedactStreamCrossBoundaryAndOversizedFields(t *testing.T) {
+	// 1) Cross-chunk oversized sensitive JSON & plain-text fields within limit.
+	longJSONSecret, jsonFrags := buildSyntheticLongSecret("JSONTOK", 100*1024)
+	longBearerSecret, bearerFrags := buildSyntheticLongSecret("BEARER", 100*1024)
+	longPEMSecret, pemFrags := buildSyntheticLongSecret("PEMKEY", 100*1024)
+
+	jsonPayload := fmt.Sprintf(`{"safe":"keep_json_ok","pad":"%s","access_token":"%s"}`, strings.Repeat("a", 65000), longJSONSecret)
+	for _, chunkSize := range []int{257, 64 * 1024} {
+		res, err := RedactStream(&chunkedTestReader{r: strings.NewReader(jsonPayload), chunkSize: chunkSize}, "application/json")
+		if err != nil {
+			t.Fatalf("RedactStream(json, chunk=%d) error = %v", chunkSize, err)
+		}
+		if res.Omitted {
+			t.Fatalf("RedactStream(json, chunk=%d) unexpectedly omitted valid JSON: %s", chunkSize, res.OmitReason)
+		}
+		outBytes, err := io.ReadAll(res.Reader)
+		if err != nil {
+			t.Fatalf("ReadAll(json, chunk=%d) error = %v", chunkSize, err)
+		}
+		out := string(outBytes)
+		assertNoSecretFragments(t, out, fmt.Sprintf("json(chunk=%d)", chunkSize), jsonFrags)
+		if !strings.Contains(out, `"access_token":"[REDACTED]"`) || !strings.Contains(out, `"safe":"keep_json_ok"`) {
+			t.Errorf("json(chunk=%d) did not preserve structure/redaction marker", chunkSize)
+		}
+	}
+
+	plainPayload := strings.Repeat("p", 65000) +
+		"\nAuthorization: Bearer " + longBearerSecret +
+		"\n-----BEGIN PRIVATE KEY-----\n" + longPEMSecret + "\n-----END PRIVATE KEY-----\nkeep_plain_ok"
+	res, err := RedactStream(&chunkedTestReader{r: strings.NewReader(plainPayload), chunkSize: 64 * 1024}, "text/plain")
+	if err != nil {
+		t.Fatalf("RedactStream(plain) error = %v", err)
+	}
+	if res.Omitted {
+		t.Fatalf("RedactStream(plain) unexpectedly omitted valid plain text: %s", res.OmitReason)
+	}
+	plainOutBytes, err := io.ReadAll(res.Reader)
+	if err != nil {
+		t.Fatalf("ReadAll(plain) error = %v", err)
+	}
+	plainOut := string(plainOutBytes)
+	assertNoSecretFragments(t, plainOut, "plain(Bearer)", bearerFrags)
+	assertNoSecretFragments(t, plainOut, "plain(PEM)", pemFrags)
+	if !strings.Contains(plainOut, "Bearer [REDACTED]") || !strings.Contains(plainOut, "keep_plain_ok") {
+		t.Errorf("plain output missing expected redaction placeholder or safe marker")
+	}
+
+	// 2) Oversized body exceeding MaxRedactBodyBytes must be omitted completely.
+	oversizedSecret, _ := buildSyntheticLongSecret("OVERLIMIT", 100*1024)
+	oversized := strings.Repeat("x", int(MaxRedactBodyBytes)-50*1024) + "password=" + oversizedSecret + strings.Repeat("y", 100*1024)
+	overRes, err := RedactStream(&chunkedTestReader{r: strings.NewReader(oversized), chunkSize: 64 * 1024}, "text/plain")
+	if err != nil {
+		t.Fatalf("RedactStream(oversized) error = %v", err)
+	}
+	if !overRes.Omitted || overRes.OmitReason == "" || overRes.Reader != nil {
+		t.Fatalf("expected oversized body to be omitted with reason and nil reader, got %+v", overRes)
+	}
+
+	// 3) Malformed/truncated JSON and multipart bodies must be omitted completely.
+	truncJSON := `{"user":"alice","password":"FAKE_TRUNC_JSON_SECRET_VALUE`
+	truncJSONRes, err := RedactStream(strings.NewReader(truncJSON), "application/json")
+	if err != nil {
+		t.Fatalf("RedactStream(truncJSON) error = %v", err)
+	}
+	if !truncJSONRes.Omitted || truncJSONRes.OmitReason == "" {
+		t.Fatalf("expected truncated JSON body to be omitted, got %+v", truncJSONRes)
+	}
+
+	truncMultipart := "--bound123\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nFAKE_TRUNC_MP_SECRET_VALUE"
+	truncMPRes, err := RedactStream(strings.NewReader(truncMultipart), "multipart/form-data; boundary=bound123")
+	if err != nil {
+		t.Fatalf("RedactStream(truncMultipart) error = %v", err)
+	}
+	if !truncMPRes.Omitted || truncMPRes.OmitReason == "" {
+		t.Fatalf("expected truncated multipart body to be omitted, got %+v", truncMPRes)
+	}
+
+	missingBoundRes, err := RedactStream(strings.NewReader(truncMultipart), "multipart/form-data")
+	if err != nil {
+		t.Fatalf("RedactStream(missingBound) error = %v", err)
+	}
+	if !missingBoundRes.Omitted || missingBoundRes.OmitReason == "" {
+		t.Fatalf("expected multipart body without boundary to be omitted, got %+v", missingBoundRes)
+	}
+}
+
+func TestExportHARCrossChunkOversizedAndUnparseableBodies(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// Exchange 1: Spilled blobs within MaxRedactBodyBytes containing >64 KiB
+	// synthetic secrets that straddle 64 KiB read boundaries.
+	reqLongSecret, reqLongFrags := buildSyntheticLongSecret("EX1_JSON_SECRET", 100*1024)
+	respLongBearer, respBearerFrags := buildSyntheticLongSecret("EX1_BEARER_TOK", 100*1024)
+	respLongPEM, respPEMFrags := buildSyntheticLongSecret("EX1_PEM_KEY", 100*1024)
+
+	ex1Req := []byte(fmt.Sprintf(`{"user":"alice_safe","pad":"%s","client_secret":"%s"}`, strings.Repeat("p", 64*1024), reqLongSecret))
+	ex1Resp := []byte(strings.Repeat("q", 64*1024) +
+		"\nBearer " + respLongBearer +
+		"\n-----BEGIN RSA PRIVATE KEY-----\n" + respLongPEM + "\n-----END RSA PRIVATE KEY-----\nkeep_ex1_ok")
+	f1 := newFlow("api.example.test", "POST", "/v1/cross-chunk", ex1Req, ex1Resp, withRespType("text/plain"))
+	f1.Request.Header.Set("Content-Type", "application/json")
+	tr.record(f1)
+
+	// Exchange 2: Oversized (> MaxRedactBodyBytes) spilled request and response
+	// bodies with synthetic secrets spanning both 64 KiB and 4 MiB boundaries.
+	ex2ReqSecret64K, ex2ReqFrags64K := buildSyntheticLongSecret("EX2_REQ_64K", 100*1024)
+	ex2ReqSecret4M, ex2ReqFrags4M := buildSyntheticLongSecret("EX2_REQ_4M", 100*1024)
+	ex2RespSecret4M, ex2RespFrags4M := buildSyntheticLongSecret("EX2_RESP_4M", 100*1024)
+
+	ex2Req := make([]byte, 0, int(MaxRedactBodyBytes)+256*1024)
+	ex2Req = append(ex2Req, bytes.Repeat([]byte("a"), 60*1024)...)
+	ex2Req = append(ex2Req, []byte("token="+ex2ReqSecret64K+"&")...)
+	padTo4M := int(MaxRedactBodyBytes) - len(ex2Req) - 20*1024
+	if padTo4M > 0 {
+		ex2Req = append(ex2Req, bytes.Repeat([]byte("b"), padTo4M)...)
+	}
+	ex2Req = append(ex2Req, []byte("password="+ex2ReqSecret4M+"&tail=1")...)
+
+	ex2Resp := make([]byte, 0, int(MaxRedactBodyBytes)+256*1024)
+	ex2Resp = append(ex2Resp, []byte(`{"pad":"`)...)
+	ex2Resp = append(ex2Resp, bytes.Repeat([]byte("c"), int(MaxRedactBodyBytes)-40*1024)...)
+	ex2Resp = append(ex2Resp, []byte(`","access_token":"`+ex2RespSecret4M+`"}`)...)
+
+	f2 := newFlow("api.example.test", "POST", "/v1/oversized", ex2Req, ex2Resp, withRespType("application/json"))
+	f2.Request.Header.Set("Content-Type", "text/plain")
+	tr.record(f2)
+
+	// Exchange 3: Unparseable/truncated JSON request and truncated multipart response.
+	ex3JSONSecret, ex3JSONFrags := buildSyntheticLongSecret("EX3_TRUNC_JSON", 4096)
+	ex3MPSecret, ex3MPFrags := buildSyntheticLongSecret("EX3_TRUNC_MP", 4096)
+	ex3Req := []byte(`{"user":"bob","password":"` + ex3JSONSecret)
+	ex3Resp := []byte("--testbound\r\nContent-Disposition: form-data; name=\"api_key\"\r\n\r\n" + ex3MPSecret)
+
+	f3 := newFlow("api.example.test", "POST", "/v1/malformed", ex3Req, ex3Resp, withRespType("multipart/form-data; boundary=testbound"))
+	f3.Request.Header.Set("Content-Type", "application/json")
+	tr.record(f3)
+
+	rows, _, err := tr.Page(PageQuery{RespMin: -1, RespMax: -1, Sort: "ts", Order: "asc"}, 0, 10)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("Page() = %d, err=%v", len(rows), err)
+	}
+
+	var buf bytes.Buffer
+	if err := tr.ExportHAR(context.Background(), []string{rows[0].ID, rows[1].ID, rows[2].ID}, &buf); err != nil {
+		t.Fatalf("ExportHAR() error = %v", err)
+	}
+	rawHAR := buf.String()
+
+	// Verify NO synthetic secret OR fragment leaked anywhere in the final HAR artifact.
+	assertNoSecretFragments(t, rawHAR, "HAR(ex1 req JSON)", reqLongFrags)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex1 resp Bearer)", respBearerFrags)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex1 resp PEM)", respPEMFrags)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex2 req 64K)", ex2ReqFrags64K)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex2 req 4M)", ex2ReqFrags4M)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex2 resp 4M)", ex2RespFrags4M)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex3 trunc JSON)", ex3JSONFrags)
+	assertNoSecretFragments(t, rawHAR, "HAR(ex3 trunc multipart)", ex3MPFrags)
+
+	var har struct {
+		Log struct {
+			Comment string `json:"comment"`
+			Entries []struct {
+				Comment string `json:"comment"`
+				Request struct {
+					URL      string `json:"url"`
+					PostData *struct {
+						MimeType string `json:"mimeType"`
+						Text     string `json:"text"`
+						Comment  string `json:"comment"`
+					} `json:"postData"`
+				} `json:"request"`
+				Response struct {
+					Content struct {
+						Size     int64  `json:"size"`
+						MimeType string `json:"mimeType"`
+						Text     string `json:"text"`
+						Comment  string `json:"comment"`
+					} `json:"content"`
+				} `json:"response"`
+			} `json:"entries"`
+		} `json:"log"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &har); err != nil {
+		t.Fatalf("exported HAR is not valid JSON: %v", err)
+	}
+	if len(har.Log.Entries) != 3 {
+		t.Fatalf("entries len = %d, want 3", len(har.Log.Entries))
+	}
+	if !strings.Contains(har.Log.Comment, "omitted 4 body(ies)") {
+		t.Errorf("expected top-level log.comment to note 4 omitted bodies, got %q", har.Log.Comment)
+	}
+
+	byPath := make(map[string]int, 3)
+	for i, e := range har.Log.Entries {
+		switch {
+		case strings.Contains(e.Request.URL, "/v1/cross-chunk"):
+			byPath["cross-chunk"] = i
+		case strings.Contains(e.Request.URL, "/v1/oversized"):
+			byPath["oversized"] = i
+		case strings.Contains(e.Request.URL, "/v1/malformed"):
+			byPath["malformed"] = i
+		}
+	}
+	if len(byPath) != 3 {
+		t.Fatalf("missing expected HAR entries: %+v", byPath)
+	}
+
+	// Exchange 1: redacted cleanly, not omitted.
+	e1 := har.Log.Entries[byPath["cross-chunk"]]
+	if e1.Comment != "" {
+		t.Errorf("ex1 unexpected entry comment: %q", e1.Comment)
+	}
+	if e1.Request.PostData == nil || !strings.Contains(e1.Request.PostData.Text, `"client_secret":"[REDACTED]"`) || !strings.Contains(e1.Request.PostData.Text, `"user":"alice_safe"`) {
+		t.Errorf("ex1 request postData not properly redacted")
+	}
+	if !strings.Contains(e1.Response.Content.Text, "Bearer [REDACTED]") || !strings.Contains(e1.Response.Content.Text, "keep_ex1_ok") {
+		t.Errorf("ex1 response content not properly redacted")
+	}
+
+	// Exchange 2: oversized request and response bodies omitted and noted.
+	e2 := har.Log.Entries[byPath["oversized"]]
+	if e2.Request.PostData == nil || e2.Request.PostData.Text != "" || !strings.Contains(e2.Request.PostData.Comment, "omitted") {
+		t.Errorf("ex2 request body should be omitted with comment, got %+v", e2.Request.PostData)
+	}
+	if e2.Response.Content.Text != "" || !strings.Contains(e2.Response.Content.Comment, "omitted") {
+		t.Errorf("ex2 response body should be omitted with comment, got %+v", e2.Response.Content)
+	}
+	if !strings.Contains(e2.Comment, "request") || !strings.Contains(e2.Comment, "response") {
+		t.Errorf("ex2 entry.comment should note omitted request and response bodies, got %q", e2.Comment)
+	}
+
+	// Exchange 3: malformed JSON and truncated multipart bodies omitted and noted.
+	e3 := har.Log.Entries[byPath["malformed"]]
+	if e3.Request.PostData == nil || e3.Request.PostData.Text != "" || !strings.Contains(e3.Request.PostData.Comment, "JSON") {
+		t.Errorf("ex3 malformed JSON request should be omitted with JSON comment, got %+v", e3.Request.PostData)
+	}
+	if e3.Response.Content.Text != "" || !strings.Contains(e3.Response.Content.Comment, "multipart") {
+		t.Errorf("ex3 truncated multipart response should be omitted with multipart comment, got %+v", e3.Response.Content)
+	}
+	if !strings.Contains(e3.Comment, "JSON") || !strings.Contains(e3.Comment, "multipart") {
+		t.Errorf("ex3 entry.comment should note JSON and multipart omissions, got %q", e3.Comment)
 	}
 }

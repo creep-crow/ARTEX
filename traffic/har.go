@@ -89,6 +89,7 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 		return err
 	}
 	written := 0
+	omittedBodies := 0
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -98,16 +99,33 @@ func (t *Traffic) ExportHAR(ctx context.Context, ids []string, w io.Writer) erro
 				return err
 			}
 		}
-		ok, err := t.writeHAREntry(bw, id)
+		ok, omitted, err := t.writeHAREntry(bw, id)
 		if err != nil {
 			return err
 		}
 		if ok {
 			written++
+			omittedBodies += omitted
 		}
 	}
-	if _, err := bw.WriteString(`]}}`); err != nil {
-		return err
+	if omittedBodies > 0 {
+		if err := bw.WriteByte(']'); err != nil {
+			return err
+		}
+		summary := fmt.Sprintf(
+			"Default redaction omitted %d body(ies) that exceeded the %d-byte safe redaction limit or could not be reliably parsed; see entry comments for details.",
+			omittedBodies, MaxRedactBodyBytes,
+		)
+		if err := writeJSONField(bw, `,"comment":`, summary); err != nil {
+			return err
+		}
+		if _, err := bw.WriteString(`}}`); err != nil {
+			return err
+		}
+	} else {
+		if _, err := bw.WriteString(`]}}`); err != nil {
+			return err
+		}
 	}
 	return bw.Flush()
 }
@@ -223,13 +241,13 @@ func (t *Traffic) openHARExchange(id string) (*harExchangeSource, error) {
 	return src, nil
 }
 
-func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
+func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, int, error) {
 	src, err := t.openHARExchange(id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, 0, nil
 	}
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer src.close()
 
@@ -258,31 +276,48 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 		redirectURL = RedactURL(headerValue(respHeaders, "location"))
 	}
 
+	var entryComments []string
+	omittedCount := 0
+
 	reqBinary := src.reqLen > 0 && isBinaryBody(reqMime, src.reqPreview)
 	reqReader := src.reqReader
 	reqBodySize := src.reqLen
+	reqOmitted := false
+	reqOmitComment := ""
 	if src.reqLen > 0 && !reqBinary {
-		redactedReader, redactedSize, rerr := RedactStream(src.reqReader, reqMime)
+		redactedRes, rerr := RedactStream(src.reqReader, reqMime)
 		if rerr != nil {
-			return false, rerr
+			return false, 0, rerr
 		}
-		reqReader = redactedReader
-		if redactedSize >= 0 {
-			reqBodySize = redactedSize
+		if redactedRes.Omitted {
+			reqOmitted = true
+			reqOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+			entryComments = append(entryComments, "request "+reqOmitComment)
+			omittedCount++
+		} else {
+			reqReader = redactedRes.Reader
+			reqBodySize = redactedRes.Size
 		}
 	}
 
 	respBinary := src.respLen > 0 && isBinaryBody(respMime, src.respPreview)
 	respReader := src.respReader
 	respBodySize := src.respLen
+	respOmitted := false
+	respOmitComment := ""
 	if src.respLen > 0 && !respBinary {
-		redactedReader, redactedSize, rerr := RedactStream(src.respReader, respMime)
+		redactedRes, rerr := RedactStream(src.respReader, respMime)
 		if rerr != nil {
-			return false, rerr
+			return false, 0, rerr
 		}
-		respReader = redactedReader
-		if redactedSize >= 0 {
-			respBodySize = redactedSize
+		if redactedRes.Omitted {
+			respOmitted = true
+			respOmitComment = "Body omitted from redacted HAR export: " + redactedRes.OmitReason
+			entryComments = append(entryComments, "response "+respOmitComment)
+			omittedCount++
+		} else {
+			respReader = redactedRes.Reader
+			respBodySize = redactedRes.Size
 		}
 	}
 
@@ -290,108 +325,129 @@ func (t *Traffic) writeHAREntry(bw *bufio.Writer, id string) (bool, error) {
 
 	// Entry prefix + request object
 	if err := writeJSONField(bw, `{"startedDateTime":`, started); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if _, err := bw.WriteString(`,"time":0,"request":{`); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `"method":`, src.meta.Method); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"url":`, reqURL); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"httpVersion":`, reqHTTPVer); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"cookies":`, reqCookies); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"headers":`, reqHeaders); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"queryString":`, queryParams); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d`, len(src.reqHead), reqBodySize); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	if src.reqLen > 0 {
 		if _, err := bw.WriteString(`,"postData":{`); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if err := writeJSONField(bw, `"mimeType":`, reqMime); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		if _, err := bw.WriteString(`,"text":`); err != nil {
-			return false, err
-		}
-		if reqBinary {
-			if err := writeJSONBase64Reader(bw, reqReader); err != nil {
-				return false, err
+		if reqOmitted {
+			if _, err := bw.WriteString(`,"text":""`); err != nil {
+				return false, 0, err
+			}
+			if err := writeJSONField(bw, `,"comment":`, reqOmitComment); err != nil {
+				return false, 0, err
 			}
 		} else {
-			if err := writeJSONStringReader(bw, reqReader); err != nil {
-				return false, err
+			if _, err := bw.WriteString(`,"text":`); err != nil {
+				return false, 0, err
+			}
+			if reqBinary {
+				if err := writeJSONBase64Reader(bw, reqReader); err != nil {
+					return false, 0, err
+				}
+			} else {
+				if err := writeJSONStringReader(bw, reqReader); err != nil {
+					return false, 0, err
+				}
 			}
 		}
 		if err := bw.WriteByte('}'); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 
 	// Close request, open response
 	statusText := http.StatusText(src.meta.Status)
 	if _, err := fmt.Fprintf(bw, `},"response":{"status":%d`, src.meta.Status); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"statusText":`, statusText); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"httpVersion":`, respHTTPVer); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"cookies":`, respCookies); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"headers":`, respHeaders); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	// Response content (streamed)
 	if _, err := fmt.Fprintf(bw, `,"content":{"size":%d`, respBodySize); err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := writeJSONField(bw, `,"mimeType":`, respMime); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	if respBinary {
+	if respOmitted {
+		if err := writeJSONField(bw, `,"comment":`, respOmitComment); err != nil {
+			return false, 0, err
+		}
+	} else if respBinary {
 		if _, err := bw.WriteString(`,"encoding":"base64","text":`); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if err := writeJSONBase64Reader(bw, respReader); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	} else {
 		if _, err := bw.WriteString(`,"text":`); err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if err := writeJSONStringReader(bw, respReader); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 	if err := bw.WriteByte('}'); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	if err := writeJSONField(bw, `,"redirectURL":`, redirectURL); err != nil {
-		return false, err
+		return false, 0, err
 	}
-	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d},"cache":{},"timings":{"send":0,"wait":0,"receive":0}}`, len(src.respHead), respBodySize); err != nil {
-		return false, err
+	if _, err := fmt.Fprintf(bw, `,"headersSize":%d,"bodySize":%d},"cache":{},"timings":{"send":0,"wait":0,"receive":0}`, len(src.respHead), respBodySize); err != nil {
+		return false, 0, err
 	}
-	return true, nil
+	if len(entryComments) > 0 {
+		if err := writeJSONField(bw, `,"comment":`, strings.Join(entryComments, "; ")); err != nil {
+			return false, 0, err
+		}
+	}
+	if err := bw.WriteByte('}'); err != nil {
+		return false, 0, err
+	}
+	return true, omittedCount, nil
 }
 
 func writeJSONField(bw *bufio.Writer, prefix string, v any) error {

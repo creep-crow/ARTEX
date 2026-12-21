@@ -3,6 +3,7 @@ package traffic
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -14,14 +15,15 @@ import (
 // RedactedPlaceholder replaces sensitive values in shareable traffic exports.
 const RedactedPlaceholder = "[REDACTED]"
 
-// maxStructuredRedactBytes bounds how much of a single text body is buffered
-// for structured JSON/form/multipart redaction before falling back to bounded
-// chunked streaming redaction.
-const maxStructuredRedactBytes = 4 * 1024 * 1024
+// MaxRedactBodyBytes bounds how much of a single text body is buffered for
+// complete, reliable redaction. Bodies larger than this limit are omitted from
+// default shareable exports rather than using fixed-overlap chunked redaction.
+const MaxRedactBodyBytes int64 = 4 * 1024 * 1024
 
 var (
-	rePEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reAuthSchemeVal = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	rePEMPrivateKey             = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reUnterminatedPEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
+	reAuthSchemeVal             = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	reJWT           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
 	reKnownTokens   = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
 	reJSONSecretKV  = regexp.MustCompile(`(?i)("(?:password|passwd|pwd|pass|secret|client_secret|token_secret|signing_secret|webhook_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|bearer|authorization|cookie|set-cookie|set_cookie|session|session_id|sid|csrf|csrf_token|xsrf_token|credential|credentials|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|credit_card|card_number|cvv|ssn)"\s*:\s*)"(?:\\.|[^"\\])*"`)
@@ -260,6 +262,7 @@ func RedactTextPatterns(s string) string {
 		return s
 	}
 	out := rePEMPrivateKey.ReplaceAllString(s, RedactedPlaceholder)
+	out = reUnterminatedPEMPrivateKey.ReplaceAllString(out, RedactedPlaceholder)
 	out = reAuthSchemeVal.ReplaceAllString(out, "$1 "+RedactedPlaceholder)
 	out = reJWT.ReplaceAllString(out, RedactedPlaceholder)
 	out = reKnownTokens.ReplaceAllString(out, RedactedPlaceholder)
@@ -270,32 +273,55 @@ func RedactTextPatterns(s string) string {
 
 // RedactBody redacts sensitive fields and credential patterns in a text HTTP
 // request or response body according to its MIME type (JSON, form-urlencoded,
-// multipart/form-data, or plain text fallback).
+// multipart/form-data, or plain text). If a structured body cannot be reliably
+// parsed, it returns nil so callers omit the body rather than risking leakage.
 func RedactBody(mimeType string, body []byte) []byte {
-	if len(body) == 0 {
-		return body
+	redacted, omitReason := redactBodyReliable(mimeType, body)
+	if omitReason != "" {
+		return nil
 	}
-	mediaType, params, _ := mime.ParseMediaType(mimeType)
+	return redacted
+}
+
+func redactBodyReliable(mimeType string, body []byte) ([]byte, string) {
+	if len(body) == 0 {
+		return body, ""
+	}
+	rawMime := strings.ToLower(strings.TrimSpace(mimeType))
+	mediaType, params, parseErr := mime.ParseMediaType(mimeType)
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 
-	trimmed := bytes.TrimSpace(body)
-	if strings.Contains(mediaType, "json") || (len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[')) {
+	isExplicitJSON := strings.Contains(mediaType, "json") || (parseErr != nil && strings.Contains(rawMime, "json"))
+	if isExplicitJSON {
 		if redacted, ok := redactJSONBody(body); ok {
-			return redacted
+			return redacted, ""
 		}
+		return nil, "malformed or truncated JSON body could not be reliably parsed for redaction"
 	}
-	if mediaType == "application/x-www-form-urlencoded" {
-		if redacted, changed := redactQueryString(string(body)); changed {
-			return []byte(redacted)
+
+	isExplicitMultipart := strings.HasPrefix(mediaType, "multipart/") || (parseErr != nil && strings.Contains(rawMime, "multipart/"))
+	if isExplicitMultipart {
+		if params["boundary"] == "" {
+			return nil, "multipart body missing boundary parameter and could not be reliably parsed for redaction"
 		}
-		return []byte(RedactTextPatterns(string(body)))
-	}
-	if strings.HasPrefix(mediaType, "multipart/") && params["boundary"] != "" {
 		if redacted, ok := redactMultipartBody(body, params["boundary"]); ok {
-			return redacted
+			return redacted, ""
+		}
+		return nil, "malformed or truncated multipart body could not be reliably parsed for redaction"
+	}
+
+	if mediaType == "application/x-www-form-urlencoded" {
+		redacted, _ := redactQueryString(string(body))
+		return []byte(RedactTextPatterns(redacted)), ""
+	}
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		if redacted, ok := redactJSONBody(body); ok {
+			return redacted, ""
 		}
 	}
-	return []byte(RedactTextPatterns(string(body)))
+	return []byte(RedactTextPatterns(string(body))), ""
 }
 
 func redactJSONBody(body []byte) ([]byte, bool) {
@@ -305,8 +331,9 @@ func redactJSONBody(body []byte) ([]byte, bool) {
 	if err := dec.Decode(&parsed); err != nil {
 		return nil, false
 	}
-	// Ensure there is no trailing non-JSON garbage.
-	if dec.More() {
+	// Ensure there is no trailing non-JSON data or extra JSON documents.
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, false
 	}
 	redacted, changed := redactJSONValue(parsed)
@@ -397,7 +424,11 @@ func redactMultipartBody(body []byte, boundary string) ([]byte, bool) {
 		if isSensitiveKey(p.FormName()) {
 			_, _ = pw.Write([]byte(RedactedPlaceholder))
 		} else {
-			_, _ = pw.Write(RedactBody(p.Header.Get("Content-Type"), data))
+			redactedPart, omitReason := redactBodyReliable(p.Header.Get("Content-Type"), data)
+			if omitReason != "" {
+				return nil, false
+			}
+			_, _ = pw.Write(redactedPart)
 		}
 	}
 	if err := mw.Close(); err != nil {
@@ -406,72 +437,52 @@ func redactMultipartBody(body []byte, boundary string) ([]byte, bool) {
 	return out.Bytes(), true
 }
 
-// RedactStream wraps a text body reader with default redaction. Bodies up to
-// maxStructuredRedactBytes are redacted with full JSON/form/multipart parsing;
-// larger streams fall back to bounded chunked pattern redaction so RAM stays
-// bounded during large HAR exports.
-func RedactStream(r io.Reader, mimeType string) (io.Reader, int64, error) {
-	limited := io.LimitReader(r, maxStructuredRedactBytes+1)
+// RedactedStreamResult describes the outcome of redacting a text body stream.
+// When Omitted is true, no body bytes should be written into shareable outputs
+// and OmitReason explains why the body was omitted.
+type RedactedStreamResult struct {
+	Reader     io.Reader
+	Size       int64
+	Omitted    bool
+	OmitReason string
+}
+
+// RedactStream reads up to MaxRedactBodyBytes so the entire body is inspected
+// in one pass without relying on fixed-overlap chunked redaction. If the body
+// exceeds MaxRedactBodyBytes or cannot be reliably parsed (for example,
+// malformed or truncated JSON/multipart), the body is marked Omitted with an
+// explicit reason instead of emitting partially redacted content.
+func RedactStream(r io.Reader, mimeType string) (RedactedStreamResult, error) {
+	return redactStreamWithLimit(r, mimeType, MaxRedactBodyBytes)
+}
+
+func redactStreamWithLimit(r io.Reader, mimeType string, limit int64) (RedactedStreamResult, error) {
+	limited := io.LimitReader(r, limit+1)
 	buf, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, 0, err
+		return RedactedStreamResult{}, err
 	}
-	if len(buf) <= maxStructuredRedactBytes {
-		redacted := RedactBody(mimeType, buf)
-		return bytes.NewReader(redacted), int64(len(redacted)), nil
+	if int64(len(buf)) > limit {
+		return RedactedStreamResult{
+			Omitted:    true,
+			OmitReason: fmt.Sprintf("body exceeds %d-byte safe redaction limit and was omitted to prevent partial secret leakage", limit),
+		}, nil
 	}
-	// Stream exceeds structured buffer cap: stream pattern redaction with
-	// bounded memory over the prefix + remaining reader.
-	combined := io.MultiReader(bytes.NewReader(buf), r)
-	return newChunkedRedactReader(combined), -1, nil
-}
-
-type chunkedRedactReader struct {
-	src    io.Reader
-	pending []byte
-	carry  []byte
-	eof    bool
-}
-
-const (
-	redactChunkSize   = 64 * 1024
-	redactChunkOverlap = 512
-)
-
-func newChunkedRedactReader(src io.Reader) *chunkedRedactReader {
-	return &chunkedRedactReader{src: src}
-}
-
-func (c *chunkedRedactReader) Read(p []byte) (int, error) {
-	for len(c.pending) == 0 {
-		if c.eof {
-			return 0, io.EOF
-		}
-		buf := make([]byte, redactChunkSize)
-		n, err := c.src.Read(buf)
-		if err != nil && err != io.EOF {
-			return 0, err
-		}
-		chunk := append(c.carry, buf[:n]...)
-		c.carry = nil
-		if err == io.EOF {
-			c.eof = true
-			if len(chunk) == 0 {
-				return 0, io.EOF
-			}
-			c.pending = []byte(RedactTextPatterns(string(chunk)))
-		} else {
-			redacted := []byte(RedactTextPatterns(string(chunk)))
-			if len(redacted) > redactChunkOverlap {
-				cut := len(redacted) - redactChunkOverlap
-				c.pending = redacted[:cut]
-				c.carry = append([]byte(nil), redacted[cut:]...)
-			} else {
-				c.carry = redacted
-			}
-		}
+	if len(buf) == 0 {
+		return RedactedStreamResult{
+			Reader: bytes.NewReader(nil),
+			Size:   0,
+		}, nil
 	}
-	n := copy(p, c.pending)
-	c.pending = c.pending[n:]
-	return n, nil
+	redacted, omitReason := redactBodyReliable(mimeType, buf)
+	if omitReason != "" {
+		return RedactedStreamResult{
+			Omitted:    true,
+			OmitReason: omitReason,
+		}, nil
+	}
+	return RedactedStreamResult{
+		Reader: bytes.NewReader(redacted),
+		Size:   int64(len(redacted)),
+	}, nil
 }
