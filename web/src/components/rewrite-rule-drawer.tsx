@@ -1,0 +1,401 @@
+"use client";
+
+import * as React from "react";
+
+import { EyeIcon, EyeOffIcon, Loader2Icon } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  inferScopeType,
+  isSensitiveRewriteKey,
+  REWRITE_ACTION_OPTIONS,
+  REWRITE_HTTP_METHODS,
+  REWRITE_MATCH_MODE_OPTIONS,
+  REWRITE_SCOPE_OPTIONS,
+  REWRITE_SECTION_OPTIONS,
+  validateRewriteRuleClient,
+} from "@/lib/rewrite-rules";
+import type {
+  ProxyRewriteAction,
+  ProxyRewriteMatchMode,
+  ProxyRewriteRule,
+  ProxyRewriteRuleInput,
+  ProxyRewriteScopeType,
+  ProxyRewriteSection,
+} from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+interface RewriteRuleDrawerProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  editing: ProxyRewriteRule | null;
+  defaultPriority?: number;
+  titlePrefix?: string;
+  onSubmit: (input: ProxyRewriteRuleInput) => Promise<void>;
+}
+
+const EMPTY_FORM: ProxyRewriteRuleInput = {
+  name: "",
+  priority: 10,
+  enabled: true,
+  scope_type: "exact_host",
+  scope_pattern: "",
+  methods: [],
+  section: "request_header",
+  action: "set",
+  match_key: "",
+  match_mode: "string",
+  match_pattern: "",
+  replace_value: "",
+};
+
+export function RewriteRuleDrawer({
+  open,
+  onOpenChange,
+  editing,
+  defaultPriority = 10,
+  titlePrefix,
+  onSubmit,
+}: RewriteRuleDrawerProps) {
+  const [form, setForm] = React.useState<ProxyRewriteRuleInput>(EMPTY_FORM);
+  const [showSecret, setShowSecret] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState("");
+
+  React.useEffect(() => {
+    if (!open) return;
+    setError("");
+    setShowSecret(false);
+    if (editing) {
+      setForm({
+        name: editing.name,
+        priority: editing.priority,
+        enabled: editing.enabled,
+        scope_type: editing.scope_type,
+        scope_pattern: editing.scope_pattern,
+        methods: [...(editing.methods ?? [])],
+        section: editing.section,
+        action: editing.action,
+        match_key: editing.match_key,
+        match_mode: editing.match_mode || "string",
+        match_pattern: editing.match_pattern,
+        replace_value: editing.replace_value,
+      });
+    } else {
+      setForm({ ...EMPTY_FORM, priority: defaultPriority });
+    }
+  }, [open, editing, defaultPriority]);
+
+  const isHeader = form.section === "request_header" || form.section === "response_header";
+  const isQuery = form.section === "request_query";
+  const isBody = form.section === "request_body" || form.section === "response_body";
+  const needsKey = isHeader || isQuery;
+  const showMatchPattern = form.action === "replace" || (isBody && form.action === "remove");
+  const showValue = form.action !== "remove";
+  const isSecret = isSensitiveRewriteKey(form.section, form.match_key);
+
+  const scopePlaceholder =
+    REWRITE_SCOPE_OPTIONS.find((o) => o.value === form.scope_type)?.placeholder ?? "api.acme.com";
+
+  const toggleMethod = (m: string) => {
+    setForm((prev) => {
+      const cur = prev.methods ?? [];
+      const next = cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m];
+      return { ...prev, methods: next };
+    });
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const validationErr = validateRewriteRuleClient(form);
+    if (validationErr) {
+      setError(validationErr);
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      await onSubmit({
+        ...form,
+        name: form.name.trim(),
+        scope_pattern: form.scope_pattern.trim(),
+        match_key: form.match_key.trim(),
+        priority: Number.isFinite(form.priority) && form.priority > 0 ? Math.floor(form.priority) : defaultPriority,
+      });
+      onOpenChange(false);
+    } catch (err) {
+      setError((err as Error).message || "保存失败");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="flex w-full! max-w-none! flex-col gap-0 p-0 sm:w-[440px]! sm:max-w-[440px]!">
+        <SheetHeader className="border-b px-6 py-4">
+          <SheetTitle className="text-base">
+            {titlePrefix ? `${titlePrefix} · ` : ""}
+            {editing ? "编辑替换规则" : "新建替换规则"}
+          </SheetTitle>
+          <SheetDescription className="text-xs">
+            必须指定 Host 或 URL 作用范围；保存后立即热重载到运行中的代理，无需重启。
+          </SheetDescription>
+        </SheetHeader>
+
+        <form id="rewrite-rule-form" onSubmit={handleSave} className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+          {error ? (
+            <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              {error}
+            </div>
+          ) : null}
+
+          <div className="space-y-1.5">
+            <Label htmlFor="rw-name" className="text-xs">
+              规则名称
+            </Label>
+            <Input
+              id="rw-name"
+              placeholder="例如：Acme API Bearer 认证"
+              value={form.name}
+              onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
+            />
+          </div>
+
+          <div className="grid grid-cols-5 gap-3">
+            <div className="col-span-2 space-y-1.5">
+              <Label htmlFor="rw-scope-type" className="text-xs">
+                范围类型
+              </Label>
+              <NativeSelect
+                id="rw-scope-type"
+                className="w-full"
+                value={form.scope_type}
+                onChange={(e) => setForm((p) => ({ ...p, scope_type: e.target.value as ProxyRewriteScopeType }))}
+              >
+                {REWRITE_SCOPE_OPTIONS.map((o) => (
+                  <NativeSelectOption key={o.value} value={o.value}>
+                    {o.label}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            </div>
+            <div className="col-span-3 space-y-1.5">
+              <Label htmlFor="rw-scope-pattern" className="text-xs">
+                作用范围 (Host / URL 正则)
+              </Label>
+              <Input
+                id="rw-scope-pattern"
+                className="font-mono text-xs"
+                placeholder={scopePlaceholder}
+                value={form.scope_pattern}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setForm((p) => ({
+                    ...p,
+                    scope_pattern: val,
+                    scope_type: inferScopeType(val, p.scope_type),
+                  }));
+                }}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="rw-section" className="text-xs">
+                作用位置
+              </Label>
+              <NativeSelect
+                id="rw-section"
+                className="w-full"
+                value={form.section}
+                onChange={(e) => setForm((p) => ({ ...p, section: e.target.value as ProxyRewriteSection }))}
+              >
+                {REWRITE_SECTION_OPTIONS.map((o) => (
+                  <NativeSelectOption key={o.value} value={o.value}>
+                    {o.label}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="rw-action" className="text-xs">
+                动作
+              </Label>
+              <NativeSelect
+                id="rw-action"
+                className="w-full"
+                value={form.action}
+                onChange={(e) => setForm((p) => ({ ...p, action: e.target.value as ProxyRewriteAction }))}
+              >
+                {REWRITE_ACTION_OPTIONS.map((o) => (
+                  <NativeSelectOption key={o.value} value={o.value}>
+                    {o.label}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            </div>
+          </div>
+
+          {needsKey ? (
+            <div className="space-y-1.5">
+              <Label htmlFor="rw-key" className="text-xs">
+                {isHeader ? "Header 名称" : "查询参数名"}
+                {form.action === "replace" ? "（可选，留空=匹配全部）" : ""}
+              </Label>
+              <Input
+                id="rw-key"
+                className="font-mono text-xs"
+                placeholder={isHeader ? "Authorization / Cookie / X-Bug-Bounty" : "debug / token"}
+                value={form.match_key}
+                onChange={(e) => setForm((p) => ({ ...p, match_key: e.target.value }))}
+              />
+            </div>
+          ) : null}
+
+          {showMatchPattern ? (
+            <div className="grid grid-cols-5 gap-3">
+              <div className="col-span-2 space-y-1.5">
+                <Label htmlFor="rw-match-mode" className="text-xs">
+                  匹配模式
+                </Label>
+                <NativeSelect
+                  id="rw-match-mode"
+                  className="w-full"
+                  value={form.match_mode}
+                  onChange={(e) => setForm((p) => ({ ...p, match_mode: e.target.value as ProxyRewriteMatchMode }))}
+                >
+                  {REWRITE_MATCH_MODE_OPTIONS.map((o) => (
+                    <NativeSelectOption key={o.value} value={o.value}>
+                      {o.label}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
+              <div className="col-span-3 space-y-1.5">
+                <Label htmlFor="rw-match-pattern" className="text-xs">
+                  匹配内容
+                </Label>
+                <Input
+                  id="rw-match-pattern"
+                  className="font-mono text-xs"
+                  placeholder={form.match_mode === "regex" ? "正则表达式，如 token=[a-z0-9]+" : "待替换子串"}
+                  value={form.match_pattern}
+                  onChange={(e) => setForm((p) => ({ ...p, match_pattern: e.target.value }))}
+                />
+              </div>
+            </div>
+          ) : null}
+
+          {showValue ? (
+            <div className="space-y-1.5">
+              <Label htmlFor="rw-value" className="text-xs">
+                {form.action === "replace" ? "替换为" : "值"}
+                {isSecret ? <span className="ml-1.5 text-[11px] text-muted-foreground">(敏感凭据默认掩码)</span> : null}
+              </Label>
+              {isBody ? (
+                <Textarea
+                  id="rw-value"
+                  rows={3}
+                  className="font-mono text-xs"
+                  placeholder="替换后的正文内容"
+                  value={form.replace_value}
+                  onChange={(e) => setForm((p) => ({ ...p, replace_value: e.target.value }))}
+                />
+              ) : (
+                <div className="relative">
+                  <Input
+                    id="rw-value"
+                    type={isSecret && !showSecret ? "password" : "text"}
+                    autoComplete="off"
+                    className={cn("font-mono text-xs", isSecret && "pr-9")}
+                    placeholder={isHeader ? "Bearer eyJhbGciOi..." : "值"}
+                    value={form.replace_value}
+                    onChange={(e) => setForm((p) => ({ ...p, replace_value: e.target.value }))}
+                  />
+                  {isSecret ? (
+                    <button
+                      type="button"
+                      aria-label={showSecret ? "隐藏敏感值" : "显示敏感值"}
+                      className="absolute inset-y-0 right-0 flex items-center px-2.5 text-muted-foreground hover:text-foreground"
+                      onClick={() => setShowSecret((v) => !v)}
+                    >
+                      {showSecret ? <EyeOffIcon className="size-4" /> : <EyeIcon className="size-4" />}
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          <div className="space-y-1.5">
+            <Label className="text-xs">HTTP 方法过滤（可选，不选=全部方法）</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {REWRITE_HTTP_METHODS.map((m) => {
+                const active = (form.methods ?? []).includes(m);
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => toggleMethod(m)}
+                    className={cn(
+                      "rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors",
+                      active
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-muted/40 text-muted-foreground hover:bg-muted hover:text-foreground",
+                    )}
+                  >
+                    {m}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 items-end gap-3 border-t pt-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="rw-priority" className="text-xs">
+                优先级（数值越小越先执行）
+              </Label>
+              <Input
+                id="rw-priority"
+                type="number"
+                min={1}
+                className="font-mono text-xs"
+                value={String(form.priority)}
+                onChange={(e) => setForm((p) => ({ ...p, priority: Number(e.target.value) || 0 }))}
+              />
+            </div>
+            <div className="flex items-center justify-between rounded-md border px-3 py-2">
+              <Label htmlFor="rw-enabled" className="text-xs font-normal text-muted-foreground">
+                保存后立即启用
+              </Label>
+              <Switch
+                id="rw-enabled"
+                checked={form.enabled}
+                onCheckedChange={(checked) => setForm((p) => ({ ...p, enabled: checked }))}
+              />
+            </div>
+          </div>
+        </form>
+
+        <SheetFooter className="flex-row justify-end gap-2 border-t bg-muted/30 px-6 py-4">
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+            取消
+          </Button>
+          <Button type="submit" form="rewrite-rule-form" disabled={saving}>
+            {saving ? <Loader2Icon className="size-3.5 animate-spin" /> : null}
+            保存规则
+          </Button>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
+  );
+}

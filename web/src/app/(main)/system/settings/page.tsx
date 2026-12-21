@@ -2,7 +2,18 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import Link from "next/link";
+
+import {
+  AlertTriangleIcon,
+  ArrowRightIcon,
+  CpuIcon,
+  FlaskConicalIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -20,6 +31,7 @@ import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
+  const [activeRewriteRules, setActiveRewriteRules] = React.useState(0);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
@@ -49,6 +61,7 @@ export default function SystemSettingsPage() {
 
   const apply = React.useCallback((s: Settings) => {
     setTrafficCapture(!!s.traffic_capture);
+    setActiveRewriteRules(s.active_rewrite_rules ?? 0);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
@@ -283,16 +296,48 @@ export default function SystemSettingsPage() {
               <b>不会</b>拿到代理配置与流量工具，提示词也<b>不含</b>代理相关内容。切换后会即时重建 Agent 生效。
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex items-center justify-between gap-4">
-            <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
-              {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
-            </Label>
-            <Switch
-              id="traffic-capture"
-              checked={trafficCapture}
-              disabled={!loaded || saving}
-              onCheckedChange={toggleTraffic}
-            />
+          <CardContent className="flex flex-col gap-3">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="traffic-capture" className="text-sm font-normal text-muted-foreground">
+                {trafficCapture ? "已开启 · 正在记录流量并注入代理" : "已关闭 · 不记录、不注入代理"}
+              </Label>
+              <Switch
+                id="traffic-capture"
+                checked={trafficCapture}
+                disabled={!loaded || saving}
+                onCheckedChange={toggleTraffic}
+              />
+            </div>
+
+            {!trafficCapture && activeRewriteRules > 0 ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="text-amber-900 dark:text-amber-200">
+                    已有 <b>{activeRewriteRules}</b> 条代理替换规则处于启用状态，但流量捕获关闭时规则不会生效。
+                  </span>
+                </div>
+                <Button type="button" size="xs" disabled={!loaded || saving} onClick={() => toggleTraffic(true)}>
+                  立即开启
+                </Button>
+              </div>
+            ) : null}
+
+            <div className="flex items-center justify-between gap-3 border-t pt-3 text-xs">
+              <span className="text-muted-foreground">
+                代理 Match &amp; Replace 替换规则 · 当前启用{" "}
+                <span className="font-mono font-medium text-foreground tabular-nums">{activeRewriteRules}</span> 条
+              </span>
+              <Button variant="outline" size="xs" asChild>
+                <Link href="/function/traffic?tab=rules">
+                  管理替换规则
+                  <ArrowRightIcon className="size-3" />
+                </Link>
+              </Button>
+            </div>
           </CardContent>
         </Card>
 

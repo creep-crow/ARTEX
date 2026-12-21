@@ -104,7 +104,7 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 // 供 insert_assets 用原始输入（尚未落库的 assetInputItem）匹配。
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
 	for _, r := range rules {
-		if !r.Enabled {
+		if !r.Enabled || r.Status == RuleStatusRevoked {
 			continue
 		}
 		if v, ok := matchOne(r, domains, ips, urls); ok {
@@ -162,7 +162,7 @@ func (a *Asset) InterceptLabel() string {
 // hasEnabledRule 判断规则集里是否存在任一启用规则。
 func hasEnabledRule(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
-		if r.Enabled {
+		if r.Enabled && r.Status != RuleStatusRevoked {
 			return true
 		}
 	}

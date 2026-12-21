@@ -661,8 +661,9 @@ func TestTaskArchiveRestoreWithDeletedInterceptRuleAndConversation(t *testing.T)
 	if err := d.CompleteTaskArchive(queued.ID, snap, "/tmp/test-intercept-archive.tar.zst", "sha256", 123, 64); err != nil {
 		t.Fatal(err)
 	}
-	// Delete both the intercept rule and conversation while the task is archived.
-	if err := d.DeleteInterceptRule(rule.ID); err != nil {
+	// Hard-delete the intercept rule row directly (DeleteInterceptRule now soft-deletes)
+	// and delete the conversation while the task is archived to exercise missing-FK restore.
+	if _, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DeleteConversation(conv.ID); err != nil {

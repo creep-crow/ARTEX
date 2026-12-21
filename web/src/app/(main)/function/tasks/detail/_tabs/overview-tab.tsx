@@ -9,18 +9,24 @@ import {
   CheckIcon,
   ClockIcon,
   CoinsIcon,
+  EyeIcon,
+  EyeOffIcon,
   ListChecksIcon,
   PencilIcon,
   PlusIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  SlidersHorizontalIcon,
   TargetIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
+import { RewriteRuleDrawer } from "@/components/rewrite-rule-drawer";
 import { StatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -30,11 +36,20 @@ import { Switch } from "@/components/ui/switch";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatTokens } from "@/lib/format";
+import {
+  formatRewriteMatchSummary,
+  isSensitiveRewriteRule,
+  REWRITE_ACTION_LABEL,
+  REWRITE_SECTION_LABEL,
+  rewriteActionBadgeClass,
+} from "@/lib/rewrite-rules";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
   Finding,
   ModelTokenStat,
+  ProxyRewriteRule,
+  ProxyRewriteRuleInput,
   TaskConstraint,
   TaskGoal,
   TaskNode,
@@ -696,6 +711,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         </CardContent>
       </Card>
       <TaskInterceptRulesCard taskId={taskId} />
+      <TaskRewriteRulesCard taskId={taskId} />
       {coverage && coverage.enabled && coverage.scope_rows > 0 && (
         <Card>
           <CardHeader>
@@ -1316,6 +1332,183 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </p>
         )}
       </CardContent>
+    </Card>
+  );
+}
+
+// TaskRewriteRulesCard 在任务详情总览里管理「任务级代理 Match & Replace 规则」：
+// 仅在本任务处于运行状态时自动加载到内置代理；暂停或结束后自动停用，不污染全局规则。
+function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
+  const [rules, setRules] = React.useState<ProxyRewriteRule[]>([]);
+  const [busy, setBusy] = React.useState(false);
+  const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [editingRule, setEditingRule] = React.useState<ProxyRewriteRule | null>(null);
+  const [revealedIds, setRevealedIds] = React.useState<Set<number>>(() => new Set());
+
+  const load = React.useCallback(async () => {
+    try {
+      setRules(await api.taskRewriteRules(taskId));
+    } catch {
+      // 忽略瞬时错误
+    }
+  }, [taskId]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  function toggleReveal(id: number) {
+    setRevealedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  async function handleSave(payload: ProxyRewriteRuleInput) {
+    setBusy(true);
+    try {
+      if (editingRule != null) {
+        await api.updateTaskRewriteRule(taskId, editingRule.id, payload);
+        toast.success("任务替换规则已更新");
+      } else {
+        await api.createTaskRewriteRule(taskId, payload);
+        toast.success("任务替换规则已创建并热加载");
+      }
+      await load();
+    } catch (e) {
+      toast.error((e as Error).message);
+      throw e;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleToggle(rule: ProxyRewriteRule, enabled: boolean) {
+    setRules((prev) => prev.map((r) => (r.id === rule.id ? { ...r, enabled } : r)));
+    try {
+      await api.toggleTaskRewriteRule(taskId, rule.id, enabled);
+      await load();
+    } catch (e) {
+      toast.error("切换失败：" + (e as Error).message);
+      await load();
+    }
+  }
+
+  async function handleDelete(rule: ProxyRewriteRule) {
+    setRules((prev) => prev.filter((r) => r.id !== rule.id));
+    try {
+      await api.deleteTaskRewriteRule(taskId, rule.id);
+      toast.success("已删除任务替换规则");
+    } catch (e) {
+      toast.error("删除失败：" + (e as Error).message);
+      await load();
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-row items-center justify-between gap-2 space-y-0">
+        <div>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <SlidersHorizontalIcon className="size-4 text-primary" /> 任务级代理替换规则（Match &amp; Replace）
+            <span className="text-muted-foreground text-xs font-normal">({rules.length})</span>
+          </CardTitle>
+          <CardDescription>
+            仅在本任务运行中自动热加载至内置代理，用于注入临时 Token、Cookie 或测试标头；暂停或结束后自动停用。
+          </CardDescription>
+        </div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            setEditingRule(null);
+            setDrawerOpen(true);
+          }}
+        >
+          <PlusIcon className="size-3.5" /> 新增规则
+        </Button>
+      </CardHeader>
+      <CardContent>
+        {rules.length > 0 ? (
+          <div className="flex flex-col gap-2">
+            {rules.map((r) => {
+              const sensitive = isSensitiveRewriteRule(r);
+              const revealed = revealedIds.has(r.id);
+              const summary = formatRewriteMatchSummary(r, revealed);
+              return (
+                <div
+                  key={r.id}
+                  className="bg-muted/30 flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-2 text-sm"
+                >
+                  <Switch
+                    checked={r.enabled}
+                    onCheckedChange={(v) => void handleToggle(r, v)}
+                    aria-label={`启用规则 ${r.name}`}
+                  />
+                  <span className="font-medium">{r.name}</span>
+                  <Badge variant="outline" className="font-mono text-[11px]">
+                    {r.scope_pattern}
+                  </Badge>
+                  <Badge variant="secondary" className="text-[11px]">
+                    {REWRITE_SECTION_LABEL[r.section]}
+                  </Badge>
+                  <Badge variant="outline" className={rewriteActionBadgeClass(r.action)}>
+                    {REWRITE_ACTION_LABEL[r.action]}
+                  </Badge>
+                  <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-xs">{summary}</span>
+                  {sensitive && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 shrink-0 px-1.5"
+                      onClick={() => toggleReveal(r.id)}
+                      title={revealed ? "隐藏敏感值" : "显示敏感值"}
+                    >
+                      {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 shrink-0 px-1.5"
+                    disabled={busy}
+                    onClick={() => {
+                      setEditingRule(r);
+                      setDrawerOpen(true);
+                    }}
+                  >
+                    <PencilIcon className="size-3.5" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 shrink-0 px-1.5"
+                    disabled={busy}
+                    onClick={() => void handleDelete(r)}
+                  >
+                    <Trash2Icon className="size-3.5 text-red-500" />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <p className="text-muted-foreground text-sm">
+            暂无任务级代理替换规则。点击右上角「新增规则」可为当前任务注入专属认证 Header、Cookie 或改写请求参数。
+          </p>
+        )}
+      </CardContent>
+      <RewriteRuleDrawer
+        open={drawerOpen}
+        onOpenChange={setDrawerOpen}
+        editing={editingRule}
+        defaultPriority={(rules.length + 1) * 10}
+        titlePrefix="任务"
+        onSubmit={handleSave}
+      />
     </Card>
   );
 }

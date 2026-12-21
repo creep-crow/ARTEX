@@ -1885,6 +1885,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		db.LLMProfile
 		APIKey    string `json:"api_key"`
 		Streaming *bool  `json:"streaming"`
+		Reason    string `json:"reason"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1912,7 +1913,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
-	id, err := pg.SaveProfile(&p)
+	id, err := pg.SaveProfileAudited(r.Context(), &p, s.auditInput(r, body.Reason))
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1997,7 +1998,8 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := pathInt(r, "id")
-	if err := pg.DeleteProfileContext(r.Context(), id); err != nil {
+	reason, _ := decodeOptionalReason(r)
+	if err := pg.DeleteProfileContextAudited(r.Context(), id, s.auditInput(r, reason)); err != nil {
 		switch {
 		case errors.Is(err, db.ErrActiveLLMProfileDelete):
 			writeErr(w, 409, "当前激活的 LLM 配置不能删除，请先激活其他配置")
@@ -2047,13 +2049,14 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID int64 `json:"id"`
+		ID     int64  `json:"id"`
+		Reason string `json:"reason"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := pg.SetActiveProfile(body.ID); err != nil {
+	if err := pg.SetActiveProfileAudited(r.Context(), body.ID, s.auditInput(r, body.Reason)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
