@@ -255,7 +255,7 @@ func TestFindingsHTMLSelfContainedAndXSSSafe(t *testing.T) {
 			AssetIDs:              []int64{1},
 			EvidenceVersion:       2,
 			ReportEvidenceVersion: 1,
-			Report: "## 复现步骤\n\n1. 发送恶意载荷 `<script>alert(3)</script>`\n2. 点击 [危险链接](javascript:alert(4)) 或 [参考](https://owasp.org)\n\n<script>alert(5)</script>\n\n| 参数 | 说明 |\n| --- | --- |\n| q | 存在 <b>XSS</b> |\n\n```http\nGET /?q=<script>alert(6)</script> HTTP/1.1\n```",
+			Report:                "## 复现步骤\n\n1. 发送恶意载荷 `<script>alert(3)</script>`\n2. 点击 [危险链接](javascript:alert(4)) 或 [参考](https://owasp.org)\n\n<script>alert(5)</script>\n\n| 参数 | 说明 |\n| --- | --- |\n| q | 存在 <b>XSS</b> |\n\n```http\nGET /?q=<script>alert(6)</script> HTTP/1.1\n```",
 			CreatedAt:             now,
 			TrafficBindings: []db.FindingTrafficBinding{
 				{
