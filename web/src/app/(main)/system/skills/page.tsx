@@ -662,14 +662,15 @@ export default function SkillsPage() {
   // Defined as a plain function returning JSX so React never sees a new component type.
   function inlineInputJSX(indent: number) {
     return (
-      <div key="__inline_create__" className="flex items-center gap-1 py-0.5 pr-2" style={{ paddingLeft: indent }}>
+      <li key="__inline_create__" className="flex items-center gap-1 py-0.5 pr-2" style={{ paddingLeft: indent }}>
         {creating?.kind === "dir" ? (
-          <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+          <FolderIcon aria-hidden="true" className="size-3.5 shrink-0 text-amber-500" />
         ) : (
-          <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <FileTextIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         )}
         <Input
           ref={inlineRef}
+          aria-label={creating?.kind === "dir" ? "新建文件夹名称" : "新建文件名称"}
           className="h-6 flex-1 px-1 py-0 font-mono text-xs"
           placeholder={creating?.kind === "dir" ? "folder-name" : "filename.py"}
           value={newEntryName}
@@ -685,7 +686,7 @@ export default function SkillsPage() {
             void commitCreate();
           }}
         />
-      </div>
+      </li>
     );
   }
 
@@ -698,33 +699,30 @@ export default function SkillsPage() {
       if (node.type === "dir") {
         const key = `${skill}:${node.path}`;
         const open = expanded.has(key);
+        const isCreatingHere = creating?.skill === skill && creating.inDir === node.path;
         return (
-          <div key={node.path}>
+          <li key={node.path}>
             <div className="group relative flex items-center rounded hover:bg-muted">
-              <div
-                role="treeitem"
-                tabIndex={0}
+              <button
+                type="button"
                 aria-expanded={open}
-                className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 style={{ paddingLeft: baseIndent }}
                 onClick={() => toggleExpanded(key)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    toggleExpanded(key);
-                  }
-                }}
               >
-                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+                <ChevronRightIcon
+                  aria-hidden="true"
+                  className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")}
+                />
                 {open ? (
-                  <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                  <FolderOpenIcon aria-hidden="true" className="size-3.5 shrink-0 text-amber-500" />
                 ) : (
-                  <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                  <FolderIcon aria-hidden="true" className="size-3.5 shrink-0 text-amber-500" />
                 )}
                 <span className="min-w-0 flex-1 truncate" title={node.path}>
                   {node.name}
                 </span>
-              </div>
+              </button>
               {/* Absolute so a long name can never push the actions out of view */}
               <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-focus-within:flex group-hover:flex">
                 <Button
@@ -762,46 +760,38 @@ export default function SkillsPage() {
                 </Button>
               </span>
             </div>
-            {open && (
-              // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA tree group container (not a form fieldset)
-              <div role="group">
+            {open && (node.children.length > 0 || isCreatingHere) && (
+              <ul aria-label={`${node.name} 子项`}>
                 {renderTree(node.children, skill, depth + 1)}
-                {creating?.skill === skill && creating.inDir === node.path && inlineInputJSX(baseIndent + 14)}
-              </div>
+                {isCreatingHere && inlineInputJSX(baseIndent + 14)}
+              </ul>
             )}
-          </div>
+          </li>
         );
       }
 
       // file node
       const isSelected = selected?.skill === skill && selected.path === node.path;
       return (
-        <div
+        <li
           key={node.path}
           className={cn(
             "group relative flex items-center rounded",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
         >
-          <div
-            role="treeitem"
-            tabIndex={0}
-            aria-selected={isSelected}
-            className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          <button
+            type="button"
+            aria-current={isSelected ? "true" : undefined}
+            className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             style={{ paddingLeft: baseIndent + 16 }}
             onClick={() => setSelected({ skill, path: node.path })}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                setSelected({ skill, path: node.path });
-              }
-            }}
           >
-            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <FileTextIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
             <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>
               {node.name}
             </span>
-          </div>
+          </button>
           <span
             className={cn(
               "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-focus-within:flex group-hover:flex",
@@ -820,7 +810,7 @@ export default function SkillsPage() {
               <Trash2Icon className="size-3 text-destructive" />
             </Button>
           </span>
-        </div>
+        </li>
       );
     });
   }
@@ -898,13 +888,14 @@ export default function SkillsPage() {
             {skills.length === 0 ? (
               <p className="p-4 text-muted-foreground text-xs">暂无 Skill，点击「新建」开始</p>
             ) : (
-              <div role="tree" aria-label="技能文件树" className="p-1">
+              <ul aria-label="技能文件树" className="p-1">
                 {skills.map((s) => {
                   const isOpen = expanded.has(s.name);
                   const tree = buildTree(s.files);
                   const isSkillSelected = selected?.skill === s.name && selected.path === null;
+                  const isCreatingRoot = creating?.skill === s.name && creating.inDir === "";
                   return (
-                    <div key={s.name}>
+                    <li key={s.name}>
                       {/* skill 根节点 */}
                       <div
                         className={cn(
@@ -912,31 +903,24 @@ export default function SkillsPage() {
                           isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                         )}
                       >
-                        <div
-                          role="treeitem"
-                          tabIndex={0}
+                        <button
+                          type="button"
                           aria-expanded={isOpen}
-                          aria-selected={isSkillSelected}
-                          className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          aria-current={isSkillSelected ? "true" : undefined}
+                          className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           onClick={() => {
                             toggleExpanded(s.name);
                             setSelected({ skill: s.name, path: null });
                           }}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              toggleExpanded(s.name);
-                              setSelected({ skill: s.name, path: null });
-                            }
-                          }}
                         >
                           <ChevronRightIcon
+                            aria-hidden="true"
                             className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")}
                           />
                           {isOpen ? (
-                            <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                            <FolderOpenIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-500" />
                           ) : (
-                            <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                            <FolderIcon aria-hidden="true" className="size-3.5 shrink-0 text-blue-500" />
                           )}
                           <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>
                             {s.name}
@@ -949,7 +933,7 @@ export default function SkillsPage() {
                               {s.calls}
                             </span>
                           )}
-                        </div>
+                        </button>
                         <span
                           className={cn(
                             "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-focus-within:flex group-hover:flex",
@@ -993,17 +977,16 @@ export default function SkillsPage() {
                       </div>
 
                       {/* 展开：递归文件树 */}
-                      {isOpen && (
-                        // biome-ignore lint/a11y/useSemanticElements: WAI-ARIA tree group container (not a form fieldset)
-                        <div role="group">
+                      {isOpen && (tree.length > 0 || isCreatingRoot) && (
+                        <ul aria-label={`${s.name} 文件列表`}>
                           {renderTree(tree, s.name, 0)}
-                          {creating?.skill === s.name && creating.inDir === "" && inlineInputJSX(22)}
-                        </div>
+                          {isCreatingRoot && inlineInputJSX(22)}
+                        </ul>
                       )}
-                    </div>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
           </ScrollArea>
         </div>
