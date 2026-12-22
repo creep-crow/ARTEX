@@ -877,6 +877,19 @@ test("regression: all seven migrated views use useVisibilityPoll with zero raw s
       );
     }
 
+    if (entry.relPath.endsWith("broadcast-tab.tsx")) {
+      assert.match(
+        source,
+        /const\s*\{\s*refresh\s*:\s*refreshBroadcast\s*\}\s*=\s*useVisibilityPoll\s*\(/,
+        `${entry.relPath} must capture refresh from useVisibilityPoll for terminal resume`,
+      );
+      assert.match(
+        source,
+        /if\s*\(\s*!wasLive\s*&&\s*live\s*&&\s*isTerminal\s*\)\s*\{\s*void\s+refreshBroadcast\(\)\s*;\s*\}/,
+        `${entry.relPath} must trigger a one-shot refresh when resuming auto-refresh on a terminal task`,
+      );
+    }
+
     const lines = source.split(/\r?\n/);
     const disallowed = [];
     lines.forEach((line, index) => {
@@ -1097,6 +1110,115 @@ test("reconcilePendingRestoreIDs removes restore_failed IDs and TaskArchivesPane
   env.doc.setHidden(true);
   env.doc.setHidden(false);
   assert.equal(pollCount, 2);
+
+  poller.dispose();
+});
+
+test("BroadcastTab pause -> terminal -> resume refreshes exactly once, rejects late stale response, and keeps periodic polling off", async () => {
+  const env = createFakeEnv(false);
+  const pending = [];
+  let appliedSnapshot = null;
+  let totalCalls = 0;
+
+  // Mirrors BroadcastTab state transitions: live + isTerminal + prevLiveRef.
+  let live = true;
+  let isTerminal = false;
+  let prevLive = live;
+
+  const poller = createVisibilityPoller(
+    async (ctx) => {
+      totalCalls += 1;
+      const d = deferred();
+      pending.push({ runId: ctx.runId, resolve: d.resolve });
+      const value = await d.promise;
+      if (ctx.isCurrent()) {
+        appliedSnapshot = value;
+      }
+    },
+    {
+      intervalMs: 8_000,
+      enabled: live && !isTerminal,
+      immediate: true,
+      refreshOnDisable: isTerminal,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  const syncBroadcastEffects = () => {
+    poller.setEnabled(live && !isTerminal, { refreshOnDisable: isTerminal });
+    const wasLive = prevLive;
+    prevLive = live;
+    if (!wasLive && live && isTerminal) {
+      void poller.refresh();
+    }
+  };
+
+  // 1. Running task mounts with live=true, initial load completes.
+  poller.start();
+  assert.equal(totalCalls, 1);
+  assert.equal(env.activeTimerCount, 1);
+  pending.shift().resolve("broadcast-v1");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-v1");
+
+  // 2. A periodic poll starts (run 2) and is still in flight when user pauses auto-refresh.
+  env.tickAll();
+  assert.equal(totalCalls, 2);
+  const prePauseInFlight = pending.shift();
+
+  // User clicks "暂停自动刷新" while task is still running.
+  live = false;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 2);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // 3. Task produces new broadcast items and enters terminal state while paused.
+  isTerminal = true;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 2);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // 4. User clicks "恢复自动刷新" on the now-terminal task -> triggers exactly ONE manual refresh.
+  live = true;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  const resumedFinalFetch = pending.shift();
+  assert.ok(resumedFinalFetch.runId > prePauseInFlight.runId);
+
+  // Final fetch commits first.
+  resumedFinalFetch.resolve("broadcast-final");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-final");
+
+  // 5. Late stale response from pre-pause in-flight poll resolves afterward and MUST NOT overwrite final snapshot.
+  prePauseInFlight.resolve("broadcast-stale-pre-pause");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-final");
+
+  // Periodic ticks and visibility changes emit zero additional requests.
+  env.tickAll();
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // Pausing again on the terminal task does NOT trigger another refresh.
+  live = false;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
 
   poller.dispose();
 });

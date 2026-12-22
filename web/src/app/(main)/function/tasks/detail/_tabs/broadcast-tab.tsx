@@ -525,13 +525,22 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     [atLive, kinds, order, page, query, size, taskId],
   );
 
-  useVisibilityPoll(loadBroadcast, {
+  const { refresh: refreshBroadcast } = useVisibilityPoll(loadBroadcast, {
     intervalMs: POLL_MS,
     enabled: live && !isTerminal,
     immediate: true,
     refreshOnDisable: isTerminal,
     resetKey: broadcastResetKey,
   });
+
+  const prevLiveRef = React.useRef(live);
+  React.useEffect(() => {
+    const wasLive = prevLiveRef.current;
+    prevLiveRef.current = live;
+    if (!wasLive && live && isTerminal) {
+      void refreshBroadcast();
+    }
+  }, [isTerminal, live, refreshBroadcast]);
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));
