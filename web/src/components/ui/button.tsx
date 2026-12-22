@@ -2,6 +2,12 @@ import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { Slot } from "radix-ui"
 
+import {
+  hasAccessibleChildren,
+  hasAccessibleNameProps,
+  isIconButtonSize,
+  warnMissingAccessibleName,
+} from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 
 const buttonVariants = cva(
@@ -51,6 +57,18 @@ function Button({
   VariantProps<typeof buttonVariants> & {
     asChild?: boolean
   }) {
+  if (
+    process.env.NODE_ENV !== "production" &&
+    isIconButtonSize(size) &&
+    !hasAccessibleNameProps(props, { allowTitle: true }) &&
+    !hasAccessibleChildren(props.children)
+  ) {
+    warnMissingAccessibleName(
+      "Button",
+      'Icon-sized buttons require an accessible name via "aria-label", "aria-labelledby", "id" (paired with <Label htmlFor>), "title", or screen-reader text (e.g. <span className="sr-only">).'
+    )
+  }
+
   const Comp = asChild ? Slot.Root : "button"
 
   return (

@@ -38,12 +38,13 @@ docker run -d --name artex-ci-pg \
   postgres:16-alpine
 ```
 
-> **Note:** This container is strictly for ephemeral local test runs. Do **not** point `ARTEX_PG_DSN` at an existing development or production database, as tests create, mutate, and clean up tables and records. If `127.0.0.1:5432` is already in use by an existing local PostgreSQL instance, bind a different loopback port (for example, `-p 127.0.0.1:5433:5432`) and update the port in `ARTEX_PG_DSN` accordingly.
+> **Note:** This container is strictly for ephemeral local test runs. Do **not** point `ARTEX_PG_DSN` or `ARTEX_TEST_PG_DSN` at an existing development or production database, as tests create, mutate, and clean up tables and records. If `127.0.0.1:5432` is already in use by an existing local PostgreSQL instance, bind a different loopback port (for example, `-p 127.0.0.1:5433:5432`) and update the port in both `ARTEX_PG_DSN` and `ARTEX_TEST_PG_DSN` accordingly.
 
-Wait until the container is healthy, then export `ARTEX_PG_DSN` and run the exact CI commands from the repository root:
+Wait until the container is healthy, then export `ARTEX_PG_DSN` and `ARTEX_TEST_PG_DSN` and run the exact CI commands from the repository root:
 
 ```bash
 export ARTEX_PG_DSN="postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable"
+export ARTEX_TEST_PG_DSN="postgres://artex:artex@127.0.0.1:5432/artex?sslmode=disable"
 unformatted=$(gofmt -l .)
 if [ -n "$unformatted" ]; then
   printf '%s\n' "Unformatted Go files (run gofmt -w):" >&2
@@ -56,6 +57,7 @@ go build ./cmd/artex
 ```
 
 Notes:
+- Isolated destructive auth and RBAC tests in `db/users_test.go` and `server/rbac_test.go` explicitly require `ARTEX_TEST_PG_DSN` (and intentionally never fall back to `ARTEX_PG_DSN`), so they are skipped if `ARTEX_TEST_PG_DSN` is unset.
 - Run `gofmt -w .` (or `gofmt -w <file>...`) to fix Go formatting drift locally before re-running the check.
 - Keep `ARTEX_REVIEW_LIVE_CONFIG` unset for standard local and CI runs so live external LLM tests (such as `server/intercept_live_test.go`) remain skipped.
 - `server/webui_embed.go` gates embedded frontend assets behind `-tags embedui`, so `go build ./cmd/artex` can be run independently of `web/out`. To verify the `-tags embedui` build path locally without a full frontend export (preserving any existing `server/webui/dist` files and cleaning up only temporary files created by this command):

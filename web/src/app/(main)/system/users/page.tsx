@@ -238,7 +238,7 @@ export default function UsersManagementPage() {
                           disabled={isBusy}
                           onValueChange={(val) => void handleRoleChange(u, val as UserRole)}
                         >
-                          <SelectTrigger className="h-8 w-36">
+                          <SelectTrigger aria-label={`用户角色：${u.display_name || u.username}`} className="h-8 w-36">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

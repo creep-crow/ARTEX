@@ -150,7 +150,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 				}
 				var payload []byte
 				if ps.omitted {
-					payload = []byte(fmt.Sprintf("[BODY OMITTED: %s]\n", ps.omitReason))
+					payload = fmt.Appendf(nil, "[BODY OMITTED: %s]\n", ps.omitReason)
 				} else {
 					payload = ps.body
 				}

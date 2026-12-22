@@ -18,7 +18,7 @@ type AuthAuditEvent struct {
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
 	SourceIP  string     `json:"source_ip"`
 	Transport string     `json:"transport"`
-	CreatedAt time.Time  `json:"created_at,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // RecordAuthAuditEvent inserts a structured authentication audit event.

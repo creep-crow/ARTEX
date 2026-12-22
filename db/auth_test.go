@@ -225,6 +225,39 @@ func TestUserSessionLifecycleAndMultiUserIsolation(t *testing.T) {
 	if s, _, err := d.ValidateUserSessionByTokenHash(aliceHash3); err != nil || s == nil {
 		t.Fatalf("expected alice3 to remain active after bob session revocation, got %+v err=%v", s, err)
 	}
+
+	// Readback via ListUserSessions must include saved revoked_reason values.
+	aliceListed, err := d.ListUserSessions(alice.ID, 10)
+	if err != nil {
+		t.Fatalf("ListUserSessions(alice): %v", err)
+	}
+	aliceByID := make(map[string]UserSession, len(aliceListed))
+	for _, s := range aliceListed {
+		aliceByID[s.ID] = s
+	}
+	if s, ok := aliceByID[aliceSes1]; !ok || s.RevokedAt == nil || s.RevokedReason != "user_logout" {
+		t.Fatalf("expected aliceSes1 revoked_reason=user_logout in ListUserSessions, got ok=%v sess=%+v", ok, s)
+	}
+	if s, ok := aliceByID[aliceSes2]; !ok || s.RevokedAt == nil || s.RevokedReason != "password_changed" {
+		t.Fatalf("expected aliceSes2 revoked_reason=password_changed in ListUserSessions, got ok=%v sess=%+v", ok, s)
+	}
+	if s, ok := aliceByID[aliceSes3]; !ok || s.RevokedAt != nil || s.RevokedReason != "" {
+		t.Fatalf("expected aliceSes3 active with empty revoked_reason in ListUserSessions, got ok=%v sess=%+v", ok, s)
+	}
+
+	bobListed, err := d.ListUserSessions(bob.ID, 10)
+	if err != nil {
+		t.Fatalf("ListUserSessions(bob): %v", err)
+	}
+	bobByID := make(map[string]UserSession, len(bobListed))
+	for _, s := range bobListed {
+		bobByID[s.ID] = s
+	}
+	for _, id := range []string{bobSes1, bobSes2} {
+		if s, ok := bobByID[id]; !ok || s.RevokedAt == nil || s.RevokedReason != "admin_revoked" {
+			t.Fatalf("expected %s revoked_reason=admin_revoked in ListUserSessions, got ok=%v sess=%+v", id, ok, s)
+		}
+	}
 }
 
 func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
@@ -275,6 +308,9 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	if _, ok := payload["revoked_at"].(string); !ok {
 		t.Fatalf("expected revoked_at timestamp in JSON payload: %s", string(raw))
 	}
+	if createdAt, ok := payload["created_at"].(string); !ok || createdAt == "" {
+		t.Fatalf("expected created_at timestamp in JSON payload: %s", string(raw))
+	}
 
 	listed, err := d.ListAuthAuditEvents(10)
 	if err != nil {
@@ -291,6 +327,30 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("saved audit event id=%d not found in ListAuthAuditEvents", saved.ID)
+	}
+}
+
+func TestAuthAuditEventJSONIncludesZeroCreatedAt(t *testing.T) {
+	ev := AuthAuditEvent{
+		Event:     "session.created",
+		Actor:     "admin",
+		Subject:   "admin",
+		SessionID: "ses-zero-created-at",
+		SourceIP:  "127.0.0.1",
+		Transport: "cookie_httponly",
+	}
+
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	got, ok := payload["created_at"].(string)
+	if !ok || got != (time.Time{}).Format(time.RFC3339) {
+		t.Fatalf("expected zero created_at %q in JSON payload, got %v (payload=%s)", (time.Time{}).Format(time.RFC3339), payload["created_at"], string(raw))
 	}
 }
 

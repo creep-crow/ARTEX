@@ -5,8 +5,6 @@ import * as React from "react";
 import {
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   DownloadIcon,
   EraserIcon,
   FilterXIcon,
@@ -39,14 +37,16 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { CompactPagination } from "@/components/ui/pagination";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
@@ -76,10 +76,10 @@ import type {
 import { cn } from "@/lib/utils";
 
 function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
+  if (status >= 500) return "text-status-destructive-foreground";
+  if (status >= 400) return "text-status-warning-foreground";
+  if (status >= 300) return "text-status-info-foreground";
+  if (status >= 200) return "text-status-success-foreground";
   return "text-muted-foreground";
 }
 
@@ -533,12 +533,10 @@ export default function TrafficPage() {
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
+  const loadTraffic = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const [trafficResult, hostsResult] = await Promise.allSettled([
+        api.traffic(page, size, hostQ, method, queryQ, {
           body: bodyQ,
           path: pathQ,
           status: statusFilter,
@@ -554,53 +552,96 @@ export default function TrafficPage() {
           excludeMimes,
           sort: sort.field,
           order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [
-    page,
-    size,
-    hostQ,
-    method,
-    queryQ,
-    bodyQ,
-    pathQ,
-    statusFilter,
-    respMinQ,
-    respMaxQ,
-    mimeTypes,
-    hideStatic,
-    inScope,
-    scopeTaskId,
-    excludeHosts,
-    excludePaths,
-    excludeStatus,
-    excludeMimes,
-    sort,
-    reloadTick,
-  ]);
+        }),
+        api.trafficHosts(),
+      ]);
+      if (!ctx.isCurrent()) return;
+      if (trafficResult.status === "fulfilled") {
+        setTraffic(trafficResult.value);
+      }
+      if (hostsResult.status === "fulfilled") {
+        setHosts(hostsResult.value.hosts ?? []);
+      }
+    },
+    [
+      page,
+      size,
+      hostQ,
+      method,
+      queryQ,
+      bodyQ,
+      pathQ,
+      statusFilter,
+      respMinQ,
+      respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+      sort,
+    ],
+  );
+
+  const trafficPollResetKey = React.useMemo(
+    () =>
+      JSON.stringify([
+        page,
+        size,
+        hostQ,
+        method,
+        queryQ,
+        bodyQ,
+        pathQ,
+        statusFilter,
+        respMinQ,
+        respMaxQ,
+        mimeTypes,
+        hideStatic,
+        inScope,
+        scopeTaskId,
+        excludeHosts,
+        excludePaths,
+        excludeStatus,
+        excludeMimes,
+        sort.field,
+        sort.direction,
+        reloadTick,
+      ]),
+    [
+      page,
+      size,
+      hostQ,
+      method,
+      queryQ,
+      bodyQ,
+      pathQ,
+      statusFilter,
+      respMinQ,
+      respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+      sort.field,
+      sort.direction,
+      reloadTick,
+    ],
+  );
+
+  useVisibilityPoll(loadTraffic, {
+    intervalMs: 5_000,
+    enabled: page === 0,
+    immediate: true,
+    resetKey: trafficPollResetKey,
+  });
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -762,7 +803,7 @@ export default function TrafficPage() {
             className={cn(
               "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
               traffic?.enabled
-                ? "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                ? "border-status-success-border bg-status-success text-status-success-foreground"
                 : "border-transparent bg-muted text-muted-foreground",
             )}
           >
@@ -984,7 +1025,7 @@ export default function TrafficPage() {
               />
             </div>
             <Select value={method} onValueChange={setMethod}>
-              <SelectTrigger size="sm" className="w-32">
+              <SelectTrigger size="sm" aria-label="按 HTTP 方法筛选" className="w-32">
                 <SelectValue placeholder="方法" />
               </SelectTrigger>
               <SelectContent>
@@ -996,45 +1037,17 @@ export default function TrafficPage() {
                 ))}
               </SelectContent>
             </Select>
-            <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-              <SelectTrigger size="sm" className="w-28">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {PAGE_SIZES.map((n) => (
-                  <SelectItem key={n} value={String(n)}>
-                    {n} / 页
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-              <span className="tabular-nums">
-                {rangeStart}–{rangeEnd} / {total}
-              </span>
-              <Button
-                variant="outline"
-                size="icon"
-                className="size-8"
-                disabled={page <= 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-              >
-                <ChevronLeftIcon />
-              </Button>
-              <span className="tabular-nums">
-                {page + 1} / {pageCount}
-              </span>
-              <Button
-                variant="outline"
-                size="icon"
-                className="size-8"
-                disabled={page + 1 >= pageCount}
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-              >
-                <ChevronRightIcon />
-              </Button>
-            </div>
+            <CompactPagination
+              page={page}
+              pageCount={pageCount}
+              rangeStart={rangeStart}
+              rangeEnd={rangeEnd}
+              total={total}
+              onPageChange={setPage}
+              pageSize={size}
+              pageSizes={PAGE_SIZES}
+              onPageSizeChange={setSize}
+            />
           </div>
 
           {/* Preset & Scope strip */}
@@ -1081,7 +1094,7 @@ export default function TrafficPage() {
                 />
               </div>
               <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger size="sm" className="w-28 bg-background">
+                <SelectTrigger size="sm" aria-label="按状态码筛选" className="w-28 bg-background">
                   <SelectValue placeholder="状态码" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1226,16 +1239,11 @@ export default function TrafficPage() {
                   </TableHeader>
                   <TableBody>
                     {exchanges.map((e) => (
-                      <TableRow
-                        key={e.id}
-                        className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
-                        onClick={() => setSelected(e)}
-                      >
-                        <TableCell>
+                      <TableRow key={e.id} className={cn(selected?.id === e.id && "bg-accent hover:bg-accent")}>
+                        <TableCell className="relative z-10">
                           <Checkbox
                             aria-label={`选择流量 ${e.id}`}
                             checked={selectedFlows.has(e.id)}
-                            onClick={(event) => event.stopPropagation()}
                             onCheckedChange={(checked) =>
                               setSelectedFlows((previous) => {
                                 const next = new Set(previous);
@@ -1254,7 +1262,13 @@ export default function TrafficPage() {
                           <MethodBadge method={e.method} />
                         </TableCell>
                         <TableCell className="max-w-0">
-                          <span className="block truncate font-mono text-xs">{e.url}</span>
+                          <TableRowTrigger
+                            onClick={() => setSelected(e)}
+                            aria-label={`查看流量 ${e.method} ${e.url} 详情`}
+                            className="block w-full truncate font-mono text-xs"
+                          >
+                            {e.url}
+                          </TableRowTrigger>
                         </TableCell>
                         <TableCell>
                           <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>

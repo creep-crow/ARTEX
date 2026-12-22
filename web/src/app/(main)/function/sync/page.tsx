@@ -173,12 +173,12 @@ function DataSourceCard({
         ) : (
           <>
             {!status.configured && (
-              <p className="text-amber-600 text-sm dark:text-amber-500">
+              <p className="text-status-warning-foreground text-sm">
                 数据源已创建但未配置，请填写 MCP 地址与 API Key 后启用。
               </p>
             )}
             {status.configured && !status.enabled && (
-              <p className="text-amber-600 text-sm dark:text-amber-500">数据源已配置但未启用，保存后将自动启用。</p>
+              <p className="text-status-warning-foreground text-sm">数据源已配置但未启用，保存后将自动启用。</p>
             )}
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
@@ -217,7 +217,7 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
   if (!status.enabled) return <Badge variant="outline">未启用</Badge>;
   if (status.reachable)
     return (
-      <Badge className="bg-emerald-600 hover:bg-emerald-600">
+      <Badge variant="success">
         <CheckCircle2Icon className="mr-1 size-3" /> 已连接
       </Badge>
     );
@@ -322,31 +322,61 @@ function SyncWorkbench() {
       );
     }
     if (dimension === "project") {
-      return projects.map((p) => (
-        <TableRow key={p.id} className="cursor-pointer" onClick={() => toggle(p.id)}>
-          <TableCell onClick={(e) => e.stopPropagation()}>
-            <Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
-          </TableCell>
-          <TableCell className="font-medium">{p.name}</TableCell>
-          <TableCell>{p.tag ? <Badge variant="secondary">{p.tag}</Badge> : "—"}</TableCell>
-          <TableCell className="text-right">{p.AssetCount ?? 0}</TableCell>
-        </TableRow>
-      ));
+      return projects.map((p) => {
+        const checkboxId = `sync-project-${p.id}`;
+        return (
+          <TableRow key={p.id}>
+            <TableCell className="relative z-10">
+              <Checkbox
+                id={checkboxId}
+                aria-label={`选择项目 ${p.name}`}
+                checked={selected.has(p.id)}
+                onCheckedChange={() => toggle(p.id)}
+              />
+            </TableCell>
+            <TableCell className="font-medium">
+              <label
+                htmlFor={checkboxId}
+                className="block cursor-pointer after:absolute after:inset-0 after:content-['']"
+              >
+                {p.name}
+              </label>
+            </TableCell>
+            <TableCell>{p.tag ? <Badge variant="secondary">{p.tag}</Badge> : "—"}</TableCell>
+            <TableCell className="text-right">{p.AssetCount ?? 0}</TableCell>
+          </TableRow>
+        );
+      });
     }
-    return tasks.map((t) => (
-      <TableRow key={t.id} className="cursor-pointer" onClick={() => toggle(t.name)}>
-        <TableCell onClick={(e) => e.stopPropagation()}>
-          <Checkbox checked={selected.has(t.name)} onCheckedChange={() => toggle(t.name)} />
-        </TableCell>
-        <TableCell className="font-medium">{t.name}</TableCell>
-        <TableCell>
-          <Badge variant={t.progress === 100 ? "secondary" : "outline"}>
-            {t.progress != null ? `${t.progress}%` : "—"}
-          </Badge>
-        </TableCell>
-        <TableCell className="text-muted-foreground text-xs">{t.endTime || t.creatTime || "—"}</TableCell>
-      </TableRow>
-    ));
+    return tasks.map((t) => {
+      const checkboxId = `sync-task-${t.id}`;
+      return (
+        <TableRow key={t.id}>
+          <TableCell className="relative z-10">
+            <Checkbox
+              id={checkboxId}
+              aria-label={`选择任务 ${t.name}`}
+              checked={selected.has(t.name)}
+              onCheckedChange={() => toggle(t.name)}
+            />
+          </TableCell>
+          <TableCell className="font-medium">
+            <label
+              htmlFor={checkboxId}
+              className="block cursor-pointer after:absolute after:inset-0 after:content-['']"
+            >
+              {t.name}
+            </label>
+          </TableCell>
+          <TableCell>
+            <Badge variant={t.progress === 100 ? "secondary" : "outline"}>
+              {t.progress != null ? `${t.progress}%` : "—"}
+            </Badge>
+          </TableCell>
+          <TableCell className="text-muted-foreground text-xs">{t.endTime || t.creatTime || "—"}</TableCell>
+        </TableRow>
+      );
+    });
   };
 
   return (
@@ -482,14 +512,14 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
         <p className="text-muted-foreground">新建/更新企业：{result.companies.join("、")}</p>
       )}
       {result.warnings && result.warnings.length > 0 && (
-        <ul className="list-inside list-disc text-amber-600 dark:text-amber-500">
+        <ul className="list-inside list-disc text-status-warning-foreground">
           {result.warnings.map((wm) => (
             <li key={wm}>{wm}</li>
           ))}
         </ul>
       )}
       {result.errors && result.errors.length > 0 && (
-        <ul className="list-inside list-disc text-destructive">
+        <ul className="list-inside list-disc text-status-destructive-foreground">
           {result.errors.slice(0, 20).map((em) => (
             <li key={em}>{em}</li>
           ))}

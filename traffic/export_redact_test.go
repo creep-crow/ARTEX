@@ -141,3 +141,32 @@ func TestExportRedactorPreservesNumericTokenCounters(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactTextPatternsCoversAllProviderTokens(t *testing.T) {
+	tokens := []string{
+		"sk-1234567890abcdef1234",
+		"sk-ant-api03-abcdefghijklmno",
+		"sk-proj-abcdef1234567890",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+		"pk_live_1234567890abcdef",
+		"sk_test_1234567890abcdef",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ghp_1234567890abcdefghij123456",
+		"xoxb-1234567890-abcdef",
+	}
+
+	input := "tokens: " + strings.Join(tokens, " ") + " ok"
+	got := RedactTextPatterns(input)
+	for _, tok := range tokens {
+		if strings.Contains(got, tok) {
+			t.Errorf("RedactTextPatterns leaked %q in %q", tok, got)
+		}
+		if !looksLikeSecretValue(tok) {
+			t.Errorf("looksLikeSecretValue(%q) = false, want true", tok)
+		}
+	}
+	if !strings.Contains(got, RedactedPlaceholder) || !strings.HasSuffix(got, " ok") {
+		t.Errorf("unexpected RedactTextPatterns output: %q", got)
+	}
+}

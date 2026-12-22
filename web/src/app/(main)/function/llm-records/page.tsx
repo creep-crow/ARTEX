@@ -2,17 +2,7 @@
 
 import * as React from "react";
 
-import {
-  CheckIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
-  CopyIcon,
-  Loader2Icon,
-  RadioIcon,
-  SearchIcon,
-  Trash2Icon,
-  XIcon,
-} from "lucide-react";
+import { CheckIcon, CopyIcon, Loader2Icon, RadioIcon, SearchIcon, Trash2Icon, XIcon } from "lucide-react";
 
 import {
   AlertDialog,
@@ -28,9 +18,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { CompactPagination } from "@/components/ui/pagination";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { formatTimestamp, formatTokens } from "@/lib/format";
 import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
@@ -285,7 +276,7 @@ export default function LLMRecordsPage() {
         </div>
         <Input placeholder="Model" className="h-8 w-48" value={model} onChange={(e) => setModel(e.target.value)} />
         <Select value={pickedTask} onValueChange={setPickedTask}>
-          <SelectTrigger size="sm" className="w-56">
+          <SelectTrigger size="sm" aria-label="按任务筛选" className="w-56">
             <SelectValue placeholder="选择任务…" />
           </SelectTrigger>
           <SelectContent>
@@ -316,65 +307,37 @@ export default function LLMRecordsPage() {
           <Trash2Icon className="size-3.5" />
           删除任务对话
         </Button>
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((n) => (
-              <SelectItem key={n} value={String(n)}>
-                {n} / 页
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        {/* Recording on/off — off means no LLM calls are recorded */}
-        <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
-          <Switch
-            id="llm-rec-toggle"
-            size="sm"
-            checked={recEnabled}
-            onCheckedChange={toggleRecording}
-            disabled={recBusy}
-          />
-          <label
-            htmlFor="llm-rec-toggle"
-            className={cn(
-              "cursor-pointer text-xs font-medium select-none",
-              recEnabled ? "text-foreground" : "text-muted-foreground",
-            )}
-          >
-            {recEnabled ? "录制中" : "已关闭"}
-          </label>
-        </div>
-
-        <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <span className="tabular-nums">
-            {page + 1} / {totalPages}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page + 1 >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-          >
-            <ChevronRightIcon />
-          </Button>
-        </div>
+        <CompactPagination
+          page={page}
+          pageCount={totalPages}
+          rangeStart={rangeStart}
+          rangeEnd={rangeEnd}
+          total={total}
+          onPageChange={setPage}
+          pageSize={size}
+          pageSizes={PAGE_SIZES}
+          onPageSizeChange={setSize}
+        >
+          {/* Recording on/off — off means no LLM calls are recorded */}
+          <div className="flex items-center gap-2 rounded-md border px-2.5 py-1">
+            <Switch
+              id="llm-rec-toggle"
+              size="sm"
+              checked={recEnabled}
+              onCheckedChange={toggleRecording}
+              disabled={recBusy}
+            />
+            <label
+              htmlFor="llm-rec-toggle"
+              className={cn(
+                "cursor-pointer text-xs font-medium select-none",
+                recEnabled ? "text-foreground" : "text-muted-foreground",
+              )}
+            >
+              {recEnabled ? "录制中" : "已关闭"}
+            </label>
+          </div>
+        </CompactPagination>
       </div>
 
       {/* History table + inline detail (Burp-style split) */}
@@ -409,13 +372,15 @@ export default function LLMRecordsPage() {
                   </TableRow>
                 ) : (
                   records.map((rec) => (
-                    <TableRow
-                      key={rec.id}
-                      className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(rec)}
-                    >
+                    <TableRow key={rec.id} className={cn(selected?.id === rec.id && "bg-accent hover:bg-accent")}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
+                        <TableRowTrigger
+                          onClick={() => setSelected(rec)}
+                          aria-label={`查看 LLM 调用 #${rec.id}（${rec.model || rec.profile_name || "未知模型"}）详情`}
+                          className="text-xs text-muted-foreground tabular-nums"
+                        >
+                          {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
+                        </TableRowTrigger>
                       </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
                         {rec.task_id ? `#${rec.task_id}` : "Unassigned"}
@@ -432,7 +397,7 @@ export default function LLMRecordsPage() {
                         <span className="text-xs font-mono">{rec.model || "-"}</span>
                       </TableCell>
                       <TableCell>
-                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500")}>
+                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-status-warning-foreground")}>
                           {fmtLatency(rec.latency_ms)}
                         </span>
                       </TableCell>
@@ -444,7 +409,7 @@ export default function LLMRecordsPage() {
                       </TableCell>
                       <TableCell>
                         {rec.status === "ok" ? (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
+                          <Badge variant="success" className="text-xs">
                             OK
                           </Badge>
                         ) : (
@@ -483,11 +448,11 @@ export default function LLMRecordsPage() {
               <span className="text-xs text-muted-foreground">
                 {formatTimestamp(selected.ts, { style: "zh-short-sec" })}
               </span>
-              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-amber-500")}>
+              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-status-warning-foreground")}>
                 {fmtLatency(selected.latency_ms)}
               </span>
               {selected.status === "ok" ? (
-                <Badge variant="secondary" className="text-xs text-emerald-600">
+                <Badge variant="success" className="text-xs">
                   OK
                 </Badge>
               ) : (
@@ -507,8 +472,14 @@ export default function LLMRecordsPage() {
               >
                 原文
               </Button>
-              <Button variant="ghost" size="icon" className="size-7 shrink-0" onClick={() => setSelected(null)}>
-                <XIcon />
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="关闭详情"
+                className="size-7 shrink-0"
+                onClick={() => setSelected(null)}
+              >
+                <XIcon aria-hidden="true" />
               </Button>
             </div>
             {/* Request / Response split */}

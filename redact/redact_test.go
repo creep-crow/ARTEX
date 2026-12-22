@@ -114,3 +114,63 @@ func TestRedactJSONFields(t *testing.T) {
 		t.Errorf("raw_response not redacted: %v", obj["raw_response"])
 	}
 }
+
+func TestSharedCoreHelpersAndProviderTokens(t *testing.T) {
+	tokens := []string{
+		"sk-ant-api03-abcdefghijklmno",
+		"sk-proj-abcdef1234567890",
+		"sk-1234567890abcdef1234",
+		"sk_live_1234567890abcdef",
+		"pk_test_1234567890abcdef",
+		"ghp_1234567890abcdefghij123456",
+		"github_pat_1234567890abcdefghij123456",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+		"xoxb-1234567890-abcdef",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345678",
+	}
+
+	joined := strings.Join(tokens, " ")
+	gotCore := RedactCorePatterns(joined)
+	for _, tok := range tokens {
+		if strings.Contains(gotCore, tok) {
+			t.Errorf("RedactCorePatterns leaked %q in %q", tok, gotCore)
+		}
+		if !LooksLikeSecretValue(tok) {
+			t.Errorf("LooksLikeSecretValue(%q) = false, want true", tok)
+		}
+	}
+	if LooksLikeSecretValue("normal-non-secret-value") || LooksLikeSecretValue("") {
+		t.Errorf("LooksLikeSecretValue returned true for benign input")
+	}
+	if !LooksLikeSecretValue("Digest synthetic_digest_123456") {
+		t.Errorf("LooksLikeSecretValue should match standalone Digest auth scheme")
+	}
+
+	// Standalone auth scheme scrubbing is opt-in via RedactAuthSchemes / CoreOptions.AuthSchemes.
+	authInput := "Bearer synthetic_bearer_12345678 Basic dXNlcjpwYXNzMTIz Digest synthetic_digest_123456"
+	if got := RedactCorePatterns(authInput); got != authInput {
+		t.Errorf("RedactCorePatterns unexpectedly altered standalone auth schemes: %q", got)
+	}
+	gotAuth := RedactAuthSchemes(authInput)
+	for _, want := range []string{"Bearer " + Placeholder, "Basic " + Placeholder, "Digest " + Placeholder} {
+		if !strings.Contains(gotAuth, want) {
+			t.Errorf("RedactAuthSchemes missing %q in %q", want, gotAuth)
+		}
+	}
+
+	// Unterminated PEM scrubbing is opt-in so raw JSON inputs remain valid under Default().Redact.
+	unterminatedJSON := `{"msg":"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA"}`
+	gotJSON := Default().Redact(unterminatedJSON)
+	if !json.Valid([]byte(gotJSON)) {
+		t.Fatalf("Default().Redact produced invalid JSON for unterminated PEM: %s", gotJSON)
+	}
+	gotUnterm := RedactCore("prefix -----BEGIN PRIVATE KEY-----\ntruncated_body", CoreOptions{UnterminatedPEM: true})
+	if gotUnterm != "prefix "+Placeholder {
+		t.Errorf("RedactCore(UnterminatedPEM) = %q, want %q", gotUnterm, "prefix "+Placeholder)
+	}
+	if gotHelper := RedactUnterminatedPEM("-----BEGIN PRIVATE KEY-----\ntruncated"); gotHelper != Placeholder {
+		t.Errorf("RedactUnterminatedPEM = %q, want %q", gotHelper, Placeholder)
+	}
+}

@@ -32,6 +32,8 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -80,11 +82,17 @@ function cooldownText(secs: number) {
 
 // 一个配置在卡片上显示的「是否正常」。没填 Key 的配置根本发不出请求，比熔断更该先说；
 // 其余状态来自轮询的熔断记录（轮询关着时不会产生新记录，此时「正常」= 没有已知故障）。
-type Health = { label: string; cls: string; hint?: string };
+type Health = {
+  label: string;
+  variant: "outline" | "destructive" | "warning" | "success";
+  cls?: string;
+  hint?: string;
+};
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
   if (!p.api_key_hint) {
     return {
       label: "未配置 Key",
+      variant: "outline",
       cls: "border-muted-foreground/40 text-muted-foreground",
       hint: "未填 API Key，无法调用",
     };
@@ -92,18 +100,18 @@ function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
   if (m?.state === "tripped") {
     return {
       label: m.cooldown_secs > 0 ? `已熔断 · ${cooldownText(m.cooldown_secs)}` : "已熔断",
-      cls: "border-destructive/50 text-destructive",
+      variant: "destructive",
       hint: m.last_error,
     };
   }
   if (m?.state === "degraded") {
     return {
       label: `异常 · 失败 ${m.fails} 次`,
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      variant: "warning",
       hint: m.last_error,
     };
   }
-  return { label: "正常", cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return { label: "正常", variant: "success" };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -123,12 +131,14 @@ function PoolSheet({
 }) {
   const [busy, setBusy] = React.useState(false);
 
+  const shouldPollPool = Boolean(open && pool?.enabled && pool.chain.some((m) => m.state !== "ok"));
+
   // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
-  React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
-  }, [open, pool, onReload]);
+  useVisibilityPoll(onReload, {
+    intervalMs: 10_000,
+    enabled: shouldPollPool,
+    immediate: false,
+  });
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
     if (busy) return;
@@ -242,11 +252,7 @@ function PoolSheet({
                           {order ?? "—"}
                         </span>
                         <span className="font-medium">{m.name}</span>
-                        {m.active && (
-                          <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                            激活
-                          </Badge>
-                        )}
+                        {m.active && <Badge variant="warning">激活</Badge>}
                         {excluded && <Badge variant="outline">不参与轮询</Badge>}
                         <div className="ml-auto flex items-center gap-2">
                           {m.state === "tripped" && m.cooldown_secs > 0 && (
@@ -473,11 +479,7 @@ function ProfileSheet({
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
             {isNew ? "新建模型配置" : `编辑：${profile?.name}`}
-            {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                激活中
-              </Badge>
-            )}
+            {profile?.is_default && <Badge variant="warning">激活中</Badge>}
           </SheetTitle>
           <SheetDescription>
             {isNew
@@ -928,7 +930,7 @@ export default function LLMPage() {
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> 轮询配置
             {poolOn && (
-              <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
+              <Badge variant="success" className="ml-1">
                 已开启
               </Badge>
             )}
@@ -955,20 +957,10 @@ export default function LLMPage() {
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id));
               return (
-                // biome-ignore lint/a11y/useSemanticElements: 卡片内含自己的操作按钮，用原生 <button> 会造成按钮嵌套（非法 HTML）
                 <Card
                   key={p.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => openEditor(p)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      openEditor(p);
-                    }
-                  }}
                   className={cn(
-                    "cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30",
+                    "relative gap-0 py-4 transition-colors focus-within:border-foreground/30 hover:border-foreground/30",
                     p.is_default && "border-amber-400/50 bg-amber-400/5",
                   )}
                 >
@@ -982,13 +974,39 @@ export default function LLMPage() {
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate font-medium text-sm">{p.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => openEditor(p)}
+                            className="min-w-0 cursor-pointer truncate rounded-sm text-left font-medium text-sm after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                          >
+                            {p.name}
+                          </button>
                           <Badge variant="outline" className="uppercase">
                             {p.format}
                           </Badge>
-                          <Badge variant="outline" className={cn("ml-auto", h.cls)} title={h.hint}>
-                            {h.label}
-                          </Badge>
+                          {h.hint ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge
+                                  asChild
+                                  variant={h.variant}
+                                  className={cn(
+                                    "relative z-10 ml-auto cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    h.cls,
+                                  )}
+                                >
+                                  <button type="button">{h.label}</button>
+                                </Badge>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-xs whitespace-pre-wrap break-words">
+                                {h.hint}
+                              </TooltipContent>
+                            </Tooltip>
+                          ) : (
+                            <Badge variant={h.variant} className={cn("ml-auto", h.cls)}>
+                              {h.label}
+                            </Badge>
+                          )}
                         </div>
                         <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
                       </div>
@@ -1009,29 +1027,25 @@ export default function LLMPage() {
                         (p.pool_exclude ? <span>不参与轮询</span> : <span>优先级 {p.priority ?? 0}</span>)}
                     </div>
 
-                    <div className="mt-1 flex gap-2">
+                    <div className="relative z-10 mt-1 flex gap-2">
                       <Button
                         size="sm"
                         variant="outline"
                         className="flex-1"
                         disabled={p.is_default}
-                        onClick={(e) => {
-                          e.stopPropagation();
+                        onClick={() => {
                           void activate(p.id, p.name);
                         }}
-                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         {p.is_default ? "已激活" : "设为激活"}
                       </Button>
                       <Button
                         size="icon"
                         variant="outline"
-                        aria-label="删除配置"
-                        onClick={(e) => {
-                          e.stopPropagation();
+                        aria-label={`删除配置 ${p.name}`}
+                        onClick={() => {
                           void remove(p);
                         }}
-                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         <Trash2Icon className="text-destructive" />
                       </Button>

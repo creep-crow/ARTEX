@@ -2,16 +2,16 @@
 
 import * as React from "react";
 
-import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
+import { BarChart3Icon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { CompactPagination } from "@/components/ui/pagination";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
 import type { CommandRecord, ToolStat } from "@/lib/types";
@@ -143,50 +143,22 @@ export default function CommandsPage() {
           value={taskFilter}
           onChange={(e) => setTaskFilter(e.target.value.replace(/\D/g, ""))}
         />
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((n) => (
-              <SelectItem key={n} value={String(n)}>
-                {n} / 页
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Button variant="outline" size="sm" className="h-8" onClick={() => setStatsOpen(true)}>
-          <BarChart3Icon className="size-4" />
-          统计
-        </Button>
-
-        <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-          >
-            <ChevronLeftIcon />
+        <CompactPagination
+          page={page}
+          pageCount={totalPages}
+          rangeStart={rangeStart}
+          rangeEnd={rangeEnd}
+          total={total}
+          onPageChange={setPage}
+          pageSize={size}
+          pageSizes={PAGE_SIZES}
+          onPageSizeChange={setSize}
+        >
+          <Button variant="outline" size="sm" className="h-8" onClick={() => setStatsOpen(true)}>
+            <BarChart3Icon className="size-4" />
+            统计
           </Button>
-          <span className="tabular-nums">
-            {page + 1} / {totalPages}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page + 1 >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-          >
-            <ChevronRightIcon />
-          </Button>
-        </div>
+        </CompactPagination>
       </div>
 
       {/* History table */}
@@ -219,11 +191,7 @@ export default function CommandsPage() {
                   </TableRow>
                 ) : (
                   commands.map((cmd) => (
-                    <TableRow
-                      key={cmd.id}
-                      className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(cmd)}
-                    >
+                    <TableRow key={cmd.id} className={cn(selected?.id === cmd.id && "bg-accent hover:bg-accent")}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {formatTimestamp(cmd.created_at, { style: "zh-short-sec" })}
                       </TableCell>
@@ -239,9 +207,13 @@ export default function CommandsPage() {
                         </Badge>
                       </TableCell>
                       <TableCell className="max-w-0">
-                        <code className="block truncate font-mono text-xs">
-                          {truncate(toolInput(cmd.command), CMD_MAX_LEN)}
-                        </code>
+                        <TableRowTrigger
+                          onClick={() => setSelected(cmd)}
+                          aria-label={`查看工具 ${cmd.tool || "命令"} #${cmd.id} 执行详情`}
+                          className="block w-full truncate font-mono text-xs"
+                        >
+                          <code>{truncate(toolInput(cmd.command), CMD_MAX_LEN)}</code>
+                        </TableRowTrigger>
                       </TableCell>
                       <TableCell>
                         {cmd.is_error ? (
@@ -249,7 +221,7 @@ export default function CommandsPage() {
                             失败
                           </Badge>
                         ) : (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
+                          <Badge variant="success" className="text-xs">
                             成功
                           </Badge>
                         )}
@@ -278,7 +250,7 @@ export default function CommandsPage() {
                   {statsErrors > 0 && (
                     <>
                       {" · 失败 "}
-                      <span className="tabular-nums text-red-600 dark:text-red-400">{statsErrors}</span>
+                      <span className="tabular-nums text-status-destructive-foreground">{statsErrors}</span>
                     </>
                   )}
                 </>
@@ -300,7 +272,9 @@ export default function CommandsPage() {
                     <div className="flex items-center gap-2">
                       <span className="truncate font-mono text-xs font-medium">{s.tool}</span>
                       {s.errors > 0 && (
-                        <span className="text-[11px] tabular-nums text-red-600 dark:text-red-400">失败 {s.errors}</span>
+                        <span className="text-[11px] tabular-nums text-status-destructive-foreground">
+                          失败 {s.errors}
+                        </span>
                       )}
                     </div>
                     <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
@@ -345,7 +319,7 @@ export default function CommandsPage() {
                       失败
                     </Badge>
                   ) : (
-                    <Badge variant="secondary" className="text-xs text-emerald-600">
+                    <Badge variant="success" className="text-xs">
                       成功
                     </Badge>
                   )}
@@ -366,7 +340,7 @@ export default function CommandsPage() {
                     <pre
                       className={cn(
                         "p-5 font-mono text-xs break-all whitespace-pre-wrap",
-                        selected.is_error && "text-red-600 dark:text-red-400",
+                        selected.is_error && "text-status-destructive-foreground",
                       )}
                     >
                       {selected.output || "（空）"}

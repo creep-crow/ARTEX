@@ -3497,7 +3497,10 @@ func (s *Server) serveTrafficQuery(w http.ResponseWriter, pq traffic.PageQuery, 
 		pq.ScopeCIDRs = rules.CIDRs
 	}
 	ex, matched, _ := tr.Page(pq, page, size)
-	count, _ := tr.Count() // global total, for the stat card
+	count := matched
+	if pq.HasFilters() {
+		count, _ = tr.Count() // global total, for the stat card
+	}
 	activeRewriteRules := 0
 	if s.m.pg != nil {
 		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
