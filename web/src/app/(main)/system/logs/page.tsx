@@ -66,8 +66,8 @@ const MOCK_LOGS: LogLine[] = [
 
 const levelTone: Record<LogLine["level"], string> = {
   info: "text-foreground/80",
-  warn: "text-amber-600 dark:text-amber-400",
-  error: "text-red-600 dark:text-red-400",
+  warn: "text-status-warning-foreground",
+  error: "text-status-destructive-foreground",
 };
 const levelDot: Record<LogLine["level"], string> = {
   info: "bg-muted-foreground/40",
@@ -255,8 +255,8 @@ export default function LogsPage() {
             清空
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
-            {counts.total} 行 · <span className="text-amber-600 dark:text-amber-400">{counts.warn} 警告</span> ·{" "}
-            <span className="text-red-600 dark:text-red-400">{counts.error} 错误</span>
+            {counts.total} 行 · <span className="text-status-warning-foreground">{counts.warn} 警告</span> ·{" "}
+            <span className="text-status-destructive-foreground">{counts.error} 错误</span>
           </span>
         </div>
 

@@ -152,11 +152,7 @@ const defaultForm = (): RuleForm => ({
 function ActionBadge({ action }: { action: InterceptAction }) {
   if (action === "allow") return <Badge variant="secondary">允许</Badge>;
   if (action === "deny") return <Badge variant="destructive">禁止</Badge>;
-  return (
-    <Badge variant="outline" className="border-amber-400 text-amber-600">
-      申请
-    </Badge>
-  );
+  return <Badge variant="warning">申请</Badge>;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -676,7 +672,7 @@ export default function InterceptPage() {
           <ListFilterIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="shrink-0 font-medium">拦截范围</span>
           {scopeTools.length === 0 ? (
-            <span className="text-amber-700 dark:text-amber-500">未启用任何工具 — 拦截规则与模型兜底均不会生效</span>
+            <span className="text-status-warning-foreground">未启用任何工具 — 拦截规则与模型兜底均不会生效</span>
           ) : (
             <>
               <Badge variant="secondary" className="shrink-0">
@@ -751,10 +747,7 @@ export default function InterceptPage() {
                     {rules.map((rule) => {
                       const isRevoked = rule.status === "revoked";
                       return (
-                        <TableRow
-                          key={rule.id}
-                          className={isRevoked ? "opacity-55 bg-muted/20" : !rule.enabled ? "opacity-45" : ""}
-                        >
+                        <TableRow key={rule.id} className={isRevoked || !rule.enabled ? "bg-muted/30" : ""}>
                           <TableCell>
                             <span className="font-mono text-xs tabular-nums">{rule.priority}</span>
                           </TableCell>
@@ -763,7 +756,7 @@ export default function InterceptPage() {
                               <span className={isRevoked ? "line-through text-muted-foreground" : ""}>{rule.name}</span>
                               {isRevoked && (
                                 <span
-                                  className="text-[11px] font-normal text-destructive/80 truncate max-w-[220px]"
+                                  className="text-[11px] font-normal text-status-destructive-foreground truncate max-w-[220px]"
                                   title={rule.revocation_reason}
                                 >
                                   已由 {rule.revoked_by || "管理员"} 撤销：{rule.revocation_reason || "无原因"}
@@ -782,7 +775,9 @@ export default function InterceptPage() {
                             </span>
                           </TableCell>
                           <TableCell className="max-w-[220px]">
-                            <code className="block truncate rounded bg-muted px-1.5 py-0.5 text-xs font-mono">
+                            <code
+                              className={`block truncate rounded bg-muted px-1.5 py-0.5 text-xs font-mono ${isRevoked ? "line-through text-muted-foreground" : ""}`}
+                            >
                               {rule.pattern}
                             </code>
                           </TableCell>
@@ -791,14 +786,11 @@ export default function InterceptPage() {
                           </TableCell>
                           <TableCell className="text-center">
                             {isRevoked ? (
-                              <Badge variant="outline" className="border-destructive/60 text-destructive text-[10px]">
+                              <Badge variant="destructive" className="text-[10px]">
                                 已撤销
                               </Badge>
                             ) : (
-                              <Badge
-                                variant="outline"
-                                className="border-emerald-400/70 text-emerald-700 dark:text-emerald-400 text-[10px]"
-                              >
+                              <Badge variant="success" className="text-[10px]">
                                 生效中
                               </Badge>
                             )}
@@ -914,9 +906,9 @@ export default function InterceptPage() {
                 onChange={(e) => set({ pattern: e.target.value })}
                 className={regexErr ? "border-destructive focus-visible:ring-destructive" : ""}
               />
-              {regexErr && <p className="text-xs text-destructive mt-1">{regexErr}</p>}
+              {regexErr && <p className="text-xs text-status-destructive-foreground mt-1">{regexErr}</p>}
               {regexWarn && (
-                <p className="text-xs text-amber-600 mt-1">
+                <p className="text-xs text-status-warning-foreground mt-1">
                   包含 Go RE2 扩展语法（如 <code className="font-mono">(?i)</code>），浏览器无法预览，提交后由服务端验证
                 </p>
               )}

@@ -432,7 +432,7 @@ export default function LLMRecordsPage() {
                         <span className="text-xs font-mono">{rec.model || "-"}</span>
                       </TableCell>
                       <TableCell>
-                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500")}>
+                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-status-warning-foreground")}>
                           {fmtLatency(rec.latency_ms)}
                         </span>
                       </TableCell>
@@ -444,7 +444,7 @@ export default function LLMRecordsPage() {
                       </TableCell>
                       <TableCell>
                         {rec.status === "ok" ? (
-                          <Badge variant="secondary" className="text-xs text-emerald-600">
+                          <Badge variant="success" className="text-xs">
                             OK
                           </Badge>
                         ) : (
@@ -483,11 +483,11 @@ export default function LLMRecordsPage() {
               <span className="text-xs text-muted-foreground">
                 {formatTimestamp(selected.ts, { style: "zh-short-sec" })}
               </span>
-              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-amber-500")}>
+              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-status-warning-foreground")}>
                 {fmtLatency(selected.latency_ms)}
               </span>
               {selected.status === "ok" ? (
-                <Badge variant="secondary" className="text-xs text-emerald-600">
+                <Badge variant="success" className="text-xs">
                   OK
                 </Badge>
               ) : (
