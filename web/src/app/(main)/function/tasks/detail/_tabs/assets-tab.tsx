@@ -38,12 +38,15 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { formatBytes } from "@/lib/format";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { useTaskDetail } from "../task-detail-context";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -334,6 +337,7 @@ function AddTaskAssetsSheet({
 }
 
 export function AssetsTab({ taskId }: { taskId: string }) {
+  const { isTerminal } = useTaskDetail();
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
@@ -342,6 +346,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
   const [query, setQuery] = React.useState("");
+  const [debouncedDsl, setDebouncedDsl] = React.useState("");
   const [loading, setLoading] = React.useState(false);
   const [dslError, setDslError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
@@ -362,6 +367,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
   React.useEffect(() => {
     setQuery("");
+    setDebouncedDsl("");
     setDslError("");
   }, [tab]);
 
@@ -369,12 +375,21 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
   React.useEffect(() => setPage(0), [tab, size, query]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
+  // Debounce DSL keystrokes; clearing the query resets immediately.
   React.useEffect(() => {
-    let active = true;
-    const dsl = query.trim();
-    const request = ++assetsRequestRef.current;
-    const load = async () => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedDsl("");
+      return;
+    }
+    const debounce = setTimeout(() => setDebouncedDsl(trimmed), 400);
+    return () => clearTimeout(debounce);
+  }, [query]);
+
+  const loadAssets = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const dsl = debouncedDsl;
+      const request = ++assetsRequestRef.current;
       setLoading(true);
       try {
         // The search always stays within this task's assets: taskAssets and
@@ -385,13 +400,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             : api.taskAssets(taskId, tab, size, page * size),
           api.assetCounts(taskId),
         ]);
-        if (!active || assetsRequestRef.current !== request) return;
+        if (!ctx.isCurrent() || assetsRequestRef.current !== request) return;
         setRows(current.assets);
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         setDslError("");
       } catch (reason) {
-        if (!active || assetsRequestRef.current !== request) return;
+        if (!ctx.isCurrent() || assetsRequestRef.current !== request) return;
         const message = String((reason as Error)?.message ?? reason);
         if (dsl) {
           setDslError(message);
@@ -401,21 +416,22 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           toast.error(`加载任务资产失败：${message}`);
         }
       } finally {
-        if (active && assetsRequestRef.current === request) {
+        if (ctx.isCurrent() && assetsRequestRef.current === request) {
           setLoading(false);
           setLoaded(true);
         }
       }
-    };
-    // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
-    return () => {
-      active = false;
-      clearTimeout(debounce);
-      clearInterval(timer);
-    };
-  }, [page, query, refreshKey, size, tab, taskId]);
+    },
+    [debouncedDsl, page, size, tab, taskId],
+  );
+
+  useVisibilityPoll(loadAssets, {
+    intervalMs: 10_000,
+    enabled: !isTerminal,
+    immediate: true,
+    refreshOnDisable: true,
+    resetKey: `${taskId}|${tab}|${size}|${page}|${debouncedDsl}|${refreshKey}`,
+  });
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);

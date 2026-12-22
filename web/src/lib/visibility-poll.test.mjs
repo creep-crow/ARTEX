@@ -1,6 +1,10 @@
+import { reconcilePendingRestoreIDs } from "./task-archive-restore.ts";
 import { createVisibilityPoller } from "./visibility-poll.ts";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 function createFakeEnv(initialHidden = false) {
   let hidden = initialHidden;
@@ -575,4 +579,646 @@ test("reset-before-poller ordering commits all initial terminal-task metadata an
 
   mounted = false;
   task3Pollers.disposeAll();
+});
+
+test("before-and-after comparison: createVisibilityPoller eliminates hidden-tab traffic and slow-request overlap vs raw setInterval", async () => {
+  // Baseline ("before"): raw setInterval keeps firing while hidden and piles up slow requests.
+  const rawEnv = createFakeEnv(false);
+  let rawCalls = 0;
+  let rawHiddenCalls = 0;
+  let rawActive = 0;
+  let rawMaxConcurrent = 0;
+  const rawPending = [];
+
+  const runRaw = () => {
+    rawCalls += 1;
+    if (rawEnv.doc.hidden) rawHiddenCalls += 1;
+    rawActive += 1;
+    rawMaxConcurrent = Math.max(rawMaxConcurrent, rawActive);
+    const d = deferred();
+    rawPending.push(() => {
+      rawActive -= 1;
+      d.resolve();
+    });
+    return d.promise;
+  };
+
+  void runRaw();
+  const rawTimer = rawEnv.setIntervalFn(() => void runRaw(), 2000);
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.doc.setHidden(true);
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.clearIntervalFn(rawTimer);
+  while (rawPending.length > 0) rawPending.shift()();
+
+  assert.equal(rawCalls, 6);
+  assert.equal(rawHiddenCalls, 3);
+  assert.equal(rawMaxConcurrent, 6);
+
+  // Migrated ("after"): createVisibilityPoller sends 0 hidden calls and never overlaps slow requests.
+  const pollEnv = createFakeEnv(false);
+  let pollCalls = 0;
+  let pollHiddenCalls = 0;
+  let pollActive = 0;
+  let pollMaxConcurrent = 0;
+  const pollPending = [];
+
+  const poller = createVisibilityPoller(
+    async () => {
+      pollCalls += 1;
+      if (pollEnv.doc.hidden) pollHiddenCalls += 1;
+      pollActive += 1;
+      pollMaxConcurrent = Math.max(pollMaxConcurrent, pollActive);
+      const d = deferred();
+      pollPending.push(() => {
+        pollActive -= 1;
+        d.resolve();
+      });
+      await d.promise;
+    },
+    {
+      intervalMs: 2000,
+      enabled: true,
+      immediate: true,
+      document: pollEnv.doc,
+      setIntervalFn: pollEnv.setIntervalFn,
+      clearIntervalFn: pollEnv.clearIntervalFn,
+    },
+  );
+
+  poller.start();
+  // Ticks while first slow promise is pending must be skipped.
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  assert.equal(pollCalls, 1);
+  assert.equal(pollMaxConcurrent, 1);
+
+  // Settle first request, then hide the tab: ticks while hidden must send zero requests.
+  pollPending.shift()();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  pollEnv.doc.setHidden(true);
+  assert.equal(pollEnv.activeTimerCount, 0);
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  assert.equal(pollHiddenCalls, 0);
+  assert.equal(pollCalls, 1);
+
+  // Returning to visible triggers exactly one catch-up request.
+  pollEnv.doc.setHidden(false);
+  assert.equal(pollCalls, 2);
+  assert.equal(pollMaxConcurrent, 1);
+
+  pollPending.shift()();
+  poller.dispose();
+});
+
+test("idle disablement keeps archive and LLM pool pollers silent until work becomes active", async () => {
+  // TaskArchivesPanel pattern: immediate: true, enabled: false when all archives are idle.
+  const archiveEnv = createFakeEnv(false);
+  let archiveCalls = 0;
+  const archivePoller = createVisibilityPoller(
+    async () => {
+      archiveCalls += 1;
+    },
+    {
+      intervalMs: 2000,
+      enabled: false,
+      immediate: true,
+      document: archiveEnv.doc,
+      setIntervalFn: archiveEnv.setIntervalFn,
+      clearIntervalFn: archiveEnv.clearIntervalFn,
+    },
+  );
+
+  archivePoller.start();
+  await Promise.resolve();
+  assert.equal(archiveCalls, 1);
+  assert.equal(archiveEnv.activeTimerCount, 0);
+
+  // Idle visibility transitions and ticks emit zero periodic requests.
+  archiveEnv.doc.setHidden(true);
+  archiveEnv.doc.setHidden(false);
+  archiveEnv.tickAll();
+  assert.equal(archiveCalls, 1);
+
+  // An archive enters a processing state or restore is queued -> polling activates.
+  archivePoller.setEnabled(true);
+  assert.equal(archiveEnv.activeTimerCount, 1);
+  archiveEnv.tickAll();
+  await Promise.resolve();
+  assert.equal(archiveCalls, 2);
+
+  // Processing completes -> polling stops immediately.
+  archivePoller.setEnabled(false);
+  assert.equal(archiveEnv.activeTimerCount, 0);
+  archiveEnv.tickAll();
+  assert.equal(archiveCalls, 2);
+  archivePoller.dispose();
+
+  // PoolSheet pattern: immediate: false, enabled only when drawer is open + pool enabled + member unhealthy.
+  const poolEnv = createFakeEnv(false);
+  let poolCalls = 0;
+  const poolPoller = createVisibilityPoller(
+    async () => {
+      poolCalls += 1;
+    },
+    {
+      intervalMs: 10_000,
+      enabled: false,
+      immediate: false,
+      document: poolEnv.doc,
+      setIntervalFn: poolEnv.setIntervalFn,
+      clearIntervalFn: poolEnv.clearIntervalFn,
+    },
+  );
+
+  poolPoller.start();
+  assert.equal(poolCalls, 0);
+  assert.equal(poolEnv.activeTimerCount, 0);
+
+  // Drawer opens with unhealthy member.
+  poolPoller.setEnabled(true);
+  assert.equal(poolCalls, 0);
+  assert.equal(poolEnv.activeTimerCount, 1);
+  poolEnv.tickAll();
+  await Promise.resolve();
+  assert.equal(poolCalls, 1);
+
+  // Tab hidden while drawer is open pauses ticks.
+  poolEnv.doc.setHidden(true);
+  assert.equal(poolEnv.activeTimerCount, 0);
+  poolEnv.tickAll();
+  assert.equal(poolCalls, 1);
+
+  // Drawer closes or all members become healthy.
+  poolPoller.setEnabled(false);
+  poolEnv.doc.setHidden(false);
+  assert.equal(poolCalls, 1);
+  assert.equal(poolEnv.activeTimerCount, 0);
+  poolPoller.dispose();
+});
+
+test("composite async batches (traffic + hosts, grouped findings 1 + K) do not overlap while any request is in flight", async () => {
+  const env = createFakeEnv(false);
+  let batchCount = 0;
+  let currentBatch = null;
+
+  const poller = createVisibilityPoller(
+    async () => {
+      batchCount += 1;
+      const groupsReq = deferred();
+      const expanded1 = deferred();
+      const expanded2 = deferred();
+      currentBatch = { groupsReq, expanded1, expanded2 };
+      await Promise.allSettled([groupsReq.promise, expanded1.promise, expanded2.promise]);
+    },
+    {
+      intervalMs: 5000,
+      enabled: true,
+      immediate: true,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  poller.start();
+  assert.equal(batchCount, 1);
+
+  // Even after the group header request resolves, still-pending expanded-group requests block the next batch.
+  currentBatch.groupsReq.resolve();
+  await Promise.resolve();
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(batchCount, 1);
+
+  // Resolving all remaining promises in the batch allows the next tick to fire.
+  currentBatch.expanded1.resolve();
+  currentBatch.expanded2.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  env.tickAll();
+  assert.equal(batchCount, 2);
+
+  currentBatch.groupsReq.resolve();
+  currentBatch.expanded1.resolve();
+  currentBatch.expanded2.resolve();
+  poller.dispose();
+});
+
+test("regression: all seven migrated views use useVisibilityPoll with zero raw setInterval API pollers", () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+  const migratedFiles = [
+    {
+      relPath: "src/app/(main)/function/tasks/page.tsx",
+      allowedSetIntervalPatterns: [/setNowSec\(Math\.floor\(Date\.now\(\) \/ 1000\)\)/],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/traffic/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/findings/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/assets-tab.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/graph-tab.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/broadcast-tab.tsx",
+      allowedSetIntervalPatterns: [/setNow\(Date\.now\(\)\)/],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/system/llm/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+  ];
+
+  for (const entry of migratedFiles) {
+    const absPath = path.join(webRoot, entry.relPath);
+    const source = fs.readFileSync(absPath, "utf8");
+
+    assert.match(
+      source,
+      /from ["']@\/hooks\/use-visibility-poll["']/,
+      `${entry.relPath} must import useVisibilityPoll`,
+    );
+    assert.match(source, /\buseVisibilityPoll\s*\(/, `${entry.relPath} must call useVisibilityPoll`);
+
+    if (entry.requireTerminalGuard) {
+      assert.match(source, /\buseTaskDetail\s*\(/, `${entry.relPath} must read task state via useTaskDetail`);
+      assert.match(source, /\bisTerminal\b/, `${entry.relPath} must guard polling with isTerminal`);
+      assert.match(
+        source,
+        /\brefreshOnDisable\s*:/,
+        `${entry.relPath} must trigger a final refresh when entering terminal state`,
+      );
+    }
+
+    if (entry.relPath.endsWith("broadcast-tab.tsx")) {
+      assert.match(
+        source,
+        /const\s*\{\s*refresh\s*:\s*refreshBroadcast\s*\}\s*=\s*useVisibilityPoll\s*\(/,
+        `${entry.relPath} must capture refresh from useVisibilityPoll for terminal resume`,
+      );
+      assert.match(
+        source,
+        /if\s*\(\s*!wasLive\s*&&\s*live\s*&&\s*isTerminal\s*\)\s*\{\s*void\s+refreshBroadcast\(\)\s*;\s*\}/,
+        `${entry.relPath} must trigger a one-shot refresh when resuming auto-refresh on a terminal task`,
+      );
+    }
+
+    const lines = source.split(/\r?\n/);
+    const disallowed = [];
+    lines.forEach((line, index) => {
+      if (!/\bsetInterval\s*\(/.test(line)) return;
+      const allowed = entry.allowedSetIntervalPatterns.some((pattern) => pattern.test(line));
+      if (!allowed) {
+        disallowed.push(`${entry.relPath}:${index + 1}: ${line.trim()}`);
+      }
+    });
+
+    assert.deepEqual(
+      disallowed,
+      [],
+      `Found raw setInterval API poller(s) in ${entry.relPath}:\n${disallowed.join("\n")}`,
+    );
+  }
+});
+
+test("refreshOnDisable invalidates in-flight polls on terminal transition, fetches final snapshot once, blocks late responses, and stops polling", async () => {
+  const env = createFakeEnv(false);
+  const pending = [];
+  let appliedState = null;
+  let totalCalls = 0;
+
+  const poller = createVisibilityPoller(
+    async (ctx) => {
+      totalCalls += 1;
+      const d = deferred();
+      pending.push({ runId: ctx.runId, resolve: d.resolve });
+      const value = await d.promise;
+      if (ctx.isCurrent()) {
+        appliedState = value;
+      }
+    },
+    {
+      intervalMs: 10_000,
+      enabled: true,
+      immediate: true,
+      refreshOnDisable: true,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  // 1. Initial load while task is running.
+  poller.start();
+  assert.equal(totalCalls, 1);
+  assert.equal(env.activeTimerCount, 1);
+  pending.shift().resolve("snapshot-v1");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedState, "snapshot-v1");
+
+  // 2. Periodic poll starts (run 2) and stays in flight when parent marks task terminal.
+  env.tickAll();
+  assert.equal(totalCalls, 2);
+  const inFlightPoll = pending.shift();
+
+  // Transition to terminal: stops timers/listeners, invalidates run 2, and launches final fetch (run 3).
+  poller.setEnabled(false);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+  assert.equal(totalCalls, 3);
+  const finalFetch = pending.shift();
+  assert.ok(finalFetch.runId > inFlightPoll.runId);
+
+  // Final fetch resolves first and commits final snapshot.
+  finalFetch.resolve("final-snapshot-v2");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedState, "final-snapshot-v2");
+
+  // Late response from pre-terminal poll resolves afterward and MUST NOT overwrite final snapshot.
+  inFlightPoll.resolve("stale-snapshot-v1.5");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedState, "final-snapshot-v2");
+
+  // Subsequent ticks and visibility transitions emit zero further requests.
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(totalCalls, 3);
+
+  // 3. Reverse resolution order: re-enable, start a poll, disable with refreshOnDisable,
+  //    resolve the older poll before the final fetch — older poll is already invalidated.
+  poller.setEnabled(true);
+  env.tickAll();
+  const supersededPoll = pending.shift();
+  poller.setEnabled(false);
+  const finalFetch2 = pending.shift();
+
+  supersededPoll.resolve("superseded-stale");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedState, "final-snapshot-v2");
+
+  finalFetch2.resolve("final-snapshot-v3");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedState, "final-snapshot-v3");
+  assert.equal(env.activeTimerCount, 0);
+
+  // 4. Manual pause override (BroadcastTab: refreshOnDisable: false when pausing, true on terminal).
+  poller.setEnabled(true);
+  const callsBeforePause = totalCalls;
+  poller.setEnabled(false, { refreshOnDisable: false });
+  assert.equal(totalCalls, callsBeforePause);
+  assert.equal(env.activeTimerCount, 0);
+
+  poller.dispose();
+
+  // 5. Mounting an already-terminal task (enabled: false) runs only one initial fetch.
+  const termEnv = createFakeEnv(false);
+  let termCalls = 0;
+  const termPoller = createVisibilityPoller(
+    async () => {
+      termCalls += 1;
+    },
+    {
+      intervalMs: 10_000,
+      enabled: false,
+      immediate: true,
+      refreshOnDisable: true,
+      document: termEnv.doc,
+      setIntervalFn: termEnv.setIntervalFn,
+      clearIntervalFn: termEnv.clearIntervalFn,
+    },
+  );
+  termPoller.start();
+  termPoller.setEnabled(false, { refreshOnDisable: true });
+  await Promise.resolve();
+  assert.equal(termCalls, 1);
+  assert.equal(termEnv.activeTimerCount, 0);
+  termPoller.dispose();
+});
+
+test("reconcilePendingRestoreIDs removes restore_failed IDs and TaskArchivesPanel stops polling when no active archives remain", async () => {
+  // Unit coverage for mixed settled states.
+  const mixed = reconcilePendingRestoreIDs(
+    [1, 2, 3, 4, 5],
+    [
+      { status: "fulfilled", value: { state: "restore_queued" } },
+      { status: "fulfilled", value: { state: "restoring" } },
+      { status: "fulfilled", value: { state: "restore_failed" } },
+      { status: "rejected", reason: new Error("归档不存在") },
+      { status: "rejected", reason: new Error("network timeout") },
+    ],
+  );
+  assert.deepEqual(mixed.removedIDs, [3, 4]);
+  assert.equal(mixed.restored, true);
+
+  // End-to-end TaskArchivesPanel polling lifecycle when the only pending restore fails.
+  const env = createFakeEnv(false);
+  const ARCHIVE_PROCESSING_STATES = new Set([
+    "archive_queued",
+    "archiving",
+    "restore_queued",
+    "restoring",
+    "delete_queued",
+    "deleting",
+  ]);
+  const pendingRestoreIDs = new Set([42]);
+  let pollCount = 0;
+  let onChangedCalls = 0;
+  let archiveState = "restoring";
+  let poller;
+
+  poller = createVisibilityPoller(
+    async (ctx) => {
+      pollCount += 1;
+      const items = [{ id: 42, state: archiveState }];
+      const pending = [...pendingRestoreIDs];
+      if (pending.length > 0) {
+        const states = await Promise.allSettled(pending.map(async () => ({ state: archiveState })));
+        if (!ctx.isCurrent()) return;
+        const { removedIDs, restored } = reconcilePendingRestoreIDs(pending, states);
+        for (const id of removedIDs) {
+          pendingRestoreIDs.delete(id);
+        }
+        if (restored) onChangedCalls += 1;
+      }
+      const hasActiveArchives =
+        items.some((archive) => ARCHIVE_PROCESSING_STATES.has(archive.state)) || pendingRestoreIDs.size > 0;
+      poller.setEnabled(hasActiveArchives);
+    },
+    {
+      intervalMs: 2_000,
+      enabled: true,
+      immediate: true,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  // Poll 1: still restoring -> ID stays pending and timer remains active.
+  poller.start();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pollCount, 1);
+  assert.equal(pendingRestoreIDs.has(42), true);
+  assert.equal(env.activeTimerCount, 1);
+
+  // Poll 2: restore fails -> fulfilled with `restore_failed`, ID removed, no active archives, polling stops.
+  archiveState = "restore_failed";
+  env.tickAll();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pollCount, 2);
+  assert.equal(pendingRestoreIDs.size, 0);
+  assert.equal(onChangedCalls, 0);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // No further periodic or visibility-return polls fire once failed with no active items.
+  env.tickAll();
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(pollCount, 2);
+
+  poller.dispose();
+});
+
+test("BroadcastTab pause -> terminal -> resume refreshes exactly once, rejects late stale response, and keeps periodic polling off", async () => {
+  const env = createFakeEnv(false);
+  const pending = [];
+  let appliedSnapshot = null;
+  let totalCalls = 0;
+
+  // Mirrors BroadcastTab state transitions: live + isTerminal + prevLiveRef.
+  let live = true;
+  let isTerminal = false;
+  let prevLive = live;
+
+  const poller = createVisibilityPoller(
+    async (ctx) => {
+      totalCalls += 1;
+      const d = deferred();
+      pending.push({ runId: ctx.runId, resolve: d.resolve });
+      const value = await d.promise;
+      if (ctx.isCurrent()) {
+        appliedSnapshot = value;
+      }
+    },
+    {
+      intervalMs: 8_000,
+      enabled: live && !isTerminal,
+      immediate: true,
+      refreshOnDisable: isTerminal,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  const syncBroadcastEffects = () => {
+    poller.setEnabled(live && !isTerminal, { refreshOnDisable: isTerminal });
+    const wasLive = prevLive;
+    prevLive = live;
+    if (!wasLive && live && isTerminal) {
+      void poller.refresh();
+    }
+  };
+
+  // 1. Running task mounts with live=true, initial load completes.
+  poller.start();
+  assert.equal(totalCalls, 1);
+  assert.equal(env.activeTimerCount, 1);
+  pending.shift().resolve("broadcast-v1");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-v1");
+
+  // 2. A periodic poll starts (run 2) and is still in flight when user pauses auto-refresh.
+  env.tickAll();
+  assert.equal(totalCalls, 2);
+  const prePauseInFlight = pending.shift();
+
+  // User clicks "暂停自动刷新" while task is still running.
+  live = false;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 2);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // 3. Task produces new broadcast items and enters terminal state while paused.
+  isTerminal = true;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 2);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // 4. User clicks "恢复自动刷新" on the now-terminal task -> triggers exactly ONE manual refresh.
+  live = true;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  const resumedFinalFetch = pending.shift();
+  assert.ok(resumedFinalFetch.runId > prePauseInFlight.runId);
+
+  // Final fetch commits first.
+  resumedFinalFetch.resolve("broadcast-final");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-final");
+
+  // 5. Late stale response from pre-pause in-flight poll resolves afterward and MUST NOT overwrite final snapshot.
+  prePauseInFlight.resolve("broadcast-stale-pre-pause");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(appliedSnapshot, "broadcast-final");
+
+  // Periodic ticks and visibility changes emit zero additional requests.
+  env.tickAll();
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
+  assert.equal(env.doc.listenerCount, 0);
+
+  // Pausing again on the terminal task does NOT trigger another refresh.
+  live = false;
+  syncBroadcastEffects();
+  assert.equal(totalCalls, 3);
+  assert.equal(env.activeTimerCount, 0);
+
+  poller.dispose();
 });

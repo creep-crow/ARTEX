@@ -39,6 +39,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { usePollingQuery } from "@/hooks/use-polling-query";
+import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import {
   partitionSelectedIds,
@@ -683,28 +684,46 @@ export default function FindingsPage() {
   }, [activeRetestFingerprint, loadAssetTree, preferencesHydrated, view]);
 
   // 只轮询当前视图:平铺视图刷当前页,分组视图刷组头与每个已展开的组(其分页彼此独立)。
-  // 资产视图只查一次(见下面的 return),它的左树是导航结构,没必要每 5 秒重算。
+  // 资产视图只查一次(enabled: false),它的左树是导航结构,没必要每 5 秒重算。
   // 等偏好水合后再发首个请求,否则会先按默认视图/筛选白拉一次。
-  React.useEffect(() => {
+  const pollFindings = React.useCallback(async () => {
     if (!preferencesHydrated) return;
-    void activeRetestFingerprint; // 包括不定时轮询的资产视图，也在复测结束后刷新处置状态。
-    const refresh = () => {
-      if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
-        return;
+    if (view === "flat" || view === "asset") {
+      if (!flatStateRef.current.loading) {
+        await loadFlat();
       }
-      void refreshGroups();
-      for (const key of expandedGroupsRef.current) {
-        if (!visibleGroupKeysRef.current.has(key)) continue;
-        const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+      return;
+    }
+    const tasks: Promise<void>[] = [refreshGroups()];
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeysRef.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded && !state.loading) {
+        tasks.push(loadGroup(key, state.page, state.pageSize));
       }
-    };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+    }
+    await Promise.allSettled(tasks);
+  }, [loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+
+  const findingsPollResetKey = React.useMemo(
+    () =>
+      JSON.stringify([
+        view,
+        activeRetestFingerprint,
+        filterFingerprint,
+        view === "grouped" ? page : flatPage,
+        view === "grouped" ? pageSize : flatPageSize,
+        activeAssetScope,
+      ]),
+    [activeAssetScope, activeRetestFingerprint, filterFingerprint, flatPage, flatPageSize, page, pageSize, view],
+  );
+
+  useVisibilityPoll(pollFindings, {
+    intervalMs: 5_000,
+    enabled: preferencesHydrated && view !== "asset",
+    immediate: preferencesHydrated,
+    resetKey: findingsPollResetKey,
+  });
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));

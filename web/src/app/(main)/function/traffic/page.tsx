@@ -45,6 +45,7 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
@@ -500,12 +501,10 @@ export default function TrafficPage() {
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
+  const loadTraffic = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      const [trafficResult, hostsResult] = await Promise.allSettled([
+        api.traffic(page, size, hostQ, method, queryQ, {
           body: bodyQ,
           path: pathQ,
           status: statusFilter,
@@ -521,53 +520,96 @@ export default function TrafficPage() {
           excludeMimes,
           sort: sort.field,
           order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [
-    page,
-    size,
-    hostQ,
-    method,
-    queryQ,
-    bodyQ,
-    pathQ,
-    statusFilter,
-    respMinQ,
-    respMaxQ,
-    mimeTypes,
-    hideStatic,
-    inScope,
-    scopeTaskId,
-    excludeHosts,
-    excludePaths,
-    excludeStatus,
-    excludeMimes,
-    sort,
-    reloadTick,
-  ]);
+        }),
+        api.trafficHosts(),
+      ]);
+      if (!ctx.isCurrent()) return;
+      if (trafficResult.status === "fulfilled") {
+        setTraffic(trafficResult.value);
+      }
+      if (hostsResult.status === "fulfilled") {
+        setHosts(hostsResult.value.hosts ?? []);
+      }
+    },
+    [
+      page,
+      size,
+      hostQ,
+      method,
+      queryQ,
+      bodyQ,
+      pathQ,
+      statusFilter,
+      respMinQ,
+      respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+      sort,
+    ],
+  );
+
+  const trafficPollResetKey = React.useMemo(
+    () =>
+      JSON.stringify([
+        page,
+        size,
+        hostQ,
+        method,
+        queryQ,
+        bodyQ,
+        pathQ,
+        statusFilter,
+        respMinQ,
+        respMaxQ,
+        mimeTypes,
+        hideStatic,
+        inScope,
+        scopeTaskId,
+        excludeHosts,
+        excludePaths,
+        excludeStatus,
+        excludeMimes,
+        sort.field,
+        sort.direction,
+        reloadTick,
+      ]),
+    [
+      page,
+      size,
+      hostQ,
+      method,
+      queryQ,
+      bodyQ,
+      pathQ,
+      statusFilter,
+      respMinQ,
+      respMaxQ,
+      mimeTypes,
+      hideStatic,
+      inScope,
+      scopeTaskId,
+      excludeHosts,
+      excludePaths,
+      excludeStatus,
+      excludeMimes,
+      sort.field,
+      sort.direction,
+      reloadTick,
+    ],
+  );
+
+  useVisibilityPoll(loadTraffic, {
+    intervalMs: 5_000,
+    enabled: page === 0,
+    immediate: true,
+    resetKey: trafficPollResetKey,
+  });
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.

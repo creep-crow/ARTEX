@@ -125,11 +125,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePollingQuery } from "@/hooks/use-polling-query";
+import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { sanitizeRewriteRuleFields } from "@/lib/rewrite-rules";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { reconcilePendingRestoreIDs } from "@/lib/task-archive-restore";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -1662,45 +1664,58 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const [loading, setLoading] = React.useState(true);
   const pendingRestoreIDs = React.useRef(new Set<number>());
+  const [hasPendingRestores, setHasPendingRestores] = React.useState(false);
 
-  const load = React.useCallback(async () => {
-    try {
-      const result = await api.taskArchives({
-        page,
-        size: pageSize,
-        q: query.trim(),
-        state: stateFilter === "all" ? undefined : stateFilter,
-      });
-      setArchives(result.items);
-      setTotal(result.total);
-      setSelected((current) => {
-        const visible = new Set(result.items.map((archive) => archive.id));
-        return new Set([...current].filter((id) => visible.has(id)));
-      });
-      const pending = [...pendingRestoreIDs.current];
-      if (pending.length > 0) {
-        const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
-        let restored = false;
-        states.forEach((state, index) => {
-          if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
-          if (!state.reason.message.includes("归档不存在")) return;
-          pendingRestoreIDs.current.delete(pending[index]);
-          restored = true;
+  const load = React.useCallback(
+    async (ctx: VisibilityPollContext) => {
+      try {
+        const result = await api.taskArchives({
+          page,
+          size: pageSize,
+          q: query.trim(),
+          state: stateFilter === "all" ? undefined : stateFilter,
         });
-        if (restored) onChanged();
+        if (!ctx.isCurrent()) return;
+        setArchives(result.items);
+        setTotal(result.total);
+        setSelected((current) => {
+          const visible = new Set(result.items.map((archive) => archive.id));
+          return new Set([...current].filter((id) => visible.has(id)));
+        });
+        const pending = [...pendingRestoreIDs.current];
+        if (pending.length > 0) {
+          const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
+          if (!ctx.isCurrent()) return;
+          const { removedIDs, restored } = reconcilePendingRestoreIDs(pending, states);
+          for (const id of removedIDs) {
+            pendingRestoreIDs.current.delete(id);
+          }
+          setHasPendingRestores(pendingRestoreIDs.current.size > 0);
+          if (restored) onChanged();
+        }
+      } catch (error) {
+        if (!ctx.isCurrent()) return;
+        toast.error(`读取归档列表失败：${(error as Error).message}`);
+      } finally {
+        if (ctx.isCurrent()) {
+          setLoading(false);
+        }
       }
-    } catch (error) {
-      toast.error(`读取归档列表失败：${(error as Error).message}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [onChanged, page, pageSize, query, stateFilter]);
+    },
+    [onChanged, page, pageSize, query, stateFilter],
+  );
 
-  React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
-  }, [load]);
+  const hasActiveArchives = React.useMemo(
+    () => archives.some((archive) => ARCHIVE_PROCESSING_STATES.has(archive.state)) || hasPendingRestores,
+    [archives, hasPendingRestores],
+  );
+
+  const { refresh } = useVisibilityPoll(load, {
+    intervalMs: 2_000,
+    enabled: hasActiveArchives,
+    immediate: true,
+    resetKey: `${page}|${pageSize}|${query}|${stateFilter}`,
+  });
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -1721,9 +1736,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   const afterAction = React.useCallback(() => {
     setSelected(new Set());
-    void load();
+    void refresh();
     onChanged();
-  }, [load, onChanged]);
+  }, [onChanged, refresh]);
 
   async function restoreMany(items: TaskArchive[]) {
     try {
@@ -1746,6 +1761,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         const archiveID = Number(item.archive_id ?? item.id);
         if (item.ok && Number.isSafeInteger(archiveID) && archiveID > 0) pendingRestoreIDs.current.add(archiveID);
       }
+      setHasPendingRestores(pendingRestoreIDs.current.size > 0);
       if (succeeded > 0) toast.success(`已将 ${succeeded} 个任务加入还原队列`);
       if (failed > 0) toast.error(`${failed} 个任务无法还原`);
       afterAction();
