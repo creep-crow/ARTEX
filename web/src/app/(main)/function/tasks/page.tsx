@@ -131,6 +131,7 @@ import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { sanitizeRewriteRuleFields } from "@/lib/rewrite-rules";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
+import { reconcilePendingRestoreIDs } from "@/lib/task-archive-restore";
 import type {
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -1685,13 +1686,10 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
         if (pending.length > 0) {
           const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
           if (!ctx.isCurrent()) return;
-          let restored = false;
-          states.forEach((state, index) => {
-            if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
-            if (!state.reason.message.includes("归档不存在")) return;
-            pendingRestoreIDs.current.delete(pending[index]);
-            restored = true;
-          });
+          const { removedIDs, restored } = reconcilePendingRestoreIDs(pending, states);
+          for (const id of removedIDs) {
+            pendingRestoreIDs.current.delete(id);
+          }
           setHasPendingRestores(pendingRestoreIDs.current.size > 0);
           if (restored) onChanged();
         }

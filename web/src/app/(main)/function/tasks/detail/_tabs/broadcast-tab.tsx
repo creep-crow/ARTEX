@@ -529,6 +529,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     intervalMs: POLL_MS,
     enabled: live && !isTerminal,
     immediate: true,
+    refreshOnDisable: isTerminal,
     resetKey: broadcastResetKey,
   });
 

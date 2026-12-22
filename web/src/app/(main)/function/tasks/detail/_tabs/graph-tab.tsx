@@ -49,6 +49,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
     intervalMs: 20_000,
     enabled: !isTerminal,
     immediate: true,
+    refreshOnDisable: true,
     resetKey: taskId,
   });
 

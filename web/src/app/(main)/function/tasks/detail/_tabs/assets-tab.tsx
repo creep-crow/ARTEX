@@ -429,6 +429,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     intervalMs: 10_000,
     enabled: !isTerminal,
     immediate: true,
+    refreshOnDisable: true,
     resetKey: `${taskId}|${tab}|${size}|${page}|${debouncedDsl}|${refreshKey}`,
   });
 
