@@ -107,6 +107,10 @@ func run() int {
 	settle := time.AfterFunc(selfupdate.SettleDelay, selfupdate.Settle)
 	defer settle.Stop()
 
+	if err := server.MigrateLegacyJWTKey(config.BaseDir(), *dataDir); err != nil {
+		log.Fatalf("[auth] migrate legacy jwt key: %v", err)
+	}
+
 	skillDir := config.SkillDir()
 	if abs, err := filepath.Abs(skillDir); err == nil {
 		skillDir = abs

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -95,6 +96,259 @@ func TestValidatePassword(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertWorkspaceDoesNotExposeLegacyJWTKey(t *testing.T, dataDir string) {
+	t.Helper()
+	s := &Server{
+		m: &Manager{dir: dataDir},
+	}
+	tok := testAdminToken(t, s)
+	handler := s.Handler()
+	auth := "Bearer " + tok
+
+	rec := doWSRequest(t, handler, auth, http.MethodGet, "/api/workspace/list?path=", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("workspace list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Entries []wsEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal workspace list: %v", err)
+	}
+	for _, entry := range listResp.Entries {
+		if entry.Name == legacyJWTKeyFilename {
+			t.Fatalf("workspace list must not expose %s, got entries=%+v", legacyJWTKeyFilename, listResp.Entries)
+		}
+	}
+
+	readRec := doWSRequest(t, handler, auth, http.MethodGet, "/api/workspace/read?path="+legacyJWTKeyFilename, nil, "")
+	if readRec.Code != http.StatusNotFound {
+		t.Fatalf("workspace read %s status=%d, want 404 (body=%s)", legacyJWTKeyFilename, readRec.Code, readRec.Body.String())
+	}
+
+	dlRec := doWSRequest(t, handler, auth, http.MethodGet, "/api/workspace/download?path="+legacyJWTKeyFilename, nil, "")
+	if dlRec.Code != http.StatusNotFound {
+		t.Fatalf("workspace download %s status=%d, want 404 (body=%s)", legacyJWTKeyFilename, dlRec.Code, dlRec.Body.String())
+	}
+}
+
+func TestMigrateLegacyJWTKeyLegacyUpgrade(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	legacyPath := filepath.Join(dataDir, legacyJWTKeyFilename)
+	origKey := "0123456789abcdef0123456789abcdef\n"
+	if err := os.WriteFile(legacyPath, []byte(origKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := MigrateLegacyJWTKey(keyDir, dataDir); err != nil {
+		t.Fatalf("MigrateLegacyJWTKey() error = %v", err)
+	}
+
+	migratedPath := filepath.Join(keyDir, legacyJWTKeyFilename)
+	got, err := os.ReadFile(migratedPath)
+	if err != nil {
+		t.Fatalf("read migrated key: %v", err)
+	}
+	if string(got) != origKey {
+		t.Fatalf("migrated key = %q, want %q", string(got), origKey)
+	}
+	info, err := os.Stat(migratedPath)
+	if err != nil {
+		t.Fatalf("stat migrated key: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("migrated key mode = %04o, want 0600", info.Mode().Perm())
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy key %s to be removed from workspace, stat err=%v", legacyPath, err)
+	}
+	assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
+}
+
+func TestMigrateLegacyJWTKeyTargetExists(t *testing.T) {
+	t.Run("both_exist_quarantines_without_overwriting", func(t *testing.T) {
+		keyDir := t.TempDir()
+		dataDir := t.TempDir()
+		targetPath := filepath.Join(keyDir, legacyJWTKeyFilename)
+		existingKey := "existing-app-dir-key-0123456789abcdef"
+		if err := os.WriteFile(targetPath, []byte(existingKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dataDir, legacyJWTKeyFilename)
+		workspaceKey := "legacy-workspace-key-fedcba9876543210"
+		if err := os.WriteFile(legacyPath, []byte(workspaceKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err != nil {
+			t.Fatalf("MigrateLegacyJWTKey() error = %v", err)
+		}
+
+		gotTarget, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("read existing target key: %v", err)
+		}
+		if string(gotTarget) != existingKey {
+			t.Fatalf("existing target key overwritten: got %q, want %q", string(gotTarget), existingKey)
+		}
+		quarantinePath := filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")
+		gotQuarantine, err := os.ReadFile(quarantinePath)
+		if err != nil {
+			t.Fatalf("read quarantined legacy key: %v", err)
+		}
+		if string(gotQuarantine) != workspaceKey {
+			t.Fatalf("quarantined key = %q, want %q", string(gotQuarantine), workspaceKey)
+		}
+		info, err := os.Stat(quarantinePath)
+		if err != nil {
+			t.Fatalf("stat quarantined key: %v", err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("quarantined key mode = %04o, want 0600", info.Mode().Perm())
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy key %s to be removed from workspace, stat err=%v", legacyPath, err)
+		}
+		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
+
+		// A subsequent leftover file must not overwrite jwt.key or jwt.key.legacy either.
+		secondWorkspaceKey := "second-legacy-workspace-key-11223344"
+		if err := os.WriteFile(legacyPath, []byte(secondWorkspaceKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err != nil {
+			t.Fatalf("second MigrateLegacyJWTKey() error = %v", err)
+		}
+		secondQuarantine := filepath.Join(keyDir, legacyJWTKeyFilename+".legacy.1")
+		gotSecond, err := os.ReadFile(secondQuarantine)
+		if err != nil {
+			t.Fatalf("read second quarantined key: %v", err)
+		}
+		if string(gotSecond) != secondWorkspaceKey {
+			t.Fatalf("second quarantined key = %q, want %q", string(gotSecond), secondWorkspaceKey)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected second legacy key %s to be removed from workspace", legacyPath)
+		}
+		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
+	})
+
+	t.Run("only_target_exists_noop", func(t *testing.T) {
+		keyDir := t.TempDir()
+		dataDir := t.TempDir()
+		targetPath := filepath.Join(keyDir, legacyJWTKeyFilename)
+		existingKey := "existing-app-dir-key-0123456789abcdef"
+		if err := os.WriteFile(targetPath, []byte(existingKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err != nil {
+			t.Fatalf("MigrateLegacyJWTKey() error = %v", err)
+		}
+
+		gotTarget, err := os.ReadFile(targetPath)
+		if err != nil {
+			t.Fatalf("read existing target key: %v", err)
+		}
+		if string(gotTarget) != existingKey {
+			t.Fatalf("existing target key modified: got %q, want %q", string(gotTarget), existingKey)
+		}
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")); !os.IsNotExist(err) {
+			t.Fatalf("must not create quarantine file when workspace has no legacy key")
+		}
+		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
+	})
+}
+
+func TestMigrateLegacyJWTKeyFreshInstall(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+
+	if err := MigrateLegacyJWTKey(keyDir, dataDir); err != nil {
+		t.Fatalf("MigrateLegacyJWTKey() error = %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		t.Fatalf("fresh install must not generate %s", filepath.Join(keyDir, legacyJWTKeyFilename))
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		t.Fatalf("fresh install must not create %s", filepath.Join(dataDir, legacyJWTKeyFilename))
+	}
+	assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
+}
+
+func TestMigrateLegacyJWTKeyFailsClosed(t *testing.T) {
+	t.Run("unreadable_legacy_key", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 permission enforcement requires non-root POSIX environment")
+		}
+		keyDir := t.TempDir()
+		dataDir := t.TempDir()
+		legacyPath := filepath.Join(dataDir, legacyJWTKeyFilename)
+		if err := os.WriteFile(legacyPath, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(legacyPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(legacyPath, 0o600) })
+
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
+			t.Fatalf("expected error when legacy %s is unreadable, got nil", legacyPath)
+		}
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+			t.Fatalf("must not create target key when legacy key is unreadable")
+		}
+	})
+
+	t.Run("symlink_legacy_key", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires POSIX environment")
+		}
+		keyDir := t.TempDir()
+		dataDir := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "secret.txt")
+		if err := os.WriteFile(outside, []byte("outside-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dataDir, legacyJWTKeyFilename)
+		if err := os.Symlink(outside, legacyPath); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
+			t.Fatalf("expected error for symlink %s, got nil", legacyPath)
+		}
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+			t.Fatalf("must not copy symlink target into keyDir")
+		}
+	})
+
+	t.Run("readonly_data_dir_rolls_back_copy", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("directory permission enforcement requires non-root POSIX environment")
+		}
+		keyDir := t.TempDir()
+		dataDir := t.TempDir()
+		legacyPath := filepath.Join(dataDir, legacyJWTKeyFilename)
+		if err := os.WriteFile(legacyPath, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dataDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dataDir, 0o700) })
+
+		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
+			t.Fatalf("expected error when legacy %s cannot be removed from read-only dataDir", legacyPath)
+		}
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+			t.Fatalf("expected target copy %s to be rolled back when removing legacy file fails", filepath.Join(keyDir, legacyJWTKeyFilename))
+		}
+	})
 }
 
 var authTestSchemaSeq atomic.Uint64

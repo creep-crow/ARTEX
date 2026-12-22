@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 )
 
 const (
+	legacyJWTKeyFilename      = "jwt.key"
 	authPassKey               = "auth.password_hash"
 	sessionCookieName         = "artex_token"
 	sessionTTL                = 7 * 24 * time.Hour
@@ -174,6 +176,109 @@ func validateEmail(email string) string {
 		return "请输入有效的邮箱地址"
 	}
 	return ""
+}
+
+// MigrateLegacyJWTKey moves any leftover legacy jwt.key out of the browsable
+// dataDir workspace into keyDir without ever overwriting an existing file or
+// generating a new key.
+//
+//   - Fresh install (no dataDir/jwt.key): no-op, creates nothing.
+//   - Legacy upgrade (dataDir/jwt.key exists, keyDir/jwt.key absent): migrates
+//     to keyDir/jwt.key (mode 0600) and removes dataDir/jwt.key.
+//   - Target already exists (both dataDir/jwt.key and keyDir/jwt.key exist):
+//     preserves keyDir/jwt.key untouched, isolates dataDir/jwt.key to a
+//     non-colliding keyDir/jwt.key.legacy* file (mode 0600), and removes
+//     dataDir/jwt.key so it is never exposed in the workspace.
+func MigrateLegacyJWTKey(keyDir, dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	legacy := filepath.Join(dataDir, legacyJWTKeyFilename)
+	info, err := os.Lstat(legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat legacy jwt key %s: %w", legacy, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("legacy jwt key %s is not a regular file (mode %s)", legacy, info.Mode())
+	}
+	if strings.TrimSpace(keyDir) == "" {
+		return fmt.Errorf("migrate legacy jwt key %s: empty target key directory", legacy)
+	}
+	primaryDest := filepath.Join(keyDir, legacyJWTKeyFilename)
+	if sameFilePath(legacy, primaryDest) {
+		return nil
+	}
+
+	data, err := os.ReadFile(legacy)
+	if err != nil {
+		return fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", legacy, err)
+	}
+
+	f, destPath, quarantined, err := createExclusiveLegacyKeyFile(keyDir, primaryDest)
+	if err != nil {
+		return fmt.Errorf("migrate legacy jwt key to %s: %w", keyDir, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(destPath)
+		return fmt.Errorf("write migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(destPath)
+		return fmt.Errorf("sync migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("close migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := os.Remove(legacy); err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("remove legacy jwt key %s after copy: %w", legacy, err)
+	}
+	if quarantined {
+		log.Printf("[auth] 目标 %s 已存在，历史 JWT key 已从 %s 隔离到 %s（未覆盖现有文件，已移出可浏览工作区）", primaryDest, legacy, destPath)
+	} else {
+		log.Printf("[auth] 历史 JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, destPath)
+	}
+	return nil
+}
+
+func createExclusiveLegacyKeyFile(keyDir, primaryDest string) (*os.File, string, bool, error) {
+	f, err := os.OpenFile(primaryDest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		return f, primaryDest, false, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, "", false, err
+	}
+	for i := 0; i < 1000; i++ {
+		name := legacyJWTKeyFilename + ".legacy"
+		if i > 0 {
+			name = fmt.Sprintf("%s.legacy.%d", legacyJWTKeyFilename, i)
+		}
+		candidate := filepath.Join(keyDir, name)
+		f, err = os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, candidate, true, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", true, err
+		}
+	}
+	return nil, "", true, fmt.Errorf("exhausted quarantine filenames in %s", keyDir)
+}
+
+func sameFilePath(a, b string) bool {
+	ca, errA := filepath.Abs(a)
+	cb, errB := filepath.Abs(b)
+	if errA == nil && errB == nil {
+		return ca == cb
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 func generateOpaqueToken() (string, error) {
