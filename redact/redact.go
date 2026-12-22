@@ -19,12 +19,58 @@ type rule struct {
 	repl string
 }
 
-var builtinRules = []rule{
-	// PEM private keys (both literal newlines and JSON-escaped \n sequences).
-	{
-		re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-		repl: Placeholder,
-	},
+// CoreOptions configures optional passes applied alongside the shared core
+// credential rules in RedactCore.
+type CoreOptions struct {
+	// UnterminatedPEM scrubs truncated PEM private key blocks from the BEGIN
+	// marker through the end of the string. Leave false when redacting raw JSON
+	// strings so closing quotes and braces remain intact.
+	UnterminatedPEM bool
+	// AuthSchemes scrubs standalone Bearer, Basic, and Digest credentials.
+	AuthSchemes bool
+}
+
+var (
+	// Shared core credential regexes compiled once and reused across packages.
+	rePEMPrivateKey             = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	reUnterminatedPEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
+	reAuthSchemeVal             = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}`)
+	reJWT                       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+
+	// Common provider API keys and tokens.
+	providerTokenRules = []rule{
+		{
+			re:   regexp.MustCompile(`\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+			repl: Placeholder,
+		},
+		{
+			re:   regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+			repl: Placeholder,
+		},
+	}
+)
+
+var builtinStructuredRules = []rule{
 	// Authorization / Proxy-Authorization headers (HTTP header or JSON key-value).
 	{
 		re:   regexp.MustCompile(`(?i)("?(?:proxy-)?authorization"?\s*[:=]\s*"?(?:Bearer|Basic|Token|Digest|ApiKey)\s+)([^\s"',;\r\n\\]+)`),
@@ -62,40 +108,72 @@ var builtinRules = []rule{
 		re:   regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?)://)([^/\s:@"'` + "`" + `]+):([^/\s@"'` + "`" + `]+)(@)`),
 		repl: `${1}${2}:` + Placeholder + `${4}`,
 	},
-	// Common provider API keys and tokens.
-	{
-		re:   regexp.MustCompile(`\bsk-(?:ant|proj)-[A-Za-z0-9_-]{10,}\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\b(?:sk|pk)_(?:live|test)_[A-Za-z0-9]{16,}\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
-		repl: Placeholder,
-	},
-	{
-		re:   regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
-		repl: Placeholder,
-	},
-	// JSON Web Tokens (header.payload.signature).
-	{
-		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
-		repl: Placeholder,
-	},
+}
+
+func redactTokensAndJWT(s string) string {
+	out := reJWT.ReplaceAllString(s, Placeholder)
+	for _, rl := range providerTokenRules {
+		out = rl.re.ReplaceAllString(out, rl.repl)
+	}
+	return out
+}
+
+// RedactCore applies the shared core credential rules (complete PEM private
+// keys, JWTs, and supported provider tokens) along with any optional passes
+// enabled in opts, preserving the canonical replacement order.
+func RedactCore(s string, opts CoreOptions) string {
+	if s == "" {
+		return ""
+	}
+	out := rePEMPrivateKey.ReplaceAllString(s, Placeholder)
+	if opts.UnterminatedPEM {
+		out = reUnterminatedPEMPrivateKey.ReplaceAllString(out, Placeholder)
+	}
+	if opts.AuthSchemes {
+		out = reAuthSchemeVal.ReplaceAllString(out, "$1 "+Placeholder)
+	}
+	return redactTokensAndJWT(out)
+}
+
+// RedactCorePatterns applies the shared core credential rules (complete PEM
+// private keys, JWTs, and supported provider tokens) without unterminated PEM
+// or standalone auth-scheme passes.
+func RedactCorePatterns(s string) string {
+	return RedactCore(s, CoreOptions{})
+}
+
+// RedactUnterminatedPEM scrubs truncated PEM private key blocks from the BEGIN
+// marker through the end of s.
+func RedactUnterminatedPEM(s string) string {
+	if s == "" {
+		return ""
+	}
+	return reUnterminatedPEMPrivateKey.ReplaceAllString(s, Placeholder)
+}
+
+// RedactAuthSchemes scrubs standalone Bearer, Basic, and Digest credentials in s.
+func RedactAuthSchemes(s string) string {
+	if s == "" {
+		return ""
+	}
+	return reAuthSchemeVal.ReplaceAllString(s, "$1 "+Placeholder)
+}
+
+// LooksLikeSecretValue reports whether val contains a JWT, a supported provider
+// token, or a standalone Bearer/Basic/Digest credential value.
+func LooksLikeSecretValue(val string) bool {
+	if val == "" {
+		return false
+	}
+	if reJWT.MatchString(val) || reAuthSchemeVal.MatchString(val) {
+		return true
+	}
+	for _, rl := range providerTokenRules {
+		if rl.re.MatchString(val) {
+			return true
+		}
+	}
+	return false
 }
 
 // Redactor deterministically scrubs built-in secret formats and optional custom
@@ -165,10 +243,11 @@ func (r *Redactor) Redact(s string) string {
 	if r == nil {
 		r = Default()
 	}
-	out := s
-	for _, rl := range builtinRules {
+	out := rePEMPrivateKey.ReplaceAllString(s, Placeholder)
+	for _, rl := range builtinStructuredRules {
 		out = rl.re.ReplaceAllString(out, rl.repl)
 	}
+	out = redactTokensAndJWT(out)
 	for _, re := range r.custom {
 		out = re.ReplaceAllString(out, Placeholder)
 	}

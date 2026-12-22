@@ -66,11 +66,11 @@ type spyDriver struct {
 
 func (d *spyDriver) Open(name string) (driver.Conn, error) {
 	// name format: "<spyKey>|<dsn>"
-	idx := strings.IndexByte(name, '|')
-	if idx < 0 {
+	before, after, ok := strings.Cut(name, "|")
+	if !ok {
 		return nil, fmt.Errorf("invalid spy dsn")
 	}
-	key, dsn := name[:idx], name[idx+1:]
+	key, dsn := before, after
 	spyRegistryMu.Lock()
 	spy := spyRegistry[key]
 	spyRegistryMu.Unlock()
@@ -241,7 +241,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 	// Create 200 done intents + 600 facts (3 facts per intent) + 50 findings + 10 open intents + 2 running intents.
 	// Total ~864 non-digest nodes + 30 digests = ~894 nodes (plus we add 110 more facts -> >1000 nodes).
 	var coldMembers []int64
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		intentID, err := es.AddNode(db.KindIntent, map[string]any{
 			"summary":  fmt.Sprintf("probe endpoint /api/v1/item/%d", i),
 			"evidence": bigEvidence,
@@ -253,7 +253,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 		if i < 150 {
 			coldMembers = append(coldMembers, intentID)
 		}
-		for j := 0; j < 3; j++ {
+		for j := range 3 {
 			fID, err := es.AddNode(db.KindFact, map[string]any{
 				"summary":    fmt.Sprintf("observed status 403 on /api/v1/item/%d/sub/%d", i, j),
 				"confidence": "confirmed",
@@ -274,7 +274,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 	}
 
 	// Extra 110 standalone facts so total nodes > 1,000.
-	for i := 0; i < 110; i++ {
+	for i := range 110 {
 		if _, err := es.AddNode(db.KindFact, map[string]any{
 			"summary":    fmt.Sprintf("extra reconnaissance fact #%d", i),
 			"confidence": "inferred",
@@ -286,7 +286,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 	}
 
 	// 50 findings with 4 KB payloads.
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		if _, err := es.AddNode(db.KindFinding, map[string]any{
 			"summary":   fmt.Sprintf("IDOR on /api/v1/orders/%d", i),
 			"vulnclass": "idor",
@@ -299,7 +299,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 	}
 
 	// 10 open intents + 2 running intents (hot frontier).
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if _, err := es.AddIntent(map[string]any{
 			"summary":  fmt.Sprintf("open frontier intent %d", i),
 			"evidence": bigEvidence,
@@ -308,7 +308,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 			tb.Fatalf("add open intent %d: %v", i, err)
 		}
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := es.AddNode(db.KindIntent, map[string]any{
 			"summary":  fmt.Sprintf("running intent %d", i),
 			"evidence": bigEvidence,
@@ -321,7 +321,7 @@ func seedLargeExploration(tb testing.TB, d *db.DB) (*db.ExplorationStore, func()
 	// 30 active digests covering 20 cold members each (600 members total).
 	const digestCount = 30
 	const membersPerDigest = 20
-	for i := 0; i < digestCount; i++ {
+	for i := range digestCount {
 		start := i * membersPerDigest
 		end := start + membersPerDigest
 		members := coldMembers[start:end]
@@ -473,7 +473,7 @@ func TestPayloadFreeMetadataAndBatchedDigestQueriesRegression(t *testing.T) {
 
 	// Seed source task with covered cold members and 3 active digests.
 	var srcCold []int64
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		fID, err := srcStore.AddNode(db.KindFact, map[string]any{
 			"summary":  fmt.Sprintf("src fact %d", i),
 			"evidence": strings.Repeat("S", 2048),
@@ -483,7 +483,7 @@ func TestPayloadFreeMetadataAndBatchedDigestQueriesRegression(t *testing.T) {
 		}
 		srcCold = append(srcCold, fID)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := srcStore.AddDigest(map[string]any{"body": fmt.Sprintf("src digest %d", i)}, srcCold[i*2:i*2+2]); err != nil {
 			t.Fatalf("add src digest: %v", err)
 		}
@@ -491,7 +491,7 @@ func TestPayloadFreeMetadataAndBatchedDigestQueriesRegression(t *testing.T) {
 
 	// Seed child task with facts, findings, intents, and 20 active digests.
 	var childCold []int64
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		fID, err := childStore.AddNode(db.KindFact, map[string]any{
 			"summary":    fmt.Sprintf("child fact %d", i),
 			"confidence": "confirmed",
@@ -502,7 +502,7 @@ func TestPayloadFreeMetadataAndBatchedDigestQueriesRegression(t *testing.T) {
 		}
 		childCold = append(childCold, fID)
 	}
-	for i := 0; i < 15; i++ {
+	for i := range 15 {
 		if _, err := childStore.AddNode(db.KindFinding, map[string]any{
 			"summary":  fmt.Sprintf("child finding %d", i),
 			"evidence": strings.Repeat("F", 2048),
@@ -510,7 +510,7 @@ func TestPayloadFreeMetadataAndBatchedDigestQueriesRegression(t *testing.T) {
 			t.Fatalf("add child finding: %v", err)
 		}
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		if _, err := childStore.AddDigest(map[string]any{
 			"body": fmt.Sprintf("child digest %d", i),
 		}, childCold[i*2:i*2+2]); err != nil {
@@ -645,7 +645,7 @@ func TestGraphOverviewOutputSemanticsAndRevival(t *testing.T) {
 
 	// 15 findings (newest 10 should appear in finding_list, newest finding without summary).
 	var findingIDs []int64
-	for i := 0; i < 15; i++ {
+	for i := range 15 {
 		payload := map[string]any{"summary": fmt.Sprintf("finding-%d", i)}
 		if i == 14 {
 			payload = map[string]any{"vulnclass": "misc"} // missing summary -> nil
@@ -663,7 +663,7 @@ func TestGraphOverviewOutputSemanticsAndRevival(t *testing.T) {
 	// 50 facts: oldest 25 are uncovered; newest 25 are covered by digests,
 	// and the newest covered fact (index 49) is REVIVED by a live open intent derived from it.
 	var factIDs []int64
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		payload := map[string]any{"summary": fmt.Sprintf("fact-%d", i)}
 		if i%2 == 0 {
 			payload["confidence"] = "inferred"

@@ -37,6 +37,30 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// hostNormExprSQL normalizes exchanges.host to a lowercase bare hostname or IP
+// (stripping optional [brackets] and :port) using deterministic SQLite builtins
+// so InScope exact-host, IPv6, and CIDR predicates perform direct index seeks.
+const hostNormExprSQL = `CASE ` +
+	`WHEN SUBSTR(COALESCE(host,''), 1, 1) = '[' AND INSTR(COALESCE(host,''), ']') > 2 ` +
+	`THEN LOWER(SUBSTR(host, 2, INSTR(host, ']') - 2)) ` +
+	`WHEN INSTR(COALESCE(host,''), ':') > 0 AND INSTR(SUBSTR(COALESCE(host,''), INSTR(COALESCE(host,''), ':') + 1), ':') = 0 ` +
+	`THEN LOWER(SUBSTR(host, 1, INSTR(host, ':') - 1)) ` +
+	`ELSE LOWER(COALESCE(host, '')) END`
+
+// staticAssetExprSQL classifies static-asset MIME types (images, stylesheets,
+// fonts, and audio/video media) into 1 (static) or 0 (non-static) using
+// deterministic GLOB predicates so SQLite can index and seek on it directly.
+const staticAssetExprSQL = `CASE WHEN ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'image/*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'text/css*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'font/*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'application/font-*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'application/vnd.ms-fontobject*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'application/x-font-*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'audio/*' OR ` +
+	`LOWER(COALESCE(content_type,'')) GLOB 'video/*' ` +
+	`THEN 1 ELSE 0 END`
+
 const indexSchema = `
 CREATE TABLE IF NOT EXISTS exchanges (
   id           TEXT PRIMARY KEY,
@@ -52,11 +76,15 @@ CREATE TABLE IF NOT EXISTS exchanges (
   path         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_ex_host_norm ON exchanges((` + hostNormExprSQL + `));
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
+CREATE INDEX IF NOT EXISTS idx_ex_ts_id ON exchanges(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
 CREATE INDEX IF NOT EXISTS idx_ex_resp   ON exchanges(resp_len);
 CREATE INDEX IF NOT EXISTS idx_ex_content_type ON exchanges(content_type);
+CREATE INDEX IF NOT EXISTS idx_ex_static_ts ON exchanges((` + staticAssetExprSQL + `), ts DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS exchange_bodies (
   id        TEXT PRIMARY KEY,
@@ -713,17 +741,14 @@ func (t *Traffic) enqueue(f *mproxy.Flow) bool {
 }
 
 func (t *Traffic) popBatchLocked(max int) ([]pendingRecord, uint64) {
-	n := len(t.queue)
-	if n > max {
-		n = max
-	}
+	n := min(len(t.queue), max)
 	batch := make([]pendingRecord, n)
 	copy(batch, t.queue[:n])
 	var freed int64
 	for i := range batch {
 		freed += batch[i].approxBytes
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		t.queue[i] = pendingRecord{}
 	}
 	if n == len(t.queue) {
@@ -1351,6 +1376,29 @@ type PageQuery struct {
 	Order         string   // asc | desc (default desc)
 }
 
+// HasFilters reports whether any filtering criteria in f are set (ignoring
+// pagination and sort order). When false, Page() executes an unfiltered count
+// identical to Count().
+func (f PageQuery) HasFilters() bool {
+	if strings.TrimSpace(f.Host) != "" ||
+		strings.TrimSpace(f.Method) != "" ||
+		strings.TrimSpace(f.Query) != "" ||
+		strings.TrimSpace(f.Body) != "" ||
+		strings.TrimSpace(f.Path) != "" ||
+		strings.TrimSpace(f.Status) != "" ||
+		f.RespMin >= 0 ||
+		f.RespMax >= 0 ||
+		f.HideStatic ||
+		f.InScope {
+		return true
+	}
+	return len(cleanQueryTokens(f.MimeTypes)) > 0 ||
+		len(cleanQueryTokens(f.ExcludeHosts)) > 0 ||
+		len(cleanQueryTokens(f.ExcludePaths)) > 0 ||
+		len(cleanQueryTokens(f.ExcludeStatus)) > 0 ||
+		len(cleanQueryTokens(f.ExcludeMimes)) > 0
+}
+
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
 // Sort can never reach the SQL as anything but one of these fixed names.
 var sortColumns = map[string]string{"ts": "ts", "status": "status", "resp_len": "resp_len"}
@@ -1407,19 +1455,6 @@ func mimeLikePatterns(tok string) []string {
 		}
 		return []string{"%" + s + "%"}
 	}
-}
-
-// staticAssetMimePatterns covers images, stylesheets, fonts, and audio/video
-// media excluded when PageQuery.HideStatic is enabled.
-var staticAssetMimePatterns = []string{
-	"image/%",
-	"text/css%",
-	"font/%",
-	"application/font-%",
-	"application/vnd.ms-fontobject%",
-	"application/x-font-%",
-	"audio/%",
-	"video/%",
 }
 
 func mimePatternsCondition(patterns []string) (string, []any) {
@@ -1513,14 +1548,49 @@ func (t *Traffic) matchCIDRHosts(cidrs []string) []string {
 // Body narrows to exchanges whose captured text matches, via that same index.
 // Also returns the total number of rows matching the filter (for the UI's
 // pagination). Bodies are never included in the rows.
+//
+// Reads the latest committed SQLite WAL snapshot without blocking on pending
+// background writer flushes so live UI polling stays responsive under capture.
 func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total int, err error) {
-	_ = t.Flush()
 	if size <= 0 || size > 500 {
 		size = 100
 	}
 	if page < 0 {
 		page = 0
 	}
+	where, args := t.buildPageWhere(f)
+	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	col := sortColumns[strings.ToLower(strings.TrimSpace(f.Sort))]
+	if col == "" {
+		col = "ts"
+	}
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
+		dir = "ASC"
+	}
+	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
+	// total and pagination stable even when the sort column has many ties.
+	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
+		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
+	qargs := append(append([]any{}, args...), size, page*size)
+	rs, err := t.db.Query(sel, qargs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var m ExchangeMeta
+		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
+			return nil, 0, err
+		}
+		rows = append(rows, m)
+	}
+	return rows, total, rs.Err()
+}
+
+func (t *Traffic) buildPageWhere(f PageQuery) (string, []any) {
 	where := ""
 	var args []any
 	add := func(cond string, vs ...any) {
@@ -1560,9 +1630,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		}
 	}
 	if f.HideStatic {
-		if cond, sargs := mimePatternsCondition(staticAssetMimePatterns); cond != "" {
-			add("NOT "+cond, sargs...)
-		}
+		add("(" + staticAssetExprSQL + ") = 0")
 	}
 	for _, eh := range cleanQueryTokens(f.ExcludeHosts) {
 		add("LOWER(COALESCE(host,'')) NOT LIKE ?", "%"+strings.ToLower(eh)+"%")
@@ -1582,34 +1650,46 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 		}
 	}
 	if f.InScope {
-		scopeParts := make([]string, 0)
-		scopeArgs := make([]any, 0)
+		exactHosts := make([]string, 0, len(f.ScopeHosts))
 		for _, sh := range cleanQueryTokens(f.ScopeHosts) {
 			h := strings.ToLower(stripExchangeHostPort(sh))
-			if h == "" {
-				continue
+			if h != "" {
+				exactHosts = append(exactHosts, h)
 			}
-			if strings.Contains(h, ":") {
-				// IPv6 literal may appear bare or bracketed with port.
-				scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ?")
-				scopeArgs = append(scopeArgs, h, "["+h+"]", "["+h+"]:%")
-			} else {
-				scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ?")
-				scopeArgs = append(scopeArgs, h, h+":%")
-			}
-		}
-		for _, sd := range cleanQueryTokens(f.ScopeDomains) {
-			d := strings.TrimPrefix(strings.ToLower(stripExchangeHostPort(sd)), ".")
-			if d == "" {
-				continue
-			}
-			scopeParts = append(scopeParts,
-				"LOWER(COALESCE(host,'')) = ? OR LOWER(COALESCE(host,'')) LIKE ? OR LOWER(COALESCE(host,'')) LIKE ? OR LOWER(COALESCE(host,'')) LIKE ?")
-			scopeArgs = append(scopeArgs, d, d+":%", "%."+d, "%."+d+":%")
 		}
 		for _, ch := range t.matchCIDRHosts(f.ScopeCIDRs) {
-			scopeParts = append(scopeParts, "LOWER(COALESCE(host,'')) = ?")
-			scopeArgs = append(scopeArgs, ch)
+			h := strings.ToLower(stripExchangeHostPort(ch))
+			if h != "" {
+				exactHosts = append(exactHosts, h)
+			}
+		}
+		exactHosts = cleanQueryTokens(exactHosts)
+
+		var domains []string
+		for _, sd := range cleanQueryTokens(f.ScopeDomains) {
+			d := strings.TrimPrefix(strings.ToLower(stripExchangeHostPort(sd)), ".")
+			if d != "" {
+				domains = append(domains, d)
+				exactHosts = append(exactHosts, d)
+			}
+		}
+		exactHosts = cleanQueryTokens(exactHosts)
+
+		scopeParts := make([]string, 0, 1+len(domains))
+		scopeArgs := make([]any, 0, len(exactHosts)+len(domains))
+		if len(exactHosts) == 1 {
+			scopeParts = append(scopeParts, "("+hostNormExprSQL+") = ?")
+			scopeArgs = append(scopeArgs, exactHosts[0])
+		} else if len(exactHosts) > 1 {
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(exactHosts)), ",")
+			scopeParts = append(scopeParts, "("+hostNormExprSQL+") IN ("+placeholders+")")
+			for _, h := range exactHosts {
+				scopeArgs = append(scopeArgs, h)
+			}
+		}
+		for _, d := range domains {
+			scopeParts = append(scopeParts, "("+hostNormExprSQL+") LIKE ?")
+			scopeArgs = append(scopeArgs, "%."+d)
 		}
 		if len(scopeParts) == 0 {
 			add("1=0")
@@ -1637,35 +1717,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 			add(cond, arg)
 		}
 	}
-	if err = t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	col := sortColumns[strings.ToLower(strings.TrimSpace(f.Sort))]
-	if col == "" {
-		col = "ts"
-	}
-	dir := "DESC"
-	if strings.EqualFold(strings.TrimSpace(f.Order), "asc") {
-		dir = "ASC"
-	}
-	// id embeds capture timestamp + sequence, so a trailing id DESC makes the order
-	// total and pagination stable even when the sort column has many ties.
-	sel := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges` +
-		where + ` ORDER BY ` + col + ` ` + dir + `, id DESC LIMIT ? OFFSET ?`
-	qargs := append(append([]any{}, args...), size, page*size)
-	rs, err := t.db.Query(sel, qargs...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rs.Close()
-	for rs.Next() {
-		var m ExchangeMeta
-		if err := rs.Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path); err != nil {
-			return nil, 0, err
-		}
-		rows = append(rows, m)
-	}
-	return rows, total, rs.Err()
+	return where, args
 }
 
 // Get returns the full request/response text of one exchange. Bodies come from
@@ -1720,11 +1772,15 @@ type HostCount struct {
 	Count int    `json:"count"`
 }
 
+// hostsQuerySQL groups recorded exchanges by host using the covering
+// (host, ts DESC) index to avoid primary-table lookups.
+const hostsQuerySQL = `SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`
+
 // Hosts returns distinct recorded hosts with exchange counts, most recent
-// activity first — powers the page's target picker.
+// activity first — powers the page's target picker. Reads the latest committed
+// SQLite WAL snapshot without blocking on pending background writer flushes.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	_ = t.Flush()
-	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	rows, err := t.db.Query(hostsQuerySQL)
 	if err != nil {
 		return nil, err
 	}
@@ -1741,9 +1797,9 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 	return out, rows.Err()
 }
 
-// Count returns total recorded exchanges.
+// Count returns total recorded exchanges from the latest committed SQLite WAL
+// snapshot without blocking on pending background writer flushes.
 func (t *Traffic) Count() (int, error) {
-	_ = t.Flush()
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
 	return n, err

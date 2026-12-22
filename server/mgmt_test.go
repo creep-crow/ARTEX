@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,8 +23,7 @@ func TestMgmtAPI(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
@@ -374,8 +372,7 @@ func TestMCPEnvMaskingAndMerge(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
@@ -601,8 +598,7 @@ func TestLLMProfileProxyMaskingAndPreserve(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)

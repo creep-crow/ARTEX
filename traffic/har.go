@@ -524,7 +524,7 @@ func parseQueryParams(rawURL string) []harNameValue {
 	if err != nil || u.RawQuery == "" {
 		return out
 	}
-	for _, part := range strings.Split(u.RawQuery, "&") {
+	for part := range strings.SplitSeq(u.RawQuery, "&") {
 		if part == "" {
 			continue
 		}
@@ -552,7 +552,7 @@ func parseRequestCookies(headers []harNameValue) []harNameValue {
 		if !strings.EqualFold(h.Name, "cookie") {
 			continue
 		}
-		for _, pair := range strings.Split(h.Value, ";") {
+		for pair := range strings.SplitSeq(h.Value, ";") {
 			pair = strings.TrimSpace(pair)
 			if pair == "" {
 				continue

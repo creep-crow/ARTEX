@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 // RedactedPlaceholder replaces sensitive values in shareable traffic exports.
-const RedactedPlaceholder = "[REDACTED]"
+const RedactedPlaceholder = redact.Placeholder
 
 // MaxRedactBodyBytes bounds how much of a single text body is buffered for
 // complete, reliable redaction. Bodies larger than this limit are omitted from
@@ -21,13 +23,8 @@ const RedactedPlaceholder = "[REDACTED]"
 const MaxRedactBodyBytes int64 = 4 * 1024 * 1024
 
 var (
-	rePEMPrivateKey             = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reUnterminatedPEMPrivateKey = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
-	reAuthSchemeVal             = regexp.MustCompile(`(?i)\b(Bearer|Basic|Digest)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reJWT                       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reKnownTokens               = regexp.MustCompile(`\b(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b`)
-	reJSONSecretKV              = regexp.MustCompile(`(?i)("(?:password|passwd|pwd|pass|secret|client_secret|token_secret|signing_secret|webhook_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|bearer|authorization|cookie|set-cookie|set_cookie|session|session_id|sid|csrf|csrf_token|xsrf_token|credential|credentials|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|credit_card|card_number|cvv|ssn)"\s*:\s*)"(?:\\.|[^"\\])*"`)
-	reTextSecretKV              = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|client_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|session_id|sid|csrf_token|xsrf_token|signature|sig|sign|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature)=([^&\s"'<>]+)`)
+	reJSONSecretKV = regexp.MustCompile(`(?i)("(?:password|passwd|pwd|pass|secret|client_secret|token_secret|signing_secret|webhook_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|bearer|authorization|cookie|set-cookie|set_cookie|session|session_id|sid|csrf|csrf_token|xsrf_token|credential|credentials|signature|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|credit_card|card_number|cvv|ssn)"\s*:\s*)"(?:\\.|[^"\\])*"`)
+	reTextSecretKV = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|client_secret|private_key|api_key|apikey|access_key|access_key_id|secret_access_key|security_token|access_token|refresh_token|id_token|auth_token|token|jwt|session_id|sid|csrf_token|xsrf_token|signature|sig|sign|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature)=([^&\s"'<>]+)`)
 )
 
 // exactSensitiveKeys matches normalized (lowercased, punctuation-stripped) keys
@@ -93,10 +90,7 @@ func isSensitiveHeaderName(name string) bool {
 }
 
 func looksLikeSecretValue(val string) bool {
-	if reJWT.MatchString(val) || reKnownTokens.MatchString(val) || reAuthSchemeVal.MatchString(val) {
-		return true
-	}
-	return false
+	return redact.LooksLikeSecretValue(val)
 }
 
 // RedactHeaderValue returns a redacted copy of an HTTP header value for
@@ -273,11 +267,10 @@ func RedactTextPatterns(s string) string {
 	if s == "" {
 		return s
 	}
-	out := rePEMPrivateKey.ReplaceAllString(s, RedactedPlaceholder)
-	out = reUnterminatedPEMPrivateKey.ReplaceAllString(out, RedactedPlaceholder)
-	out = reAuthSchemeVal.ReplaceAllString(out, "$1 "+RedactedPlaceholder)
-	out = reJWT.ReplaceAllString(out, RedactedPlaceholder)
-	out = reKnownTokens.ReplaceAllString(out, RedactedPlaceholder)
+	out := redact.RedactCore(s, redact.CoreOptions{
+		UnterminatedPEM: true,
+		AuthSchemes:     true,
+	})
 	out = reJSONSecretKV.ReplaceAllString(out, `$1"`+RedactedPlaceholder+`"`)
 	out = reTextSecretKV.ReplaceAllString(out, `$1=`+RedactedPlaceholder)
 	return out

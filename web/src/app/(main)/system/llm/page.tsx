@@ -80,11 +80,17 @@ function cooldownText(secs: number) {
 
 // 一个配置在卡片上显示的「是否正常」。没填 Key 的配置根本发不出请求，比熔断更该先说；
 // 其余状态来自轮询的熔断记录（轮询关着时不会产生新记录，此时「正常」= 没有已知故障）。
-type Health = { label: string; cls: string; hint?: string };
+type Health = {
+  label: string;
+  variant: "outline" | "destructive" | "warning" | "success";
+  cls?: string;
+  hint?: string;
+};
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
   if (!p.api_key_hint) {
     return {
       label: "未配置 Key",
+      variant: "outline",
       cls: "border-muted-foreground/40 text-muted-foreground",
       hint: "未填 API Key，无法调用",
     };
@@ -92,18 +98,18 @@ function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
   if (m?.state === "tripped") {
     return {
       label: m.cooldown_secs > 0 ? `已熔断 · ${cooldownText(m.cooldown_secs)}` : "已熔断",
-      cls: "border-destructive/50 text-destructive",
+      variant: "destructive",
       hint: m.last_error,
     };
   }
   if (m?.state === "degraded") {
     return {
       label: `异常 · 失败 ${m.fails} 次`,
-      cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
+      variant: "warning",
       hint: m.last_error,
     };
   }
-  return { label: "正常", cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return { label: "正常", variant: "success" };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -242,11 +248,7 @@ function PoolSheet({
                           {order ?? "—"}
                         </span>
                         <span className="font-medium">{m.name}</span>
-                        {m.active && (
-                          <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                            激活
-                          </Badge>
-                        )}
+                        {m.active && <Badge variant="warning">激活</Badge>}
                         {excluded && <Badge variant="outline">不参与轮询</Badge>}
                         <div className="ml-auto flex items-center gap-2">
                           {m.state === "tripped" && m.cooldown_secs > 0 && (
@@ -473,11 +475,7 @@ function ProfileSheet({
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
             {isNew ? "新建模型配置" : `编辑：${profile?.name}`}
-            {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                激活中
-              </Badge>
-            )}
+            {profile?.is_default && <Badge variant="warning">激活中</Badge>}
           </SheetTitle>
           <SheetDescription>
             {isNew
@@ -928,7 +926,7 @@ export default function LLMPage() {
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
             <ZapIcon /> 轮询配置
             {poolOn && (
-              <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
+              <Badge variant="success" className="ml-1">
                 已开启
               </Badge>
             )}
@@ -982,7 +980,7 @@ export default function LLMPage() {
                           <Badge variant="outline" className="uppercase">
                             {p.format}
                           </Badge>
-                          <Badge variant="outline" className={cn("ml-auto", h.cls)} title={h.hint}>
+                          <Badge variant={h.variant} className={cn("ml-auto", h.cls)} title={h.hint}>
                             {h.label}
                           </Badge>
                         </div>
