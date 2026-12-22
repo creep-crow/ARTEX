@@ -3115,11 +3115,17 @@ function CreateTaskSheet({
   const goalRef = React.useRef<HTMLTextAreaElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
 
-  function resetDraft() {
+  function beginNextDraftSession() {
     draftSessionRef.current += 1;
     inFlightUploadsRef.current = 0;
     draftIdRef.current = "";
     if (fileInputRef.current) fileInputRef.current.value = "";
+    setCreating(false);
+    setUploading(false);
+  }
+
+  function resetDraft() {
+    beginNextDraftSession();
     setName("");
     setCategoryID(undefined);
     setDescription("");
@@ -3135,8 +3141,6 @@ function CreateTaskSheet({
     setCoverageEnabled(true);
     setInterceptRules([]);
     setRewriteRules([]);
-    setCreating(false);
-    setUploading(false);
     setUploadCount(0);
   }
 
@@ -3322,10 +3326,7 @@ function CreateTaskSheet({
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
-                draftSessionRef.current += 1;
-                inFlightUploadsRef.current = 0;
-                draftIdRef.current = "";
-                setUploading(false);
+                beginNextDraftSession();
                 setDescription(template.description);
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
