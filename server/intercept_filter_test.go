@@ -21,7 +21,7 @@ func TestInterceptFilterHTTP(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("approval-filter-test-key")}
+	s := &Server{m: m}
 	h := s.Handler()
 	token := testAdminToken(t, s)
 	scope := "approval-http-filter"

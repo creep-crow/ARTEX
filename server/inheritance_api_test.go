@@ -52,7 +52,7 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir())
 	token := testAdminToken(t, s)
 	fetchDetail := func(stepID int64) string {
 		req := httptest.NewRequest(http.MethodGet,

@@ -996,6 +996,7 @@ func (m *Manager) ReloadProxyRewriteRules() error {
 	return m.traffic.SetRewriteRules(out)
 }
 
+func (m *Manager) Dir() string               { return m.dir }
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }

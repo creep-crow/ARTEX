@@ -109,7 +109,7 @@ func TestLLMProxyMaskingAndTestEndpoint(t *testing.T) {
 
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 
@@ -240,7 +240,7 @@ func TestSettingsProxyMaskingAndWebSearchTest(t *testing.T) {
 
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 

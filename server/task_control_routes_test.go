@@ -16,7 +16,7 @@ func TestWorkerControlRoutes(t *testing.T) {
 
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	token := testAdminToken(t, s)
 

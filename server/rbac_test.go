@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -96,7 +96,7 @@ func newIsolatedRBACTestServer(t *testing.T) (*Server, http.Handler, string, str
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	return s, s.Handler(), baseDSN, schema
 }
 
@@ -110,7 +110,7 @@ func newRBACTestServer(t *testing.T) (*Server, http.Handler) {
 	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	return s, s.Handler()
 }
 
@@ -207,16 +207,26 @@ func TestDenyByDefaultRejectsRouteWithoutRolePolicy(t *testing.T) {
 	}
 }
 
-func TestLegacyARTEXTokenRejected(t *testing.T) {
-	s, h := newRBACTestServer(t)
-	legacyTok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(s.jwtKey)
+func syntheticTestJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payloadBytes, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	sig := base64.RawURLEncoding.EncodeToString([]byte("synthetic-signature"))
+	return header + "." + payload + "." + sig
+}
+
+func TestLegacyARTEXTokenRejected(t *testing.T) {
+	_, h := newRBACTestServer(t)
+	now := time.Now()
+	legacyTok := syntheticTestJWT(t, map[string]any{
+		"sub": "ARTEX",
+		"exp": now.Add(time.Hour).Unix(),
+		"iat": now.Unix(),
+	})
 	rec := doAuthJSON(t, h, legacyTok, "GET", "/api/tasks", nil)
 	if rec.Code != 401 {
 		t.Fatalf("legacy ARTEX JWT returned %d, want 401; body=%s", rec.Code, rec.Body.String())

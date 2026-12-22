@@ -14,7 +14,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func createGovernanceAuditTestToken(t *testing.T, d *db.DB, _ []byte, username, email, displayName, role, sessID string) string {
+func createGovernanceAuditTestToken(t *testing.T, d *db.DB, username, email, displayName, role, sessID string) string {
 	t.Helper()
 	user, err := d.CreateUser("", username, email, displayName, role, "$2a$10$abcdefghijklmnopqrstuv", true)
 	if err != nil {
@@ -46,13 +46,13 @@ func TestGovernanceAuditAndRevocationHTTP(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("governance-audit-http-test-key")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	tag := fmt.Sprintf("govhttp-%d", time.Now().UnixNano())
 	actor := "admin.bob." + tag + "@example.invalid"
 	role := db.RoleAdmin
-	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-bob-"+tag, actor, "Admin Bob", role, "ses-"+tag)
+	token := createGovernanceAuditTestToken(t, d, "admin-bob-"+tag, actor, "Admin Bob", role, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any, auth bool) *httptest.ResponseRecorder {
 		var body []byte
@@ -311,12 +311,12 @@ func TestSettingsAtomicValidationAndRetentionAuditHTTP(t *testing.T) {
 	}
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("settings-audit-test-key")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	tag := fmt.Sprintf("settings-%d", time.Now().UnixNano())
 	actor := "admin.settings." + tag + "@example.invalid"
-	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "admin-settings-"+tag, actor, "Admin Settings", db.RoleAdmin, "ses-"+tag)
+	token := createGovernanceAuditTestToken(t, d, "admin-settings-"+tag, actor, "Admin Settings", db.RoleAdmin, "ses-"+tag)
 
 	doJSON := func(method, path string, payload any) *httptest.ResponseRecorder {
 		var body []byte
@@ -432,12 +432,12 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("audit-tz-test-key")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	tag := fmt.Sprintf("tz-%d", time.Now().UnixNano())
 	actor := "tz.auditor." + tag + "@example.invalid"
-	token := createGovernanceAuditTestToken(t, d, s.jwtKey, "tz-auditor-"+tag, actor, "TZ Auditor", db.RoleAdmin, "ses-"+tag)
+	token := createGovernanceAuditTestToken(t, d, "tz-auditor-"+tag, actor, "TZ Auditor", db.RoleAdmin, "ses-"+tag)
 
 	cst := time.FixedZone("Asia/Shanghai", 8*3600)
 	samples := []struct {

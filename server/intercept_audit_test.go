@@ -27,7 +27,7 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
@@ -239,7 +239,7 @@ func TestInterceptExportOmitsRawToolInputSecrets(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	reviewerToken, _ := testAuthToken(t, s, db.RoleReviewer)
@@ -349,7 +349,7 @@ func TestInterceptExportRetainsSnapshotAfterDelete(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 
 	m := &Manager{pg: d, interceptor: intercept.New(d)}
-	s := &Server{m: m, jwtKey: []byte("approval-audit-test-key-32-bytes!")}
+	s := &Server{m: m}
 	h := s.Handler()
 
 	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)

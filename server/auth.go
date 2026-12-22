@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -26,15 +25,12 @@ import (
 )
 
 const (
-	jwtKeyFilename            = "jwt.key"
-	minJWTKeyLen              = 32
+	legacyJWTKeyFilename      = "jwt.key"
 	authPassKey               = "auth.password_hash"
 	sessionCookieName         = "artex_token"
 	sessionTTL                = 7 * 24 * time.Hour
-	authSubject               = "ARTEX"
 	unauthenticatedAuditActor = "unauthenticated"
 	defaultAuthRole           = db.RoleAdmin
-	keyChars                  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -179,60 +175,169 @@ func validateEmail(email string) string {
 	return ""
 }
 
-// loadOrCreateJWTKey reads the 32-byte key from keyDir/jwt.key (migrating any
-// legacy file out of the browsable dataDir). Retained for backward-compatible
-// key directory hygiene on existing deployments.
-func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
-	path := filepath.Join(keyDir, jwtKeyFilename)
-	// one-time migration out of the old in-workspace location.
-	if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if _, serr := os.Stat(legacy); serr == nil {
-				data, rerr := os.ReadFile(legacy)
-				if rerr != nil {
-					return nil, fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", legacy, rerr)
-				}
-				trimmed := strings.TrimSpace(string(data))
-				if len(trimmed) < minJWTKeyLen {
-					return nil, fmt.Errorf("invalid legacy jwt key %s: expected at least %d bytes, got %d (original file preserved)", legacy, minJWTKeyLen, len(trimmed))
-				}
-				if werr := os.WriteFile(path, data, 0o600); werr != nil {
-					return nil, fmt.Errorf("migrate legacy jwt key to %s: %w", path, werr)
-				}
-				_ = os.Remove(legacy)
-				log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
-				return []byte(trimmed), nil
-			} else if !os.IsNotExist(serr) {
-				return nil, fmt.Errorf("stat legacy jwt key %s: %w", legacy, serr)
-			}
-		} else if err != nil {
-			return nil, fmt.Errorf("stat jwt key %s: %w", path, err)
-		}
+// MigrateLegacyJWTKey moves any leftover legacy jwt.key out of the browsable
+// dataDir workspace into keyDir without ever overwriting an existing file or
+// generating a new key.
+//
+//   - Empty dataDir: normalized to the current working directory (".") to match
+//     Manager's actual workspace directory resolution.
+//   - Fresh install (no dataDir/jwt.key): no-op, creates nothing.
+//   - Unsafe target (keyDir resolves to dataDir or any subdirectory inside
+//     dataDir, including through symlinks): preserves the source file and
+//     returns an error so startup fails closed instead of leaving jwt.key
+//     exposed in the workspace.
+//   - Legacy upgrade (dataDir/jwt.key exists, keyDir/jwt.key absent): migrates
+//     to keyDir/jwt.key (mode 0600) and removes dataDir/jwt.key.
+//   - Target already exists (both dataDir/jwt.key and keyDir/jwt.key exist):
+//     preserves keyDir/jwt.key untouched, isolates dataDir/jwt.key to a
+//     non-colliding keyDir/jwt.key.legacy* file (mode 0600), and removes
+//     dataDir/jwt.key so it is never exposed in the workspace.
+func MigrateLegacyJWTKey(keyDir, dataDir string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		dataDir = "."
 	}
-	data, err := os.ReadFile(path)
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("resolve workspace directory %q: %w", dataDir, err)
+	}
+	legacy := filepath.Join(absDataDir, legacyJWTKeyFilename)
+	info, err := os.Lstat(legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat legacy jwt key %s: %w", legacy, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("legacy jwt key %s is not a regular file (mode %s)", legacy, info.Mode())
+	}
+	if strings.TrimSpace(keyDir) == "" {
+		return fmt.Errorf("migrate legacy jwt key %s: empty target key directory", legacy)
+	}
+
+	realDataDir, err := resolveRealDir(absDataDir)
+	if err != nil {
+		return fmt.Errorf("resolve real workspace directory %s: %w", absDataDir, err)
+	}
+	realKeyDir, err := resolveRealDir(keyDir)
+	if err != nil {
+		return fmt.Errorf("resolve real target key directory %s: %w", keyDir, err)
+	}
+	if isSameOrWithinDir(realKeyDir, realDataDir) {
+		return fmt.Errorf("migrate legacy jwt key %s: target key directory %s resolves inside workspace directory %s (configure an isolated directory outside the workspace)", legacy, realKeyDir, realDataDir)
+	}
+
+	realLegacy := filepath.Join(realDataDir, legacyJWTKeyFilename)
+	primaryDest := filepath.Join(realKeyDir, legacyJWTKeyFilename)
+
+	data, err := os.ReadFile(realLegacy)
+	if err != nil {
+		return fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", realLegacy, err)
+	}
+
+	f, destPath, quarantined, err := createExclusiveLegacyKeyFile(realKeyDir, primaryDest)
+	if err != nil {
+		return fmt.Errorf("migrate legacy jwt key to %s: %w", realKeyDir, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(destPath)
+		return fmt.Errorf("write migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(destPath)
+		return fmt.Errorf("sync migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("close migrated legacy jwt key %s: %w", destPath, err)
+	}
+	if err := os.Remove(realLegacy); err != nil {
+		_ = os.Remove(destPath)
+		return fmt.Errorf("remove legacy jwt key %s after copy: %w", realLegacy, err)
+	}
+	if quarantined {
+		log.Printf("[auth] 目标 %s 已存在，历史 JWT key 已从 %s 隔离到 %s（未覆盖现有文件，已移出可浏览工作区）", primaryDest, realLegacy, destPath)
+	} else {
+		log.Printf("[auth] 历史 JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", realLegacy, destPath)
+	}
+	return nil
+}
+
+func createExclusiveLegacyKeyFile(keyDir, primaryDest string) (*os.File, string, bool, error) {
+	f, err := os.OpenFile(primaryDest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
-		trimmed := strings.TrimSpace(string(data))
-		if len(trimmed) < minJWTKeyLen {
-			return nil, fmt.Errorf("invalid jwt key %s: expected at least %d bytes, got %d (existing file preserved)", path, minJWTKeyLen, len(trimmed))
+		return f, primaryDest, false, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, "", false, err
+	}
+	for i := range 1000 {
+		name := legacyJWTKeyFilename + ".legacy"
+		if i > 0 {
+			name = fmt.Sprintf("%s.legacy.%d", legacyJWTKeyFilename, i)
 		}
-		return []byte(trimmed), nil
-	}
-	if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read jwt key %s: %w", path, err)
-	}
-	buf := make([]byte, minJWTKeyLen)
-	for i := range buf {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(keyChars))))
-		if err != nil {
-			return nil, fmt.Errorf("generate jwt key: %w", err)
+		candidate := filepath.Join(keyDir, name)
+		f, err = os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, candidate, true, nil
 		}
-		buf[i] = keyChars[n.Int64()]
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", true, err
+		}
 	}
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
-		return nil, fmt.Errorf("write jwt key: %w", err)
+	return nil, "", true, fmt.Errorf("exhausted quarantine filenames in %s", keyDir)
+}
+
+func resolveRealDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
 	}
-	log.Printf("[auth] 新 JWT key 已写入 %s", path)
-	return buf, nil
+	real, err := filepath.EvalSymlinks(abs)
+	if err == nil {
+		return filepath.Clean(real), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	// Walk up to the deepest existing ancestor so non-existent nested paths
+	// (e.g. <workspace>/sub/keys) are still checked against the real workspace.
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		resolved, rerr := filepath.EvalSymlinks(cur)
+		if rerr == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return "", rerr
+		}
+	}
+}
+
+func isSameOrWithinDir(targetDir, rootDir string) bool {
+	rel, err := filepath.Rel(rootDir, targetDir)
+	if err != nil {
+		return false
+	}
+	rel = filepath.Clean(rel)
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func generateOpaqueToken() (string, error) {

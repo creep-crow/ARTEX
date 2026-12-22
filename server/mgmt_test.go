@@ -24,7 +24,7 @@ func TestMgmtAPI(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 
@@ -373,7 +373,7 @@ func TestMCPEnvMaskingAndMerge(t *testing.T) {
 
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 
@@ -599,7 +599,7 @@ func TestLLMProfileProxyMaskingAndPreserve(t *testing.T) {
 
 	td := t.TempDir()
 	ctx := t.Context()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 
