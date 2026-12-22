@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { formatTimestamp } from "@/lib/format";
 import type { CommandRecord, ToolStat } from "@/lib/types";
@@ -219,11 +219,7 @@ export default function CommandsPage() {
                   </TableRow>
                 ) : (
                   commands.map((cmd) => (
-                    <TableRow
-                      key={cmd.id}
-                      className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(cmd)}
-                    >
+                    <TableRow key={cmd.id} className={cn(selected?.id === cmd.id && "bg-accent hover:bg-accent")}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
                         {formatTimestamp(cmd.created_at, { style: "zh-short-sec" })}
                       </TableCell>
@@ -239,9 +235,13 @@ export default function CommandsPage() {
                         </Badge>
                       </TableCell>
                       <TableCell className="max-w-0">
-                        <code className="block truncate font-mono text-xs">
-                          {truncate(toolInput(cmd.command), CMD_MAX_LEN)}
-                        </code>
+                        <TableRowTrigger
+                          onClick={() => setSelected(cmd)}
+                          aria-label={`查看工具 ${cmd.tool || "命令"} #${cmd.id} 执行详情`}
+                          className="block w-full truncate font-mono text-xs"
+                        >
+                          <code>{truncate(toolInput(cmd.command), CMD_MAX_LEN)}</code>
+                        </TableRowTrigger>
                       </TableCell>
                       <TableCell>
                         {cmd.is_error ? (

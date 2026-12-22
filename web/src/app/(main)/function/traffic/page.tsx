@@ -43,7 +43,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
@@ -1192,16 +1192,11 @@ export default function TrafficPage() {
                   </TableHeader>
                   <TableBody>
                     {exchanges.map((e) => (
-                      <TableRow
-                        key={e.id}
-                        className={cn("cursor-pointer", selected?.id === e.id && "bg-accent hover:bg-accent")}
-                        onClick={() => setSelected(e)}
-                      >
-                        <TableCell>
+                      <TableRow key={e.id} className={cn(selected?.id === e.id && "bg-accent hover:bg-accent")}>
+                        <TableCell className="relative z-10">
                           <Checkbox
                             aria-label={`选择流量 ${e.id}`}
                             checked={selectedFlows.has(e.id)}
-                            onClick={(event) => event.stopPropagation()}
                             onCheckedChange={(checked) =>
                               setSelectedFlows((previous) => {
                                 const next = new Set(previous);
@@ -1220,7 +1215,13 @@ export default function TrafficPage() {
                           <MethodBadge method={e.method} />
                         </TableCell>
                         <TableCell className="max-w-0">
-                          <span className="block truncate font-mono text-xs">{e.url}</span>
+                          <TableRowTrigger
+                            onClick={() => setSelected(e)}
+                            aria-label={`查看流量 ${e.method} ${e.url} 详情`}
+                            className="block w-full truncate font-mono text-xs"
+                          >
+                            {e.url}
+                          </TableRowTrigger>
                         </TableCell>
                         <TableCell>
                           <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>

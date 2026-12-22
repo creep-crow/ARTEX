@@ -175,7 +175,11 @@ export default function SetupPage() {
           </div>
           {unavailable ? (
             <div className="flex flex-col gap-4">
-              {error && <p className="text-center text-destructive text-sm">{error}</p>}
+              {error && (
+                <p role="alert" className="text-center text-destructive text-sm">
+                  {error}
+                </p>
+              )}
               <Button type="button" className="w-full" onClick={() => window.location.reload()}>
                 重试
               </Button>
@@ -250,7 +254,11 @@ export default function SetupPage() {
                   autoComplete="new-password"
                 />
               </div>
-              {error && <p className="text-destructive text-sm">{error}</p>}
+              {error && (
+                <p role="alert" className="text-destructive text-sm">
+                  {error}
+                </p>
+              )}
               <Button type="submit" className="w-full" disabled={loading || !canSubmit}>
                 {submitLabel}
               </Button>
