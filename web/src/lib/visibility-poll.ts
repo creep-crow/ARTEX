@@ -11,6 +11,12 @@ export interface VisibilityPollerOptions {
   enabled?: boolean;
   /** Whether to run one initial execution when started. Defaults to true. */
   immediate?: boolean;
+  /**
+   * When true, transitioning `enabled` from `true` to `false` after start invalidates any
+   * in-flight poll and triggers one final refresh while leaving periodic polling disabled.
+   * Defaults to false.
+   */
+  refreshOnDisable?: boolean;
   /** Injectable document for testing; defaults to globalThis.document when available. */
   document?: VisibilityDocumentLike | null;
   /** Injectable timer functions for deterministic testing. */
@@ -32,7 +38,7 @@ export interface VisibilityPoller {
   /** Start the poller (runs initial fetch if immediate=true, and attaches interval/visibility listeners if enabled=true). */
   start: () => void;
   /** Enable or disable periodic polling and visibility catch-up without triggering a new initial load. */
-  setEnabled: (nextEnabled: boolean) => void;
+  setEnabled: (nextEnabled: boolean, options?: { refreshOnDisable?: boolean }) => void;
   /** Update the polling interval in milliseconds. */
   setIntervalMs: (nextIntervalMs: number) => void;
   /** Trigger an immediate manual execution, even when periodic polling is disabled. */
@@ -57,6 +63,7 @@ export function createVisibilityPoller(
   let enabled = options.enabled ?? true;
   let intervalMs = options.intervalMs;
   const immediate = options.immediate ?? true;
+  const defaultRefreshOnDisable = options.refreshOnDisable ?? false;
 
   let disposed = false;
   let started = false;
@@ -147,10 +154,15 @@ export function createVisibilityPoller(
       }
       syncSchedule();
     },
-    setEnabled(nextEnabled: boolean) {
-      if (enabled === nextEnabled) return;
+    setEnabled(nextEnabled: boolean, setOptions?: { refreshOnDisable?: boolean }) {
+      const wasEnabled = enabled;
+      if (wasEnabled === nextEnabled) return;
       enabled = nextEnabled;
       syncSchedule();
+      const shouldRefreshOnDisable = setOptions?.refreshOnDisable ?? defaultRefreshOnDisable;
+      if (wasEnabled && !nextEnabled && shouldRefreshOnDisable && started && !disposed) {
+        void runGuarded(true);
+      }
     },
     setIntervalMs(nextIntervalMs: number) {
       if (intervalMs === nextIntervalMs) return;

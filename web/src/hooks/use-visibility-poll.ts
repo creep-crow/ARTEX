@@ -13,6 +13,11 @@ export interface UseVisibilityPollOptions {
   enabled?: boolean;
   /** Whether to run one initial fetch on mount and when resetKey changes, even if enabled is false. Defaults to true. */
   immediate?: boolean;
+  /**
+   * When true, transitioning `enabled` from `true` to `false` invalidates any in-flight poll
+   * and triggers one final refresh while keeping periodic polling stopped. Defaults to false.
+   */
+  refreshOnDisable?: boolean;
   /** Changing resetKey tears down the current poller and triggers a fresh cycle (including initial load when immediate is true). */
   resetKey?: unknown;
 }
@@ -36,10 +41,11 @@ export function useVisibilityPoll(
   callback: (ctx: VisibilityPollContext) => Promise<void> | void,
   options: UseVisibilityPollOptions,
 ): UseVisibilityPollResult {
-  const { intervalMs, enabled = true, immediate = true, resetKey } = options;
+  const { intervalMs, enabled = true, immediate = true, refreshOnDisable = false, resetKey } = options;
 
   const callbackRef = React.useRef(callback);
   const enabledRef = React.useRef(enabled);
+  const refreshOnDisableRef = React.useRef(refreshOnDisable);
   const intervalMsRef = React.useRef(intervalMs);
   const pollerRef = React.useRef<VisibilityPoller | null>(null);
   const mountedRef = React.useRef(true);
@@ -57,8 +63,9 @@ export function useVisibilityPoll(
 
   React.useEffect(() => {
     enabledRef.current = enabled;
-    pollerRef.current?.setEnabled(enabled);
-  }, [enabled]);
+    refreshOnDisableRef.current = refreshOnDisable;
+    pollerRef.current?.setEnabled(enabled, { refreshOnDisable });
+  }, [enabled, refreshOnDisable]);
 
   React.useEffect(() => {
     intervalMsRef.current = intervalMs;
@@ -71,6 +78,7 @@ export function useVisibilityPoll(
       intervalMs: intervalMsRef.current,
       enabled: enabledRef.current,
       immediate,
+      refreshOnDisable: refreshOnDisableRef.current,
     });
     pollerRef.current = poller;
     poller.start();
