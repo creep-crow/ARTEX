@@ -97,6 +97,7 @@ import {
   Field,
   FieldContent,
   FieldDescription,
+  FieldError,
   FieldGroup,
   FieldLabel,
   FieldLegend,
@@ -127,6 +128,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import {
+  appendTaskUploads,
+  type CreateTaskFieldErrors,
+  countExecutionModelOverrides,
+  countScopeSafetyOverrides,
+  isCurrentDraftSession,
+  normalizePlanHeartbeatSeconds,
+  normalizeTaskTimeoutSeconds,
+  validateCreateTaskFields,
+} from "@/lib/create-task-form";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { sanitizeRewriteRuleFields } from "@/lib/rewrite-rules";
@@ -134,7 +145,6 @@ import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preferen
 import { reconcilePendingRestoreIDs } from "@/lib/task-archive-restore";
 import type {
   AssetInterceptRuleInput,
-  ChatAttachment,
   Company,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -147,22 +157,6 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-// UPLOAD_MARKER labels the auto-appended block of uploaded-file paths inside the task
-// description, so re-uploads append under the same block instead of adding a new header.
-const UPLOAD_MARKER = "【上传文件（绝对路径）】";
-
-// appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
-// Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
-// first upload adds the header, later uploads append bullets under it.
-function appendUploads(desc: string, atts: ChatAttachment[]): string {
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path}（${formatBytes(a.size)}）`).join("\n");
-  if (desc.includes(UPLOAD_MARKER)) {
-    return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
-  }
-  const head = desc.trim() ? `${desc.replace(/\s*$/, "")}\n\n` : "";
-  return `${head}${UPLOAD_MARKER} worker 可用 Read/Bash 按路径打开：\n${bullets}\n`;
-}
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
@@ -992,7 +986,7 @@ export default function TasksPage() {
                     <TableHead className="text-center" title="严重 / 高 / 中 / 低">
                       漏洞 <span className="text-muted-foreground font-normal">严/高/中/低</span>
                     </TableHead>
-                    <TableHead className="text-center">运行中 Worker</TableHead>
+                    <TableHead className="text-center">执行中测试项</TableHead>
                     <SortableTaskHead
                       field="created"
                       label="创建时间"
@@ -3128,9 +3122,57 @@ function CreateTaskSheet({
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
+  const [fieldErrors, setFieldErrors] = React.useState<CreateTaskFieldErrors>({});
   const draftIdRef = React.useRef<string>("");
+  const draftSessionRef = React.useRef(0);
+  const inFlightUploadsRef = React.useRef(0);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const descriptionRef = React.useRef<HTMLTextAreaElement>(null);
+  const goalRef = React.useRef<HTMLTextAreaElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
+
+  function beginNextDraftSession() {
+    draftSessionRef.current += 1;
+    inFlightUploadsRef.current = 0;
+    draftIdRef.current = "";
+    if (fileInputRef.current) fileInputRef.current.value = "";
+    setCreating(false);
+    setUploading(false);
+  }
+
+  function resetDraft() {
+    beginNextDraftSession();
+    setName("");
+    setCategoryID(undefined);
+    setDescription("");
+    setGoal("");
+    setFieldErrors({});
+    setSelectedTemplateID(null);
+    setSourceTaskIDs([]);
+    setCompanyIDs([]);
+    setLLMProfileIDs([]);
+    setTimeoutMin("");
+    setHeartbeatMin("10");
+    setSeedFirstIntent(false);
+    setCoverageEnabled(true);
+    setInterceptRules([]);
+    setRewriteRules([]);
+    setUploadCount(0);
+  }
+
+  const scopeOverrideCount = countScopeSafetyOverrides({
+    companyIDs,
+    sourceTaskIDs,
+    interceptRules,
+    rewriteRules,
+  });
+  const executionOverrideCount = countExecutionModelOverrides({
+    llmProfileIDs,
+    timeoutMin,
+    heartbeatMin,
+    seedFirstIntent,
+    coverageEnabled,
+  });
 
   // load LLM profiles on mount and whenever the drawer opens so readiness stays current.
   React.useEffect(() => {
@@ -3163,24 +3205,35 @@ function CreateTaskSheet({
   const noLLMProfiles = profiles.length === 0;
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
-  // absolute paths to the description; the task's agents open them by path via Read/Bash.
+  // absolute paths to the description for automatic reading by the test engine.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
+    const selectedFiles = Array.from(files);
+    if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
     // crypto.randomUUID 仅在安全上下文可用(https/localhost);经 IP+http 访问时降级。
     if (!draftIdRef.current) {
       draftIdRef.current =
         globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
+    const session = draftSessionRef.current;
+    inFlightUploadsRef.current += 1;
     setUploading(true);
     try {
-      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
-      setDescription((prev) => appendUploads(prev, r.attachments));
+      const r = await api.chatUpload("staging", draftIdRef.current, selectedFiles);
+      if (!isCurrentDraftSession(draftSessionRef.current, session)) return;
+      setDescription((prev) => appendTaskUploads(prev, r.attachments, formatBytes));
+      setFieldErrors((prev) => (prev.description ? { ...prev, description: undefined } : prev));
       setUploadCount((n) => n + r.attachments.length);
     } catch (e) {
+      if (!isCurrentDraftSession(draftSessionRef.current, session)) return;
       toast.error("上传失败：" + (e as Error).message);
     } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        inFlightUploadsRef.current = Math.max(0, inFlightUploadsRef.current - 1);
+        if (inFlightUploadsRef.current === 0) {
+          setUploading(false);
+        }
+      }
     }
   }
 
@@ -3189,18 +3242,26 @@ function CreateTaskSheet({
       toast.error("尚未配置可用的 LLM 提供商，请先前往「系统 → LLM」添加配置");
       return;
     }
-    if (!description.trim() || !goal.trim()) {
-      toast.error("请填写描述与目标");
+    const errors = validateCreateTaskFields({ description, goal });
+    if (errors.description || errors.goal) {
+      setFieldErrors(errors);
+      if (errors.description) {
+        descriptionRef.current?.focus();
+      } else if (errors.goal) {
+        goalRef.current?.focus();
+      }
       return;
     }
+    setFieldErrors({});
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
+    const session = draftSessionRef.current;
     setCreating(true);
     try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const timeoutSec = normalizeTaskTimeoutSeconds(timeoutMin);
+      const heartbeatSec = normalizePlanHeartbeatSeconds(heartbeatMin); // 下限 10min，与后端归一一致
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3228,36 +3289,27 @@ function CreateTaskSheet({
           .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
-      setName("");
-      setCategoryID(undefined);
-      setDescription("");
-      setGoal("");
-      setSelectedTemplateID(null);
-      setSourceTaskIDs([]);
-      setCompanyIDs([]);
-      setLLMProfileIDs([]);
-      setTimeoutMin("");
-      setHeartbeatMin("10");
-      setSeedFirstIntent(false);
-      setCoverageEnabled(true);
-      setInterceptRules([]);
-      setRewriteRules([]);
-      setUploadCount(0);
-      draftIdRef.current = "";
-      setOpen(false);
       onCreated();
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        resetDraft();
+        setOpen(false);
+      }
     } catch (e) {
-      toast.error("创建失败：" + (e as Error).message);
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        toast.error("创建失败：" + (e as Error).message);
+      }
     } finally {
-      setCreating(false);
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        setCreating(false);
+      }
     }
   }
 
   function handleSheetOpenChange(nextOpen: boolean) {
     setOpen(nextOpen);
     if (!nextOpen) {
-      // Clear abandoned sensitive rewrite-rule drafts whenever the drawer is cancelled or closed.
-      setRewriteRules([]);
+      // Clear abandoned draft fields (including sensitive rewrite rules) whenever the drawer is cancelled or closed.
+      resetDraft();
     }
   }
 
@@ -3277,7 +3329,7 @@ function CreateTaskSheet({
       >
         <SheetHeader className="border-b p-6">
           <SheetTitle>新建任务</SheetTitle>
-          <SheetDescription>填写测试对象与目标，高级参数可按需展开。</SheetDescription>
+          <SheetDescription>填写测试对象与目标，可选范围与执行参数按需展开。</SheetDescription>
         </SheetHeader>
 
         <div className="flex-1 overflow-y-auto p-6">
@@ -3290,44 +3342,65 @@ function CreateTaskSheet({
               selectedTemplateID={selectedTemplateID}
               onSelectedTemplateIDChange={setSelectedTemplateID}
               onApply={(template) => {
+                beginNextDraftSession();
                 setDescription(template.description);
                 setGoal(template.goal);
                 setCategoryID(template.category_id ?? undefined);
                 setInterceptRules(template.intercept_rules ?? []);
                 setUploadCount(0);
+                setFieldErrors((prev) => ({
+                  description: template.description.trim() ? undefined : prev.description,
+                  goal: template.goal.trim() ? undefined : prev.goal,
+                }));
               }}
               portalContainer={sheetContentRef}
             />
-            <div className="grid gap-2">
-              <Label htmlFor="name">名称（可选）</Label>
-              <Input
-                id="name"
-                placeholder="给任务起个便于识别的名字，例如：Acme 官网渗透"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field>
+                <FieldLabel htmlFor="name">名称（可选）</FieldLabel>
+                <Input
+                  id="name"
+                  placeholder="例如：Acme 官网渗透"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
+              </Field>
+              <Field>
+                <FieldLabel htmlFor="task-category">任务分类</FieldLabel>
+                <CategoryPicker
+                  categories={categories}
+                  value={categoryID}
+                  onValueChange={setCategoryID}
+                  onCategoryCreated={onCategoriesChanged}
+                  portalContainer={sheetContentRef}
+                />
+              </Field>
             </div>
-            <Field>
-              <FieldLabel htmlFor="task-category">任务分类</FieldLabel>
-              <CategoryPicker
-                categories={categories}
-                value={categoryID}
-                onValueChange={setCategoryID}
-                onCategoryCreated={onCategoriesChanged}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>可选，单个分类；用于任务列表筛选和归档，不影响 Agent 执行。</FieldDescription>
-            </Field>
-            <div className="grid gap-2">
-              <Label htmlFor="description">描述</Label>
+            <Field data-invalid={!!fieldErrors.description || undefined}>
+              <FieldLabel htmlFor="description">
+                描述{" "}
+                <span className="text-destructive" aria-hidden="true">
+                  *
+                </span>
+              </FieldLabel>
               <Textarea
+                ref={descriptionRef}
                 id="description"
-                className="min-h-32"
-                placeholder="测试对象与背景，例如：测试 example.com 这个站点"
+                required
+                aria-invalid={!!fieldErrors.description || undefined}
+                aria-describedby={fieldErrors.description ? "description-error" : undefined}
+                className="min-h-28"
+                placeholder="测试对象与背景，例如：测试 example.com 官网登录与后台接口"
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDescription(next);
+                  if (fieldErrors.description && next.trim()) {
+                    setFieldErrors((prev) => ({ ...prev, description: undefined }));
+                  }
+                }}
               />
-              {/* 上传文件(可多选):暂存到 drafts/,把绝对路径追加进上方描述,worker 据此 Read/Bash 打开。 */}
+              {/* 上传文件(可多选):暂存到 drafts/,把绝对路径追加进上方描述,供测试引擎自动读取。 */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   ref={fileInputRef}
@@ -3348,143 +3421,193 @@ function CreateTaskSheet({
                 </Button>
                 <span className="text-muted-foreground text-xs">
                   {uploadCount > 0
-                    ? `已上传 ${uploadCount} 个文件，绝对路径已追加到描述末尾（可编辑）`
-                    : "可多选；上传后把文件的绝对路径追加到描述，供 worker 用 Read/Bash 打开"}
+                    ? `已上传 ${uploadCount} 个文件，附件路径已自动附在描述末尾（可编辑）`
+                    : "可多选；附件将随任务自动供测试引擎读取"}
                 </span>
               </div>
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="goal">目标</Label>
+              <FieldError id="description-error">{fieldErrors.description}</FieldError>
+            </Field>
+            <Field data-invalid={!!fieldErrors.goal || undefined}>
+              <FieldLabel htmlFor="goal">
+                目标{" "}
+                <span className="text-destructive" aria-hidden="true">
+                  *
+                </span>
+              </FieldLabel>
               <Textarea
+                ref={goalRef}
                 id="goal"
-                className="min-h-32"
-                placeholder="要达成什么，例如：拿下后台管理权限、获取服务器权限"
+                required
+                aria-invalid={!!fieldErrors.goal || undefined}
+                aria-describedby={fieldErrors.goal ? "goal-error" : undefined}
+                className="min-h-28"
+                placeholder="要达成什么，例如：验证后台权限边界、排查高危漏洞"
                 value={goal}
-                onChange={(e) => setGoal(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setGoal(next);
+                  if (fieldErrors.goal && next.trim()) {
+                    setFieldErrors((prev) => ({ ...prev, goal: undefined }));
+                  }
+                }}
               />
-            </div>
-            <Field>
-              <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>
-              <SourceTaskPicker
-                tasks={tasks}
-                value={sourceTaskIDs}
-                onValueChange={setSourceTaskIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                最多关联 {MAX_SOURCE_TASKS}{" "}
-                个任务。实时只读继承所选任务的持久化黑板、资产范围及相关流量；新任务写入独立黑板。
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-companies">关联企业资产范围</FieldLabel>
-              <CompanyPicker
-                companies={companies}
-                value={companyIDs}
-                onValueChange={setCompanyIDs}
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>
-                创建任务时会将所选企业当前已有资产加入“测试资产”，并将域名、IP、CIDR、ICP 和企业关键词提供给 Agent
-                作为范围上下文；不会自动生成意图或强制改变执行目标。
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>
-              <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
-              <FieldDescription>
-                仅对本任务生效，不写入全局规则。判定顺序：先按「拦截」规则（含全局）匹配，命中即禁止测试；未命中且本任务配置了「允许」规则时，须命中某条允许规则才放行，否则同样不允许测试；未配置任何允许规则则不启用白名单。
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="task-rewrite-rules">任务级代理替换规则（Match &amp; Replace，可选）</FieldLabel>
-              <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
-              <FieldDescription>
-                仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie 或改写请求，所有
-                Bash / curl / WebFetch 流量均透明受益。
-              </FieldDescription>
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="llm-profiles">LLM 配置链</FieldLabel>
-              <TaskLLMProfileChain
-                profiles={profiles}
-                value={llmProfileIDs}
-                onValueChange={setLLMProfileIDs}
-                inputId="llm-profiles"
-                portalContainer={sheetContentRef}
-              />
-              <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
+              <FieldError id="goal-error">{fieldErrors.goal}</FieldError>
             </Field>
 
-            {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}
-            <Collapsible>
-              <CollapsibleTrigger className="group flex w-full items-center gap-2 border-t pt-4 text-sm font-medium">
-                <ChevronRightIcon className="text-muted-foreground size-4 transition-transform group-data-[state=open]:rotate-90" />
-                高级设置
-                <span className="text-muted-foreground ml-auto text-xs font-normal">超时 · 心跳 · 首个意图</span>
-              </CollapsibleTrigger>
-              <CollapsibleContent className="grid gap-5 pt-5">
-                <div className="grid gap-2">
-                  <Label htmlFor="timeout-min">任务超时（分钟，可选）</Label>
-                  <Input
-                    id="timeout-min"
-                    type="number"
-                    min={0}
-                    className="w-40"
-                    placeholder="留空 = 不限时"
-                    value={timeoutMin}
-                    onChange={(e) => setTimeoutMin(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    到点后触发优雅收尾（各 agent 写回 + planner 终局判定），任务进入 timeout 终态。
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="heartbeat-min">planner 心跳（分钟）</Label>
-                  <Input
-                    id="heartbeat-min"
-                    type="number"
-                    min={10}
-                    className="w-40"
-                    placeholder="默认 10"
-                    value={heartbeatMin}
-                    onChange={(e) => setHeartbeatMin(e.target.value)}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    距上轮规划结束/任务开始满该时长且期间无触发，自动触发一轮规划（兜底卡死 + 唤醒去监督在跑的
-                    worker）。下限 10 分钟。
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="seed-first-intent"
-                      checked={seedFirstIntent}
-                      onCheckedChange={(v) => setSeedFirstIntent(!!v)}
+            <div className="grid gap-2.5 border-t pt-4">
+              <Collapsible>
+                <CollapsibleTrigger className="group flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2.5 text-left text-sm font-medium transition-colors hover:bg-muted/60">
+                  <span className="flex items-center gap-2">
+                    <ChevronRightIcon className="text-muted-foreground size-4 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+                    <span>范围与安全控制</span>
+                  </span>
+                  {scopeOverrideCount > 0 ? (
+                    <Badge variant="secondary" className="font-normal tabular-nums">
+                      已配置 {scopeOverrideCount} 项
+                    </Badge>
+                  ) : (
+                    <span className="rounded border bg-background px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                      企业资产 · 关联任务 · 拦截规则
+                    </span>
+                  )}
+                </CollapsibleTrigger>
+                <CollapsibleContent className="grid gap-5 px-1 pt-4 pb-2">
+                  <Field>
+                    <FieldLabel htmlFor="task-companies">关联企业资产范围</FieldLabel>
+                    <CompanyPicker
+                      companies={companies}
+                      value={companyIDs}
+                      onValueChange={setCompanyIDs}
+                      portalContainer={sheetContentRef}
                     />
-                    直接下发首个意图（描述+目标）
-                  </label>
-                  <p className="text-muted-foreground text-xs">
-                    开启后创建即把「描述+目标」作为一条意图下发，worker 免等首轮规划直接开跑，跑完再由 planner
-                    接手判定/补充。CTF 等常一个 work 直接解决的场景推荐开启；关闭则走标准的先规划再执行。
-                  </p>
-                </div>
-                <div className="grid gap-2">
-                  <label htmlFor="coverage-enabled" className="flex items-center gap-2 text-sm">
-                    <Checkbox
-                      id="coverage-enabled"
-                      checked={coverageEnabled}
-                      onCheckedChange={(v) => setCoverageEnabled(!!v)}
+                    <FieldDescription>
+                      创建任务时会将所选企业当前已有资产加入「测试资产」，并将域名、IP、CIDR、ICP
+                      和企业关键词作为测试范围上下文提供；不会自动新增测试项或改变既定目标。
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>
+                    <SourceTaskPicker
+                      tasks={tasks}
+                      value={sourceTaskIDs}
+                      onValueChange={setSourceTaskIDs}
+                      portalContainer={sheetContentRef}
                     />
-                    资产覆盖度功能
-                  </label>
-                  <p className="text-muted-foreground text-xs">
-                    默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
-                    态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
-                  </p>
-                </div>
-              </CollapsibleContent>
-            </Collapsible>
+                    <FieldDescription>
+                      最多关联 {MAX_SOURCE_TASKS}{" "}
+                      个任务。以只读方式继承所选任务的已有分析记录、资产范围及相关流量，当前任务的结果独立保存。
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>
+                    <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
+                    <FieldDescription>
+                      仅对本任务生效，不写入全局规则。判定顺序：先按「拦截」规则（含全局）匹配，命中即禁止测试；未命中且本任务配置了「允许」规则时，须命中某条允许规则才放行，否则同样不允许测试；未配置任何允许规则则不启用白名单。
+                    </FieldDescription>
+                  </Field>
+                  <Field>
+                    <FieldLabel htmlFor="task-rewrite-rules">
+                      任务级代理替换规则（Match &amp; Replace，可选）
+                    </FieldLabel>
+                    <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
+                    <FieldDescription>
+                      仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie
+                      或改写请求，所有测试请求流量均透明受益。
+                    </FieldDescription>
+                  </Field>
+                </CollapsibleContent>
+              </Collapsible>
+
+              <Collapsible>
+                <CollapsibleTrigger className="group flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/30 px-3 py-2.5 text-left text-sm font-medium transition-colors hover:bg-muted/60">
+                  <span className="flex items-center gap-2">
+                    <ChevronRightIcon className="text-muted-foreground size-4 shrink-0 transition-transform group-data-[state=open]:rotate-90" />
+                    <span>执行与模型设置</span>
+                  </span>
+                  {executionOverrideCount > 0 ? (
+                    <Badge variant="secondary" className="font-normal tabular-nums">
+                      已配置 {executionOverrideCount} 项
+                    </Badge>
+                  ) : (
+                    <span className="rounded border bg-background px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                      模型链 · 超时 · 巡检间隔
+                    </span>
+                  )}
+                </CollapsibleTrigger>
+                <CollapsibleContent className="grid gap-5 px-1 pt-4 pb-2">
+                  <Field>
+                    <FieldLabel htmlFor="llm-profiles">LLM 配置链</FieldLabel>
+                    <TaskLLMProfileChain
+                      profiles={profiles}
+                      value={llmProfileIDs}
+                      onValueChange={setLLMProfileIDs}
+                      inputId="llm-profiles"
+                      portalContainer={sheetContentRef}
+                    />
+                    <FieldDescription>
+                      按列表顺序自动故障转移；第一项为默认配置，仅在明确额度不足时切换下一项。
+                    </FieldDescription>
+                  </Field>
+                  <div className="grid gap-2">
+                    <Label htmlFor="timeout-min">任务超时（分钟，可选）</Label>
+                    <Input
+                      id="timeout-min"
+                      type="number"
+                      min={0}
+                      className="w-40"
+                      placeholder="留空 = 不限时"
+                      value={timeoutMin}
+                      onChange={(e) => setTimeoutMin(e.target.value)}
+                    />
+                    <p className="text-muted-foreground text-xs">
+                      到点后自动汇总当前测试结果并结束任务，任务状态将标记为已超时。
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <Label htmlFor="heartbeat-min">规划巡检间隔（分钟）</Label>
+                    <Input
+                      id="heartbeat-min"
+                      type="number"
+                      min={10}
+                      className="w-40"
+                      placeholder="默认 10"
+                      value={heartbeatMin}
+                      onChange={(e) => setHeartbeatMin(e.target.value)}
+                    />
+                    <p className="text-muted-foreground text-xs">
+                      距上轮规划结束或任务开始达到该时长且无新进展时，自动触发一轮巡检规划并检查进行中的测试项。下限 10
+                      分钟。
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <label htmlFor="seed-first-intent" className="flex items-center gap-2 text-sm">
+                      <Checkbox
+                        id="seed-first-intent"
+                        checked={seedFirstIntent}
+                        onCheckedChange={(v) => setSeedFirstIntent(!!v)}
+                      />
+                      跳过首轮规划直接执行
+                    </label>
+                    <p className="text-muted-foreground text-xs">
+                      开启后直接按「描述与目标」立即开始执行，无需等待首轮规划，完成后再进入规划阶段补充评估。适合目标单一的快速验证场景；关闭则按标准流程先规划再执行。
+                    </p>
+                  </div>
+                  <div className="grid gap-2">
+                    <label htmlFor="coverage-enabled" className="flex items-center gap-2 text-sm">
+                      <Checkbox
+                        id="coverage-enabled"
+                        checked={coverageEnabled}
+                        onCheckedChange={(v) => setCoverageEnabled(!!v)}
+                      />
+                      资产覆盖度统计
+                    </label>
+                    <p className="text-muted-foreground text-xs">
+                      默认开启：自动统计并展示测试覆盖度、在态势图显示测试进度并累积测试范围。关闭后仅展示资产列表不统计进度，也不会影响「关联企业资产范围」。
+                    </p>
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
+            </div>
           </div>
         </div>
 
@@ -3506,7 +3629,9 @@ function CreateTaskSheet({
           )}
           <div className="flex w-full items-center justify-end gap-2">
             <SheetClose asChild>
-              <Button variant="outline">取消</Button>
+              <Button type="button" variant="outline">
+                取消
+              </Button>
             </SheetClose>
             <Button onClick={createTask} disabled={creating || uploading || noLLMProfiles}>
               {creating && <Spinner data-icon="inline-start" />}

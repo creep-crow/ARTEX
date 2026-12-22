@@ -169,7 +169,7 @@ export default function SystemSettingsPage() {
       .setSettings({ noa_compaction: v })
       .then((s) => {
         apply(s);
-        toast.success(v ? "已开启 noa 上下文压缩（对之后启动的运行生效）" : "已关闭 noa 上下文压缩（恢复内置压缩）");
+        toast.success(v ? "已开启智能长对话压缩（对之后启动的运行生效）" : "已关闭智能长对话压缩（恢复默认压缩）");
       })
       .catch((e) => {
         setNoaCompaction(!v); // revert on failure
@@ -417,17 +417,17 @@ export default function SystemSettingsPage() {
               操作约束注入
             </CardTitle>
             <CardDescription>
-              开启后，把每个任务的<b>操作约束</b>（在任务总览「操作约束」里维护的 allow/deny 条目）拼进对应 Agent
-              的系统提示，用来框定探索边界（如「仅测当前端口」「禁止爆破」）。
+              开启后，系统会将每个任务在总览「操作约束」中配置的允许 /
+              禁止规则自动生效到对应阶段，用于限定测试边界（如「仅测当前端口」「禁止爆破」）。
               <br />
-              可分别控制注入到 <b>规划者（planner）</b>与 <b>执行者（worker）</b>
-              ；默认都开。切换即时生效（下一轮读取），无需重建 Agent。关闭后该 Agent 不再看到约束。
+              可分别控制应用于 <b>规划阶段</b> 与 <b>执行阶段</b>
+              ，默认均开启。切换即时生效（下一轮读取），关闭后对应阶段不再应用这些约束。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-planner" className="text-sm font-normal text-muted-foreground">
-                注入规划者（planner）{injectPlanner ? " · 已开启" : " · 已关闭"}
+                应用于规划阶段{injectPlanner ? " · 已开启" : " · 已关闭"}
               </Label>
               <Switch
                 id="inject-planner"
@@ -438,7 +438,7 @@ export default function SystemSettingsPage() {
             </div>
             <div className="flex items-center justify-between gap-4">
               <Label htmlFor="inject-worker" className="text-sm font-normal text-muted-foreground">
-                注入执行者（worker）{injectWorker ? " · 已开启" : " · 已关闭"}
+                应用于执行阶段{injectWorker ? " · 已开启" : " · 已关闭"}
               </Label>
               <Switch
                 id="inject-worker"
@@ -457,17 +457,16 @@ export default function SystemSettingsPage() {
               实验功能
             </CardTitle>
             <CardDescription>
-              尚在验证中的机制，默认关闭。可能改变 Agent 行为或影响稳定性，请在了解影响后启用。
+              尚在验证中的功能，默认关闭。启用后可能影响任务执行行为或稳定性，请在了解影响后开启。
               <br />
-              <b>noa 上下文压缩</b>：由模型主动压缩长对话历史（norma v0.4.0）。开启后平台接入的四类 Agent（
-              <b>规划者 / 执行者 / 主 Agent / 对话</b>）改用 noa 接管上下文，取代内置压缩，
-              压缩原文会归档到任务工作目录下便于回溯。切换即时生效（对之后启动的运行生效），无需重建 Agent；
-              关闭后立即恢复内置压缩。
+              <b>智能长对话压缩</b>：由模型主动总结并压缩较长的测试与对话历史，替代默认压缩策略。开启后适用于
+              <b>规划阶段 / 执行阶段 / 任务助手 / 对话</b>，压缩前的完整原文会归档到任务工作目录下便于回溯。
+              切换即时生效（对之后启动的运行生效），关闭后立即恢复默认压缩。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
-              noa 上下文压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
+              智能长对话压缩{noaCompaction ? " · 已开启" : " · 已关闭"}
             </Label>
             <Switch
               id="noa-compaction"
