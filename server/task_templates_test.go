@@ -22,7 +22,7 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir())
 	h := s.Handler()
 	token := testAdminToken(t, s)
 
@@ -91,7 +91,7 @@ func TestConversationPatchReturnsPinState(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir())
 	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil)
 	if err != nil {
 		t.Fatal(err)

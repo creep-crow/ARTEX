@@ -20,7 +20,7 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 
 	// Start from a clean profile table; other tests in the shared DB may have left rows.
 	existing, _ := m.pg.ListProfiles()
@@ -72,7 +72,7 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 
 	// Force the global fallback to nil so a non-nil result can ONLY come from the
 	// conversation's own profile — this is exactly the situation the user hit

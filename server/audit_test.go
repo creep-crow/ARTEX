@@ -24,7 +24,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
 
@@ -132,7 +132,7 @@ func TestAuditEndpointPersistencePaginationRestartAndDeleteCascadePG(t *testing.
 	td2 := t.TempDir()
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	s2 := New(ctx2, m2, td2, td2, td2)
+	s2 := New(ctx2, m2, td2)
 	h2 := s2.Handler()
 	tok2 := testAdminToken(t, s2)
 

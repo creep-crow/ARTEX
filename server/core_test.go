@@ -27,7 +27,7 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	td := t.TempDir()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	s.cfgMu.Lock()
 	s.llmOn = true
 	s.llmProv = &scriptedLLMProvider{err: errors.New("test stub")}

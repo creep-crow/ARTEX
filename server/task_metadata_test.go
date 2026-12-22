@@ -26,7 +26,7 @@ func TestTaskMetadataPatchReturnsRenameAndPin(t *testing.T) {
 	defer func() { _ = m.pg.DeleteTask(taskID) }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir())
 	token := testAdminToken(t, s)
 
 	body, _ := json.Marshal(map[string]any{"name": "  renamed task  ", "pinned": true})
@@ -67,7 +67,7 @@ func TestConversationBatchDeleteReportsMissing(t *testing.T) {
 	defer m.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(ctx, m, t.TempDir())
 	first, err := m.pg.CreateConversation("mainagent", "batch-http-first", nil)
 	if err != nil {
 		t.Fatal(err)

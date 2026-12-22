@@ -435,7 +435,7 @@ func TestLogSink_DisposablePGShutdownRestartReadback(t *testing.T) {
 	tempURL.Path = "/" + tempDBName
 	tempDSN := tempURL.String()
 
-	// Build the real artex binary into t.TempDir() so config.BaseDir() and jwt.key are isolated.
+	// Build the real artex binary into t.TempDir() so config.BaseDir() is isolated.
 	workDir := t.TempDir()
 	binPath := filepath.Join(workDir, "artex")
 	dataDir := filepath.Join(workDir, "data")

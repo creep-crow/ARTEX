@@ -9,12 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,15 +24,11 @@ import (
 )
 
 const (
-	jwtKeyFilename            = "jwt.key"
-	minJWTKeyLen              = 32
 	authPassKey               = "auth.password_hash"
 	sessionCookieName         = "artex_token"
 	sessionTTL                = 7 * 24 * time.Hour
-	authSubject               = "ARTEX"
 	unauthenticatedAuditActor = "unauthenticated"
 	defaultAuthRole           = db.RoleAdmin
-	keyChars                  = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -180,62 +174,6 @@ func validateEmail(email string) string {
 		return "请输入有效的邮箱地址"
 	}
 	return ""
-}
-
-// loadOrCreateJWTKey reads the 32-byte key from keyDir/jwt.key (migrating any
-// legacy file out of the browsable dataDir). Retained for backward-compatible
-// key directory hygiene on existing deployments.
-func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
-	path := filepath.Join(keyDir, jwtKeyFilename)
-	// one-time migration out of the old in-workspace location.
-	if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if _, serr := os.Stat(legacy); serr == nil {
-				data, rerr := os.ReadFile(legacy)
-				if rerr != nil {
-					return nil, fmt.Errorf("read legacy jwt key %s: %w (if upgrading to non-root UID 10001, run scripts/migrate-data-uid.sh first)", legacy, rerr)
-				}
-				trimmed := strings.TrimSpace(string(data))
-				if len(trimmed) < minJWTKeyLen {
-					return nil, fmt.Errorf("invalid legacy jwt key %s: expected at least %d bytes, got %d (original file preserved)", legacy, minJWTKeyLen, len(trimmed))
-				}
-				if werr := os.WriteFile(path, data, 0o600); werr != nil {
-					return nil, fmt.Errorf("migrate legacy jwt key to %s: %w", path, werr)
-				}
-				_ = os.Remove(legacy)
-				log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
-				return []byte(trimmed), nil
-			} else if !os.IsNotExist(serr) {
-				return nil, fmt.Errorf("stat legacy jwt key %s: %w", legacy, serr)
-			}
-		} else if err != nil {
-			return nil, fmt.Errorf("stat jwt key %s: %w", path, err)
-		}
-	}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		trimmed := strings.TrimSpace(string(data))
-		if len(trimmed) < minJWTKeyLen {
-			return nil, fmt.Errorf("invalid jwt key %s: expected at least %d bytes, got %d (existing file preserved)", path, minJWTKeyLen, len(trimmed))
-		}
-		return []byte(trimmed), nil
-	}
-	if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read jwt key %s: %w", path, err)
-	}
-	buf := make([]byte, minJWTKeyLen)
-	for i := range buf {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(keyChars))))
-		if err != nil {
-			return nil, fmt.Errorf("generate jwt key: %w", err)
-		}
-		buf[i] = keyChars[n.Int64()]
-	}
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
-		return nil, fmt.Errorf("write jwt key: %w", err)
-	}
-	log.Printf("[auth] 新 JWT key 已写入 %s", path)
-	return buf, nil
 }
 
 func generateOpaqueToken() (string, error) {

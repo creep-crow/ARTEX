@@ -166,7 +166,7 @@ func TestCreateTaskRejectsWhenLLMUnconfigured(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 
 	beforeTasks := len(m.List())
 
@@ -261,7 +261,7 @@ func TestTaskCreateLLMReadyPreservesAgentBindingsAndExplicitChains(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	s := New(ctx, m, td, td, td)
+	s := New(ctx, m, td)
 	exerciseTaskCreateLLMReady(t, m, s)
 }
 
@@ -337,7 +337,7 @@ func TestTaskCreateReadinessIsolationPreservesExistingConfig(t *testing.T) {
 		td := t.TempDir()
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		s := New(ctx, m, td, td, td)
+		s := New(ctx, m, td)
 		exerciseTaskCreateLLMReady(t, m, s)
 	})
 	assertOrigConfigIntact("after normal run")

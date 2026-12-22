@@ -38,7 +38,7 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s := New(ctx, m, dataDir)
 	s.archiveWG.Wait()
 	token := testAdminToken(t, s)
 	request := func(method, path, body string) *httptest.ResponseRecorder {
@@ -104,7 +104,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s := New(ctx, m, dataDir)
 	s.archiveWG.Wait()
 	<-s.side.done
 	s.ctx = context.Background()
