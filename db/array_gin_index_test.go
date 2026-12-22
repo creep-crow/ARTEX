@@ -70,10 +70,18 @@ FROM generate_series(1, $7) AS g`,
 	}
 
 	cleanup = func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE root_domain = $1`, prefix+".example.test")
-		_ = d.DeleteTask(targetTask.ID)
-		_ = d.DeleteTask(sourceTask.ID)
-		_, _ = d.Exec(`ANALYZE assets`)
+		if _, err := d.Exec(`DELETE FROM assets WHERE root_domain = $1`, prefix+".example.test"); err != nil {
+			tb.Errorf("cleanup benchmark assets: %v", err)
+		}
+		if err := d.DeleteTask(targetTask.ID); err != nil {
+			tb.Errorf("cleanup benchmark target task %d: %v", targetTask.ID, err)
+		}
+		if err := d.DeleteTask(sourceTask.ID); err != nil {
+			tb.Errorf("cleanup benchmark source task %d: %v", sourceTask.ID, err)
+		}
+		if _, err := d.Exec(`ANALYZE assets`); err != nil {
+			tb.Errorf("analyze assets after cleanup: %v", err)
+		}
 	}
 	return targetTask.ID, sourceTask.ID, targetTech, cleanup
 }
@@ -138,7 +146,11 @@ func TestArrayMembershipResultParity(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
 
 	stamp := time.Now().UnixNano()
 	prefix := fmt.Sprintf("ginparity-%d", stamp)
@@ -147,7 +159,11 @@ func TestArrayMembershipResultParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(sourceTask.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(sourceTask.ID); err != nil {
+			t.Errorf("cleanup source task %d: %v", sourceTask.ID, err)
+		}
+	})
 
 	targetTask, err := d.CreateTaskWithOptions(fmt.Sprintf("gin-parity-target-%d", stamp), "goal", TaskCreateOptions{
 		SourceTaskIDs: []int64{sourceTask.ID},
@@ -155,16 +171,26 @@ func TestArrayMembershipResultParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(targetTask.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(targetTask.ID); err != nil {
+			t.Errorf("cleanup target task %d: %v", targetTask.ID, err)
+		}
+	})
 
 	otherTask, err := d.CreateTask(fmt.Sprintf("gin-parity-other-%d", stamp), "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(otherTask.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(otherTask.ID); err != nil {
+			t.Errorf("cleanup other task %d: %v", otherTask.ID, err)
+		}
+	})
 
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM assets WHERE root_domain = $1`, prefix+".example.test")
+		if _, err := d.Exec(`DELETE FROM assets WHERE root_domain = $1`, prefix+".example.test"); err != nil {
+			t.Errorf("cleanup parity assets: %v", err)
+		}
 	})
 
 	techTarget := fmt.Sprintf("parity-tech-%d", stamp)
@@ -330,7 +356,11 @@ func TestArrayMembershipQueriesUseGINIndexes(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close db: %v", err)
+		}
+	})
 
 	// Seed 5,000 rows across 100 tasks (50 assets/task) so PostgreSQL selects Bitmap Index Scan.
 	targetTaskID, sourceTaskID, targetTech, cleanupAssets := seedMultiTaskBenchmarkAssets(t, d, 100, 50)
@@ -342,7 +372,11 @@ func TestArrayMembershipQueriesUseGINIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(depTask.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(depTask.ID); err != nil {
+			t.Errorf("cleanup dep task %d: %v", depTask.ID, err)
+		}
+	})
 
 	var sourceArchiveID, depArchiveID int64
 	if err := d.QueryRow(`
@@ -351,19 +385,31 @@ VALUES ($1, 'ready', $2, '{}'::bigint[])
 RETURNING id`, sourceTaskID, fmt.Sprintf("gin-arch-src-%d", stamp)).Scan(&sourceArchiveID); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM task_archives WHERE id = $1`, sourceArchiveID); err != nil {
+			t.Errorf("cleanup source archive %d: %v", sourceArchiveID, err)
+		}
+	})
 	if err := d.QueryRow(`
 INSERT INTO task_archives(task_id, state, task_name, source_task_ids)
 VALUES ($1, 'ready', $2, ARRAY[$3]::bigint[])
 RETURNING id`, depTask.ID, fmt.Sprintf("gin-arch-dep-%d", stamp), sourceTaskID).Scan(&depArchiveID); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if _, err := d.Exec(`DELETE FROM task_archives WHERE id = $1`, depArchiveID); err != nil {
+			t.Errorf("cleanup dep archive %d: %v", depArchiveID, err)
+		}
+	})
 
+	bulkPrefix := fmt.Sprintf("gin-bulk-arch-%d", stamp)
+	bulkExpDesc := fmt.Sprintf("gin-arch-exp-%d", stamp)
 	bulkArchiveCount := 1200
 	baseArchiveTaskID := int64(800000000) + (stamp % 1000000)
 	if _, err := d.Exec(`
 WITH ins_exp AS (
   INSERT INTO explorations(description, goal, status)
-  SELECT 'gin-arch-exp', 'goal', 'open'
+  SELECT $4, 'goal', 'open'
   FROM generate_series(1, $1)
   RETURNING id
 ),
@@ -378,15 +424,22 @@ ins_tasks AS (
 )
 INSERT INTO task_archives(task_id, state, task_name, source_task_ids)
 SELECT id, 'ready', $2 || '-arch', ARRAY[$3 + (id % 500)]::bigint[]
-FROM ins_tasks`, bulkArchiveCount, fmt.Sprintf("gin-bulk-arch-%d", stamp), baseArchiveTaskID); err != nil {
+FROM ins_tasks`, bulkArchiveCount, bulkPrefix, baseArchiveTaskID, bulkExpDesc); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM task_archives WHERE id IN ($1, $2)`, sourceArchiveID, depArchiveID)
-		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_name = $1`, fmt.Sprintf("gin-bulk-arch-%d-arch", stamp))
-		_, _ = d.Exec(`DELETE FROM tasks WHERE name LIKE $1`, fmt.Sprintf("gin-bulk-arch-%d-%%", stamp))
-		_, _ = d.Exec(`DELETE FROM explorations WHERE description = 'gin-arch-exp'`)
-		_, _ = d.Exec(`ANALYZE task_archives`)
+		if _, err := d.Exec(`DELETE FROM task_archives WHERE task_name = $1`, bulkPrefix+"-arch"); err != nil {
+			t.Errorf("cleanup bulk task_archives: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM tasks WHERE name LIKE $1`, bulkPrefix+"-%"); err != nil {
+			t.Errorf("cleanup bulk tasks: %v", err)
+		}
+		if _, err := d.Exec(`DELETE FROM explorations WHERE description = $1`, bulkExpDesc); err != nil {
+			t.Errorf("cleanup bulk explorations: %v", err)
+		}
+		if _, err := d.Exec(`ANALYZE task_archives`); err != nil {
+			t.Errorf("analyze task_archives after cleanup: %v", err)
+		}
 	})
 	if _, err := d.Exec(`ANALYZE task_archives`); err != nil {
 		t.Fatal(err)
@@ -511,10 +564,14 @@ func BenchmarkTaskAssetGINQueries(b *testing.B) {
 	if err != nil {
 		b.Skipf("postgres unavailable (%v) - skipping", err)
 	}
-	defer d.Close()
+	b.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			b.Errorf("close db: %v", err)
+		}
+	})
 
 	targetTaskID, _, targetTech, cleanup := seedMultiTaskBenchmarkAssets(b, d, 200, 100)
-	defer cleanup()
+	b.Cleanup(cleanup)
 
 	store := d.Assets()
 	dslExpr := fmt.Sprintf(`technology=="%s"`, targetTech)
