@@ -65,20 +65,24 @@ export function NavUser({
 
   const displayName = user.name || "用户";
   const roleLabel = user.role ? (ROLE_LABELS[user.role] ?? user.role) : "";
+  const accountMenuDescId = React.useId();
 
   return (
     <SidebarMenu>
       <SidebarMenuItem>
+        <span id={accountMenuDescId} className="sr-only">
+          账户菜单
+        </span>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <SidebarMenuButton
               size="lg"
-              aria-label={`账户菜单：${displayName}`}
+              aria-describedby={accountMenuDescId}
               title={`账户菜单：${displayName}`}
               className="data-[state=open]:bg-sidebar-accent data-[state=open]:text-sidebar-accent-foreground"
             >
-              <Avatar className="h-8 w-8 rounded-lg grayscale">
-                <AvatarImage src={user.avatar || undefined} alt={displayName} />
+              <Avatar className="h-8 w-8 rounded-lg grayscale" aria-hidden="true">
+                <AvatarImage src={user.avatar || undefined} alt="" />
                 <AvatarFallback className="rounded-lg">{getInitials(displayName)}</AvatarFallback>
               </Avatar>
               <div className="grid flex-1 text-left text-sm leading-tight">

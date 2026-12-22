@@ -512,7 +512,9 @@ export default function SystemSettingsPage() {
 
             {webSearch && (
               <div className="flex items-center justify-between gap-4">
-                <Label className="text-sm font-normal text-muted-foreground">搜索来源</Label>
+                <Label htmlFor="web-search-backend" className="text-sm font-normal text-muted-foreground">
+                  搜索来源
+                </Label>
                 <Select
                   value={backend}
                   disabled={!loaded || saving}
@@ -521,7 +523,7 @@ export default function SystemSettingsPage() {
                     saveWebSearch({ web_search_backend: v });
                   }}
                 >
-                  <SelectTrigger className="w-48 shrink-0">
+                  <SelectTrigger id="web-search-backend" className="w-48 shrink-0">
                     <SelectValue placeholder="选择来源" />
                   </SelectTrigger>
                   <SelectContent>

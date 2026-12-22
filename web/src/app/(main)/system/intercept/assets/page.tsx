@@ -303,6 +303,7 @@ export default function AssetInterceptPage() {
                           </TableCell>
                           <TableCell className="text-center">
                             <Switch
+                              aria-label={`启用资产规则：${rule.pattern}`}
                               checked={rule.enabled && !isRevoked}
                               disabled={isRevoked}
                               onCheckedChange={(next) => setPendingAction({ type: "toggle", rule, nextEnabled: next })}
