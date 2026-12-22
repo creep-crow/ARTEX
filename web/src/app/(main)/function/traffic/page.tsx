@@ -46,6 +46,7 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
@@ -120,6 +121,7 @@ const SORT_STORAGE_KEY = "traffic-sort";
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
+  const currentUser = useCurrentUser();
   const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
   const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
@@ -1040,6 +1042,8 @@ export default function TrafficPage() {
             filters={{ ...currentFilterState, query: query.trim(), body: body.trim() }}
             presets={presets}
             activePreset={activePreset}
+            currentUserId={currentUser.id}
+            currentUserRole={currentUser.role}
             tasks={tasks}
             onApplyPreset={handleApplyPreset}
             onClearPresetSelection={() => setActivePresetId(null)}

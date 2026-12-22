@@ -206,6 +206,9 @@ RETURNING `+userCols,
 	}); err != nil {
 		return nil, err
 	}
+	if _, err := claimLegacyTrafficFilterPresetsTx(tx, u.ID); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -268,6 +271,9 @@ RETURNING `+userCols,
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key=$1`, legacyAuthPassKey); err != nil {
+		return nil, err
+	}
+	if _, err := claimLegacyTrafficFilterPresetsTx(tx, u.ID); err != nil {
 		return nil, err
 	}
 	if err := d.recordGovernanceAuditTx(tx, GovernanceAuditLogInput{

@@ -2,10 +2,13 @@ import {
   buildExclusionChips,
   buildTrafficPageUrl,
   buildTrafficQueryRequest,
+  canCreateTrafficPreset,
+  canEditTrafficPreset,
   clearDeletedPresetFromState,
   countExclusions,
   DEFAULT_TRAFFIC_FILTER_STATE,
   filterConfigToState,
+  getSavePresetDialogDefaults,
   hasAnyTrafficFilter,
   hasSensitiveTrafficFilterText,
   parseTrafficFiltersFromSearch,
@@ -195,5 +198,81 @@ test("preset config conversion and exclusion chip helpers work consistently", ()
     exclude_hosts: ["cdn.acme.com"],
     exclude_status: ["304"],
     exclude_mimes: ["image"],
+  });
+});
+
+test("preset edit permissions and save dialog defaults protect another operator's shared preset", () => {
+  const aliceId = "usr-alice-001";
+  const bobId = "usr-bob-002";
+
+  const builtinPreset = {
+    builtin: true,
+    owner: "",
+    name: "隐藏静态资源",
+    description: "内置",
+    visibility: "shared",
+  };
+  const aliceSharedPreset = {
+    builtin: false,
+    owner: aliceId,
+    name: "Alice 共享 API",
+    description: "由 Alice 共享",
+    visibility: "shared",
+  };
+  const bobPrivatePreset = {
+    builtin: false,
+    owner: bobId,
+    name: "Bob 私有视图",
+    description: "Bob 自己创建",
+    visibility: "private",
+  };
+
+  // Operators and admins can create presets; reviewers cannot.
+  assert.equal(canCreateTrafficPreset("operator"), true);
+  assert.equal(canCreateTrafficPreset("admin"), true);
+  assert.equal(canCreateTrafficPreset("reviewer"), false);
+
+  // Built-in presets are never editable.
+  assert.equal(canEditTrafficPreset(builtinPreset, aliceId, "admin"), false);
+
+  // Alice can edit her own shared preset; Bob cannot edit Alice's shared preset.
+  assert.equal(canEditTrafficPreset(aliceSharedPreset, aliceId, "operator"), true);
+  assert.equal(canEditTrafficPreset(aliceSharedPreset, bobId, "operator"), false);
+  assert.equal(canEditTrafficPreset(aliceSharedPreset, bobId, "admin"), false);
+
+  // Reviewers cannot edit even if owner matches.
+  assert.equal(canEditTrafficPreset(aliceSharedPreset, aliceId, "reviewer"), false);
+
+  // Bob opening Save Dialog while viewing Alice's shared preset defaults to saving his own private copy.
+  const bobSaveDefaults = getSavePresetDialogDefaults(aliceSharedPreset, bobId, "operator");
+  assert.deepEqual(bobSaveDefaults, {
+    canOverwrite: false,
+    overwrite: false,
+    name: "Alice 共享 API (副本)",
+    description: "由 Alice 共享",
+    visibility: "private",
+    isOthersShared: true,
+  });
+
+  // Bob opening Save Dialog while viewing his own preset defaults to updating it.
+  const bobOwnDefaults = getSavePresetDialogDefaults(bobPrivatePreset, bobId, "operator");
+  assert.deepEqual(bobOwnDefaults, {
+    canOverwrite: true,
+    overwrite: true,
+    name: "Bob 私有视图",
+    description: "Bob 自己创建",
+    visibility: "private",
+    isOthersShared: false,
+  });
+
+  // Built-in preset defaults to creating a blank new private preset.
+  const builtinDefaults = getSavePresetDialogDefaults(builtinPreset, bobId, "operator");
+  assert.deepEqual(builtinDefaults, {
+    canOverwrite: false,
+    overwrite: false,
+    name: "",
+    description: "",
+    visibility: "private",
+    isOthersShared: false,
   });
 });

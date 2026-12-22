@@ -1,4 +1,4 @@
-import type { TrafficFilterConfig } from "./types";
+import type { TrafficFilterConfig, TrafficFilterPreset, TrafficFilterPresetVisibility } from "./types";
 
 export interface TrafficFilterState {
   host: string;
@@ -415,4 +415,71 @@ export function buildExclusionChips(state: TrafficFilterState): ExclusionChip[] 
     chips.push({ kind: "mime", value: m, label: `排除 MIME: ${mimeLabel(m)}` });
   }
   return chips;
+}
+
+export function canCreateTrafficPreset(currentUserRole?: string): boolean {
+  const role = (currentUserRole ?? "").trim().toLowerCase();
+  if (!role) return true;
+  return role === "admin" || role === "operator";
+}
+
+export function canEditTrafficPreset(
+  preset: Pick<TrafficFilterPreset, "builtin" | "owner"> | null | undefined,
+  currentUserId?: string,
+  currentUserRole?: string,
+): boolean {
+  if (!preset || preset.builtin) return false;
+  if (!canCreateTrafficPreset(currentUserRole)) return false;
+  const uid = (currentUserId ?? "").trim();
+  const owner = (preset.owner ?? "").trim();
+  return uid !== "" && owner !== "" && uid === owner;
+}
+
+export interface SavePresetDialogDefaults {
+  canOverwrite: boolean;
+  overwrite: boolean;
+  name: string;
+  description: string;
+  visibility: TrafficFilterPresetVisibility;
+  isOthersShared: boolean;
+}
+
+export function getSavePresetDialogDefaults(
+  activePreset:
+    | Pick<TrafficFilterPreset, "builtin" | "owner" | "name" | "description" | "visibility">
+    | null
+    | undefined,
+  currentUserId?: string,
+  currentUserRole?: string,
+): SavePresetDialogDefaults {
+  const canOverwrite = canEditTrafficPreset(activePreset, currentUserId, currentUserRole);
+  if (canOverwrite && activePreset) {
+    return {
+      canOverwrite: true,
+      overwrite: true,
+      name: activePreset.name,
+      description: activePreset.description,
+      visibility: activePreset.visibility,
+      isOthersShared: false,
+    };
+  }
+  const isOthersShared = Boolean(activePreset && !activePreset.builtin && !canOverwrite);
+  if (isOthersShared && activePreset) {
+    return {
+      canOverwrite: false,
+      overwrite: false,
+      name: `${activePreset.name} (副本)`,
+      description: activePreset.description,
+      visibility: "private",
+      isOthersShared: true,
+    };
+  }
+  return {
+    canOverwrite: false,
+    overwrite: false,
+    name: "",
+    description: "",
+    visibility: "private",
+    isOthersShared: false,
+  };
 }

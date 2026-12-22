@@ -16,8 +16,9 @@ const (
 	MaxTrafficPresetNameRunes = 120
 	MaxTrafficPresetDescRunes = 500
 
-	TrafficPresetVisibilityPrivate = "private"
-	TrafficPresetVisibilityShared  = "shared"
+	TrafficPresetVisibilityPrivate  = "private"
+	TrafficPresetVisibilityShared   = "shared"
+	legacyTrafficPresetOwnerLiteral = "ARTEX"
 )
 
 var (
@@ -170,6 +171,167 @@ func trafficPresetUniqueViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23505"
 }
 
+func (d *DB) trafficPresetBuiltinNameExists(nkey string) (bool, error) {
+	var exists bool
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM traffic_filter_presets WHERE builtin = true AND nkey = $1)`, nkey).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count >= max {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func disambiguatedLegacyPresetName(base string, id int64) string {
+	suffix := fmt.Sprintf(" (旧预设 #%d)", id)
+	maxBase := MaxTrafficPresetNameRunes - utf8.RuneCountInString(suffix)
+	trimmed := truncateRunes(trafficPresetName(base), maxBase)
+	if trimmed == "" {
+		trimmed = "旧预设"
+	}
+	return trimmed + suffix
+}
+
+// claimLegacyTrafficFilterPresetsTx assigns unclaimed legacy custom presets
+// (owner = ” or historical literal 'ARTEX') to owner inside an existing SQL
+// transaction, preserving their private visibility and disambiguating any rare
+// per-owner name collision so migration never fails closed on existing data.
+func claimLegacyTrafficFilterPresetsTx(tx *sql.Tx, owner string) (int64, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" || strings.EqualFold(owner, legacyTrafficPresetOwnerLiteral) {
+		return 0, nil
+	}
+	type legacyRow struct {
+		id   int64
+		name string
+		nkey string
+	}
+	rows, err := tx.Query(`
+SELECT id, name, nkey
+FROM traffic_filter_presets
+WHERE builtin = false AND (owner = '' OR owner = $1)
+ORDER BY id ASC
+FOR UPDATE`, legacyTrafficPresetOwnerLiteral)
+	if err != nil {
+		return 0, err
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.name, &r.nkey); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		legacy = append(legacy, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(legacy) == 0 {
+		return 0, nil
+	}
+
+	var claimed int64
+	for _, r := range legacy {
+		targetName := r.name
+		targetNKey := r.nkey
+		var conflict bool
+		if err := tx.QueryRow(`
+SELECT EXISTS(
+    SELECT 1 FROM traffic_filter_presets
+    WHERE id <> $1
+      AND nkey = $2
+      AND (builtin = true OR owner = $3)
+)`, r.id, targetNKey, owner).Scan(&conflict); err != nil {
+			return 0, err
+		}
+		if conflict {
+			targetName = disambiguatedLegacyPresetName(r.name, r.id)
+			targetNKey = trafficPresetNKey(targetName)
+		}
+		if _, err := tx.Exec(`
+UPDATE traffic_filter_presets
+SET owner = $2,
+    name = $3,
+    nkey = $4
+WHERE id = $1 AND builtin = false`, r.id, owner, targetName, targetNKey); err != nil {
+			return 0, err
+		}
+		claimed++
+	}
+	return claimed, nil
+}
+
+// ClaimLegacyTrafficFilterPresets transfers any unclaimed legacy custom presets
+// (owner = ” or historical literal 'ARTEX') to the specified real user ID.
+func (d *DB) ClaimLegacyTrafficFilterPresets(owner string) (int64, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	n, err := claimLegacyTrafficFilterPresetsTx(tx, owner)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// migrateLegacyTrafficFilterPresets migrates pre-ownership custom presets
+// safely to the earliest active admin account's real user ID when accounts
+// already exist. If no active admin exists yet (e.g. awaiting first-time
+// MigrateLegacyAdmin), legacy rows are normalized to owner=” (unclaimed,
+// private, fail-closed) until the first admin completes migration.
+func (d *DB) migrateLegacyTrafficFilterPresets() error {
+	var hasLegacy bool
+	if err := d.QueryRow(`
+SELECT EXISTS(
+    SELECT 1 FROM traffic_filter_presets
+    WHERE builtin = false AND (owner = '' OR owner = $1)
+)`, legacyTrafficPresetOwnerLiteral).Scan(&hasLegacy); err != nil {
+		return err
+	}
+	if !hasLegacy {
+		return nil
+	}
+	var adminID string
+	err := d.QueryRow(`
+SELECT id FROM users
+WHERE role = $1 AND is_active = true
+ORDER BY created_at ASC, id ASC
+LIMIT 1`, RoleAdmin).Scan(&adminID)
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = d.Exec(`
+UPDATE traffic_filter_presets
+SET owner = ''
+WHERE builtin = false AND owner = $1`, legacyTrafficPresetOwnerLiteral)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	_, err = d.ClaimLegacyTrafficFilterPresets(adminID)
+	return err
+}
+
 // seedDefaultTrafficFilterPresets ensures the shipped built-in traffic filter
 // presets exist. Uses ON CONFLICT DO NOTHING on the stable key so restarts are
 // idempotent and never fail on existing installations.
@@ -268,6 +430,12 @@ func (d *DB) CreateTrafficFilterPreset(in TrafficFilterPresetInput) (*TrafficFil
 	case utf8.RuneCountInString(desc) > MaxTrafficPresetDescRunes:
 		return nil, fmt.Errorf("%w: description exceeds %d characters", ErrTrafficFilterPresetInvalid, MaxTrafficPresetDescRunes)
 	}
+	nkey := trafficPresetNKey(name)
+	if isBuiltinName, err := d.trafficPresetBuiltinNameExists(nkey); err != nil {
+		return nil, err
+	} else if isBuiltinName {
+		return nil, ErrTrafficFilterPresetNameConflict
+	}
 	filtersJSON, err := json.Marshal(normalizeTrafficFilterConfig(in.Filters))
 	if err != nil {
 		return nil, err
@@ -275,9 +443,8 @@ func (d *DB) CreateTrafficFilterPreset(in TrafficFilterPresetInput) (*TrafficFil
 	p, err := scanTrafficFilterPreset(d.QueryRow(`
 INSERT INTO traffic_filter_presets(name, nkey, description, builtin, owner, visibility, filters)
 VALUES ($1, $2, $3, false, $4, $5, $6::jsonb)
-ON CONFLICT (nkey) DO NOTHING
-RETURNING `+trafficPresetCols, name, trafficPresetNKey(name), desc, owner, visibility, filtersJSON))
-	if err == sql.ErrNoRows {
+RETURNING `+trafficPresetCols, name, nkey, desc, owner, visibility, filtersJSON))
+	if trafficPresetUniqueViolation(err) {
 		return nil, ErrTrafficFilterPresetNameConflict
 	}
 	if err != nil {
@@ -327,6 +494,11 @@ func (d *DB) PatchTrafficFilterPreset(id int64, owner string, patch TrafficFilte
 			return nil, fmt.Errorf("%w: name exceeds %d characters", ErrTrafficFilterPresetInvalid, MaxTrafficPresetNameRunes)
 		}
 		key := trafficPresetNKey(name)
+		if isBuiltinName, err := d.trafficPresetBuiltinNameExists(key); err != nil {
+			return nil, err
+		} else if isBuiltinName {
+			return nil, ErrTrafficFilterPresetNameConflict
+		}
 		nameArg = &name
 		nkeyArg = &key
 	}

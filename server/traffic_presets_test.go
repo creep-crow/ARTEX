@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestTrafficPresetsHTTPCRUD(t *testing.T) {
@@ -21,9 +21,7 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
 	token, adminUser := testAuthToken(t, s, db.RoleAdmin)
 
@@ -114,13 +112,11 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
 
 	aliceToken, aliceUser := testAuthToken(t, s, db.RoleOperator)
-	bobToken, _ := testAuthToken(t, s, db.RoleOperator)
+	bobToken, bobUser := testAuthToken(t, s, db.RoleOperator)
 
 	doRaw := func(tok, method, path string, body any) (int, string, map[string]any) {
 		var data []byte
@@ -183,10 +179,34 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 		t.Fatalf("bob delete private status=%d, want 404", code)
 	}
 
-	// 4. Alice explicitly shares the preset -> Bob can now view it, but still gets 403 on PATCH/DELETE.
+	// 3.5. Bob can create and rename private presets with the same name as Alice's private preset,
+	// while built-in preset names remain reserved (409).
+	code, _, bobCreated := doRaw(bobToken, http.MethodPost, "/api/traffic/presets", map[string]any{
+		"name":        name,
+		"description": "Bob's private copy with same name",
+		"filters":     map[string]any{"hide_static": true},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("bob create same-named private preset status=%d body=%v", code, bobCreated)
+	}
+	bobSameID := int64(bobCreated["id"].(float64))
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(bobSameID, bobUser.ID) })
+
+	if code, _, _ = doRaw(bobToken, http.MethodPost, "/api/traffic/presets", map[string]any{
+		"name":       "隐藏静态资源",
+		"visibility": "private",
+	}); code != http.StatusConflict {
+		t.Fatalf("bob create with builtin name status=%d, want 409", code)
+	}
+
+	// 4. Alice explicitly shares the preset -> Bob can now view it, cannot promote a same-named
+	// private preset to shared (409), still gets 403 on PATCH/DELETE, and can save his own private copy.
 	code, _, patched := doRaw(aliceToken, http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", id), map[string]any{"visibility": "shared"})
 	if code != http.StatusOK || patched["visibility"] != "shared" {
 		t.Fatalf("alice share status=%d body=%v", code, patched)
+	}
+	if code, _, _ = doRaw(bobToken, http.MethodPatch, fmt.Sprintf("/api/traffic/presets/%d", bobSameID), map[string]any{"visibility": "shared"}); code != http.StatusConflict {
+		t.Fatalf("bob promote conflicting shared preset status=%d, want 409", code)
 	}
 	code, bobRaw, _ = doRaw(bobToken, http.MethodGet, "/api/traffic/presets", nil)
 	if code != http.StatusOK || !bytes.Contains([]byte(bobRaw), []byte(name)) {
@@ -198,6 +218,17 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 	if code, _, _ = doRaw(bobToken, http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil); code != http.StatusForbidden {
 		t.Fatalf("bob delete shared status=%d, want 403", code)
 	}
+	copyName := name + " (副本)"
+	code, _, bobCopy := doRaw(bobToken, http.MethodPost, "/api/traffic/presets", map[string]any{
+		"name":       copyName,
+		"visibility": "private",
+		"filters":    map[string]any{"hide_static": true},
+	})
+	if code != http.StatusCreated || bobCopy["owner"] != bobUser.ID {
+		t.Fatalf("bob save own copy of shared preset status=%d body=%v", code, bobCopy)
+	}
+	bobCopyID := int64(bobCopy["id"].(float64))
+	t.Cleanup(func() { _, _ = m.pg.DeleteTrafficFilterPreset(bobCopyID, bobUser.ID) })
 
 	// 5. Alice deletes the preset -> neither Alice nor Bob sees the preset or sensitive strings anymore.
 	if code, _, _ = doRaw(aliceToken, http.MethodDelete, fmt.Sprintf("/api/traffic/presets/%d", id), nil); code != http.StatusOK {
@@ -210,15 +241,90 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 	}
 }
 
+func TestTrafficPresetsLegacyAdminMigrationHTTP(t *testing.T) {
+	s, h, _, _ := newIsolatedRBACTestServer(t)
+
+	legacyHash, err := bcrypt.GenerateFromPassword([]byte("LegacyAdmin!2026"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetSetting("auth.password_hash", string(legacyHash)); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyName := fmt.Sprintf("HTTP Legacy Preset %d", time.Now().UnixNano())
+	var legacyID int64
+	if err := s.m.pg.QueryRow(`
+INSERT INTO traffic_filter_presets(name, nkey, description, builtin, owner, visibility, filters)
+VALUES ($1, $2, 'legacy preset', false, '', 'private', '{"hide_static":true}'::jsonb)
+RETURNING id`, legacyName, strings.ToLower(legacyName)).Scan(&legacyID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Migrate legacy admin via HTTP endpoint.
+	suffix := time.Now().UnixNano()
+	migBody, _ := json.Marshal(map[string]any{
+		"username":         fmt.Sprintf("legacy_admin_%d", suffix),
+		"email":            fmt.Sprintf("legacy_admin_%d@example.invalid", suffix),
+		"display_name":     "Legacy Admin",
+		"current_password": "LegacyAdmin!2026",
+	})
+	migReq := httptest.NewRequest(http.MethodPost, "/api/auth/migrate", bytes.NewReader(migBody))
+	migReq.Header.Set("Content-Type", "application/json")
+	migRec := httptest.NewRecorder()
+	h.ServeHTTP(migRec, migReq)
+	if migRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/auth/migrate status=%d body=%s", migRec.Code, migRec.Body.String())
+	}
+	var migResp struct {
+		User struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(migRec.Body.Bytes(), &migResp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(migResp.User.ID, "usr-") {
+		t.Fatalf("expected real usr-* admin ID, got %q", migResp.User.ID)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range migRec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected %s cookie from /api/auth/migrate", sessionCookieName)
+	}
+
+	// Migrated admin can list and update the claimed private preset.
+	listReq := httptest.NewRequest(http.MethodGet, "/api/traffic/presets", nil)
+	listReq.AddCookie(sessionCookie)
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), legacyName) || !strings.Contains(listRec.Body.String(), migResp.User.ID) {
+		t.Fatalf("migrated admin list status=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// A separate operator must not see the migrated private preset.
+	opToken, _ := testAuthToken(t, s, db.RoleOperator)
+	opReq := httptest.NewRequest(http.MethodGet, "/api/traffic/presets", nil)
+	opReq.Header.Set("Authorization", "Bearer "+opToken)
+	opRec := httptest.NewRecorder()
+	h.ServeHTTP(opRec, opReq)
+	if opRec.Code != http.StatusOK || strings.Contains(opRec.Body.String(), legacyName) {
+		t.Fatalf("operator must not see migrated admin's private preset: status=%d body=%s", opRec.Code, opRec.Body.String())
+	}
+}
+
 func TestGetTrafficWithExclusionsHideStaticAndInScope(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
 	h := s.Handler()
 	token := testAdminToken(t, s)
 

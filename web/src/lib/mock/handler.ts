@@ -219,7 +219,7 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "目标 API 排查",
     description: "范围内接口排查视图",
     builtin: false,
-    owner: "ARTEX",
+    owner: "usr-mock-admin",
     visibility: "private",
     filters: {
       in_scope: true,
@@ -231,8 +231,23 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     created_at: nowISO,
     updated_at: nowISO,
   },
+  {
+    id: 4,
+    name: "团队共享 API 视图",
+    description: "其他操作员共享的接口排查预设",
+    builtin: false,
+    owner: "usr-mock-alice",
+    visibility: "shared",
+    filters: {
+      hide_static: true,
+      mime_types: ["json"],
+      exclude_status: ["304"],
+    },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
 ];
-let nextMockTrafficPresetId = 4;
+let nextMockTrafficPresetId = 5;
 
 function mockMatchesMime(contentType: string, token: string): boolean {
   const ct = (contentType || "").toLowerCase();
@@ -2901,25 +2916,37 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
   }
   if (path === "/traffic/presets" && m === "GET") {
-    return { presets: structuredClone(mockTrafficPresets) };
+    return {
+      presets: structuredClone(
+        mockTrafficPresets.filter((p) => p.builtin || p.visibility === "shared" || p.owner === mockAdminUser.id),
+      ),
+    };
   }
   if (path === "/traffic/presets" && m === "POST") {
     const name = String(b.name ?? "").trim();
     if (!name) throw new Error("name is required");
-    if (mockTrafficPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error("预设名称已存在");
-    }
-    const ts = new Date().toISOString();
+    const nkey = name.toLowerCase();
     const rawVis = String(b.visibility ?? "private")
       .trim()
       .toLowerCase();
     const visibility: TrafficFilterPresetVisibility = rawVis === "shared" ? "shared" : "private";
+    const conflicts = mockTrafficPresets.some((p) => {
+      if (p.name.toLowerCase() !== nkey) return false;
+      if (p.builtin) return true;
+      if (p.owner === mockAdminUser.id) return true;
+      if (visibility === "shared" && p.visibility === "shared") return true;
+      return false;
+    });
+    if (conflicts) {
+      throw new Error("预设名称已存在");
+    }
+    const ts = new Date().toISOString();
     const created: TrafficFilterPreset = {
       id: nextMockTrafficPresetId++,
       name,
       description: String(b.description ?? "").trim(),
       builtin: false,
-      owner: "ARTEX",
+      owner: mockAdminUser.id,
       visibility,
       filters: (b.filters as TrafficFilterConfig) ?? {},
       created_at: ts,
@@ -2933,20 +2960,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const idx = mockTrafficPresets.findIndex((p) => p.id === id);
     if (idx < 0) throw new Error("traffic filter preset not found");
     if (mockTrafficPresets[idx].builtin) throw new Error("内置预设不可修改或删除，可复制后自定义");
+    if (mockTrafficPresets[idx].owner !== mockAdminUser.id) {
+      if (mockTrafficPresets[idx].visibility === "private") throw new Error("traffic filter preset not found");
+      throw new Error("无权修改或删除他人的共享预设");
+    }
     if (m === "PATCH") {
-      if (b.name !== undefined) {
-        const nextName = String(b.name).trim();
-        if (!nextName) throw new Error("name is required");
-        if (mockTrafficPresets.some((p) => p.id !== id && p.name.toLowerCase() === nextName.toLowerCase())) {
-          throw new Error("预设名称已存在");
-        }
-        mockTrafficPresets[idx].name = nextName;
+      const nextVis: TrafficFilterPresetVisibility =
+        b.visibility !== undefined
+          ? String(b.visibility).trim().toLowerCase() === "shared"
+            ? "shared"
+            : "private"
+          : mockTrafficPresets[idx].visibility;
+      const nextName = b.name !== undefined ? String(b.name).trim() : mockTrafficPresets[idx].name;
+      if (!nextName) throw new Error("name is required");
+      const nkey = nextName.toLowerCase();
+      const conflicts = mockTrafficPresets.some((p) => {
+        if (p.id === id || p.name.toLowerCase() !== nkey) return false;
+        if (p.builtin) return true;
+        if (p.owner === mockAdminUser.id) return true;
+        if (nextVis === "shared" && p.visibility === "shared") return true;
+        return false;
+      });
+      if (conflicts) {
+        throw new Error("预设名称已存在");
       }
+      mockTrafficPresets[idx].name = nextName;
       if (b.description !== undefined) mockTrafficPresets[idx].description = String(b.description).trim();
-      if (b.visibility !== undefined) {
-        const rawVis = String(b.visibility).trim().toLowerCase();
-        mockTrafficPresets[idx].visibility = rawVis === "shared" ? "shared" : "private";
-      }
+      mockTrafficPresets[idx].visibility = nextVis;
       if (b.filters !== undefined) mockTrafficPresets[idx].filters = b.filters as TrafficFilterConfig;
       mockTrafficPresets[idx].updated_at = new Date().toISOString();
       return structuredClone(mockTrafficPresets[idx]);

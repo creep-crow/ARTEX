@@ -292,6 +292,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultTrafficFilterPresets(); err != nil {
 		return fmt.Errorf("seed traffic filter presets: %w", err)
 	}
+	if err := d.migrateLegacyTrafficFilterPresets(); err != nil {
+		return fmt.Errorf("migrate legacy traffic filter presets: %w", err)
+	}
 	return nil
 }
 
