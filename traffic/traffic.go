@@ -713,17 +713,14 @@ func (t *Traffic) enqueue(f *mproxy.Flow) bool {
 }
 
 func (t *Traffic) popBatchLocked(max int) ([]pendingRecord, uint64) {
-	n := len(t.queue)
-	if n > max {
-		n = max
-	}
+	n := min(len(t.queue), max)
 	batch := make([]pendingRecord, n)
 	copy(batch, t.queue[:n])
 	var freed int64
 	for i := range batch {
 		freed += batch[i].approxBytes
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		t.queue[i] = pendingRecord{}
 	}
 	if n == len(t.queue) {

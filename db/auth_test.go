@@ -308,6 +308,9 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	if _, ok := payload["revoked_at"].(string); !ok {
 		t.Fatalf("expected revoked_at timestamp in JSON payload: %s", string(raw))
 	}
+	if createdAt, ok := payload["created_at"].(string); !ok || createdAt == "" {
+		t.Fatalf("expected created_at timestamp in JSON payload: %s", string(raw))
+	}
 
 	listed, err := d.ListAuthAuditEvents(10)
 	if err != nil {
@@ -324,6 +327,30 @@ func TestAuthAuditEventPersistenceAndSyntheticSchema(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("saved audit event id=%d not found in ListAuthAuditEvents", saved.ID)
+	}
+}
+
+func TestAuthAuditEventJSONIncludesZeroCreatedAt(t *testing.T) {
+	ev := AuthAuditEvent{
+		Event:     "session.created",
+		Actor:     "admin",
+		Subject:   "admin",
+		SessionID: "ses-zero-created-at",
+		SourceIP:  "127.0.0.1",
+		Transport: "cookie_httponly",
+	}
+
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	got, ok := payload["created_at"].(string)
+	if !ok || got != (time.Time{}).Format(time.RFC3339) {
+		t.Fatalf("expected zero created_at %q in JSON payload, got %v (payload=%s)", (time.Time{}).Format(time.RFC3339), payload["created_at"], string(raw))
 	}
 }
 

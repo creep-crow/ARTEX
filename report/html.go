@@ -300,7 +300,7 @@ func renderSafeMarkdown(src string) template.HTML {
 				}
 				cells := splitMDTableRow(rowLine)
 				out.WriteString("<tr>")
-				for ci := 0; ci < len(headers); ci++ {
+				for ci := range headers {
 					cell := ""
 					if ci < len(cells) {
 						cell = cells[ci]
@@ -335,11 +335,11 @@ func renderSafeMarkdown(src string) template.HTML {
 			out.WriteString("<ul>\n")
 			for i < len(lines) {
 				lt := strings.TrimSpace(lines[i])
-				if strings.HasPrefix(lt, "- ") {
-					fmt.Fprintf(&out, "<li>%s</li>\n", renderInlineMarkdown(strings.TrimPrefix(lt, "- ")))
+				if after, ok := strings.CutPrefix(lt, "- "); ok {
+					fmt.Fprintf(&out, "<li>%s</li>\n", renderInlineMarkdown(after))
 					i++
-				} else if strings.HasPrefix(lt, "* ") {
-					fmt.Fprintf(&out, "<li>%s</li>\n", renderInlineMarkdown(strings.TrimPrefix(lt, "* ")))
+				} else if after, ok := strings.CutPrefix(lt, "* "); ok {
+					fmt.Fprintf(&out, "<li>%s</li>\n", renderInlineMarkdown(after))
 					i++
 				} else {
 					break

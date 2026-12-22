@@ -9,13 +9,14 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func intPtr(v int) *int { return &v }
+//go:fix inline
+func intPtr(v int) *int { return new(v) }
 
 func TestFindingsSARIFSchemaAndMapping(t *testing.T) {
 	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
 	assets := map[int64]*db.Asset{
 		10: {ID: 10, Type: "endpoint", Method: "POST", URL: "https://target.example.com/api/login"},
-		20: {ID: 20, Type: "service", Domain: "api.target.example.com", Port: intPtr(8443)},
+		20: {ID: 20, Type: "service", Domain: "api.target.example.com", Port: new(8443)},
 	}
 	fs := []*db.DBFinding{
 		{

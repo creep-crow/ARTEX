@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -195,9 +196,7 @@ func (s *memAuditStore) LoadAttributions() (map[string]int, error) {
 		return nil, s.loadAttrErr
 	}
 	out := make(map[string]int, len(s.attrib))
-	for k, v := range s.attrib {
-		out[k] = v
-	}
+	maps.Copy(out, s.attrib)
 	return out, nil
 }
 

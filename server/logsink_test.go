@@ -194,7 +194,7 @@ func TestLogSink_ShutdownDrainsChannelAfterCtxCancel(t *testing.T) {
 
 	const total = 100
 	for i := 1; i <= total; i++ {
-		_, _ = sink.Write([]byte(fmt.Sprintf("2026/01/01 00:00:00 [test] queued entry %03d\n", i)))
+		_, _ = sink.Write(fmt.Appendf(nil, "2026/01/01 00:00:00 [test] queued entry %03d\n", i))
 	}
 	<-started
 
@@ -304,8 +304,8 @@ func TestLogSink_OverflowDropAccounting(t *testing.T) {
 	<-firstBlocked
 
 	const burst = 20
-	for i := 0; i < burst; i++ {
-		_, _ = sink.Write([]byte(fmt.Sprintf("2026/01/01 00:00:01 [overflow] burst %d\n", i)))
+	for i := range burst {
+		_, _ = sink.Write(fmt.Appendf(nil, "2026/01/01 00:00:01 [overflow] burst %d\n", i))
 	}
 
 	dropped := sink.DroppedCount()
@@ -341,11 +341,11 @@ func TestLogSink_ConcurrentWritesDuringFlush(t *testing.T) {
 	const perWorker = 50
 	var writers sync.WaitGroup
 	writers.Add(workers)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		go func(id int) {
 			defer writers.Done()
-			for i := 0; i < perWorker; i++ {
-				_, _ = sink.Write([]byte(fmt.Sprintf("2026/01/01 00:00:00 [conc %d] msg %d\n", id, i)))
+			for i := range perWorker {
+				_, _ = sink.Write(fmt.Appendf(nil, "2026/01/01 00:00:00 [conc %d] msg %d\n", id, i))
 			}
 		}(w)
 	}
@@ -569,7 +569,7 @@ func TestLogSink_DisposablePGShutdownRestartReadback(t *testing.T) {
 	token2 := mustPostAuthToken(t, httpClient, baseURL2+"/api/auth/login", adminPass)
 	var apiTexts []string
 	var before int64
-	for page := 0; page < 20; page++ {
+	for range 20 {
 		endpoint := fmt.Sprintf("%s/api/logs/history?limit=200", baseURL2)
 		if before > 0 {
 			endpoint = fmt.Sprintf("%s/api/logs/history?before=%d&limit=200", baseURL2, before)
@@ -694,9 +694,7 @@ func TestLogSinkConcurrentAddAndUnsubscribe(t *testing.T) {
 	}
 
 	for range subscribers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			for range iterations {
 				ch, unsub := sink.subscribe()
@@ -708,7 +706,7 @@ func TestLogSinkConcurrentAddAndUnsubscribe(t *testing.T) {
 				unsub()
 				unsub()
 			}
-		}()
+		})
 	}
 
 	close(start)

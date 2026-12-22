@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -109,8 +108,7 @@ func TestLLMProxyMaskingAndTestEndpoint(t *testing.T) {
 	t.Cleanup(proxySrv.Close)
 
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
@@ -241,8 +239,7 @@ func TestSettingsProxyMaskingAndWebSearchTest(t *testing.T) {
 	t.Cleanup(proxySrv.Close)
 
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)
