@@ -671,7 +671,7 @@ CREATE TRIGGER %s BEFORE UPDATE ON user_sessions
 func TestAuthLoginRateLimitingEmits429AndAuditEvent(t *testing.T) {
 	s, h := setupAuthTestServer(t, "real-password-999")
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "198.51.100.10:52000"
 		rec := httptest.NewRecorder()
@@ -786,7 +786,7 @@ func TestClientIPAndRateLimitDirectConnectionIgnoresForwardedHeaders(t *testing.
 	// Direct connection: rotating X-Forwarded-For / X-Real-IP headers MUST NOT
 	// bypass per-IP login rate limiting or forge audit source_ip, and spoofed
 	// X-Forwarded-Proto MUST NOT mark cookies Secure without TLS.
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "203.0.113.50:54000"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
@@ -856,7 +856,7 @@ func TestClientIPAndRateLimitTrustedProxyDeployment(t *testing.T) {
 
 	// 1. Requests via trusted proxy 10.0.0.5: rightmost untrusted XFF IP is used
 	// even if client prepends a spoofed leftmost IP (192.0.2.1).
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong-password"}`))
 		req.RemoteAddr = "10.0.0.5:55000"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("192.0.2.%d, 198.51.100.10, 10.0.0.2", i+1))

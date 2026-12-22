@@ -620,7 +620,7 @@ func writeRedactedArchiveTarEntry(tarWriter *tar.Writer, header *tar.Header, cur
 		}
 		var payload []byte
 		if res.Omitted {
-			payload = []byte(fmt.Sprintf("[CONTENT OMITTED: %s]\n", res.OmitReason))
+			payload = fmt.Appendf(nil, "[CONTENT OMITTED: %s]\n", res.OmitReason)
 		} else {
 			payload, err = io.ReadAll(res.Reader)
 			if err != nil {

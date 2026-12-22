@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -18,8 +17,7 @@ func TestChatUnavailableReasonDistinguishesStates(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 
 	// Start from a clean profile table; other tests in the shared DB may have left rows.
@@ -70,8 +68,7 @@ func TestResolveChatAgentHonoursConversationProfile(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = m.Close() })
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td, td, td)
 
 	// Force the global fallback to nil so a non-nil result can ONLY come from the

@@ -113,10 +113,7 @@ func (l *loginRateLimiter) allow(ip string, now time.Time) (bool, time.Duration)
 	if len(list) < l.maxFailures {
 		return true, 0
 	}
-	retryAfter := list[0].Add(l.window).Sub(now)
-	if retryAfter < time.Second {
-		retryAfter = time.Second
-	}
+	retryAfter := max(list[0].Add(l.window).Sub(now), time.Second)
 	return false, retryAfter
 }
 
@@ -307,7 +304,7 @@ func parseTrustedProxiesCSV(raw string) ([]netip.Prefix, []string) {
 func (s *Server) SetTrustedProxies(entries ...string) error {
 	prefixes := make([]netip.Prefix, 0, len(entries))
 	for _, entry := range entries {
-		for _, part := range strings.Split(entry, ",") {
+		for part := range strings.SplitSeq(entry, ",") {
 			trimmed := strings.TrimSpace(part)
 			if trimmed == "" {
 				continue

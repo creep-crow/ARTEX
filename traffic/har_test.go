@@ -407,7 +407,7 @@ func TestExportHARCrossChunkOversizedAndUnparseableBodies(t *testing.T) {
 	respLongBearer, respBearerFrags := buildSyntheticLongSecret("EX1_BEARER_TOK", 100*1024)
 	respLongPEM, respPEMFrags := buildSyntheticLongSecret("EX1_PEM_KEY", 100*1024)
 
-	ex1Req := []byte(fmt.Sprintf(`{"user":"alice_safe","pad":"%s","client_secret":"%s"}`, strings.Repeat("p", 64*1024), reqLongSecret))
+	ex1Req := fmt.Appendf(nil, `{"user":"alice_safe","pad":"%s","client_secret":"%s"}`, strings.Repeat("p", 64*1024), reqLongSecret)
 	ex1Resp := []byte(strings.Repeat("q", 64*1024) +
 		"\nBearer " + respLongBearer +
 		"\n-----BEGIN RSA PRIVATE KEY-----\n" + respLongPEM + "\n-----END RSA PRIVATE KEY-----\nkeep_ex1_ok")

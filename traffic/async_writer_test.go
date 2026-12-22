@@ -107,7 +107,7 @@ func TestProxiedRequestsDoNotBlockDuringHostDeleteStageOrExportLock(t *testing.T
 	start := time.Now()
 	var wg sync.WaitGroup
 	errs := make(chan error, nReqs)
-	for i := 0; i < nReqs; i++ {
+	for i := range nReqs {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -141,7 +141,7 @@ func TestProxiedRequestsDoNotBlockDuringHostDeleteStageOrExportLock(t *testing.T
 	go func() {
 		defer close(done)
 		s := &sink{t: tr}
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			s.Response(newFlow("live.example.com", "GET", fmt.Sprintf("/during-export/%d", i), nil, []byte("ok")))
 		}
 	}()
@@ -188,8 +188,8 @@ func TestCloseFlushesAllEnqueuedExchangesQueryableAfterReopen(t *testing.T) {
 
 	const total = 25
 	s := &sink{t: tr}
-	for i := 0; i < total; i++ {
-		body := []byte(fmt.Sprintf("shutdown-payload-%02d", i))
+	for i := range total {
+		body := fmt.Appendf(nil, "shutdown-payload-%02d", i)
 		if i == 0 {
 			// Include a spilled body > maxInlineBody to verify blob durability on Close.
 			body = bytes.Repeat([]byte("SPILL_SHUTDOWN_MARKER_"), (maxInlineBody/22)+10)
@@ -245,7 +245,7 @@ func TestQueueMemoryCapEnforcesBackpressureAndTracksCounters(t *testing.T) {
 	s := &sink{t: tr}
 	largeBody := bytes.Repeat([]byte("X"), 200*1024) // 200 KiB each
 	const attempts = 20
-	for i := 0; i < attempts; i++ {
+	for i := range attempts {
 		s.Response(newFlow("burst.example.com", "GET", fmt.Sprintf("/big/%d", i), nil, largeBody))
 	}
 
@@ -491,7 +491,7 @@ func TestCommitFailureReportsErrorOnFlushAndClose(t *testing.T) {
 
 		const total = 3
 		s := &sink{t: tr}
-		for i := 0; i < total; i++ {
+		for i := range total {
 			s.Response(newFlow("fail-commit.example.com", "POST", fmt.Sprintf("/fake/%d", i), []byte("fake-req"), []byte("fake-resp")))
 		}
 
@@ -544,7 +544,7 @@ func TestCommitFailureReportsErrorOnFlushAndClose(t *testing.T) {
 
 		const total = 2
 		s := &sink{t: tr}
-		for i := 0; i < total; i++ {
+		for i := range total {
 			s.Response(newFlow("fail-close.example.com", "GET", fmt.Sprintf("/fake/%d", i), nil, []byte("fake-body")))
 		}
 
