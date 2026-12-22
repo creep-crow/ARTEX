@@ -285,6 +285,19 @@ func TestSanitizeCommandRedactsSecretsAndBoundsLength(t *testing.T) {
 			forbidden: []string{"AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnop", "\x00"},
 			mustKeep:  []string{"[REDACTED]", "echo ok"},
 		},
+		{
+			name: "consolidated_provider_tokens",
+			cmd:  "echo sk-1234567890abcdef1234 sk-ant-api03-abcdefghijklmno sk-proj-abcdef1234567890 ASIAIOSFODNN7EXAMPLE AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe pk_live_1234567890abcdef done",
+			forbidden: []string{
+				"sk-1234567890abcdef1234",
+				"sk-ant-api03-abcdefghijklmno",
+				"sk-proj-abcdef1234567890",
+				"ASIAIOSFODNN7EXAMPLE",
+				"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+				"pk_live_1234567890abcdef",
+			},
+			mustKeep: []string{"echo [REDACTED]", "done"},
+		},
 	}
 
 	for _, tc := range cases {
