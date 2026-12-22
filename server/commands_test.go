@@ -157,8 +157,7 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 		_ = m.SetRetentionPruneIntervalMinutes(prevInterval)
 	}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	dataDir := t.TempDir()
 	s := New(ctx, m, dataDir)
 	token := testAdminToken(t, s)

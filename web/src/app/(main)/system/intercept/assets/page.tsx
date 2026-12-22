@@ -43,20 +43,7 @@ const KIND_GROUPS = ["全等匹配", "模糊匹配", "网段"];
 function KindBadge({ kind }: { kind: AssetInterceptKind }) {
   const fuzzy = kind.startsWith("fuzzy_");
   const cidr = kind === "cidr";
-  return (
-    <Badge
-      variant="outline"
-      className={
-        cidr
-          ? "border-sky-400 text-sky-600"
-          : fuzzy
-            ? "border-amber-400 text-amber-600"
-            : "border-emerald-400 text-emerald-600"
-      }
-    >
-      {KIND_LABEL[kind]}
-    </Badge>
-  );
+  return <Badge variant={cidr ? "info" : fuzzy ? "warning" : "success"}>{KIND_LABEL[kind]}</Badge>;
 }
 
 function Field({
@@ -267,10 +254,7 @@ export default function AssetInterceptPage() {
                     {rules.map((rule) => {
                       const isRevoked = rule.status === "revoked";
                       return (
-                        <TableRow
-                          key={rule.id}
-                          className={isRevoked ? "opacity-55 bg-muted/20" : !rule.enabled ? "opacity-55" : ""}
-                        >
+                        <TableRow key={rule.id} className={isRevoked || !rule.enabled ? "bg-muted/30" : ""}>
                           <TableCell>
                             <KindBadge kind={rule.kind} />
                           </TableCell>
@@ -290,7 +274,7 @@ export default function AssetInterceptPage() {
                                     className="shrink-0 gap-1 px-1.5 py-0 text-[10px]"
                                     title="内置高危资产保护规则，禁止物理删除"
                                   >
-                                    <ShieldCheckIcon className="h-3 w-3 text-emerald-600" />
+                                    <ShieldCheckIcon className="h-3 w-3 text-status-success-foreground" />
                                     内置保护
                                   </Badge>
                                 )}
@@ -298,7 +282,7 @@ export default function AssetInterceptPage() {
                               </div>
                               {isRevoked && (
                                 <span
-                                  className="text-[11px] text-destructive/80 truncate"
+                                  className="text-[11px] text-status-destructive-foreground truncate"
                                   title={rule.revocation_reason}
                                 >
                                   已由 {rule.revoked_by || "管理员"} 撤销：{rule.revocation_reason || "无原因"}
@@ -308,20 +292,18 @@ export default function AssetInterceptPage() {
                           </TableCell>
                           <TableCell className="text-center">
                             {isRevoked ? (
-                              <Badge variant="outline" className="border-destructive/60 text-destructive text-[10px]">
+                              <Badge variant="destructive" className="text-[10px]">
                                 已撤销
                               </Badge>
                             ) : (
-                              <Badge
-                                variant="outline"
-                                className="border-emerald-400/70 text-emerald-700 dark:text-emerald-400 text-[10px]"
-                              >
+                              <Badge variant="success" className="text-[10px]">
                                 生效中
                               </Badge>
                             )}
                           </TableCell>
                           <TableCell className="text-center">
                             <Switch
+                              aria-label={`启用资产规则：${rule.pattern}`}
                               checked={rule.enabled && !isRevoked}
                               disabled={isRevoked}
                               onCheckedChange={(next) => setPendingAction({ type: "toggle", rule, nextEnabled: next })}

@@ -63,19 +63,20 @@ func TestProxyRewriteAPIAndLiveReload(t *testing.T) {
 
 	// 1. Validation errors return 400 before persisting.
 	badBodies := []string{
-		`{"name":"no scope","scope_type":"exact_host","scope_pattern":"","section":"request_header","action":"set","match_key":"Authorization","replace_value":"Bearer x"}`,
-		`{"name":"bad regex","scope_type":"url_regex","scope_pattern":"[invalid(","section":"request_header","action":"set","match_key":"Authorization","replace_value":"Bearer x"}`,
+		`{"name":"no scope","scope_type":"exact_host","scope_pattern":"","section":"request_header","action":"set","match_key":"Authorization","replace_value":"SYNTHETIC_BAD_SCOPE_001"}`,
+		`{"name":"bad regex","scope_type":"url_regex","scope_pattern":"[invalid(","section":"request_header","action":"set","match_key":"Authorization","replace_value":"SYNTHETIC_BAD_REGEX_001"}`,
 	}
-	for _, body := range badBodies {
+	for i, body := range badBodies {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules", strings.NewReader(body))
 		srv.trafficCreateRewriteRule(rec, req)
 		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for %s, got %d (%s)", body, rec.Code, rec.Body.String())
+			t.Fatalf("badBodies[%d]: expected 400, got %d", i, rec.Code)
 		}
 	}
 
 	// 2. Create valid global rule via API -> automatically reloads running proxy.
+	const syntheticLiveToken = "SYNTHETIC_LIVE_RELOAD_TOKEN_001"
 	createPayload, _ := json.Marshal(map[string]any{
 		"name":          "API Auth",
 		"priority":      10,
@@ -86,15 +87,18 @@ func TestProxyRewriteAPIAndLiveReload(t *testing.T) {
 		"action":        "set",
 		"match_key":     "Authorization",
 		"match_mode":    "string",
-		"replace_value": "Bearer live-v1",
+		"replace_value": syntheticLiveToken,
 	})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules", bytes.NewReader(createPayload))
 	srv.trafficCreateRewriteRule(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("create rule status = %d, body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("create rule status = %d, want 200", rec.Code)
 	}
-	var created db.ProxyRewriteRule
+	if strings.Contains(rec.Body.String(), syntheticLiveToken) {
+		t.Fatalf("create response leaked synthetic credential placeholder")
+	}
+	var created proxyRewriteRuleResp
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("unmarshal created: %v", err)
 	}
@@ -122,8 +126,8 @@ func TestProxyRewriteAPIAndLiveReload(t *testing.T) {
 	}
 	gotBody, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if string(gotBody) != "auth=Bearer live-v1" {
-		t.Fatalf("proxied response = %q, want %q", string(gotBody), "auth=Bearer live-v1")
+	if string(gotBody) != "auth="+syntheticLiveToken {
+		t.Fatalf("proxied response did not match expected synthetic header injection (len=%d)", len(gotBody))
 	}
 
 	// 3. Toggle rule off via API -> stops rewriting immediately without restart.
@@ -132,7 +136,7 @@ func TestProxyRewriteAPIAndLiveReload(t *testing.T) {
 	toggleReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
 	srv.trafficToggleRewriteRule(toggleRec, toggleReq)
 	if toggleRec.Code != http.StatusOK {
-		t.Fatalf("toggle status = %d, body = %s", toggleRec.Code, toggleRec.Body.String())
+		t.Fatalf("toggle status = %d, want 200", toggleRec.Code)
 	}
 
 	resp2, err := client.Get(upstream.URL + "/check")
@@ -142,7 +146,269 @@ func TestProxyRewriteAPIAndLiveReload(t *testing.T) {
 	gotBody2, _ := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
 	if string(gotBody2) != "auth=" {
-		t.Fatalf("after toggle off, proxied response = %q, want %q", string(gotBody2), "auth=")
+		t.Fatalf("after toggle off, proxied header was still present (len=%d)", len(gotBody2))
+	}
+}
+
+func TestTaskProxyRewriteAPIAndIsolation(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v) — skipping", err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "hdr=%s", r.Header.Get("X-Task-Rewrite"))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	proxyAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	tr, err := traffic.Open(t.TempDir(), proxyAddr)
+	if err != nil {
+		t.Fatalf("traffic.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+	go func() { _ = tr.Start() }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, dErr := net.DialTimeout("tcp", proxyAddr, 100*time.Millisecond); dErr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	m := &Manager{pg: pg, assets: pg.Assets(), traffic: tr, tasks: map[string]*Task{}}
+	srv := &Server{m: m}
+
+	task, err := pg.CreateTaskWithOptions("task rewrite api test", "verify task rewrite endpoints", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+		_, _ = pg.Exec(`DELETE FROM explorations WHERE id=$1`, task.ExplorationID)
+		_ = m.ReloadProxyRewriteRules()
+	})
+	taskIDStr := fmt.Sprintf("%d", task.ID)
+
+	// Create a global rule to verify cross-scope isolation.
+	globalRule, err := pg.CreateGlobalProxyRewriteRule(db.ProxyRewriteRuleInput{
+		Name:         "Global Isolation Rule",
+		Priority:     50,
+		Enabled:      true,
+		ScopeType:    "exact_host",
+		ScopePattern: "global-only.example.test",
+		Section:      "request_header",
+		Action:       "set",
+		MatchKey:     "X-Global",
+		MatchMode:    "string",
+		ReplaceValue: "1",
+	})
+	if err != nil {
+		t.Fatalf("CreateGlobalProxyRewriteRule: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.DeleteGlobalProxyRewriteRule(globalRule.ID)
+		_ = m.ReloadProxyRewriteRules()
+	})
+
+	// 1. Invalid path IDs return 400.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/0/rewrite-rules", strings.NewReader(`{}`))
+	req.SetPathValue("id", "0")
+	srv.taskCreateRewriteRule(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad task id status = %d, want 400", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/tasks/%d/rewrite-rules/0", task.ID), nil)
+	req.SetPathValue("id", taskIDStr)
+	req.SetPathValue("rid", "0")
+	srv.taskDeleteRewriteRule(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad rule id status = %d, want 400", rec.Code)
+	}
+
+	// 2. Empty list normalizes nil slice to [].
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), nil)
+	req.SetPathValue("id", taskIDStr)
+	srv.taskListRewriteRules(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list empty status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"rules":[]`) {
+		t.Fatalf("expected empty JSON array in list response, got %s", rec.Body.String())
+	}
+
+	// 3. Create two task-scoped rules -> automatically reloads running proxy.
+	createRule := func(name string, prio int, val string) proxyRewriteRuleResp {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{
+			"name":          name,
+			"priority":      prio,
+			"enabled":       true,
+			"scope_type":    "exact_host",
+			"scope_pattern": upstreamURL.Host,
+			"section":       "request_header",
+			"action":        "set",
+			"match_key":     "X-Task-Rewrite",
+			"match_mode":    "string",
+			"replace_value": val,
+		})
+		rRec := httptest.NewRecorder()
+		rReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), bytes.NewReader(payload))
+		rReq.SetPathValue("id", taskIDStr)
+		srv.taskCreateRewriteRule(rRec, rReq)
+		if rRec.Code != http.StatusOK {
+			t.Fatalf("taskCreateRewriteRule(%s) status = %d, want 200", name, rRec.Code)
+		}
+		var out proxyRewriteRuleResp
+		if err := json.Unmarshal(rRec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal created task rule: %v", err)
+		}
+		if out.TaskID == nil || *out.TaskID != task.ID {
+			t.Fatalf("created task rule TaskID = %v, want %d", out.TaskID, task.ID)
+		}
+		return out
+	}
+
+	r1 := createRule("Task Rule 1", 10, "v1")
+	r2 := createRule("Task Rule 2", 20, "v2")
+
+	proxyURL, _ := url.Parse(tr.ProxyAddr())
+	client := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+		Timeout:   5 * time.Second,
+	}
+	fetchEcho := func() string {
+		t.Helper()
+		resp, err := client.Get(upstream.URL + "/check")
+		if err != nil {
+			t.Fatalf("client.Get: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return string(b)
+	}
+	// r2 (prio 20) runs after r1 (prio 10) and overwrites header to v2.
+	if got := fetchEcho(); got != "hdr=v2" {
+		t.Fatalf("proxied response after create = %q, want %q", got, "hdr=v2")
+	}
+
+	// 4. Reorder task rules -> [r2, r1] puts r1 last, so proxied header becomes v1.
+	reorderBody, _ := json.Marshal(map[string]any{"ids": []int64{r2.ID, r1.ID}})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/reorder", task.ID), bytes.NewReader(reorderBody))
+	req.SetPathValue("id", taskIDStr)
+	srv.taskReorderRewriteRules(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("taskReorderRewriteRules status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var reorderResp struct {
+		OK    bool                   `json:"ok"`
+		Rules []proxyRewriteRuleResp `json:"rules"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reorderResp); err != nil {
+		t.Fatalf("unmarshal reorderResp: %v", err)
+	}
+	if !reorderResp.OK || len(reorderResp.Rules) != 2 || reorderResp.Rules[0].ID != r2.ID || reorderResp.Rules[1].ID != r1.ID {
+		t.Fatalf("unexpected reorder response: %+v", reorderResp)
+	}
+	if got := fetchEcho(); got != "hdr=v1" {
+		t.Fatalf("proxied response after reorder = %q, want %q", got, "hdr=v1")
+	}
+
+	// 5. Update task rule r1 -> live proxy serves updated value.
+	updateBody, _ := json.Marshal(map[string]any{
+		"name":          "Task Rule 1 Updated",
+		"priority":      20,
+		"enabled":       true,
+		"scope_type":    "exact_host",
+		"scope_pattern": upstreamURL.Host,
+		"section":       "request_header",
+		"action":        "set",
+		"match_key":     "X-Task-Rewrite",
+		"match_mode":    "string",
+		"replace_value": "v1-updated",
+	})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, r1.ID), bytes.NewReader(updateBody))
+	req.SetPathValue("id", taskIDStr)
+	req.SetPathValue("rid", fmt.Sprintf("%d", r1.ID))
+	srv.taskUpdateRewriteRule(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("taskUpdateRewriteRule status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := fetchEcho(); got != "hdr=v1-updated" {
+		t.Fatalf("proxied response after update = %q, want %q", got, "hdr=v1-updated")
+	}
+
+	// 6. Cross-scope mutations return 404 and do not affect the other scope.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, globalRule.ID), bytes.NewReader(updateBody))
+	req.SetPathValue("id", taskIDStr)
+	req.SetPathValue("rid", fmt.Sprintf("%d", globalRule.ID))
+	srv.taskUpdateRewriteRule(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("task update on global rule status = %d, want 404", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/traffic/rewrite-rules/%d", r1.ID), nil)
+	req.SetPathValue("id", fmt.Sprintf("%d", r1.ID))
+	srv.trafficDeleteRewriteRule(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("global delete on task rule status = %d, want 404", rec.Code)
+	}
+
+	// 7. Toggle r1 off -> proxy falls back to r2 (v2).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d/toggle", task.ID, r1.ID), strings.NewReader(`{"enabled":false}`))
+	req.SetPathValue("id", taskIDStr)
+	req.SetPathValue("rid", fmt.Sprintf("%d", r1.ID))
+	srv.taskToggleRewriteRule(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("taskToggleRewriteRule status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := fetchEcho(); got != "hdr=v2" {
+		t.Fatalf("proxied response after toggle off r1 = %q, want %q", got, "hdr=v2")
+	}
+
+	// 8. Delete r1 and r2 -> proxy stops rewriting; second delete returns 404.
+	for _, rid := range []int64{r1.ID, r2.ID} {
+		rec = httptest.NewRecorder()
+		req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, rid), nil)
+		req.SetPathValue("id", taskIDStr)
+		req.SetPathValue("rid", fmt.Sprintf("%d", rid))
+		srv.taskDeleteRewriteRule(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("taskDeleteRewriteRule(%d) status = %d, body = %s", rid, rec.Code, rec.Body.String())
+		}
+	}
+	if got := fetchEcho(); got != "hdr=" {
+		t.Fatalf("proxied response after deleting all task rules = %q, want %q", got, "hdr=")
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, r1.ID), nil)
+	req.SetPathValue("id", taskIDStr)
+	req.SetPathValue("rid", fmt.Sprintf("%d", r1.ID))
+	srv.taskDeleteRewriteRule(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("second delete status = %d, want 404", rec.Code)
 	}
 }
 
@@ -167,14 +433,26 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 	srv := &Server{m: m}
 
 	const (
-		dummyToken = "Bearer dummy-token-alpha-001"
-		dummyOld   = "old-dummy-sid="
-		dummyNew   = "new-dummy-sid="
+		syntheticGlobalToken   = "SYNTHETIC_GLOBAL_TOKEN_ALPHA_001"
+		syntheticTaskOld       = "SYNTHETIC_TASK_OLD_SID_001="
+		syntheticTaskNew       = "SYNTHETIC_TASK_NEW_SID_002="
+		syntheticLegacyGlobal  = "SYNTHETIC_LEGACY_GLOBAL_REMOVE_001"
+		syntheticLegacyTaskOld = "SYNTHETIC_LEGACY_TASK_REMOVE_OLD_001"
+		syntheticLegacyTaskNew = "SYNTHETIC_LEGACY_TASK_REMOVE_NEW_001"
 	)
 
-	// 1. Create a global sensitive rule and verify create + list responses redact plaintext.
+	assertNoSecretLeak := func(label, body string, secrets ...string) {
+		t.Helper()
+		for i, secret := range secrets {
+			if strings.Contains(body, secret) {
+				t.Fatalf("%s leaked synthetic secret #%d in HTTP response body", label, i+1)
+			}
+		}
+	}
+
+	// 1. Global scope: create, list, reorder redact plaintext; reveal returns stored value with Cache-Control: no-store.
 	createBody, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Global Auth",
+		"name":          "Synthetic Global Auth",
 		"priority":      10,
 		"enabled":       true,
 		"scope_type":    "exact_host",
@@ -183,37 +461,33 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 		"action":        "set",
 		"match_key":     "Authorization",
 		"match_mode":    "string",
-		"replace_value": dummyToken,
+		"replace_value": syntheticGlobalToken,
 	})
 	rec := httptest.NewRecorder()
 	srv.trafficCreateRewriteRule(rec, httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules", bytes.NewReader(createBody)))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("create global rule status = %d, body = %s", rec.Code, rec.Body.String())
+		t.Fatalf("create global rule status = %d, want 200", rec.Code)
 	}
-	if strings.Contains(rec.Body.String(), dummyToken) {
-		t.Fatalf("create response leaked plaintext secret: %s", rec.Body.String())
-	}
+	assertNoSecretLeak("global create", rec.Body.String(), syntheticGlobalToken)
 	var created proxyRewriteRuleResp
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
-		t.Fatalf("unmarshal created: %v", err)
+		t.Fatalf("unmarshal created global rule: %v", err)
 	}
 	t.Cleanup(func() {
 		_, _ = pg.DeleteGlobalProxyRewriteRule(created.ID)
 		_ = m.ReloadProxyRewriteRules()
 	})
-	if !created.Sensitive || !created.HasReplaceValue || created.ReplaceValue != "" {
-		t.Fatalf("created response = %+v, want sensitive=true has_replace_value=true replace_value=\"\"", created)
+	if !created.Sensitive || !created.HasReplaceValue || created.ReplaceValue != "" || created.MaskedSummary != "Authorization: ••••••••" {
+		t.Fatalf("global create redaction mismatch: id=%d sensitive=%v hasReplace=%v replaceEmpty=%v maskedSummary=%q",
+			created.ID, created.Sensitive, created.HasReplaceValue, created.ReplaceValue == "", created.MaskedSummary)
 	}
 
-	// List global rules must omit plaintext secret and return masked summary without prefixes.
 	listRec := httptest.NewRecorder()
 	srv.trafficListRewriteRules(listRec, httptest.NewRequest(http.MethodGet, "/api/traffic/rewrite-rules", nil))
 	if listRec.Code != http.StatusOK {
-		t.Fatalf("list global rules status = %d", listRec.Code)
+		t.Fatalf("list global rules status = %d, want 200", listRec.Code)
 	}
-	if strings.Contains(listRec.Body.String(), dummyToken) {
-		t.Fatalf("global list response leaked plaintext secret: %s", listRec.Body.String())
-	}
+	assertNoSecretLeak("global list", listRec.Body.String(), syntheticGlobalToken)
 	var listResp struct {
 		Rules []proxyRewriteRuleResp `json:"rules"`
 	}
@@ -228,36 +502,55 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 		}
 	}
 	if found == nil {
-		t.Fatalf("created rule id=%d missing from global list", created.ID)
+		t.Fatalf("created global rule id=%d missing from global list", created.ID)
 	}
-	if found.ReplaceValue != "" || found.MaskedSummary != "Authorization: ••••••••" {
-		t.Fatalf("global list rule = %+v, want redacted replace_value and pure masked summary", *found)
+	if !found.Sensitive || !found.HasReplaceValue || found.ReplaceValue != "" || found.MaskedSummary != "Authorization: ••••••••" {
+		t.Fatalf("global list redaction mismatch: id=%d sensitive=%v hasReplace=%v replaceEmpty=%v maskedSummary=%q",
+			found.ID, found.Sensitive, found.HasReplaceValue, found.ReplaceValue == "", found.MaskedSummary)
 	}
 
-	// Explicit reveal endpoint returns stored plaintext with Cache-Control: no-store.
+	reorderBody, _ := json.Marshal(map[string]any{"ids": []int64{created.ID}})
+	reorderRec := httptest.NewRecorder()
+	srv.trafficReorderRewriteRules(reorderRec, httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules/reorder", bytes.NewReader(reorderBody)))
+	if reorderRec.Code != http.StatusOK {
+		t.Fatalf("reorder global rules status = %d, want 200", reorderRec.Code)
+	}
+	assertNoSecretLeak("global reorder", reorderRec.Body.String(), syntheticGlobalToken)
+
+	// Invalid global reveal ID returns 400; valid global reveal returns stored value with Cache-Control: no-store.
+	badRevealRec := httptest.NewRecorder()
+	badRevealReq := httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules/0/reveal", nil)
+	badRevealReq.SetPathValue("id", "0")
+	srv.trafficRevealRewriteRule(badRevealRec, badRevealReq)
+	if badRevealRec.Code != http.StatusBadRequest {
+		t.Fatalf("bad global reveal id status = %d, want 400", badRevealRec.Code)
+	}
+
 	revealRec := httptest.NewRecorder()
 	revealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/traffic/rewrite-rules/%d/reveal", created.ID), nil)
 	revealReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
 	srv.trafficRevealRewriteRule(revealRec, revealReq)
 	if revealRec.Code != http.StatusOK {
-		t.Fatalf("reveal status = %d, body = %s", revealRec.Code, revealRec.Body.String())
+		t.Fatalf("global reveal status = %d, want 200", revealRec.Code)
 	}
 	if cc := revealRec.Header().Get("Cache-Control"); cc != "no-store" {
-		t.Fatalf("reveal Cache-Control = %q, want no-store", cc)
+		t.Fatalf("global reveal Cache-Control = %q, want no-store", cc)
 	}
 	var revealed struct {
+		ID           int64  `json:"id"`
+		MatchPattern string `json:"match_pattern"`
 		ReplaceValue string `json:"replace_value"`
 	}
 	if err := json.Unmarshal(revealRec.Body.Bytes(), &revealed); err != nil {
-		t.Fatalf("unmarshal reveal: %v", err)
+		t.Fatalf("unmarshal global reveal: %v", err)
 	}
-	if revealed.ReplaceValue != dummyToken {
-		t.Fatalf("reveal replace_value = %q, want %q", revealed.ReplaceValue, dummyToken)
+	if revealed.ID != created.ID || revealed.ReplaceValue != syntheticGlobalToken {
+		t.Fatalf("global reveal mismatch: id=%d valueMatched=%v", revealed.ID, revealed.ReplaceValue == syntheticGlobalToken)
 	}
 
-	// 2. Editing non-secret fields (omitting replace_value) must preserve the stored credential.
+	// 2. Partial update omitting replace_value while keeping sensitive key preserves stored secret and redacts response.
 	updateOtherFields, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Global Auth Renamed",
+		"name":          "Synthetic Global Auth Renamed",
 		"priority":      20,
 		"enabled":       true,
 		"scope_type":    "exact_host",
@@ -272,22 +565,50 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 	updReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
 	srv.trafficUpdateRewriteRule(updRec, updReq)
 	if updRec.Code != http.StatusOK {
-		t.Fatalf("update non-secret fields status = %d, body = %s", updRec.Code, updRec.Body.String())
+		t.Fatalf("global partial update status = %d, want 200", updRec.Code)
 	}
-	if strings.Contains(updRec.Body.String(), dummyToken) {
-		t.Fatalf("update response leaked plaintext secret: %s", updRec.Body.String())
-	}
+	assertNoSecretLeak("global partial update", updRec.Body.String(), syntheticGlobalToken)
 	stored, err := pg.GetGlobalProxyRewriteRule(created.ID)
 	if err != nil {
 		t.Fatalf("GetGlobalProxyRewriteRule: %v", err)
 	}
-	if stored.Name != "Dummy Global Auth Renamed" || stored.ReplaceValue != dummyToken {
-		t.Fatalf("after non-secret edit, stored = %+v, want preserved replace_value %q", stored, dummyToken)
+	if stored.Name != "Synthetic Global Auth Renamed" || stored.ReplaceValue != syntheticGlobalToken {
+		t.Fatalf("global partial update did not preserve secret: name=%q valuePreserved=%v",
+			stored.Name, stored.ReplaceValue == syntheticGlobalToken)
 	}
 
-	// 3. Switching action to remove must clear unused sensitive fields even if stale values are sent.
+	// 3. Renaming key from sensitive (Authorization) to non-sensitive (X-Custom-Tag) while omitting replace_value
+	// must NOT carry over or expose the previous secret.
+	renameToPlain, _ := json.Marshal(map[string]any{
+		"name":          "Synthetic Global Downgrade Check",
+		"priority":      20,
+		"enabled":       true,
+		"scope_type":    "exact_host",
+		"scope_pattern": "auth2.example.test",
+		"section":       "request_header",
+		"action":        "set",
+		"match_key":     "X-Custom-Tag",
+		"match_mode":    "string",
+	})
+	downgradeRec := httptest.NewRecorder()
+	downgradeReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/traffic/rewrite-rules/%d", created.ID), bytes.NewReader(renameToPlain))
+	downgradeReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
+	srv.trafficUpdateRewriteRule(downgradeRec, downgradeReq)
+	if downgradeRec.Code != http.StatusOK {
+		t.Fatalf("global key rename status = %d, want 200", downgradeRec.Code)
+	}
+	assertNoSecretLeak("global sensitive-to-plain rename", downgradeRec.Body.String(), syntheticGlobalToken)
+	storedAfterRename, err := pg.GetGlobalProxyRewriteRule(created.ID)
+	if err != nil {
+		t.Fatalf("GetGlobalProxyRewriteRule after rename: %v", err)
+	}
+	if storedAfterRename.ReplaceValue != "" {
+		t.Fatalf("sensitive-to-plain key rename unexpectedly retained prior secret in DB")
+	}
+
+	// 4. Switching action to remove clears unused sensitive fields even if stale values are sent.
 	switchToRemove, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Global Auth Remove",
+		"name":          "Synthetic Global Auth Remove",
 		"priority":      20,
 		"enabled":       true,
 		"scope_type":    "exact_host",
@@ -296,36 +617,69 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 		"action":        "remove",
 		"match_key":     "Authorization",
 		"match_mode":    "regex",
-		"match_pattern": dummyOld,
-		"replace_value": dummyToken,
+		"match_pattern": syntheticTaskOld,
+		"replace_value": syntheticGlobalToken,
 	})
 	remRec := httptest.NewRecorder()
 	remReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/traffic/rewrite-rules/%d", created.ID), bytes.NewReader(switchToRemove))
 	remReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
 	srv.trafficUpdateRewriteRule(remRec, remReq)
 	if remRec.Code != http.StatusOK {
-		t.Fatalf("switch to remove status = %d, body = %s", remRec.Code, remRec.Body.String())
+		t.Fatalf("switch to remove status = %d, want 200", remRec.Code)
 	}
+	assertNoSecretLeak("global switch to remove", remRec.Body.String(), syntheticTaskOld, syntheticGlobalToken)
 	storedAfterRemove, err := pg.GetGlobalProxyRewriteRule(created.ID)
 	if err != nil {
 		t.Fatalf("GetGlobalProxyRewriteRule after remove: %v", err)
 	}
 	if storedAfterRemove.ReplaceValue != "" || storedAfterRemove.MatchPattern != "" || storedAfterRemove.MatchMode != traffic.MatchModeString {
-		t.Fatalf("after switching to remove, stale fields persisted: %+v", storedAfterRemove)
+		t.Fatalf("after switching to remove, stale fields persisted: hasReplace=%v hasPattern=%v matchMode=%q",
+			storedAfterRemove.ReplaceValue != "", storedAfterRemove.MatchPattern != "", storedAfterRemove.MatchMode)
 	}
 
-	// 4. Task-scoped list redaction, reveal, and partial-edit preservation.
-	task, err := pg.CreateTask("dummy-rewrite-task desc", "dummy-rewrite-task goal", nil, 0, 600)
+	// 5. Pre-upgrade legacy remove row with residual secret values in DB must not leak in list/reorder responses.
+	var legacyGlobalID int64
+	err = pg.QueryRow(`
+INSERT INTO proxy_rewrite_rules(task_id, name, priority, enabled, scope_type, scope_pattern, methods, section, action, match_key, match_mode, match_pattern, replace_value)
+VALUES (NULL, 'legacy-global-remove', 30, true, 'exact_host', 'legacy.example.test', '[]'::jsonb, 'request_header', 'remove', 'Authorization', 'string', $1, $2)
+RETURNING id`, syntheticLegacyGlobal, syntheticLegacyGlobal).Scan(&legacyGlobalID)
 	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
+		t.Fatalf("insert legacy global remove row: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.DeleteGlobalProxyRewriteRule(legacyGlobalID)
+		_ = m.ReloadProxyRewriteRules()
+	})
+	legacyGlobalListRec := httptest.NewRecorder()
+	srv.trafficListRewriteRules(legacyGlobalListRec, httptest.NewRequest(http.MethodGet, "/api/traffic/rewrite-rules", nil))
+	if legacyGlobalListRec.Code != http.StatusOK {
+		t.Fatalf("list global rules with legacy remove row status = %d, want 200", legacyGlobalListRec.Code)
+	}
+	assertNoSecretLeak("global list (legacy remove row)", legacyGlobalListRec.Body.String(), syntheticLegacyGlobal)
+
+	legacyGlobalRevealRec := httptest.NewRecorder()
+	legacyGlobalRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/traffic/rewrite-rules/%d/reveal", legacyGlobalID), nil)
+	legacyGlobalRevealReq.SetPathValue("id", fmt.Sprintf("%d", legacyGlobalID))
+	srv.trafficRevealRewriteRule(legacyGlobalRevealRec, legacyGlobalRevealReq)
+	if legacyGlobalRevealRec.Code != http.StatusOK {
+		t.Fatalf("global reveal on legacy remove row status = %d, want 200", legacyGlobalRevealRec.Code)
+	}
+	assertNoSecretLeak("global reveal (legacy remove row)", legacyGlobalRevealRec.Body.String(), syntheticLegacyGlobal)
+
+	// 6. Task scope: create, list, reorder, partial update, sensitive-to-plain rename, reveal, cross-scope 404, legacy remove row.
+	task, err := pg.CreateTaskWithOptions("synthetic rewrite task", "verify task rewrite credential protection", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions: %v", err)
 	}
 	t.Cleanup(func() {
 		_, _ = pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+		_, _ = pg.Exec(`DELETE FROM explorations WHERE id=$1`, task.ExplorationID)
 		_ = m.ReloadProxyRewriteRules()
 	})
+	taskIDStr := fmt.Sprintf("%d", task.ID)
 
 	taskRuleBody, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Task Cookie Replace",
+		"name":          "Synthetic Task Cookie Replace",
 		"priority":      10,
 		"enabled":       true,
 		"scope_type":    "exact_host",
@@ -334,35 +688,90 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 		"action":        "replace",
 		"match_key":     "Cookie",
 		"match_mode":    "string",
-		"match_pattern": dummyOld,
-		"replace_value": dummyNew,
+		"match_pattern": syntheticTaskOld,
+		"replace_value": syntheticTaskNew,
 	})
 	tCreateRec := httptest.NewRecorder()
 	tCreateReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), bytes.NewReader(taskRuleBody))
-	tCreateReq.SetPathValue("id", fmt.Sprintf("%d", task.ID))
+	tCreateReq.SetPathValue("id", taskIDStr)
 	srv.taskCreateRewriteRule(tCreateRec, tCreateReq)
 	if tCreateRec.Code != http.StatusOK {
-		t.Fatalf("taskCreateRewriteRule status = %d, body = %s", tCreateRec.Code, tCreateRec.Body.String())
+		t.Fatalf("taskCreateRewriteRule status = %d, want 200", tCreateRec.Code)
 	}
+	assertNoSecretLeak("task create", tCreateRec.Body.String(), syntheticTaskOld, syntheticTaskNew)
 	var taskRule proxyRewriteRuleResp
 	if err := json.Unmarshal(tCreateRec.Body.Bytes(), &taskRule); err != nil {
 		t.Fatalf("unmarshal task rule: %v", err)
 	}
+	if !taskRule.Sensitive || !taskRule.HasMatchPattern || !taskRule.HasReplaceValue || taskRule.MatchPattern != "" || taskRule.ReplaceValue != "" || taskRule.MaskedSummary != "Cookie: •••••••• → ••••••••" {
+		t.Fatalf("task create redaction mismatch: id=%d sensitive=%v hasPattern=%v hasReplace=%v patternEmpty=%v replaceEmpty=%v maskedSummary=%q",
+			taskRule.ID, taskRule.Sensitive, taskRule.HasMatchPattern, taskRule.HasReplaceValue, taskRule.MatchPattern == "", taskRule.ReplaceValue == "", taskRule.MaskedSummary)
+	}
 
 	tListRec := httptest.NewRecorder()
 	tListReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), nil)
-	tListReq.SetPathValue("id", fmt.Sprintf("%d", task.ID))
+	tListReq.SetPathValue("id", taskIDStr)
 	srv.taskListRewriteRules(tListRec, tListReq)
 	if tListRec.Code != http.StatusOK {
-		t.Fatalf("taskListRewriteRules status = %d", tListRec.Code)
+		t.Fatalf("taskListRewriteRules status = %d, want 200", tListRec.Code)
 	}
-	if strings.Contains(tListRec.Body.String(), dummyOld) || strings.Contains(tListRec.Body.String(), dummyNew) {
-		t.Fatalf("task list response leaked plaintext old/new secret: %s", tListRec.Body.String())
+	assertNoSecretLeak("task list", tListRec.Body.String(), syntheticTaskOld, syntheticTaskNew)
+
+	tReorderBody, _ := json.Marshal(map[string]any{"ids": []int64{taskRule.ID}})
+	tReorderRec := httptest.NewRecorder()
+	tReorderReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/reorder", task.ID), bytes.NewReader(tReorderBody))
+	tReorderReq.SetPathValue("id", taskIDStr)
+	srv.taskReorderRewriteRules(tReorderRec, tReorderReq)
+	if tReorderRec.Code != http.StatusOK {
+		t.Fatalf("taskReorderRewriteRules status = %d, want 200", tReorderRec.Code)
+	}
+	assertNoSecretLeak("task reorder", tReorderRec.Body.String(), syntheticTaskOld, syntheticTaskNew)
+
+	// Task reveal returns stored values with Cache-Control: no-store; cross-scope reveal returns 404.
+	tRevealRec := httptest.NewRecorder()
+	tRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d/reveal", task.ID, taskRule.ID), nil)
+	tRevealReq.SetPathValue("id", taskIDStr)
+	tRevealReq.SetPathValue("rid", fmt.Sprintf("%d", taskRule.ID))
+	srv.taskRevealRewriteRule(tRevealRec, tRevealReq)
+	if tRevealRec.Code != http.StatusOK {
+		t.Fatalf("taskRevealRewriteRule status = %d, want 200", tRevealRec.Code)
+	}
+	if cc := tRevealRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("task reveal Cache-Control = %q, want no-store", cc)
+	}
+	var taskRevealed struct {
+		ID           int64  `json:"id"`
+		MatchPattern string `json:"match_pattern"`
+		ReplaceValue string `json:"replace_value"`
+	}
+	if err := json.Unmarshal(tRevealRec.Body.Bytes(), &taskRevealed); err != nil {
+		t.Fatalf("unmarshal task reveal: %v", err)
+	}
+	if taskRevealed.ID != taskRule.ID || taskRevealed.MatchPattern != syntheticTaskOld || taskRevealed.ReplaceValue != syntheticTaskNew {
+		t.Fatalf("task reveal mismatch: id=%d oldMatched=%v newMatched=%v",
+			taskRevealed.ID, taskRevealed.MatchPattern == syntheticTaskOld, taskRevealed.ReplaceValue == syntheticTaskNew)
 	}
 
-	// Edit task rule name only (omitting match_pattern & replace_value) -> both preserved.
+	crossGlobalRevealRec := httptest.NewRecorder()
+	crossGlobalRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/traffic/rewrite-rules/%d/reveal", taskRule.ID), nil)
+	crossGlobalRevealReq.SetPathValue("id", fmt.Sprintf("%d", taskRule.ID))
+	srv.trafficRevealRewriteRule(crossGlobalRevealRec, crossGlobalRevealReq)
+	if crossGlobalRevealRec.Code != http.StatusNotFound {
+		t.Fatalf("global reveal on task rule status = %d, want 404", crossGlobalRevealRec.Code)
+	}
+
+	crossTaskRevealRec := httptest.NewRecorder()
+	crossTaskRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d/reveal", task.ID, created.ID), nil)
+	crossTaskRevealReq.SetPathValue("id", taskIDStr)
+	crossTaskRevealReq.SetPathValue("rid", fmt.Sprintf("%d", created.ID))
+	srv.taskRevealRewriteRule(crossTaskRevealRec, crossTaskRevealReq)
+	if crossTaskRevealRec.Code != http.StatusNotFound {
+		t.Fatalf("task reveal on global rule status = %d, want 404", crossTaskRevealRec.Code)
+	}
+
+	// Edit task rule name only (omitting match_pattern & replace_value) -> both preserved and response redacted.
 	tUpdBody, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Task Cookie Renamed",
+		"name":          "Synthetic Task Cookie Renamed",
 		"priority":      15,
 		"enabled":       true,
 		"scope_type":    "exact_host",
@@ -374,21 +783,81 @@ func TestProxyRewriteCredentialProtection(t *testing.T) {
 	})
 	tUpdRec := httptest.NewRecorder()
 	tUpdReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, taskRule.ID), bytes.NewReader(tUpdBody))
-	tUpdReq.SetPathValue("id", fmt.Sprintf("%d", task.ID))
+	tUpdReq.SetPathValue("id", taskIDStr)
 	tUpdReq.SetPathValue("rid", fmt.Sprintf("%d", taskRule.ID))
 	srv.taskUpdateRewriteRule(tUpdRec, tUpdReq)
 	if tUpdRec.Code != http.StatusOK {
-		t.Fatalf("taskUpdateRewriteRule status = %d, body = %s", tUpdRec.Code, tUpdRec.Body.String())
+		t.Fatalf("taskUpdateRewriteRule status = %d, want 200", tUpdRec.Code)
 	}
+	assertNoSecretLeak("task partial update", tUpdRec.Body.String(), syntheticTaskOld, syntheticTaskNew)
 	storedTaskRule, err := pg.GetTaskProxyRewriteRule(task.ID, taskRule.ID)
 	if err != nil {
 		t.Fatalf("GetTaskProxyRewriteRule: %v", err)
 	}
-	if storedTaskRule.MatchPattern != dummyOld || storedTaskRule.ReplaceValue != dummyNew {
-		t.Fatalf("task rule secrets not preserved: %+v", storedTaskRule)
+	if storedTaskRule.MatchPattern != syntheticTaskOld || storedTaskRule.ReplaceValue != syntheticTaskNew {
+		t.Fatalf("task rule secrets not preserved: oldPreserved=%v newPreserved=%v",
+			storedTaskRule.MatchPattern == syntheticTaskOld, storedTaskRule.ReplaceValue == syntheticTaskNew)
 	}
 
-	// 5. Delete succeeds in DB even when subsequent proxy reload fails -> 200 with deleted:true + reload_error.
+	// Task sensitive-to-plain key rename while omitting secret fields must not carry over old secrets.
+	tDowngradeBody, _ := json.Marshal(map[string]any{
+		"name":          "Synthetic Task Downgrade Check",
+		"priority":      15,
+		"enabled":       true,
+		"scope_type":    "exact_host",
+		"scope_pattern": "task.example.test",
+		"section":       "request_header",
+		"action":        "replace",
+		"match_key":     "X-Plain-Header",
+		"match_mode":    "string",
+	})
+	tDowngradeRec := httptest.NewRecorder()
+	tDowngradeReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d", task.ID, taskRule.ID), bytes.NewReader(tDowngradeBody))
+	tDowngradeReq.SetPathValue("id", taskIDStr)
+	tDowngradeReq.SetPathValue("rid", fmt.Sprintf("%d", taskRule.ID))
+	srv.taskUpdateRewriteRule(tDowngradeRec, tDowngradeReq)
+	if tDowngradeRec.Code != http.StatusOK {
+		t.Fatalf("task sensitive-to-plain rename status = %d, want 200", tDowngradeRec.Code)
+	}
+	assertNoSecretLeak("task sensitive-to-plain rename", tDowngradeRec.Body.String(), syntheticTaskOld, syntheticTaskNew)
+	storedTaskAfterRename, err := pg.GetTaskProxyRewriteRule(task.ID, taskRule.ID)
+	if err != nil {
+		t.Fatalf("GetTaskProxyRewriteRule after rename: %v", err)
+	}
+	if storedTaskAfterRename.MatchPattern != "" || storedTaskAfterRename.ReplaceValue != "" {
+		t.Fatalf("task sensitive-to-plain rename unexpectedly retained secrets: hasPattern=%v hasReplace=%v",
+			storedTaskAfterRename.MatchPattern != "", storedTaskAfterRename.ReplaceValue != "")
+	}
+
+	// Pre-upgrade legacy task remove row with residual secret values must not leak in task list/reorder responses.
+	var legacyTaskRuleID int64
+	err = pg.QueryRow(`
+INSERT INTO proxy_rewrite_rules(task_id, name, priority, enabled, scope_type, scope_pattern, methods, section, action, match_key, match_mode, match_pattern, replace_value)
+VALUES ($1, 'legacy-task-remove', 30, true, 'exact_host', 'legacy-task.example.test', '[]'::jsonb, 'request_header', 'remove', 'Cookie', 'string', $2, $3)
+RETURNING id`, task.ID, syntheticLegacyTaskOld, syntheticLegacyTaskNew).Scan(&legacyTaskRuleID)
+	if err != nil {
+		t.Fatalf("insert legacy task remove row: %v", err)
+	}
+	tLegacyListRec := httptest.NewRecorder()
+	tLegacyListReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), nil)
+	tLegacyListReq.SetPathValue("id", taskIDStr)
+	srv.taskListRewriteRules(tLegacyListRec, tLegacyListReq)
+	if tLegacyListRec.Code != http.StatusOK {
+		t.Fatalf("taskListRewriteRules with legacy remove row status = %d, want 200", tLegacyListRec.Code)
+	}
+	assertNoSecretLeak("task list (legacy remove row)", tLegacyListRec.Body.String(), syntheticLegacyTaskOld, syntheticLegacyTaskNew)
+
+	tLegacyRevealRec := httptest.NewRecorder()
+	tLegacyRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/tasks/%d/rewrite-rules/%d/reveal", task.ID, legacyTaskRuleID), nil)
+	tLegacyRevealReq.SetPathValue("id", taskIDStr)
+	tLegacyRevealReq.SetPathValue("rid", fmt.Sprintf("%d", legacyTaskRuleID))
+	srv.taskRevealRewriteRule(tLegacyRevealRec, tLegacyRevealReq)
+	if tLegacyRevealRec.Code != http.StatusOK {
+		t.Fatalf("task reveal on legacy remove row status = %d, want 200", tLegacyRevealRec.Code)
+	}
+	assertNoSecretLeak("task reveal (legacy remove row)", tLegacyRevealRec.Body.String(), syntheticLegacyTaskOld, syntheticLegacyTaskNew)
+
+	// 7. Delete succeeds in DB even when subsequent proxy reload fails -> 200 with deleted:true + reload_error.
 	var brokenID int64
 	err = pg.QueryRow(`
 INSERT INTO proxy_rewrite_rules(task_id, name, priority, enabled, scope_type, scope_pattern, methods, section, action, match_key, match_mode, match_pattern, replace_value)
@@ -407,7 +876,7 @@ RETURNING id`).Scan(&brokenID)
 	delReq.SetPathValue("id", fmt.Sprintf("%d", created.ID))
 	srv.trafficDeleteRewriteRule(delRec, delReq)
 	if delRec.Code != http.StatusOK {
-		t.Fatalf("delete with reload failure status = %d, want 200; body = %s", delRec.Code, delRec.Body.String())
+		t.Fatalf("delete with reload failure status = %d, want 200", delRec.Code)
 	}
 	var delResp struct {
 		Deleted     bool   `json:"deleted"`
@@ -417,134 +886,10 @@ RETURNING id`).Scan(&brokenID)
 		t.Fatalf("unmarshal delete resp: %v", err)
 	}
 	if !delResp.Deleted || delResp.ReloadError == "" {
-		t.Fatalf("delete resp = %+v, want deleted=true and non-empty reload_error", delResp)
+		t.Fatalf("delete resp mismatch: deleted=%v hasReloadError=%v", delResp.Deleted, delResp.ReloadError != "")
 	}
 	if _, err := pg.GetGlobalProxyRewriteRule(created.ID); err == nil {
 		t.Fatalf("expected deleted rule id=%d to be absent from DB", created.ID)
-	}
-	_, _ = pg.DeleteGlobalProxyRewriteRule(brokenID)
-	_ = m.ReloadProxyRewriteRules()
-
-	// 6. Renaming a sensitive key to a non-sensitive key while omitting secret fields
-	// must NOT carry over the old credential into a visible non-sensitive response.
-	const renameSecret = "Bearer dummy-rename-secret-001"
-	renameCreateBody, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Sensitive Before Rename",
-		"priority":      30,
-		"enabled":       true,
-		"scope_type":    "exact_host",
-		"scope_pattern": "rename.example.test",
-		"section":       "request_header",
-		"action":        "set",
-		"match_key":     "Authorization",
-		"match_mode":    "string",
-		"replace_value": renameSecret,
-	})
-	renameCreateRec := httptest.NewRecorder()
-	srv.trafficCreateRewriteRule(renameCreateRec, httptest.NewRequest(http.MethodPost, "/api/traffic/rewrite-rules", bytes.NewReader(renameCreateBody)))
-	if renameCreateRec.Code != http.StatusOK {
-		t.Fatalf("create rename test rule status = %d, body = %s", renameCreateRec.Code, renameCreateRec.Body.String())
-	}
-	var renameRule proxyRewriteRuleResp
-	if err := json.Unmarshal(renameCreateRec.Body.Bytes(), &renameRule); err != nil {
-		t.Fatalf("unmarshal rename rule: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = pg.DeleteGlobalProxyRewriteRule(renameRule.ID)
-		_ = m.ReloadProxyRewriteRules()
-	})
-
-	renamePutBody, _ := json.Marshal(map[string]any{
-		"name":          "Dummy Renamed To Plain Header",
-		"priority":      30,
-		"enabled":       true,
-		"scope_type":    "exact_host",
-		"scope_pattern": "rename.example.test",
-		"section":       "request_header",
-		"action":        "set",
-		"match_key":     "X-Plain-Trace",
-		"match_mode":    "string",
-	})
-	renamePutRec := httptest.NewRecorder()
-	renamePutReq := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/traffic/rewrite-rules/%d", renameRule.ID), bytes.NewReader(renamePutBody))
-	renamePutReq.SetPathValue("id", fmt.Sprintf("%d", renameRule.ID))
-	srv.trafficUpdateRewriteRule(renamePutRec, renamePutReq)
-	if renamePutRec.Code != http.StatusOK {
-		t.Fatalf("rename to non-sensitive header status = %d, body = %s", renamePutRec.Code, renamePutRec.Body.String())
-	}
-	if strings.Contains(renamePutRec.Body.String(), renameSecret) {
-		t.Fatalf("rename PUT response leaked old sensitive value as plaintext: %s", renamePutRec.Body.String())
-	}
-	storedRenamed, err := pg.GetGlobalProxyRewriteRule(renameRule.ID)
-	if err != nil {
-		t.Fatalf("GetGlobalProxyRewriteRule after rename: %v", err)
-	}
-	if storedRenamed.ReplaceValue != "" {
-		t.Fatalf("stored replace_value after sensitive->plain key rename = %q, want empty", storedRenamed.ReplaceValue)
-	}
-
-	// 7. Pre-upgrade legacy remove rules with residual values in DB must never leak
-	// those residual values in global/task list, reorder, reveal, or save responses.
-	const (
-		legacyGlobalMatch = "legacy-dummy-old-match"
-		legacyGlobalVal   = "Bearer legacy-dummy-global-001"
-		legacyTaskMatch   = "legacy-dummy-task-match"
-		legacyTaskVal     = "sid=legacy-dummy-task-002"
-	)
-	var legacyGlobalID int64
-	err = pg.QueryRow(`
-INSERT INTO proxy_rewrite_rules(task_id, name, priority, enabled, scope_type, scope_pattern, methods, section, action, match_key, match_mode, match_pattern, replace_value)
-VALUES (NULL, 'legacy-global-remove', 40, false, 'exact_host', 'legacy.example.test', '[]'::jsonb, 'request_header', 'remove', 'Authorization', 'regex', $1, $2)
-RETURNING id`, legacyGlobalMatch, legacyGlobalVal).Scan(&legacyGlobalID)
-	if err != nil {
-		t.Fatalf("insert legacy global remove rule: %v", err)
-	}
-	t.Cleanup(func() {
-		_, _ = pg.DeleteGlobalProxyRewriteRule(legacyGlobalID)
-		_ = m.ReloadProxyRewriteRules()
-	})
-
-	var legacyTaskRuleID int64
-	err = pg.QueryRow(`
-INSERT INTO proxy_rewrite_rules(task_id, name, priority, enabled, scope_type, scope_pattern, methods, section, action, match_key, match_mode, match_pattern, replace_value)
-VALUES ($1, 'legacy-task-remove', 40, false, 'exact_host', 'legacy.example.test', '[]'::jsonb, 'request_header', 'remove', 'Cookie', 'string', $2, $3)
-RETURNING id`, task.ID, legacyTaskMatch, legacyTaskVal).Scan(&legacyTaskRuleID)
-	if err != nil {
-		t.Fatalf("insert legacy task remove rule: %v", err)
-	}
-
-	// Global list must strip legacy residual values.
-	legacyListRec := httptest.NewRecorder()
-	srv.trafficListRewriteRules(legacyListRec, httptest.NewRequest(http.MethodGet, "/api/traffic/rewrite-rules", nil))
-	if legacyListRec.Code != http.StatusOK {
-		t.Fatalf("legacy global list status = %d", legacyListRec.Code)
-	}
-	if strings.Contains(legacyListRec.Body.String(), legacyGlobalMatch) || strings.Contains(legacyListRec.Body.String(), legacyGlobalVal) {
-		t.Fatalf("global list leaked legacy remove residual values: %s", legacyListRec.Body.String())
-	}
-
-	// Task list must strip legacy residual values.
-	legacyTaskListRec := httptest.NewRecorder()
-	legacyTaskListReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tasks/%d/rewrite-rules", task.ID), nil)
-	legacyTaskListReq.SetPathValue("id", fmt.Sprintf("%d", task.ID))
-	srv.taskListRewriteRules(legacyTaskListRec, legacyTaskListReq)
-	if legacyTaskListRec.Code != http.StatusOK {
-		t.Fatalf("legacy task list status = %d", legacyTaskListRec.Code)
-	}
-	if strings.Contains(legacyTaskListRec.Body.String(), legacyTaskMatch) || strings.Contains(legacyTaskListRec.Body.String(), legacyTaskVal) {
-		t.Fatalf("task list leaked legacy remove residual values: %s", legacyTaskListRec.Body.String())
-	}
-
-	// Reveal endpoint on legacy remove rule must not return dead residual values.
-	legacyRevealRec := httptest.NewRecorder()
-	legacyRevealReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/traffic/rewrite-rules/%d/reveal", legacyGlobalID), nil)
-	legacyRevealReq.SetPathValue("id", fmt.Sprintf("%d", legacyGlobalID))
-	srv.trafficRevealRewriteRule(legacyRevealRec, legacyRevealReq)
-	if legacyRevealRec.Code != http.StatusOK {
-		t.Fatalf("legacy reveal status = %d", legacyRevealRec.Code)
-	}
-	if strings.Contains(legacyRevealRec.Body.String(), legacyGlobalMatch) || strings.Contains(legacyRevealRec.Body.String(), legacyGlobalVal) {
-		t.Fatalf("reveal endpoint leaked legacy remove residual values: %s", legacyRevealRec.Body.String())
 	}
 }
 

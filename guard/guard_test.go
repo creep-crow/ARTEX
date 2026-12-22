@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -195,9 +196,7 @@ func (s *memAuditStore) LoadAttributions() (map[string]int, error) {
 		return nil, s.loadAttrErr
 	}
 	out := make(map[string]int, len(s.attrib))
-	for k, v := range s.attrib {
-		out[k] = v
-	}
+	maps.Copy(out, s.attrib)
 	return out, nil
 }
 
@@ -284,6 +283,19 @@ func TestSanitizeCommandRedactsSecretsAndBoundsLength(t *testing.T) {
 			cmd:       "export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop\x00 && echo ok",
 			forbidden: []string{"AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnop", "\x00"},
 			mustKeep:  []string{"[REDACTED]", "echo ok"},
+		},
+		{
+			name: "consolidated_provider_tokens",
+			cmd:  "echo sk-1234567890abcdef1234 sk-ant-api03-abcdefghijklmno sk-proj-abcdef1234567890 ASIAIOSFODNN7EXAMPLE AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe pk_live_1234567890abcdef done",
+			forbidden: []string{
+				"sk-1234567890abcdef1234",
+				"sk-ant-api03-abcdefghijklmno",
+				"sk-proj-abcdef1234567890",
+				"ASIAIOSFODNN7EXAMPLE",
+				"AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+				"pk_live_1234567890abcdef",
+			},
+			mustKeep: []string{"echo [REDACTED]", "done"},
 		},
 	}
 

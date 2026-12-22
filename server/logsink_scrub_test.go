@@ -190,8 +190,7 @@ func TestLogSinkRestoreAndHistoryScrubLegacyRowsPG(t *testing.T) {
 	})
 
 	// 1) Verify startup ring restore via SetDB scrubs legacy rows.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	var buf bytes.Buffer
 	sink := &logSinkT{cap: 200, subs: map[chan LogLine]struct{}{}, out: &buf}
 	sink.SetDB(ctx, m.pg)

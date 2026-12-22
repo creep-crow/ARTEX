@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,8 +21,7 @@ func TestLLMPricingAndUsageStatsAPI(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 
 	td := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	s := New(ctx, m, td)
 	h := s.Handler()
 	tok := testAdminToken(t, s)

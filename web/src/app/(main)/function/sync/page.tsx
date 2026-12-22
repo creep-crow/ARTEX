@@ -173,12 +173,12 @@ function DataSourceCard({
         ) : (
           <>
             {!status.configured && (
-              <p className="text-amber-600 text-sm dark:text-amber-500">
+              <p className="text-status-warning-foreground text-sm">
                 数据源已创建但未配置，请填写 MCP 地址与 API Key 后启用。
               </p>
             )}
             {status.configured && !status.enabled && (
-              <p className="text-amber-600 text-sm dark:text-amber-500">数据源已配置但未启用，保存后将自动启用。</p>
+              <p className="text-status-warning-foreground text-sm">数据源已配置但未启用，保存后将自动启用。</p>
             )}
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
@@ -217,7 +217,7 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
   if (!status.enabled) return <Badge variant="outline">未启用</Badge>;
   if (status.reachable)
     return (
-      <Badge className="bg-emerald-600 hover:bg-emerald-600">
+      <Badge variant="success">
         <CheckCircle2Icon className="mr-1 size-3" /> 已连接
       </Badge>
     );
@@ -482,14 +482,14 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
         <p className="text-muted-foreground">新建/更新企业：{result.companies.join("、")}</p>
       )}
       {result.warnings && result.warnings.length > 0 && (
-        <ul className="list-inside list-disc text-amber-600 dark:text-amber-500">
+        <ul className="list-inside list-disc text-status-warning-foreground">
           {result.warnings.map((wm) => (
             <li key={wm}>{wm}</li>
           ))}
         </ul>
       )}
       {result.errors && result.errors.length > 0 && (
-        <ul className="list-inside list-disc text-destructive">
+        <ul className="list-inside list-disc text-status-destructive-foreground">
           {result.errors.slice(0, 20).map((em) => (
             <li key={em}>{em}</li>
           ))}

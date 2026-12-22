@@ -165,7 +165,7 @@ func TestActiveDigestSummariesAndCount(t *testing.T) {
 	es := d.Exploration(expID)
 
 	var factIDs []int64
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		id, err := es.AddNode(KindFact, map[string]any{"summary": "f"}, 0, "confirmed", "worker", nil)
 		if err != nil {
 			t.Fatal(err)

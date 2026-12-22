@@ -95,9 +95,7 @@ func TestGuardAuditPersistencePaginationAndCascade(t *testing.T) {
 	// Atomic concurrent increments of attribution counters.
 	var wg sync.WaitGroup
 	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 5 {
 				if err := d.IncrementGuardAttribution(task.ID, "ok"); err != nil {
 					t.Errorf("IncrementGuardAttribution(ok): %v", err)
@@ -106,7 +104,7 @@ func TestGuardAuditPersistencePaginationAndCascade(t *testing.T) {
 			if err := d.IncrementGuardAttribution(task.ID, "blocked"); err != nil {
 				t.Errorf("IncrementGuardAttribution(blocked): %v", err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

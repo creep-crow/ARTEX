@@ -744,11 +744,11 @@ func maskProxyURL(raw string) string {
 		rest := clean.String()
 		if clean.Scheme != "" {
 			prefix := clean.Scheme + "://"
-			if strings.HasPrefix(rest, prefix) {
-				return prefix + "***:***@" + strings.TrimPrefix(rest, prefix)
+			if after, ok := strings.CutPrefix(rest, prefix); ok {
+				return prefix + "***:***@" + after
 			}
-		} else if strings.HasPrefix(rest, "//") {
-			return "//***:***@" + strings.TrimPrefix(rest, "//")
+		} else if after, ok := strings.CutPrefix(rest, "//"); ok {
+			return "//***:***@" + after
 		}
 		return notify.MaskedPrefix
 	}
