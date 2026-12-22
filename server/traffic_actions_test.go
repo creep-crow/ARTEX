@@ -180,3 +180,85 @@ func TestExportTrafficHARHandlerRedactsByDefault(t *testing.T) {
 		t.Errorf("HTTP HAR export missing binary omission reason %q", traffic.BinaryOmitReason)
 	}
 }
+
+func TestGetTrafficAndHostsResponseSchema(t *testing.T) {
+	tr, err := traffic.Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+
+	rows := []struct {
+		id          string
+		ts          int64
+		host        string
+		contentType string
+	}{
+		{"ex-1", 100, "api.example.test", "application/json"},
+		{"ex-2", 200, "cdn.example.test", "image/png"},
+	}
+	for _, r := range rows {
+		if _, err := tr.DB().Exec(
+			`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,'GET','/','https://x/',200,?,0,10,'')`,
+			r.id, r.ts, r.host, r.contentType,
+		); err != nil {
+			t.Fatalf("insert %s: %v", r.id, err)
+		}
+	}
+
+	srv := &Server{m: &Manager{traffic: tr}}
+
+	// Unfiltered poll: count and total both equal 2 without a redundant tr.Count().
+	rec := httptest.NewRecorder()
+	srv.getTraffic(rec, httptest.NewRequest(http.MethodGet, "/api/traffic?page=0&size=50", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unfiltered /api/traffic status = %d", rec.Code)
+	}
+	var unfiltered struct {
+		Count     int   `json:"count"`
+		Total     int   `json:"total"`
+		Page      int   `json:"page"`
+		Size      int   `json:"size"`
+		Exchanges []any `json:"exchanges"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &unfiltered); err != nil {
+		t.Fatalf("decode unfiltered response: %v", err)
+	}
+	if unfiltered.Count != 2 || unfiltered.Total != 2 || len(unfiltered.Exchanges) != 2 {
+		t.Fatalf("unfiltered got count=%d total=%d len=%d, want 2/2/2", unfiltered.Count, unfiltered.Total, len(unfiltered.Exchanges))
+	}
+
+	// Filtered poll (hide_static=1): count stays global (2) while total reflects filter (1).
+	rec = httptest.NewRecorder()
+	srv.getTraffic(rec, httptest.NewRequest(http.MethodGet, "/api/traffic?page=0&size=50&hide_static=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("filtered /api/traffic status = %d", rec.Code)
+	}
+	var filtered struct {
+		Count     int   `json:"count"`
+		Total     int   `json:"total"`
+		Exchanges []any `json:"exchanges"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &filtered); err != nil {
+		t.Fatalf("decode filtered response: %v", err)
+	}
+	if filtered.Count != 2 || filtered.Total != 1 || len(filtered.Exchanges) != 1 {
+		t.Fatalf("filtered got count=%d total=%d len=%d, want 2/1/1", filtered.Count, filtered.Total, len(filtered.Exchanges))
+	}
+
+	// /api/traffic/hosts preserves exact response schema and ordering.
+	rec = httptest.NewRecorder()
+	srv.getTrafficHosts(rec, httptest.NewRequest(http.MethodGet, "/api/traffic/hosts", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/api/traffic/hosts status = %d", rec.Code)
+	}
+	var hostsResp struct {
+		Hosts []traffic.HostCount `json:"hosts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &hostsResp); err != nil {
+		t.Fatalf("decode hosts response: %v", err)
+	}
+	if len(hostsResp.Hosts) != 2 || hostsResp.Hosts[0].Host != "cdn.example.test" || hostsResp.Hosts[1].Host != "api.example.test" {
+		t.Fatalf("unexpected hosts response: %+v", hostsResp.Hosts)
+	}
+}
