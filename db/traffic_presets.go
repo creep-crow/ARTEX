@@ -195,12 +195,23 @@ func truncateRunes(s string, max int) string {
 	return strings.TrimSpace(b.String())
 }
 
-func disambiguatedLegacyPresetName(base string, id int64) string {
-	suffix := fmt.Sprintf(" (旧预设 #%d)", id)
+func disambiguatedLegacyPresetName(base string, id int64, attempt int) string {
+	var suffix string
+	if attempt <= 1 {
+		suffix = fmt.Sprintf(" (旧预设 #%d)", id)
+	} else {
+		suffix = fmt.Sprintf(" (旧预设 #%d-%d)", id, attempt)
+	}
 	maxBase := MaxTrafficPresetNameRunes - utf8.RuneCountInString(suffix)
+	if maxBase <= 0 {
+		return truncateRunes(strings.TrimSpace(suffix), MaxTrafficPresetNameRunes)
+	}
 	trimmed := truncateRunes(trafficPresetName(base), maxBase)
 	if trimmed == "" {
-		trimmed = "旧预设"
+		trimmed = truncateRunes("旧预设", maxBase)
+	}
+	if trimmed == "" {
+		return truncateRunes(strings.TrimSpace(suffix), MaxTrafficPresetNameRunes)
 	}
 	return trimmed + suffix
 }
@@ -215,12 +226,13 @@ func claimLegacyTrafficFilterPresetsTx(tx *sql.Tx, owner string) (int64, error) 
 		return 0, nil
 	}
 	type legacyRow struct {
-		id   int64
-		name string
-		nkey string
+		id         int64
+		name       string
+		nkey       string
+		visibility string
 	}
 	rows, err := tx.Query(`
-SELECT id, name, nkey
+SELECT id, name, nkey, visibility
 FROM traffic_filter_presets
 WHERE builtin = false AND (owner = '' OR owner = $1)
 ORDER BY id ASC
@@ -231,7 +243,7 @@ FOR UPDATE`, legacyTrafficPresetOwnerLiteral)
 	var legacy []legacyRow
 	for rows.Next() {
 		var r legacyRow
-		if err := rows.Scan(&r.id, &r.name, &r.nkey); err != nil {
+		if err := rows.Scan(&r.id, &r.name, &r.nkey, &r.visibility); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -250,18 +262,21 @@ FOR UPDATE`, legacyTrafficPresetOwnerLiteral)
 	for _, r := range legacy {
 		targetName := r.name
 		targetNKey := r.nkey
-		var conflict bool
-		if err := tx.QueryRow(`
+		for attempt := 0; ; attempt++ {
+			var conflict bool
+			if err := tx.QueryRow(`
 SELECT EXISTS(
     SELECT 1 FROM traffic_filter_presets
     WHERE id <> $1
       AND nkey = $2
-      AND (builtin = true OR owner = $3)
-)`, r.id, targetNKey, owner).Scan(&conflict); err != nil {
-			return 0, err
-		}
-		if conflict {
-			targetName = disambiguatedLegacyPresetName(r.name, r.id)
+      AND (builtin = true OR owner = $3 OR ($4 = 'shared' AND visibility = 'shared'))
+)`, r.id, targetNKey, owner, r.visibility).Scan(&conflict); err != nil {
+				return 0, err
+			}
+			if !conflict {
+				break
+			}
+			targetName = disambiguatedLegacyPresetName(r.name, r.id, attempt+1)
 			targetNKey = trafficPresetNKey(targetName)
 		}
 		if _, err := tx.Exec(`

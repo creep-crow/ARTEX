@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -328,9 +329,12 @@ func TestTrafficFilterPresetsLegacyMigrationExistingAccounts(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.DeleteTrafficFilterPreset(existingAdminPreset.ID, admin.ID) })
 
-	// Insert two legacy custom presets: one with owner='' and one with historical literal 'ARTEX'.
+	// Insert legacy custom presets:
+	// 1. owner='' (unique name)
+	// 2. owner='ARTEX' colliding with BOTH existingAdminPreset and its first disambiguated candidate
+	// 3. owner='ARTEX' at MaxTrafficPresetNameRunes colliding with BOTH original and first disambiguated candidate
 	emptyOwnerName := fmt.Sprintf("Legacy Empty Owner %d", time.Now().UnixNano())
-	var legacyEmptyID, legacyLiteralID int64
+	var legacyEmptyID, legacyLiteralID, legacyLongID int64
 	if err := d.QueryRow(`
 INSERT INTO traffic_filter_presets(name, nkey, description, builtin, owner, visibility, filters)
 VALUES ($1, $2, 'pre-upgrade empty owner', false, '', 'private', '{"hide_static":true}'::jsonb)
@@ -345,6 +349,43 @@ RETURNING id`, collidingName, trafficPresetNKey(collidingName)).Scan(&legacyLite
 		t.Fatal(err)
 	}
 
+	firstCandidateName := disambiguatedLegacyPresetName(collidingName, legacyLiteralID, 1)
+	existingCandidatePreset, err := d.CreateTrafficFilterPreset(TrafficFilterPresetInput{
+		Name:  firstCandidateName,
+		Owner: admin.ID,
+	})
+	if err != nil {
+		t.Fatalf("create pre-existing first candidate preset: %v", err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteTrafficFilterPreset(existingCandidatePreset.ID, admin.ID) })
+
+	longCollidingName := strings.Repeat("长", MaxTrafficPresetNameRunes)
+	existingLongPreset, err := d.CreateTrafficFilterPreset(TrafficFilterPresetInput{
+		Name:  longCollidingName,
+		Owner: admin.ID,
+	})
+	if err != nil {
+		t.Fatalf("create pre-existing max-length preset: %v", err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteTrafficFilterPreset(existingLongPreset.ID, admin.ID) })
+
+	if err := d.QueryRow(`
+INSERT INTO traffic_filter_presets(name, nkey, description, builtin, owner, visibility, filters)
+VALUES ($1, $2, 'pre-upgrade max-length collision', false, 'ARTEX', 'private', '{"hide_static":true}'::jsonb)
+RETURNING id`, longCollidingName, trafficPresetNKey(longCollidingName)).Scan(&legacyLongID); err != nil {
+		t.Fatal(err)
+	}
+
+	longFirstCandidateName := disambiguatedLegacyPresetName(longCollidingName, legacyLongID, 1)
+	existingLongCandidatePreset, err := d.CreateTrafficFilterPreset(TrafficFilterPresetInput{
+		Name:  longFirstCandidateName,
+		Owner: admin.ID,
+	})
+	if err != nil {
+		t.Fatalf("create pre-existing max-length first candidate preset: %v", err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteTrafficFilterPreset(existingLongCandidatePreset.ID, admin.ID) })
+
 	// Re-opening isolated DB triggers startup schema + seedBuiltins + legacy preset ownership migration.
 	isolatedDSN, err := withSearchPath(baseDSN, schema)
 	if err != nil {
@@ -356,14 +397,44 @@ RETURNING id`, collidingName, trafficPresetNKey(collidingName)).Scan(&legacyLite
 	}
 	defer d2.Close()
 
-	for _, id := range []int64{legacyEmptyID, legacyLiteralID} {
+	// All pre-existing admin presets and migrated legacy presets must be preserved.
+	for _, id := range []int64{
+		existingAdminPreset.ID,
+		existingCandidatePreset.ID,
+		existingLongPreset.ID,
+		existingLongCandidatePreset.ID,
+		legacyEmptyID,
+		legacyLiteralID,
+		legacyLongID,
+	} {
 		p, err := d2.GetTrafficFilterPreset(id)
 		if err != nil || p == nil {
 			t.Fatalf("GetTrafficFilterPreset(%d) = (%v, %v)", id, p, err)
 		}
 		if p.Owner != admin.ID || p.Visibility != TrafficPresetVisibilityPrivate {
-			t.Fatalf("legacy preset %d expected private owned by %s, got owner=%q visibility=%q", id, admin.ID, p.Owner, p.Visibility)
+			t.Fatalf("preset %d expected private owned by %s, got owner=%q visibility=%q", id, admin.ID, p.Owner, p.Visibility)
 		}
+		if gotRunes := utf8.RuneCountInString(p.Name); gotRunes == 0 || gotRunes > MaxTrafficPresetNameRunes {
+			t.Fatalf("preset %d name %q rune count=%d out of bounds (1..%d)", id, p.Name, gotRunes, MaxTrafficPresetNameRunes)
+		}
+	}
+
+	migratedLiteral, err := d2.GetTrafficFilterPreset(legacyLiteralID)
+	if err != nil || migratedLiteral == nil {
+		t.Fatalf("GetTrafficFilterPreset(%d): %v", legacyLiteralID, err)
+	}
+	wantLiteralName := disambiguatedLegacyPresetName(collidingName, legacyLiteralID, 2)
+	if migratedLiteral.Name != wantLiteralName {
+		t.Fatalf("legacyLiteralID name=%q, want %q", migratedLiteral.Name, wantLiteralName)
+	}
+
+	migratedLong, err := d2.GetTrafficFilterPreset(legacyLongID)
+	if err != nil || migratedLong == nil {
+		t.Fatalf("GetTrafficFilterPreset(%d): %v", legacyLongID, err)
+	}
+	wantLongName := disambiguatedLegacyPresetName(longCollidingName, legacyLongID, 2)
+	if migratedLong.Name != wantLongName {
+		t.Fatalf("legacyLongID name=%q, want %q", migratedLong.Name, wantLongName)
 	}
 
 	// Operator must NOT see the migrated private presets.
@@ -372,7 +443,7 @@ RETURNING id`, collidingName, trafficPresetNKey(collidingName)).Scan(&legacyLite
 		t.Fatal(err)
 	}
 	for _, p := range opList {
-		if p.ID == legacyEmptyID || p.ID == legacyLiteralID {
+		if p.ID == legacyEmptyID || p.ID == legacyLiteralID || p.ID == legacyLongID {
 			t.Fatalf("operator %s must not see migrated private preset %d", operator.ID, p.ID)
 		}
 	}
