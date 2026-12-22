@@ -1,4 +1,4 @@
-import type { TrafficFilterConfig } from "./types";
+import type { TrafficFilterConfig, TrafficFilterPreset, TrafficFilterPresetVisibility } from "./types";
 
 export interface TrafficFilterState {
   host: string;
@@ -130,13 +130,27 @@ export function parseTrafficFiltersFromSearch(search: string): {
   };
 }
 
-export function serializeTrafficFiltersToSearch(filters: TrafficFilterState, presetId: number | null): string {
+export interface SerializeTrafficFiltersOptions {
+  /**
+   * Sensitive free-text search inputs (`q` and `body`) are omitted from
+   * shareable URLs by default so copying or logging the address bar never leaks
+   * credentials, tokens, or PII. Pass `true` only when explicitly opting in.
+   */
+  includeSensitiveText?: boolean;
+}
+
+export function serializeTrafficFiltersToSearch(
+  filters: TrafficFilterState,
+  presetId: number | null,
+  options?: SerializeTrafficFiltersOptions,
+): string {
+  const includeSensitiveText = options?.includeSensitiveText === true;
   const params = new URLSearchParams();
   if (presetId && presetId > 0) params.set("preset", String(presetId));
   if (filters.host.trim()) params.set("host", filters.host.trim());
   if (filters.method && filters.method !== "all") params.set("method", filters.method);
-  if (filters.query.trim()) params.set("q", filters.query.trim());
-  if (filters.body.trim()) params.set("body", filters.body.trim());
+  if (includeSensitiveText && filters.query.trim()) params.set("q", filters.query.trim());
+  if (includeSensitiveText && filters.body.trim()) params.set("body", filters.body.trim());
   if (filters.path.trim()) params.set("path", filters.path.trim());
   if (filters.status && filters.status !== "all") params.set("status", filters.status);
   if (filters.respMin.trim()) params.set("resp_min", filters.respMin.trim());
@@ -150,6 +164,159 @@ export function serializeTrafficFiltersToSearch(filters: TrafficFilterState, pre
   for (const s of normalizeTokenList(filters.excludeStatus)) params.append("exclude_status", s);
   for (const m of normalizeTokenList(filters.excludeMimes)) params.append("exclude_mime", m);
   return params.toString();
+}
+
+export function buildTrafficPageUrl(
+  basePath: string,
+  filters: TrafficFilterState,
+  presetId: number | null,
+  opts?: { tab?: string; hash?: string },
+): string {
+  const params = new URLSearchParams(serializeTrafficFiltersToSearch(filters, presetId));
+  if (opts?.tab === "rules") {
+    params.set("tab", "rules");
+  }
+  const qs = params.toString();
+  const hash = opts?.hash ?? "";
+  return `${basePath}${qs ? `?${qs}` : ""}${hash}`;
+}
+
+export interface TrafficQueryOptions {
+  body?: string;
+  path?: string;
+  status?: string;
+  respMin?: string;
+  respMax?: string;
+  mimeTypes?: string[];
+  hideStatic?: boolean;
+  inScope?: boolean;
+  scopeTaskId?: string;
+  excludeHosts?: string[];
+  excludePaths?: string[];
+  excludeStatus?: string[];
+  excludeMimes?: string[];
+  sort?: string;
+  order?: string;
+}
+
+export interface TrafficQueryPayload {
+  page: number;
+  size: number;
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  resp_min?: number;
+  resp_max?: number;
+  mime?: string[];
+  hide_static?: boolean;
+  in_scope?: boolean;
+  scope_task_id?: number;
+  exclude_host?: string[];
+  exclude_path?: string[];
+  exclude_status?: string[];
+  exclude_mime?: string[];
+  sort?: string;
+  order?: string;
+}
+
+export interface TrafficQueryRequestSpec {
+  method: "POST";
+  path: "/traffic/query";
+  body: TrafficQueryPayload;
+}
+
+/**
+ * Builds the backend traffic query request using POST /traffic/query with a
+ * JSON body so sensitive free-text search terms (`q` and `body`) never appear
+ * in request URLs or access logs.
+ */
+export function buildTrafficQueryRequest(
+  page = 0,
+  size = 100,
+  host = "",
+  method = "",
+  q = "",
+  opts: TrafficQueryOptions = {},
+): TrafficQueryRequestSpec {
+  const payload: TrafficQueryPayload = { page, size };
+  if (host) payload.host = host;
+  if (method && method !== "all") payload.method = method;
+  if (q) payload.q = q;
+  if (opts.body) payload.body = opts.body;
+  if (opts.path) payload.path = opts.path;
+  if (opts.status && opts.status !== "all") payload.status = opts.status;
+  if (opts.respMin && /^\d+$/.test(opts.respMin.trim())) {
+    payload.resp_min = Number.parseInt(opts.respMin.trim(), 10);
+  }
+  if (opts.respMax && /^\d+$/.test(opts.respMax.trim())) {
+    payload.resp_max = Number.parseInt(opts.respMax.trim(), 10);
+  }
+  const mime = normalizeTokenList(opts.mimeTypes);
+  if (mime.length > 0) payload.mime = mime;
+  if (opts.hideStatic) payload.hide_static = true;
+  if (opts.inScope) payload.in_scope = true;
+  if (opts.inScope && opts.scopeTaskId && /^\d+$/.test(opts.scopeTaskId.trim())) {
+    payload.scope_task_id = Number.parseInt(opts.scopeTaskId.trim(), 10);
+  }
+  const excludeHost = normalizeTokenList(opts.excludeHosts);
+  if (excludeHost.length > 0) payload.exclude_host = excludeHost;
+  const excludePath = normalizeTokenList(opts.excludePaths);
+  if (excludePath.length > 0) payload.exclude_path = excludePath;
+  const excludeStatus = normalizeTokenList(opts.excludeStatus);
+  if (excludeStatus.length > 0) payload.exclude_status = excludeStatus;
+  const excludeMime = normalizeTokenList(opts.excludeMimes);
+  if (excludeMime.length > 0) payload.exclude_mime = excludeMime;
+  if (opts.sort) payload.sort = opts.sort;
+  if (opts.order) payload.order = opts.order;
+
+  return {
+    method: "POST",
+    path: "/traffic/query",
+    body: payload,
+  };
+}
+
+export function hasSensitiveTrafficFilterText(state: TrafficFilterState): boolean {
+  return Boolean(state.query.trim() || state.body.trim());
+}
+
+/**
+ * Computes the next page filter state after deleting a saved preset.
+ * - If the deleted preset was active, all filters (including sensitive `query`
+ *   and `body` text) and `presetId` are reset to defaults so nothing from the
+ *   deleted preset remains in page inputs or the URL.
+ * - Even if the deleted preset was already deselected, any matching sensitive
+ *   `query` or `body` text originating from that preset is cleared.
+ */
+export function clearDeletedPresetFromState(
+  current: TrafficFilterState,
+  activePresetId: number | null,
+  deletedPreset: { id: number; filters?: TrafficFilterConfig | null },
+): { filters: TrafficFilterState; presetId: number | null } {
+  if (activePresetId === deletedPreset.id) {
+    return {
+      filters: { ...DEFAULT_TRAFFIC_FILTER_STATE },
+      presetId: null,
+    };
+  }
+  const deletedQ = (deletedPreset.filters?.q ?? "").trim();
+  const deletedBody = (deletedPreset.filters?.body ?? "").trim();
+  const clearQ = Boolean(deletedQ && current.query.trim() === deletedQ);
+  const clearBody = Boolean(deletedBody && current.body.trim() === deletedBody);
+  if (!clearQ && !clearBody) {
+    return { filters: current, presetId: activePresetId };
+  }
+  return {
+    filters: {
+      ...current,
+      query: clearQ ? "" : current.query,
+      body: clearBody ? "" : current.body,
+    },
+    presetId: activePresetId,
+  };
 }
 
 export function filterConfigToState(cfg?: TrafficFilterConfig | null): TrafficFilterState {
@@ -248,4 +415,71 @@ export function buildExclusionChips(state: TrafficFilterState): ExclusionChip[] 
     chips.push({ kind: "mime", value: m, label: `排除 MIME: ${mimeLabel(m)}` });
   }
   return chips;
+}
+
+export function canCreateTrafficPreset(currentUserRole?: string): boolean {
+  const role = (currentUserRole ?? "").trim().toLowerCase();
+  if (!role) return true;
+  return role === "admin" || role === "operator";
+}
+
+export function canEditTrafficPreset(
+  preset: Pick<TrafficFilterPreset, "builtin" | "owner"> | null | undefined,
+  currentUserId?: string,
+  currentUserRole?: string,
+): boolean {
+  if (!preset || preset.builtin) return false;
+  if (!canCreateTrafficPreset(currentUserRole)) return false;
+  const uid = (currentUserId ?? "").trim();
+  const owner = (preset.owner ?? "").trim();
+  return uid !== "" && owner !== "" && uid === owner;
+}
+
+export interface SavePresetDialogDefaults {
+  canOverwrite: boolean;
+  overwrite: boolean;
+  name: string;
+  description: string;
+  visibility: TrafficFilterPresetVisibility;
+  isOthersShared: boolean;
+}
+
+export function getSavePresetDialogDefaults(
+  activePreset:
+    | Pick<TrafficFilterPreset, "builtin" | "owner" | "name" | "description" | "visibility">
+    | null
+    | undefined,
+  currentUserId?: string,
+  currentUserRole?: string,
+): SavePresetDialogDefaults {
+  const canOverwrite = canEditTrafficPreset(activePreset, currentUserId, currentUserRole);
+  if (canOverwrite && activePreset) {
+    return {
+      canOverwrite: true,
+      overwrite: true,
+      name: activePreset.name,
+      description: activePreset.description,
+      visibility: activePreset.visibility,
+      isOthersShared: false,
+    };
+  }
+  const isOthersShared = Boolean(activePreset && !activePreset.builtin && !canOverwrite);
+  if (isOthersShared && activePreset) {
+    return {
+      canOverwrite: false,
+      overwrite: false,
+      name: `${activePreset.name} (副本)`,
+      description: activePreset.description,
+      visibility: "private",
+      isOthersShared: true,
+    };
+  }
+  return {
+    canOverwrite: false,
+    overwrite: false,
+    name: "",
+    description: "",
+    visibility: "private",
+    isOthersShared: false,
+  };
 }

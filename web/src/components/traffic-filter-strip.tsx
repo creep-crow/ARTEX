@@ -31,12 +31,16 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   buildExclusionChips,
+  canCreateTrafficPreset,
+  canEditTrafficPreset,
   countExclusions,
+  getSavePresetDialogDefaults,
+  hasSensitiveTrafficFilterText,
   MIME_OPTIONS,
   mimeLabel,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
-import type { Task, TrafficFilterPreset } from "@/lib/types";
+import type { Task, TrafficFilterPreset, TrafficFilterPresetVisibility } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const QUICK_EXCLUDE_STATUS = ["304", "204", "404", "3xx", "4xx"];
@@ -46,10 +50,17 @@ export interface TrafficFilterStripProps {
   filters: TrafficFilterState;
   presets: TrafficFilterPreset[];
   activePreset: TrafficFilterPreset | null;
+  currentUserId?: string;
+  currentUserRole?: string;
   tasks: Task[];
   onApplyPreset: (preset: TrafficFilterPreset) => void;
   onClearPresetSelection: () => void;
-  onSavePreset: (input: { name: string; description: string; overwriteId?: number }) => Promise<void>;
+  onSavePreset: (input: {
+    name: string;
+    description: string;
+    visibility: TrafficFilterPresetVisibility;
+    overwriteId?: number;
+  }) => Promise<void>;
   onRenamePreset: (preset: TrafficFilterPreset, nextName: string) => Promise<void>;
   onDuplicatePreset: (preset: TrafficFilterPreset) => Promise<void>;
   onDeletePreset: (preset: TrafficFilterPreset) => Promise<void>;
@@ -66,6 +77,8 @@ export function TrafficFilterStrip({
   filters,
   presets,
   activePreset,
+  currentUserId,
+  currentUserRole,
   tasks,
   onApplyPreset,
   onClearPresetSelection,
@@ -89,6 +102,7 @@ export function TrafficFilterStrip({
   const [saveOpen, setSaveOpen] = React.useState(false);
   const [saveName, setSaveName] = React.useState("");
   const [saveDesc, setSaveDesc] = React.useState("");
+  const [saveVisibility, setSaveVisibility] = React.useState<TrafficFilterPresetVisibility>("private");
   const [saveOverwrite, setSaveOverwrite] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
@@ -106,12 +120,16 @@ export function TrafficFilterStrip({
   const customPresets = React.useMemo(() => presets.filter((p) => !p.builtin), [presets]);
   const exclusionCount = countExclusions(filters);
   const exclusionChips = React.useMemo(() => buildExclusionChips(filters), [filters]);
+  const canCreatePreset = canCreateTrafficPreset(currentUserRole);
+  const canOverwriteActive = canEditTrafficPreset(activePreset, currentUserId, currentUserRole);
+  const isActiveOthersShared = Boolean(activePreset && !activePreset.builtin && !canOverwriteActive);
 
   const openSaveDialog = () => {
-    const canOverwrite = Boolean(activePreset && !activePreset.builtin);
-    setSaveOverwrite(canOverwrite);
-    setSaveName(canOverwrite && activePreset ? activePreset.name : "");
-    setSaveDesc(canOverwrite && activePreset ? activePreset.description : "");
+    const defaults = getSavePresetDialogDefaults(activePreset, currentUserId, currentUserRole);
+    setSaveOverwrite(defaults.overwrite);
+    setSaveName(defaults.name);
+    setSaveDesc(defaults.description);
+    setSaveVisibility(defaults.visibility);
     setSaveOpen(true);
   };
 
@@ -124,7 +142,8 @@ export function TrafficFilterStrip({
       await onSavePreset({
         name: trimmed,
         description: saveDesc.trim(),
-        overwriteId: saveOverwrite && activePreset && !activePreset.builtin ? activePreset.id : undefined,
+        visibility: saveVisibility,
+        overwriteId: saveOverwrite && canOverwriteActive && activePreset ? activePreset.id : undefined,
       });
       setSaveOpen(false);
     } finally {
@@ -219,18 +238,20 @@ export function TrafficFilterStrip({
                               )}
                             </div>
                           </button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            title="复制为自定义预设"
-                            aria-label={`复制预设 ${preset.name}`}
-                            onClick={() => {
-                              void onDuplicatePreset(preset);
-                            }}
-                          >
-                            <CopyIcon className="size-3" />
-                          </Button>
+                          {canCreatePreset && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title="复制为自定义预设"
+                              aria-label={`复制预设 ${preset.name}`}
+                              onClick={() => {
+                                void onDuplicatePreset(preset);
+                              }}
+                            >
+                              <CopyIcon className="size-3" />
+                            </Button>
+                          )}
                         </div>
                       );
                     })}
@@ -246,6 +267,11 @@ export function TrafficFilterStrip({
                   ) : (
                     customPresets.map((preset) => {
                       const isActive = activePreset?.id === preset.id;
+                      const editable = canEditTrafficPreset(preset, currentUserId, currentUserRole);
+                      let visibilityLabel = "私有";
+                      if (preset.visibility === "shared") {
+                        visibilityLabel = editable ? "共享" : "他人共享";
+                      }
                       return (
                         <div
                           key={preset.id}
@@ -264,51 +290,62 @@ export function TrafficFilterStrip({
                           >
                             <CheckIcon className={cn("size-3.5 shrink-0", isActive ? "opacity-100" : "opacity-0")} />
                             <div className="min-w-0 flex-1">
-                              <div className="truncate font-medium">{preset.name}</div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-medium">{preset.name}</span>
+                                <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                                  {visibilityLabel}
+                                </Badge>
+                              </div>
                               {preset.description && (
                                 <p className="truncate text-[11px] text-muted-foreground">{preset.description}</p>
                               )}
                             </div>
                           </button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            title="重命名"
-                            aria-label={`重命名预设 ${preset.name}`}
-                            onClick={() => {
-                              setRenameTarget(preset);
-                              setRenameValue(preset.name);
-                              setPresetOpen(false);
-                            }}
-                          >
-                            <PencilIcon className="size-3" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            title="复制预设"
-                            aria-label={`复制预设 ${preset.name}`}
-                            onClick={() => {
-                              void onDuplicatePreset(preset);
-                            }}
-                          >
-                            <CopyIcon className="size-3" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            className="text-destructive hover:text-destructive"
-                            title="删除预设"
-                            aria-label={`删除预设 ${preset.name}`}
-                            onClick={() => {
-                              void onDeletePreset(preset);
-                            }}
-                          >
-                            <Trash2Icon className="size-3" />
-                          </Button>
+                          {editable && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title="重命名"
+                              aria-label={`重命名预设 ${preset.name}`}
+                              onClick={() => {
+                                setRenameTarget(preset);
+                                setRenameValue(preset.name);
+                                setPresetOpen(false);
+                              }}
+                            >
+                              <PencilIcon className="size-3" />
+                            </Button>
+                          )}
+                          {canCreatePreset && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              title={editable ? "复制预设" : "另存为我的副本"}
+                              aria-label={`复制预设 ${preset.name}`}
+                              onClick={() => {
+                                void onDuplicatePreset(preset);
+                              }}
+                            >
+                              <CopyIcon className="size-3" />
+                            </Button>
+                          )}
+                          {editable && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              className="text-destructive hover:text-destructive"
+                              title="删除预设"
+                              aria-label={`删除预设 ${preset.name}`}
+                              onClick={() => {
+                                void onDeletePreset(preset);
+                              }}
+                            >
+                              <Trash2Icon className="size-3" />
+                            </Button>
+                          )}
                         </div>
                       );
                     })
@@ -334,16 +371,18 @@ export function TrafficFilterStrip({
             </PopoverContent>
           </Popover>
 
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-8 text-xs font-medium"
-            onClick={openSaveDialog}
-            data-testid="traffic-save-preset-btn"
-          >
-            保存预设
-          </Button>
+          {canCreatePreset && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 text-xs font-medium"
+              onClick={openSaveDialog}
+              data-testid="traffic-save-preset-btn"
+            >
+              {isActiveOthersShared ? "另存为副本" : "保存预设"}
+            </Button>
+          )}
 
           <span className="mx-0.5 h-5 w-px bg-border" aria-hidden="true" />
 
@@ -633,11 +672,11 @@ export function TrafficFilterStrip({
             <DialogHeader>
               <DialogTitle>保存流量筛选预设</DialogTitle>
               <DialogDescription>
-                将当前正向条件、排除规则、MIME 类型与范围开关保存到服务端，便于跨设备复用。
+                将当前筛选条件保存到服务端数据库；可分享网址默认不会包含搜索词与正文检索原文。
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-3 py-4">
-              {activePreset && !activePreset.builtin && (
+              {canOverwriteActive && activePreset && (
                 <div className="flex items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-xs">
                   <Checkbox
                     id="preset-overwrite-active"
@@ -648,14 +687,24 @@ export function TrafficFilterStrip({
                       if (next) {
                         setSaveName(activePreset.name);
                         setSaveDesc(activePreset.description);
+                        setSaveVisibility(activePreset.visibility);
                       } else {
                         setSaveName(`${activePreset.name} (副本)`);
+                        setSaveVisibility("private");
                       }
                     }}
                   />
                   <label htmlFor="preset-overwrite-active" className="cursor-pointer">
                     更新当前预设「{activePreset.name}」（取消勾选则另存为新预设）
                   </label>
+                </div>
+              )}
+              {isActiveOthersShared && activePreset && (
+                <div
+                  className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                  data-testid="preset-save-copy-notice"
+                >
+                  当前应用的是他人共享预设「{activePreset.name}」（只读），将默认另存为当前账号的新预设副本。
                 </div>
               )}
               <div className="space-y-1.5">
@@ -679,6 +728,40 @@ export function TrafficFilterStrip({
                   maxLength={500}
                 />
               </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="traffic-preset-visibility">共享范围</Label>
+                <Select
+                  value={saveVisibility}
+                  onValueChange={(v) => setSaveVisibility(v === "shared" ? "shared" : "private")}
+                >
+                  <SelectTrigger id="traffic-preset-visibility" data-testid="traffic-preset-visibility-select">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="private">仅当前账号可见（默认）</SelectItem>
+                    <SelectItem value="shared">工作区共享（实例内已登录用户可见）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-muted-foreground">
+                  {saveVisibility === "shared"
+                    ? "工作区共享预设对当前实例的其他已登录用户可见，仅创建者可修改或删除。"
+                    : "私有预设仅当前账号可见与管理，不会出现在其他账号的预设列表中。"}
+                </p>
+              </div>
+              {hasSensitiveTrafficFilterText(filters) && (
+                <div
+                  className={cn(
+                    "rounded-md border px-3 py-2 text-xs",
+                    saveVisibility === "shared"
+                      ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                      : "border-border bg-muted/40 text-muted-foreground",
+                  )}
+                >
+                  {saveVisibility === "shared"
+                    ? "注意：当前筛选包含搜索词或正文检索文本，选择「工作区共享」后这些文本将对当前实例的其他已登录用户可见（不会写入页面网址）。"
+                    : "当前筛选包含搜索词或正文检索文本：保存后会写入服务端数据库（仅当前账号可见），且默认不会写入可分享的页面网址。"}
+                </div>
+              )}
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setSaveOpen(false)} disabled={saving}>

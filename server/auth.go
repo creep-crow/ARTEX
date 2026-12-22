@@ -575,6 +575,17 @@ func (s *Server) clientIP(r *http.Request) string {
 	return peerStr
 }
 
+// requestAuthSubject returns the authenticated user identifier stored by requireAuth.
+func requestAuthSubject(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if actor, ok := actorFromContext(r.Context()); ok {
+		return strings.TrimSpace(actor.ID)
+	}
+	return ""
+}
+
 // extractToken reads the opaque session token from the artex_token HttpOnly
 // cookie or Authorization: Bearer header. Query-string credentials (?token=)
 // are intentionally never accepted to prevent credential leakage in URLs/logs.

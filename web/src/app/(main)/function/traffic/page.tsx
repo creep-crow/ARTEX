@@ -45,18 +45,20 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import {
   buildExclusionChips,
+  buildTrafficPageUrl,
+  clearDeletedPresetFromState,
   DEFAULT_TRAFFIC_FILTER_STATE,
   filterConfigToState,
   hasAnyTrafficFilter,
   normalizeTokenList,
   parseTrafficFiltersFromSearch,
-  serializeTrafficFiltersToSearch,
   stateToFilterConfig,
   type TrafficFilterState,
 } from "@/lib/traffic-filters";
@@ -67,6 +69,7 @@ import type {
   TrafficDetail,
   TrafficExchange,
   TrafficFilterPreset,
+  TrafficFilterPresetVisibility,
   TrafficHost,
   TrafficResp,
 } from "@/lib/types";
@@ -118,6 +121,7 @@ const SORT_STORAGE_KEY = "traffic-sort";
 const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
+  const currentUser = useCurrentUser();
   const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
   const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
@@ -309,15 +313,25 @@ export default function TrafficPage() {
       .then((r) => {
         if (!alive) return;
         setPresets(r.presets);
-        if (
-          !urlPresetAutoAppliedRef.current &&
-          initialFromUrl.presetId &&
-          !hasAnyTrafficFilter(initialFromUrl.filters)
-        ) {
+        if (!urlPresetAutoAppliedRef.current && initialFromUrl.presetId) {
+          urlPresetAutoAppliedRef.current = true;
           const found = r.presets.find((p) => p.id === initialFromUrl.presetId);
-          if (found) {
-            urlPresetAutoAppliedRef.current = true;
+          if (!found) {
+            // Scrub deleted or inaccessible preset IDs from the address bar.
+            setActivePresetId(null);
+          } else if (!hasAnyTrafficFilter(initialFromUrl.filters)) {
             applyFilterState(filterConfigToState(found.filters), found.id);
+          } else if (!initialFromUrl.filters.query && !initialFromUrl.filters.body) {
+            const presetQ = (found.filters.q ?? "").trim();
+            const presetBody = (found.filters.body ?? "").trim();
+            if (presetQ) {
+              setQuery(presetQ);
+              setQueryQ(presetQ);
+            }
+            if (presetBody) {
+              setBody(presetBody);
+              setBodyQ(presetBody);
+            }
           }
         }
       })
@@ -341,12 +355,10 @@ export default function TrafficPage() {
   // query parameters via replaceState (no history spam).
   React.useEffect(() => {
     if (typeof window === "undefined" || !tabHydrated) return;
-    const params = new URLSearchParams(serializeTrafficFiltersToSearch(currentFilterState, activePresetId));
-    if (activeTab === "rules") {
-      params.set("tab", "rules");
-    }
-    const qs = params.toString();
-    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+    const nextUrl = buildTrafficPageUrl(window.location.pathname, currentFilterState, activePresetId, {
+      tab: activeTab,
+      hash: window.location.hash,
+    });
     const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (nextUrl !== currentUrl) {
       window.history.replaceState(null, "", nextUrl);
@@ -362,7 +374,12 @@ export default function TrafficPage() {
   );
 
   const handleSavePreset = React.useCallback(
-    async (input: { name: string; description: string; overwriteId?: number }) => {
+    async (input: {
+      name: string;
+      description: string;
+      visibility: TrafficFilterPresetVisibility;
+      overwriteId?: number;
+    }) => {
       const filtersPayload = stateToFilterConfig({
         ...currentFilterState,
         host: host.trim(),
@@ -377,6 +394,7 @@ export default function TrafficPage() {
           const updated = await api.updateTrafficPreset(input.overwriteId, {
             name: input.name,
             description: input.description,
+            visibility: input.visibility,
             filters: filtersPayload,
           });
           setPresets((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
@@ -386,6 +404,7 @@ export default function TrafficPage() {
           const created = await api.createTrafficPreset({
             name: input.name,
             description: input.description,
+            visibility: input.visibility,
             filters: filtersPayload,
           });
           setPresets((prev) => [...prev, created]);
@@ -422,6 +441,7 @@ export default function TrafficPage() {
         const created = await api.createTrafficPreset({
           name: candidate,
           description: preset.description,
+          visibility: "private",
           filters: preset.filters,
         });
         setPresets((prev) => [...prev, created]);
@@ -439,13 +459,25 @@ export default function TrafficPage() {
       try {
         await api.deleteTrafficPreset(preset.id);
         setPresets((prev) => prev.filter((p) => p.id !== preset.id));
-        if (activePresetId === preset.id) setActivePresetId(null);
+        const liveState: TrafficFilterState = {
+          ...currentFilterState,
+          host: host.trim(),
+          query: query.trim(),
+          body: body.trim(),
+          path: path.trim(),
+          respMin: respMin.trim(),
+          respMax: respMax.trim(),
+        };
+        const next = clearDeletedPresetFromState(liveState, activePresetId, preset);
+        if (next.presetId !== activePresetId || next.filters !== liveState) {
+          applyFilterState(next.filters, next.presetId);
+        }
         toast.success(`已删除预设「${preset.name}」`);
       } catch (e) {
         toast.error(`删除预设失败：${(e as Error).message}`);
       }
     },
-    [activePresetId],
+    [activePresetId, applyFilterState, body, currentFilterState, host, path, query, respMax, respMin],
   );
 
   const handleToggleMimeType = React.useCallback((mime: string) => {
@@ -1020,9 +1052,11 @@ export default function TrafficPage() {
 
           {/* Preset & Scope strip */}
           <TrafficFilterStrip
-            filters={currentFilterState}
+            filters={{ ...currentFilterState, query: query.trim(), body: body.trim() }}
             presets={presets}
             activePreset={activePreset}
+            currentUserId={currentUser.id}
+            currentUserRole={currentUser.role}
             tasks={tasks}
             onApplyPreset={handleApplyPreset}
             onClearPresetSelection={() => setActivePresetId(null)}

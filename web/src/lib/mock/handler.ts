@@ -38,6 +38,7 @@ import type {
   TrafficEvidenceSnapshot,
   TrafficFilterConfig,
   TrafficFilterPreset,
+  TrafficFilterPresetVisibility,
 } from "../types";
 import * as D from "./data";
 
@@ -197,6 +198,7 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "隐藏静态资源",
     description: "隐藏图片、样式表、字体和音视频等静态资源",
     builtin: true,
+    visibility: "shared",
     filters: { hide_static: true },
     created_at: nowISO,
     updated_at: nowISO,
@@ -207,6 +209,7 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "JSON API 流量",
     description: "聚焦 JSON 接口响应并隐藏静态资源",
     builtin: true,
+    visibility: "shared",
     filters: { hide_static: true, mime_types: ["json"] },
     created_at: nowISO,
     updated_at: nowISO,
@@ -216,6 +219,8 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     name: "目标 API 排查",
     description: "范围内接口排查视图",
     builtin: false,
+    owner: "usr-mock-admin",
+    visibility: "private",
     filters: {
       in_scope: true,
       hide_static: true,
@@ -226,8 +231,23 @@ const mockTrafficPresets: TrafficFilterPreset[] = [
     created_at: nowISO,
     updated_at: nowISO,
   },
+  {
+    id: 4,
+    name: "团队共享 API 视图",
+    description: "其他操作员共享的接口排查预设",
+    builtin: false,
+    owner: "usr-mock-alice",
+    visibility: "shared",
+    filters: {
+      hide_static: true,
+      mime_types: ["json"],
+      exclude_status: ["304"],
+    },
+    created_at: nowISO,
+    updated_at: nowISO,
+  },
 ];
-let nextMockTrafficPresetId = 4;
+let nextMockTrafficPresetId = 5;
 
 function mockMatchesMime(contentType: string, token: string): boolean {
   const ct = (contentType || "").toLowerCase();
@@ -2896,12 +2916,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
   }
   if (path === "/traffic/presets" && m === "GET") {
-    return { presets: structuredClone(mockTrafficPresets) };
+    return {
+      presets: structuredClone(
+        mockTrafficPresets.filter((p) => p.builtin || p.visibility === "shared" || p.owner === mockAdminUser.id),
+      ),
+    };
   }
   if (path === "/traffic/presets" && m === "POST") {
     const name = String(b.name ?? "").trim();
     if (!name) throw new Error("name is required");
-    if (mockTrafficPresets.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+    const nkey = name.toLowerCase();
+    const rawVis = String(b.visibility ?? "private")
+      .trim()
+      .toLowerCase();
+    const visibility: TrafficFilterPresetVisibility = rawVis === "shared" ? "shared" : "private";
+    const conflicts = mockTrafficPresets.some((p) => {
+      if (p.name.toLowerCase() !== nkey) return false;
+      if (p.builtin) return true;
+      if (p.owner === mockAdminUser.id) return true;
+      if (visibility === "shared" && p.visibility === "shared") return true;
+      return false;
+    });
+    if (conflicts) {
       throw new Error("预设名称已存在");
     }
     const ts = new Date().toISOString();
@@ -2910,6 +2946,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       name,
       description: String(b.description ?? "").trim(),
       builtin: false,
+      owner: mockAdminUser.id,
+      visibility,
       filters: (b.filters as TrafficFilterConfig) ?? {},
       created_at: ts,
       updated_at: ts,
@@ -2922,16 +2960,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const idx = mockTrafficPresets.findIndex((p) => p.id === id);
     if (idx < 0) throw new Error("traffic filter preset not found");
     if (mockTrafficPresets[idx].builtin) throw new Error("内置预设不可修改或删除，可复制后自定义");
+    if (mockTrafficPresets[idx].owner !== mockAdminUser.id) {
+      if (mockTrafficPresets[idx].visibility === "private") throw new Error("traffic filter preset not found");
+      throw new Error("无权修改或删除他人的共享预设");
+    }
     if (m === "PATCH") {
-      if (b.name !== undefined) {
-        const nextName = String(b.name).trim();
-        if (!nextName) throw new Error("name is required");
-        if (mockTrafficPresets.some((p) => p.id !== id && p.name.toLowerCase() === nextName.toLowerCase())) {
-          throw new Error("预设名称已存在");
-        }
-        mockTrafficPresets[idx].name = nextName;
+      const nextVis: TrafficFilterPresetVisibility =
+        b.visibility !== undefined
+          ? String(b.visibility).trim().toLowerCase() === "shared"
+            ? "shared"
+            : "private"
+          : mockTrafficPresets[idx].visibility;
+      const nextName = b.name !== undefined ? String(b.name).trim() : mockTrafficPresets[idx].name;
+      if (!nextName) throw new Error("name is required");
+      const nkey = nextName.toLowerCase();
+      const conflicts = mockTrafficPresets.some((p) => {
+        if (p.id === id || p.name.toLowerCase() !== nkey) return false;
+        if (p.builtin) return true;
+        if (p.owner === mockAdminUser.id) return true;
+        if (nextVis === "shared" && p.visibility === "shared") return true;
+        return false;
+      });
+      if (conflicts) {
+        throw new Error("预设名称已存在");
       }
+      mockTrafficPresets[idx].name = nextName;
       if (b.description !== undefined) mockTrafficPresets[idx].description = String(b.description).trim();
+      mockTrafficPresets[idx].visibility = nextVis;
       if (b.filters !== undefined) mockTrafficPresets[idx].filters = b.filters as TrafficFilterConfig;
       mockTrafficPresets[idx].updated_at = new Date().toISOString();
       return structuredClone(mockTrafficPresets[idx]);
@@ -2941,40 +2996,37 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       return { deleted: id };
     }
   }
-  if (path === "/traffic") {
+  if (path === "/traffic" || (path === "/traffic/query" && m === "POST")) {
+    const isPost = path === "/traffic/query" && m === "POST";
+    const readStr = (key: string) => (isPost ? String(b[key] ?? "") : (q.get(key) ?? ""));
+    const readBool = (key: string) =>
+      isPost ? Boolean(b[key]) : ["1", "true"].includes((q.get(key) ?? "").toLowerCase());
+    const readList = (key: string, lower = false) => {
+      const raw = isPost
+        ? Array.isArray(b[key])
+          ? (b[key] as unknown[]).map((x) => String(x ?? ""))
+          : []
+        : q.getAll(key);
+      return raw
+        .flatMap((x) => x.split(","))
+        .map((x) => (lower ? x.trim().toLowerCase() : x.trim()))
+        .filter(Boolean);
+    };
+
     const all = D.traffic.exchanges ?? [];
-    const hostNeedle = (q.get("host") ?? "").trim().toLowerCase();
-    const methodNeedle = (q.get("method") ?? "").trim().toUpperCase();
-    const pathNeedle = (q.get("path") ?? "").trim().toLowerCase();
-    const qNeedle = (q.get("q") ?? "").trim().toLowerCase();
-    const statusNeedle = (q.get("status") ?? "").trim().toLowerCase();
-    const mimes = q
-      .getAll("mime")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const hideStatic = ["1", "true"].includes((q.get("hide_static") ?? "").toLowerCase());
-    const inScope = ["1", "true"].includes((q.get("in_scope") ?? "").toLowerCase());
-    const excludeHosts = q
-      .getAll("exclude_host")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const excludePaths = q
-      .getAll("exclude_path")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim().toLowerCase())
-      .filter(Boolean);
-    const excludeStatus = q
-      .getAll("exclude_status")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
-    const excludeMimes = q
-      .getAll("exclude_mime")
-      .flatMap((x) => x.split(","))
-      .map((x) => x.trim())
-      .filter(Boolean);
+    const hostNeedle = readStr("host").trim().toLowerCase();
+    const methodNeedle = readStr("method").trim().toUpperCase();
+    const pathNeedle = readStr("path").trim().toLowerCase();
+    const qNeedle = readStr("q").trim().toLowerCase();
+    const bodyNeedle = readStr("body").trim().toLowerCase();
+    const statusNeedle = readStr("status").trim().toLowerCase();
+    const mimes = readList("mime");
+    const hideStatic = readBool("hide_static");
+    const inScope = readBool("in_scope");
+    const excludeHosts = readList("exclude_host", true);
+    const excludePaths = readList("exclude_path", true);
+    const excludeStatus = readList("exclude_status");
+    const excludeMimes = readList("exclude_mime");
 
     const filtered = all.filter((item) => {
       if (hostNeedle && !item.host.toLowerCase().includes(hostNeedle)) return false;
@@ -2986,6 +3038,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         !`${item.host} ${item.method} ${item.url} ${item.content_type} ${item.status}`.toLowerCase().includes(qNeedle)
       ) {
         return false;
+      }
+      if (bodyNeedle) {
+        const corpus = `${item.host} ${item.url} ${item.content_type}`.toLowerCase();
+        if (!corpus.includes(bodyNeedle)) return false;
       }
       if (mimes.length > 0 && !mimes.some((tok) => mockMatchesMime(item.content_type, tok))) return false;
       if (
@@ -3004,8 +3060,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       if (excludeMimes.some((em) => mockMatchesMime(item.content_type, em))) return false;
       return true;
     });
-    const page = Number(q.get("page") ?? "0") || 0;
-    const size = Number(q.get("size") ?? "50") || 50;
+    const page = isPost ? Number(b.page ?? 0) || 0 : Number(q.get("page") ?? "0") || 0;
+    const size = isPost ? Number(b.size ?? 50) || 50 : Number(q.get("size") ?? "50") || 50;
     return {
       ...D.traffic,
       enabled: mockSettings.traffic_capture,

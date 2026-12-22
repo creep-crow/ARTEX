@@ -1027,12 +1027,16 @@ export interface TrafficFilterConfig {
   exclude_mimes?: string[];
 }
 
+export type TrafficFilterPresetVisibility = "private" | "shared";
+
 export interface TrafficFilterPreset {
   id: number;
   key?: string;
   name: string;
   description: string;
   builtin: boolean;
+  owner?: string;
+  visibility: TrafficFilterPresetVisibility;
   filters: TrafficFilterConfig;
   created_at: string;
   updated_at: string;
