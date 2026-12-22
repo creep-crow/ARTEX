@@ -5,8 +5,6 @@ import * as React from "react";
 import {
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   DownloadIcon,
   EraserIcon,
   FilterXIcon,
@@ -39,6 +37,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
+import { CompactPagination } from "@/components/ui/pagination";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -952,7 +951,7 @@ export default function TrafficPage() {
               />
             </div>
             <Select value={method} onValueChange={setMethod}>
-              <SelectTrigger size="sm" className="w-32">
+              <SelectTrigger size="sm" aria-label="按 HTTP 方法筛选" className="w-32">
                 <SelectValue placeholder="方法" />
               </SelectTrigger>
               <SelectContent>
@@ -964,45 +963,17 @@ export default function TrafficPage() {
                 ))}
               </SelectContent>
             </Select>
-            <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-              <SelectTrigger size="sm" className="w-28">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {PAGE_SIZES.map((n) => (
-                  <SelectItem key={n} value={String(n)}>
-                    {n} / 页
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-              <span className="tabular-nums">
-                {rangeStart}–{rangeEnd} / {total}
-              </span>
-              <Button
-                variant="outline"
-                size="icon"
-                className="size-8"
-                disabled={page <= 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-              >
-                <ChevronLeftIcon />
-              </Button>
-              <span className="tabular-nums">
-                {page + 1} / {pageCount}
-              </span>
-              <Button
-                variant="outline"
-                size="icon"
-                className="size-8"
-                disabled={page + 1 >= pageCount}
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-              >
-                <ChevronRightIcon />
-              </Button>
-            </div>
+            <CompactPagination
+              page={page}
+              pageCount={pageCount}
+              rangeStart={rangeStart}
+              rangeEnd={rangeEnd}
+              total={total}
+              onPageChange={setPage}
+              pageSize={size}
+              pageSizes={PAGE_SIZES}
+              onPageSizeChange={setSize}
+            />
           </div>
 
           {/* Preset & Scope strip */}
@@ -1047,7 +1018,7 @@ export default function TrafficPage() {
                 />
               </div>
               <Select value={statusFilter} onValueChange={setStatusFilter}>
-                <SelectTrigger size="sm" className="w-28 bg-background">
+                <SelectTrigger size="sm" aria-label="按状态码筛选" className="w-28 bg-background">
                   <SelectValue placeholder="状态码" />
                 </SelectTrigger>
                 <SelectContent>

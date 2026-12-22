@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Switch as SwitchPrimitive } from "radix-ui"
 
+import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 
 function Switch({
@@ -12,6 +13,13 @@ function Switch({
 }: React.ComponentProps<typeof SwitchPrimitive.Root> & {
   size?: "sm" | "default"
 }) {
+  if (process.env.NODE_ENV !== "production" && !hasAccessibleNameProps(props)) {
+    warnMissingAccessibleName(
+      "Switch",
+      'Provide "aria-label", "aria-labelledby", or an "id" paired with <Label htmlFor>.'
+    )
+  }
+
   return (
     <SwitchPrimitive.Root
       data-slot="switch"

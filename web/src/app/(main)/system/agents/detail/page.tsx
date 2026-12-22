@@ -22,7 +22,8 @@ function AgentDetailInner() {
       <div className="flex items-center gap-2">
         <Button asChild variant="ghost" size="icon-sm">
           <Link href="/system/agents">
-            <ArrowLeftIcon className="size-4" />
+            <ArrowLeftIcon className="size-4" aria-hidden="true" />
+            <span className="sr-only">返回 Agent 列表</span>
           </Link>
         </Button>
         <div>

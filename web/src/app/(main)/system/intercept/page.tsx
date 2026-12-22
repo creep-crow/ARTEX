@@ -805,6 +805,7 @@ export default function InterceptPage() {
                           </TableCell>
                           <TableCell className="text-center">
                             <Switch
+                              aria-label={`启用规则：${rule.name || rule.pattern}`}
                               checked={rule.enabled && !isRevoked}
                               disabled={isRevoked}
                               onCheckedChange={(next) =>
