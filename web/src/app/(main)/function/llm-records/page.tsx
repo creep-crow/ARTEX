@@ -21,7 +21,7 @@ import { Input } from "@/components/ui/input";
 import { CompactPagination } from "@/components/ui/pagination";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TableRowTrigger } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { formatTimestamp, formatTokens } from "@/lib/format";
 import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
@@ -372,13 +372,15 @@ export default function LLMRecordsPage() {
                   </TableRow>
                 ) : (
                   records.map((rec) => (
-                    <TableRow
-                      key={rec.id}
-                      className={cn("cursor-pointer", selected?.id === rec.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(rec)}
-                    >
+                    <TableRow key={rec.id} className={cn(selected?.id === rec.id && "bg-accent hover:bg-accent")}>
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
+                        <TableRowTrigger
+                          onClick={() => setSelected(rec)}
+                          aria-label={`查看 LLM 调用 #${rec.id}（${rec.model || rec.profile_name || "未知模型"}）详情`}
+                          className="text-xs text-muted-foreground tabular-nums"
+                        >
+                          {formatTimestamp(rec.ts, { style: "zh-short-sec" })}
+                        </TableRowTrigger>
                       </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">
                         {rec.task_id ? `#${rec.task_id}` : "Unassigned"}

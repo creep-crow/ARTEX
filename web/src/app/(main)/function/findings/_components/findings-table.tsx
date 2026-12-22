@@ -163,8 +163,8 @@ export function FindingsTable({
           const retest = f.finding_id ? activeRetests[f.finding_id] : undefined;
           return (
             <React.Fragment key={rowKey}>
-              <TableRow className="cursor-pointer" onClick={() => onToggleRow(f)}>
-                <TableCell onClick={(e) => e.stopPropagation()}>
+              <TableRow>
+                <TableCell className="relative z-10">
                   {f.finding_id && (
                     <Checkbox
                       checked={selectedIds.has(f.finding_id)}
@@ -173,7 +173,7 @@ export function FindingsTable({
                     />
                   )}
                 </TableCell>
-                <TableCell onClick={(e) => e.stopPropagation()}>
+                <TableCell>
                   <Button
                     type="button"
                     variant="ghost"
@@ -185,7 +185,7 @@ export function FindingsTable({
                         : `展开漏洞「${f.name || f.vulnclass || "未分类"}」详情`
                     }
                     onClick={() => onToggleRow(f)}
-                    className="text-muted-foreground"
+                    className="text-muted-foreground after:absolute after:inset-0 after:content-['']"
                   >
                     <ChevronRightIcon
                       className={cn("size-4 transition-transform", open && "rotate-90")}
@@ -201,8 +201,7 @@ export function FindingsTable({
                     {f.finding_id ? (
                       <Link
                         href={`/function/findings/detail?id=${f.finding_id}`}
-                        onClick={(e) => e.stopPropagation()}
-                        className="truncate font-medium hover:text-primary hover:underline"
+                        className="relative z-10 truncate font-medium hover:text-primary hover:underline"
                         title="查看发现详情"
                       >
                         {f.name || f.vulnclass || "未分类"}
@@ -234,7 +233,7 @@ export function FindingsTable({
                     <span className="text-muted-foreground">—</span>
                   )}
                 </TableCell>
-                <TableCell onClick={(e) => e.stopPropagation()}>
+                <TableCell className="relative z-10">
                   {f.finding_id ? (
                     <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
                       <SelectTrigger
@@ -260,8 +259,7 @@ export function FindingsTable({
                   {f.task_id ? (
                     <Link
                       href={`/function/tasks/detail?id=${f.task_id}`}
-                      onClick={(e) => e.stopPropagation()}
-                      className="inline-flex max-w-full items-center gap-1 text-primary hover:underline"
+                      className="relative z-10 inline-flex max-w-full items-center gap-1 text-primary hover:underline"
                       title={f.task_description}
                     >
                       <span className="truncate">{f.task_description}</span>
@@ -274,7 +272,7 @@ export function FindingsTable({
                 <TableCell className="text-xs text-muted-foreground tabular-nums">
                   {formatTimestamp(f.ts, { style: "zh-short" })}
                 </TableCell>
-                <TableCell onClick={(e) => e.stopPropagation()}>
+                <TableCell className="relative z-10">
                   <div className="flex items-center gap-1">
                     {retest ? (
                       <Button asChild size="sm" variant="ghost">

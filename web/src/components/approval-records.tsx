@@ -70,7 +70,7 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
   return href ? (
     <a
       href={href}
-      className="text-primary underline-offset-4 hover:underline"
+      className="relative z-10 text-primary underline-offset-4 hover:underline"
       aria-label={`定位审批 #${row.id} 的来源：${label}`}
       aria-busy={locating}
       onClick={async (e) => {
@@ -637,22 +637,17 @@ function ApprovalTable({
           const panelID = `${prefix}-${row.id}`;
           return (
             <React.Fragment key={row.id}>
-              <TableRow
-                data-state={open ? "selected" : undefined}
-                className="cursor-pointer"
-                onClick={() => toggle(row.id)}
-              >
+              <TableRow data-state={open ? "selected" : undefined}>
                 <TableCell>
                   <Button
+                    type="button"
                     variant="ghost"
                     size="icon-sm"
                     aria-label={`${open ? "收起" : "展开"}审批 #${row.id}`}
                     aria-expanded={open}
                     aria-controls={open ? panelID : undefined}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      toggle(row.id);
-                    }}
+                    className="after:absolute after:inset-0 after:content-['']"
+                    onClick={() => toggle(row.id)}
                   >
                     {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
                   </Button>

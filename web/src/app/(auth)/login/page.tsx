@@ -24,7 +24,7 @@ export default function LoginPage() {
   const [agreed, setAgreed] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [readToEnd, setReadToEnd] = useState(false);
-  const termsBodyRef = useRef<HTMLDivElement>(null);
+  const termsBodyRef = useRef<HTMLElement>(null);
 
   // 滚动到条款底部（含无需滚动即可完整展示的情况）方可点击「同意」。
   function handleTermsScroll() {
@@ -150,18 +150,24 @@ export default function LoginPage() {
                 onCheckedChange={(v) => setAgreed(v === true)}
                 className="mt-0.5"
               />
-              <Label htmlFor="agree-terms" className="text-sm font-normal leading-relaxed text-muted-foreground">
-                我已阅读并同意
+              <div className="text-muted-foreground text-sm leading-relaxed">
+                <Label htmlFor="agree-terms" className="inline font-normal">
+                  我已阅读并同意
+                </Label>
                 <button
                   type="button"
                   onClick={() => setTermsOpen(true)}
-                  className="mx-0.5 font-medium text-primary underline-offset-4 hover:underline"
+                  className="mx-0.5 rounded-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   《使用须知》
                 </button>
-              </Label>
+              </div>
             </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
+            {error && (
+              <p role="alert" className="text-destructive text-sm">
+                {error}
+              </p>
+            )}
             <Button type="submit" className="w-full" disabled={loading || !username.trim() || !password || !agreed}>
               {loading ? "登录中..." : "登录"}
             </Button>
@@ -183,10 +189,13 @@ export default function LoginPage() {
             </div>
           </DialogHeader>
 
-          <div
+          <section
             ref={termsBodyRef}
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable terms region must be keyboard focusable (WCAG 2.1.1)
+            tabIndex={0}
+            aria-label="ARTEX 使用须知与免责声明正文"
             onScroll={handleTermsScroll}
-            className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground"
+            className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-muted-foreground text-sm leading-relaxed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <p className="rounded-lg border bg-muted/40 p-3 text-foreground/80">
               本《使用须知与免责声明》（以下简称"本声明"）是您与 ARTEX
@@ -307,7 +316,7 @@ export default function LoginPage() {
                 作者有权根据法律法规或项目发展需要不时更新本声明，更新后的版本将随项目发布并自公布之日起生效；您继续使用本软件即视为接受修订后的条款。在法律允许的范围内，本声明的最终解释权归项目作者所有。若本声明任一条款被认定为无效，不影响其余条款的效力。
               </p>
             </section>
-          </div>
+          </section>
 
           <DialogFooter className="mx-0 mb-0 flex-col items-stretch gap-2 rounded-b-xl px-6 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-xs text-muted-foreground">

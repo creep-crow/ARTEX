@@ -32,6 +32,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
@@ -956,20 +957,10 @@ export default function LLMPage() {
             {profiles.map((p) => {
               const h = healthOf(p, health.get(p.id));
               return (
-                // biome-ignore lint/a11y/useSemanticElements: 卡片内含自己的操作按钮，用原生 <button> 会造成按钮嵌套（非法 HTML）
                 <Card
                   key={p.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => openEditor(p)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      openEditor(p);
-                    }
-                  }}
                   className={cn(
-                    "cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30",
+                    "relative gap-0 py-4 transition-colors focus-within:border-foreground/30 hover:border-foreground/30",
                     p.is_default && "border-amber-400/50 bg-amber-400/5",
                   )}
                 >
@@ -983,13 +974,39 @@ export default function LLMPage() {
                       />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="truncate font-medium text-sm">{p.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => openEditor(p)}
+                            className="min-w-0 cursor-pointer truncate rounded-sm text-left font-medium text-sm after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                          >
+                            {p.name}
+                          </button>
                           <Badge variant="outline" className="uppercase">
                             {p.format}
                           </Badge>
-                          <Badge variant={h.variant} className={cn("ml-auto", h.cls)} title={h.hint}>
-                            {h.label}
-                          </Badge>
+                          {h.hint ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge
+                                  asChild
+                                  variant={h.variant}
+                                  className={cn(
+                                    "relative z-10 ml-auto cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    h.cls,
+                                  )}
+                                >
+                                  <button type="button">{h.label}</button>
+                                </Badge>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-xs whitespace-pre-wrap break-words">
+                                {h.hint}
+                              </TooltipContent>
+                            </Tooltip>
+                          ) : (
+                            <Badge variant={h.variant} className={cn("ml-auto", h.cls)}>
+                              {h.label}
+                            </Badge>
+                          )}
                         </div>
                         <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
                       </div>
@@ -1010,29 +1027,25 @@ export default function LLMPage() {
                         (p.pool_exclude ? <span>不参与轮询</span> : <span>优先级 {p.priority ?? 0}</span>)}
                     </div>
 
-                    <div className="mt-1 flex gap-2">
+                    <div className="relative z-10 mt-1 flex gap-2">
                       <Button
                         size="sm"
                         variant="outline"
                         className="flex-1"
                         disabled={p.is_default}
-                        onClick={(e) => {
-                          e.stopPropagation();
+                        onClick={() => {
                           void activate(p.id, p.name);
                         }}
-                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         {p.is_default ? "已激活" : "设为激活"}
                       </Button>
                       <Button
                         size="icon"
                         variant="outline"
-                        aria-label="删除配置"
-                        onClick={(e) => {
-                          e.stopPropagation();
+                        aria-label={`删除配置 ${p.name}`}
+                        onClick={() => {
                           void remove(p);
                         }}
-                        onKeyDown={(e) => e.stopPropagation()}
                       >
                         <Trash2Icon className="text-destructive" />
                       </Button>

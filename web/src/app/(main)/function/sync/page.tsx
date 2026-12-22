@@ -322,31 +322,61 @@ function SyncWorkbench() {
       );
     }
     if (dimension === "project") {
-      return projects.map((p) => (
-        <TableRow key={p.id} className="cursor-pointer" onClick={() => toggle(p.id)}>
-          <TableCell onClick={(e) => e.stopPropagation()}>
-            <Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
-          </TableCell>
-          <TableCell className="font-medium">{p.name}</TableCell>
-          <TableCell>{p.tag ? <Badge variant="secondary">{p.tag}</Badge> : "—"}</TableCell>
-          <TableCell className="text-right">{p.AssetCount ?? 0}</TableCell>
-        </TableRow>
-      ));
+      return projects.map((p) => {
+        const checkboxId = `sync-project-${p.id}`;
+        return (
+          <TableRow key={p.id}>
+            <TableCell className="relative z-10">
+              <Checkbox
+                id={checkboxId}
+                aria-label={`选择项目 ${p.name}`}
+                checked={selected.has(p.id)}
+                onCheckedChange={() => toggle(p.id)}
+              />
+            </TableCell>
+            <TableCell className="font-medium">
+              <label
+                htmlFor={checkboxId}
+                className="block cursor-pointer after:absolute after:inset-0 after:content-['']"
+              >
+                {p.name}
+              </label>
+            </TableCell>
+            <TableCell>{p.tag ? <Badge variant="secondary">{p.tag}</Badge> : "—"}</TableCell>
+            <TableCell className="text-right">{p.AssetCount ?? 0}</TableCell>
+          </TableRow>
+        );
+      });
     }
-    return tasks.map((t) => (
-      <TableRow key={t.id} className="cursor-pointer" onClick={() => toggle(t.name)}>
-        <TableCell onClick={(e) => e.stopPropagation()}>
-          <Checkbox checked={selected.has(t.name)} onCheckedChange={() => toggle(t.name)} />
-        </TableCell>
-        <TableCell className="font-medium">{t.name}</TableCell>
-        <TableCell>
-          <Badge variant={t.progress === 100 ? "secondary" : "outline"}>
-            {t.progress != null ? `${t.progress}%` : "—"}
-          </Badge>
-        </TableCell>
-        <TableCell className="text-muted-foreground text-xs">{t.endTime || t.creatTime || "—"}</TableCell>
-      </TableRow>
-    ));
+    return tasks.map((t) => {
+      const checkboxId = `sync-task-${t.id}`;
+      return (
+        <TableRow key={t.id}>
+          <TableCell className="relative z-10">
+            <Checkbox
+              id={checkboxId}
+              aria-label={`选择任务 ${t.name}`}
+              checked={selected.has(t.name)}
+              onCheckedChange={() => toggle(t.name)}
+            />
+          </TableCell>
+          <TableCell className="font-medium">
+            <label
+              htmlFor={checkboxId}
+              className="block cursor-pointer after:absolute after:inset-0 after:content-['']"
+            >
+              {t.name}
+            </label>
+          </TableCell>
+          <TableCell>
+            <Badge variant={t.progress === 100 ? "secondary" : "outline"}>
+              {t.progress != null ? `${t.progress}%` : "—"}
+            </Badge>
+          </TableCell>
+          <TableCell className="text-muted-foreground text-xs">{t.endTime || t.creatTime || "—"}</TableCell>
+        </TableRow>
+      );
+    });
   };
 
   return (
