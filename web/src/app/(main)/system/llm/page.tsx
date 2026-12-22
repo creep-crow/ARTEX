@@ -32,6 +32,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -980,9 +981,29 @@ export default function LLMPage() {
                           <Badge variant="outline" className="uppercase">
                             {p.format}
                           </Badge>
-                          <Badge variant={h.variant} className={cn("ml-auto", h.cls)} title={h.hint}>
-                            {h.label}
-                          </Badge>
+                          {h.hint ? (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Badge
+                                  asChild
+                                  variant={h.variant}
+                                  className={cn(
+                                    "relative z-10 ml-auto cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+                                    h.cls,
+                                  )}
+                                >
+                                  <button type="button">{h.label}</button>
+                                </Badge>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-xs whitespace-pre-wrap break-words">
+                                {h.hint}
+                              </TooltipContent>
+                            </Tooltip>
+                          ) : (
+                            <Badge variant={h.variant} className={cn("ml-auto", h.cls)}>
+                              {h.label}
+                            </Badge>
+                          )}
                         </div>
                         <code className="mt-1 block truncate font-mono text-muted-foreground text-xs">{p.model}</code>
                       </div>
