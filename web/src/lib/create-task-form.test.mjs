@@ -3,6 +3,10 @@ import {
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
   isCurrentDraftSession,
+  normalizePlanHeartbeatMinutes,
+  normalizePlanHeartbeatSeconds,
+  normalizeTaskTimeoutMinutes,
+  normalizeTaskTimeoutSeconds,
   UPLOAD_MARKER,
   validateCreateTaskFields,
 } from "./create-task-form.ts";
@@ -91,7 +95,48 @@ test("countExecutionModelOverrides ignores defaults and counts active overrides"
   );
 });
 
-test("isCurrentDraftSession rejects stale uploads after draft reset or cancel", () => {
+test("normalizeTaskTimeout and normalizePlanHeartbeat clamp and floor consistently for submission and override counts", () => {
+  assert.equal(normalizeTaskTimeoutMinutes(""), 0);
+  assert.equal(normalizeTaskTimeoutMinutes("0.5"), 0);
+  assert.equal(normalizeTaskTimeoutMinutes("-10"), 0);
+  assert.equal(normalizeTaskTimeoutMinutes("Infinity"), 0);
+  assert.equal(normalizeTaskTimeoutMinutes("45.9"), 45);
+  assert.equal(normalizeTaskTimeoutSeconds("45.9"), 45 * 60);
+
+  assert.equal(normalizePlanHeartbeatMinutes(""), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("0"), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("-5"), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("5"), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("10.9"), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("Infinity"), 10);
+  assert.equal(normalizePlanHeartbeatMinutes("15.7"), 15);
+  assert.equal(normalizePlanHeartbeatSeconds("5"), 600);
+  assert.equal(normalizePlanHeartbeatSeconds("15.7"), 15 * 60);
+
+  assert.equal(
+    countExecutionModelOverrides({
+      llmProfileIDs: [],
+      timeoutMin: "0.5",
+      heartbeatMin: "5",
+      seedFirstIntent: false,
+      coverageEnabled: true,
+    }),
+    0,
+  );
+
+  assert.equal(
+    countExecutionModelOverrides({
+      llmProfileIDs: [],
+      timeoutMin: "",
+      heartbeatMin: "10.9",
+      seedFirstIntent: false,
+      coverageEnabled: true,
+    }),
+    0,
+  );
+});
+
+test("isCurrentDraftSession rejects stale uploads and create responses after draft reset or cancel", () => {
   assert.equal(isCurrentDraftSession(1, 1), true);
   assert.equal(isCurrentDraftSession(2, 1), false);
 });

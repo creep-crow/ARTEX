@@ -5,10 +5,35 @@ import type { AssetInterceptRuleInput, ChatAttachment, ProxyRewriteRuleInput } f
 export const UPLOAD_MARKER = "【上传文件（绝对路径）】";
 
 export const DEFAULT_PLAN_HEARTBEAT_MINUTES = 10;
+export const MIN_PLAN_HEARTBEAT_MINUTES = DEFAULT_PLAN_HEARTBEAT_MINUTES;
 
 export interface CreateTaskFieldErrors {
   description?: string;
   goal?: string;
+}
+
+export function normalizeTaskTimeoutMinutes(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(0, Math.floor(parsed));
+}
+
+export function normalizeTaskTimeoutSeconds(raw: string): number {
+  return normalizeTaskTimeoutMinutes(raw) * 60;
+}
+
+export function normalizePlanHeartbeatMinutes(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_PLAN_HEARTBEAT_MINUTES;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_PLAN_HEARTBEAT_MINUTES;
+  return Math.max(MIN_PLAN_HEARTBEAT_MINUTES, Math.floor(parsed));
+}
+
+export function normalizePlanHeartbeatSeconds(raw: string): number {
+  return normalizePlanHeartbeatMinutes(raw) * 60;
 }
 
 export function validateCreateTaskFields(fields: { description: string; goal: string }): CreateTaskFieldErrors {
@@ -54,17 +79,10 @@ export function countExecutionModelOverrides(params: {
   coverageEnabled: boolean;
 }): number {
   let count = params.llmProfileIDs.length;
-  const timeoutVal = Number(params.timeoutMin);
-  if (params.timeoutMin.trim() !== "" && Number.isFinite(timeoutVal) && timeoutVal > 0) {
+  if (normalizeTaskTimeoutMinutes(params.timeoutMin) > 0) {
     count += 1;
   }
-  const heartbeatVal = Number(params.heartbeatMin);
-  if (
-    params.heartbeatMin.trim() !== "" &&
-    Number.isFinite(heartbeatVal) &&
-    heartbeatVal > 0 &&
-    heartbeatVal !== DEFAULT_PLAN_HEARTBEAT_MINUTES
-  ) {
+  if (normalizePlanHeartbeatMinutes(params.heartbeatMin) !== DEFAULT_PLAN_HEARTBEAT_MINUTES) {
     count += 1;
   }
   if (params.seedFirstIntent) {

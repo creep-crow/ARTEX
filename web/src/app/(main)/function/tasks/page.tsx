@@ -133,6 +133,8 @@ import {
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
   isCurrentDraftSession,
+  normalizePlanHeartbeatSeconds,
+  normalizeTaskTimeoutSeconds,
   validateCreateTaskFields,
 } from "@/lib/create-task-form";
 import { formatBytes, formatDurationSec, formatTimestamp, formatTokens } from "@/lib/format";
@@ -3133,6 +3135,7 @@ function CreateTaskSheet({
     setCoverageEnabled(true);
     setInterceptRules([]);
     setRewriteRules([]);
+    setCreating(false);
     setUploading(false);
     setUploadCount(0);
   }
@@ -3234,10 +3237,11 @@ function CreateTaskSheet({
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
+    const session = draftSessionRef.current;
     setCreating(true);
     try {
-      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const timeoutSec = normalizeTaskTimeoutSeconds(timeoutMin);
+      const heartbeatSec = normalizePlanHeartbeatSeconds(heartbeatMin); // 下限 10min，与后端归一一致
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3265,13 +3269,19 @@ function CreateTaskSheet({
           .filter((r) => r.scope_pattern !== ""),
       });
       toast.success("任务已创建");
-      resetDraft();
-      setOpen(false);
       onCreated();
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        resetDraft();
+        setOpen(false);
+      }
     } catch (e) {
-      toast.error("创建失败：" + (e as Error).message);
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        toast.error("创建失败：" + (e as Error).message);
+      }
     } finally {
-      setCreating(false);
+      if (isCurrentDraftSession(draftSessionRef.current, session)) {
+        setCreating(false);
+      }
     }
   }
 
