@@ -1,6 +1,9 @@
 import { createVisibilityPoller } from "./visibility-poll.ts";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 function createFakeEnv(initialHidden = false) {
   let hidden = initialHidden;
@@ -575,4 +578,313 @@ test("reset-before-poller ordering commits all initial terminal-task metadata an
 
   mounted = false;
   task3Pollers.disposeAll();
+});
+
+test("before-and-after comparison: createVisibilityPoller eliminates hidden-tab traffic and slow-request overlap vs raw setInterval", async () => {
+  // Baseline ("before"): raw setInterval keeps firing while hidden and piles up slow requests.
+  const rawEnv = createFakeEnv(false);
+  let rawCalls = 0;
+  let rawHiddenCalls = 0;
+  let rawActive = 0;
+  let rawMaxConcurrent = 0;
+  const rawPending = [];
+
+  const runRaw = () => {
+    rawCalls += 1;
+    if (rawEnv.doc.hidden) rawHiddenCalls += 1;
+    rawActive += 1;
+    rawMaxConcurrent = Math.max(rawMaxConcurrent, rawActive);
+    const d = deferred();
+    rawPending.push(() => {
+      rawActive -= 1;
+      d.resolve();
+    });
+    return d.promise;
+  };
+
+  void runRaw();
+  const rawTimer = rawEnv.setIntervalFn(() => void runRaw(), 2000);
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.doc.setHidden(true);
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.tickAll();
+  rawEnv.clearIntervalFn(rawTimer);
+  while (rawPending.length > 0) rawPending.shift()();
+
+  assert.equal(rawCalls, 6);
+  assert.equal(rawHiddenCalls, 3);
+  assert.equal(rawMaxConcurrent, 6);
+
+  // Migrated ("after"): createVisibilityPoller sends 0 hidden calls and never overlaps slow requests.
+  const pollEnv = createFakeEnv(false);
+  let pollCalls = 0;
+  let pollHiddenCalls = 0;
+  let pollActive = 0;
+  let pollMaxConcurrent = 0;
+  const pollPending = [];
+
+  const poller = createVisibilityPoller(
+    async () => {
+      pollCalls += 1;
+      if (pollEnv.doc.hidden) pollHiddenCalls += 1;
+      pollActive += 1;
+      pollMaxConcurrent = Math.max(pollMaxConcurrent, pollActive);
+      const d = deferred();
+      pollPending.push(() => {
+        pollActive -= 1;
+        d.resolve();
+      });
+      await d.promise;
+    },
+    {
+      intervalMs: 2000,
+      enabled: true,
+      immediate: true,
+      document: pollEnv.doc,
+      setIntervalFn: pollEnv.setIntervalFn,
+      clearIntervalFn: pollEnv.clearIntervalFn,
+    },
+  );
+
+  poller.start();
+  // Ticks while first slow promise is pending must be skipped.
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  assert.equal(pollCalls, 1);
+  assert.equal(pollMaxConcurrent, 1);
+
+  // Settle first request, then hide the tab: ticks while hidden must send zero requests.
+  pollPending.shift()();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  pollEnv.doc.setHidden(true);
+  assert.equal(pollEnv.activeTimerCount, 0);
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  pollEnv.tickAll();
+  assert.equal(pollHiddenCalls, 0);
+  assert.equal(pollCalls, 1);
+
+  // Returning to visible triggers exactly one catch-up request.
+  pollEnv.doc.setHidden(false);
+  assert.equal(pollCalls, 2);
+  assert.equal(pollMaxConcurrent, 1);
+
+  pollPending.shift()();
+  poller.dispose();
+});
+
+test("idle disablement keeps archive and LLM pool pollers silent until work becomes active", async () => {
+  // TaskArchivesPanel pattern: immediate: true, enabled: false when all archives are idle.
+  const archiveEnv = createFakeEnv(false);
+  let archiveCalls = 0;
+  const archivePoller = createVisibilityPoller(
+    async () => {
+      archiveCalls += 1;
+    },
+    {
+      intervalMs: 2000,
+      enabled: false,
+      immediate: true,
+      document: archiveEnv.doc,
+      setIntervalFn: archiveEnv.setIntervalFn,
+      clearIntervalFn: archiveEnv.clearIntervalFn,
+    },
+  );
+
+  archivePoller.start();
+  await Promise.resolve();
+  assert.equal(archiveCalls, 1);
+  assert.equal(archiveEnv.activeTimerCount, 0);
+
+  // Idle visibility transitions and ticks emit zero periodic requests.
+  archiveEnv.doc.setHidden(true);
+  archiveEnv.doc.setHidden(false);
+  archiveEnv.tickAll();
+  assert.equal(archiveCalls, 1);
+
+  // An archive enters a processing state or restore is queued -> polling activates.
+  archivePoller.setEnabled(true);
+  assert.equal(archiveEnv.activeTimerCount, 1);
+  archiveEnv.tickAll();
+  await Promise.resolve();
+  assert.equal(archiveCalls, 2);
+
+  // Processing completes -> polling stops immediately.
+  archivePoller.setEnabled(false);
+  assert.equal(archiveEnv.activeTimerCount, 0);
+  archiveEnv.tickAll();
+  assert.equal(archiveCalls, 2);
+  archivePoller.dispose();
+
+  // PoolSheet pattern: immediate: false, enabled only when drawer is open + pool enabled + member unhealthy.
+  const poolEnv = createFakeEnv(false);
+  let poolCalls = 0;
+  const poolPoller = createVisibilityPoller(
+    async () => {
+      poolCalls += 1;
+    },
+    {
+      intervalMs: 10_000,
+      enabled: false,
+      immediate: false,
+      document: poolEnv.doc,
+      setIntervalFn: poolEnv.setIntervalFn,
+      clearIntervalFn: poolEnv.clearIntervalFn,
+    },
+  );
+
+  poolPoller.start();
+  assert.equal(poolCalls, 0);
+  assert.equal(poolEnv.activeTimerCount, 0);
+
+  // Drawer opens with unhealthy member.
+  poolPoller.setEnabled(true);
+  assert.equal(poolCalls, 0);
+  assert.equal(poolEnv.activeTimerCount, 1);
+  poolEnv.tickAll();
+  await Promise.resolve();
+  assert.equal(poolCalls, 1);
+
+  // Tab hidden while drawer is open pauses ticks.
+  poolEnv.doc.setHidden(true);
+  assert.equal(poolEnv.activeTimerCount, 0);
+  poolEnv.tickAll();
+  assert.equal(poolCalls, 1);
+
+  // Drawer closes or all members become healthy.
+  poolPoller.setEnabled(false);
+  poolEnv.doc.setHidden(false);
+  assert.equal(poolCalls, 1);
+  assert.equal(poolEnv.activeTimerCount, 0);
+  poolPoller.dispose();
+});
+
+test("composite async batches (traffic + hosts, grouped findings 1 + K) do not overlap while any request is in flight", async () => {
+  const env = createFakeEnv(false);
+  let batchCount = 0;
+  let currentBatch = null;
+
+  const poller = createVisibilityPoller(
+    async () => {
+      batchCount += 1;
+      const groupsReq = deferred();
+      const expanded1 = deferred();
+      const expanded2 = deferred();
+      currentBatch = { groupsReq, expanded1, expanded2 };
+      await Promise.allSettled([groupsReq.promise, expanded1.promise, expanded2.promise]);
+    },
+    {
+      intervalMs: 5000,
+      enabled: true,
+      immediate: true,
+      document: env.doc,
+      setIntervalFn: env.setIntervalFn,
+      clearIntervalFn: env.clearIntervalFn,
+    },
+  );
+
+  poller.start();
+  assert.equal(batchCount, 1);
+
+  // Even after the group header request resolves, still-pending expanded-group requests block the next batch.
+  currentBatch.groupsReq.resolve();
+  await Promise.resolve();
+  env.tickAll();
+  env.doc.setHidden(true);
+  env.doc.setHidden(false);
+  assert.equal(batchCount, 1);
+
+  // Resolving all remaining promises in the batch allows the next tick to fire.
+  currentBatch.expanded1.resolve();
+  currentBatch.expanded2.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  env.tickAll();
+  assert.equal(batchCount, 2);
+
+  currentBatch.groupsReq.resolve();
+  currentBatch.expanded1.resolve();
+  currentBatch.expanded2.resolve();
+  poller.dispose();
+});
+
+test("regression: all seven migrated views use useVisibilityPoll with zero raw setInterval API pollers", () => {
+  const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+  const migratedFiles = [
+    {
+      relPath: "src/app/(main)/function/tasks/page.tsx",
+      allowedSetIntervalPatterns: [/setNowSec\(Math\.floor\(Date\.now\(\) \/ 1000\)\)/],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/traffic/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/findings/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/assets-tab.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/graph-tab.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/function/tasks/detail/_tabs/broadcast-tab.tsx",
+      allowedSetIntervalPatterns: [/setNow\(Date\.now\(\)\)/],
+      requireTerminalGuard: true,
+    },
+    {
+      relPath: "src/app/(main)/system/llm/page.tsx",
+      allowedSetIntervalPatterns: [],
+      requireTerminalGuard: false,
+    },
+  ];
+
+  for (const entry of migratedFiles) {
+    const absPath = path.join(webRoot, entry.relPath);
+    const source = fs.readFileSync(absPath, "utf8");
+
+    assert.match(
+      source,
+      /from ["']@\/hooks\/use-visibility-poll["']/,
+      `${entry.relPath} must import useVisibilityPoll`,
+    );
+    assert.match(source, /\buseVisibilityPoll\s*\(/, `${entry.relPath} must call useVisibilityPoll`);
+
+    if (entry.requireTerminalGuard) {
+      assert.match(source, /\buseTaskDetail\s*\(/, `${entry.relPath} must read task state via useTaskDetail`);
+      assert.match(source, /\bisTerminal\b/, `${entry.relPath} must guard polling with isTerminal`);
+    }
+
+    const lines = source.split(/\r?\n/);
+    const disallowed = [];
+    lines.forEach((line, index) => {
+      if (!/\bsetInterval\s*\(/.test(line)) return;
+      const allowed = entry.allowedSetIntervalPatterns.some((pattern) => pattern.test(line));
+      if (!allowed) {
+        disallowed.push(`${entry.relPath}:${index + 1}: ${line.trim()}`);
+      }
+    });
+
+    assert.deepEqual(
+      disallowed,
+      [],
+      `Found raw setInterval API poller(s) in ${entry.relPath}:\n${disallowed.join("\n")}`,
+    );
+  }
 });
