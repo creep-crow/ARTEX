@@ -89,7 +89,7 @@ INSERT INTO task_archives (
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s := New(ctx, m, dataDir)
 	s.archiveWG.Wait()
 	token := testAdminToken(t, s)
 

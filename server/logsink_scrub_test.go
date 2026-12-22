@@ -222,7 +222,7 @@ func TestLogSinkRestoreAndHistoryScrubLegacyRowsPG(t *testing.T) {
 
 	// 2) Verify GET /api/logs/history scrubs legacy rows and preserves pagination cursors.
 	td := t.TempDir()
-	srv := New(ctx, m, td, td, td)
+	srv := New(ctx, m, td)
 	h := srv.Handler()
 	tok := testAdminToken(t, srv)
 

@@ -21,7 +21,7 @@ func TestTrafficPresetsHTTPCRUD(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir())
 	h := s.Handler()
 	token, adminUser := testAuthToken(t, s, db.RoleAdmin)
 
@@ -112,7 +112,7 @@ func TestTrafficPresetsOwnerVisibilityAndDeletionHTTP(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir())
 	h := s.Handler()
 
 	aliceToken, aliceUser := testAuthToken(t, s, db.RoleOperator)
@@ -324,7 +324,7 @@ func TestGetTrafficWithExclusionsHideStaticAndInScope(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	t.Cleanup(func() { _ = m.Close() })
-	s := New(t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s := New(t.Context(), m, t.TempDir())
 	h := s.Handler()
 	token := testAdminToken(t, s)
 

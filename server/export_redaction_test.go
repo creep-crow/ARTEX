@@ -17,7 +17,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 func seedSyntheticFlow(t *testing.T, s *Server, id, method, rawURL, contentType, reqHead, respHead string, reqBody, respBody []byte) {
@@ -513,23 +512,18 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 
 	operatorToken, operatorUser := testAuthToken(t, s, db.RoleOperator)
 	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
-	missingRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		ID:        "ses-missing-role",
-		Subject:   "usr-missing-role",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyNoRoleToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "legacy-no-role",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
-	}).SignedString(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
+	now := time.Now()
+	missingRoleToken := syntheticTestJWT(t, map[string]any{
+		"jti": "ses-missing-role",
+		"sub": "usr-missing-role",
+		"exp": now.Add(time.Hour).Unix(),
+		"iat": now.Unix(),
+	})
+	legacyNoRoleToken := syntheticTestJWT(t, map[string]any{
+		"sub": "legacy-no-role",
+		"exp": now.Add(time.Hour).Unix(),
+		"iat": now.Unix(),
+	})
 	adminToken, adminUser := testAuthToken(t, s, db.RoleAdmin)
 
 	doReq := func(tok, method, path, body string) *httptest.ResponseRecorder {
