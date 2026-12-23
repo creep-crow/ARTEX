@@ -17,6 +17,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -28,8 +29,10 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/format";
 import { localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
 import type {
@@ -273,8 +276,10 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
 type Decide = (id: number, decision: "allowed" | "denied", rationale: string) => Promise<void>;
 
 function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
+  const currentUser = useCurrentUser();
+  const canDecide = !currentUser.loading && currentUser.can("governance.approvals.decide");
   const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
-  if (row.status !== "pending") return null;
+  if (row.status !== "pending" || !canDecide) return null;
   return (
     <>
       <div className="flex flex-wrap gap-2">
@@ -920,6 +925,10 @@ export function ApprovalRecords({
     }
   };
 
+  const currentUser = useCurrentUser();
+  const canDecideApprovals = !currentUser.loading && currentUser.can("governance.approvals.decide");
+  const isReadOnly = !currentUser.loading && !canDecideApprovals;
+
   const historyById = new Map(rows.map((row) => [row.id, row]));
   const pending: InterceptApprovalRow[] = pendingRows
     .filter((row) => !taskId || row.task_id === taskId)
@@ -945,6 +954,12 @@ export function ApprovalRecords({
         </Button>
       </div>
       <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
+      {isReadOnly ? (
+        <PermissionNotice
+          variant="banner"
+          description={`当前角色为${formatRoleLabel(currentUser.role)}，审批记录为只读，允许/拒绝裁决与审计导出仅限审阅者或管理员操作。`}
+        />
+      ) : null}
       <FieldGroup className="flex-row flex-wrap items-end gap-3" aria-label="审批记录筛选">
         <Field className="w-full sm:w-40">
           <FieldLabel htmlFor={`${filterID}-status`}>审批状态</FieldLabel>
@@ -1062,16 +1077,18 @@ export function ApprovalRecords({
             清除筛选
           </Button>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "csv" ? "导出中…" : "导出 CSV"}
-          </Button>
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "json" ? "导出中…" : "导出 JSON"}
-          </Button>
-        </div>
+        {canDecideApprovals ? (
+          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "csv" ? "导出中…" : "导出 CSV"}
+            </Button>
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "json" ? "导出中…" : "导出 JSON"}
+            </Button>
+          </div>
+        ) : null}
       </FieldGroup>
       {error ? (
         <Alert variant="destructive">
@@ -1087,7 +1104,10 @@ export function ApprovalRecords({
         <section className="overflow-hidden rounded-xl border">
           <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
             <ShieldAlertIcon className="size-4" />
-            待处理（{pending.length}）<span className="text-muted-foreground text-xs">展开后允许或拒绝</span>
+            待处理（{pending.length}）
+            <span className="text-muted-foreground text-xs">
+              {canDecideApprovals ? "展开后允许或拒绝" : "只读查看"}
+            </span>
           </div>
           <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="待处理审批" />
         </section>
