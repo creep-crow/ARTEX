@@ -9,7 +9,31 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/redact"
 )
+
+func (s *Server) redactor() *redact.Redactor {
+	if s != nil && s.m != nil {
+		if r := s.m.LLMRedactor(); r != nil {
+			return r
+		}
+	}
+	return redact.Default()
+}
+
+func redactRawJSON(red *redact.Redactor, raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	out, err := red.RedactJSON(raw)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(out)
+}
 
 func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAuditInput {
 	var actorLabel, actorRole string
@@ -147,6 +171,12 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 	}
 	if events == nil {
 		events = []db.GovernanceAuditEvent{}
+	}
+	red := s.redactor()
+	for i := range events {
+		events[i].Reason = red.Redact(events[i].Reason)
+		events[i].BeforeSnapshot = redactRawJSON(red, events[i].BeforeSnapshot)
+		events[i].AfterSnapshot = redactRawJSON(red, events[i].AfterSnapshot)
 	}
 	writeJSON(w, 200, map[string]any{
 		"events":    events,

@@ -501,3 +501,79 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 		t.Fatalf("expected start-midnight and beijing-0100, got %+v", gotReasons)
 	}
 }
+
+func TestGovernanceAuditReadRedactsLegacyAndNewRowsHTTP(t *testing.T) {
+	_, tempDSN, drop := createDisposableTestDB(t, "gov_audit_redact")
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("%v", err)
+		}
+	})
+	d, err := db.Open(tempDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close disposable test db: %v", err)
+		}
+	})
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	tag := fmt.Sprintf("govredact-%d", time.Now().UnixNano())
+	actor := "reviewer." + tag + "@example.invalid"
+	token := createGovernanceAuditTestToken(t, d, "reviewer-"+tag, actor, "Reviewer", db.RoleReviewer, "ses-"+tag)
+
+	// Insert a legacy unredacted row directly via SQL (bypassing Go write redaction)
+	// to simulate pre-existing immutable rows in governance_audit_events.
+	legacyBefore := `{"id":7001,"name":"SYNTH-RULE-7001","pattern":"^curl.*api_key=SYNTHETIC_PRIVATE_PLACEHOLDER$","message":"Bearer PRIVATE_SAMPLE_TOKEN_0001","revocation_reason":"password=SYNTHETIC_PRIVATE_PLACEHOLDER"}`
+	legacyAfter := `{"id":7001,"name":"SYNTH-RULE-7001","pattern":"^curl.*Bearer PRIVATE_SAMPLE_TOKEN_0001$","message":"api_key=SYNTHETIC_PRIVATE_PLACEHOLDER","revocation_reason":"Bearer PRIVATE_SAMPLE_TOKEN_0001"}`
+	if _, err := d.Exec(`
+		INSERT INTO governance_audit_events(
+			event_id, resource_type, resource_id, action, actor, actor_role, reason, before_snapshot, after_snapshot
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)`,
+		"evt-legacy-"+tag, "intercept_rule", "legacy-"+tag, "rule.revoked",
+		actor, db.RoleAdmin, "legacy reason Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		legacyBefore, legacyAfter,
+	); err != nil {
+		t.Fatalf("insert legacy audit row: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/governance/audit-events?resource_id=legacy-"+tag, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/governance/audit-events: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("legacy audit event leaked %q in response: %s", secret, bodyStr)
+		}
+	}
+	var resp struct {
+		Events []db.GovernanceAuditEvent `json:"events"`
+		Total  int                       `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Total != 1 || len(resp.Events) != 1 {
+		t.Fatalf("expected 1 legacy event, got total=%d len=%d", resp.Total, len(resp.Events))
+	}
+	ev := resp.Events[0]
+	if !strings.Contains(ev.Reason, "[REDACTED]") {
+		t.Errorf("expected redacted reason, got %q", ev.Reason)
+	}
+	if !json.Valid(ev.BeforeSnapshot) || !json.Valid(ev.AfterSnapshot) {
+		t.Errorf("expected valid JSON snapshots, before=%s after=%s", string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+	}
+	if !strings.Contains(string(ev.BeforeSnapshot), "[REDACTED]") || !strings.Contains(string(ev.AfterSnapshot), "[REDACTED]") {
+		t.Errorf("expected [REDACTED] in legacy snapshots, before=%s after=%s", string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+	}
+}

@@ -174,3 +174,60 @@ func TestSharedCoreHelpersAndProviderTokens(t *testing.T) {
 		t.Errorf("RedactUnterminatedPEM = %q, want %q", gotHelper, Placeholder)
 	}
 }
+
+func TestRedactJSON(t *testing.T) {
+	raw := []byte(`{
+		"command": "curl -H 'Authorization: Bearer PRIVATE_SAMPLE_TOKEN_0001' https://user:SYNTHETIC_PRIVATE_PLACEHOLDER@example.invalid",
+		"api_key": "PRIVATE_SAMPLE_TOKEN_0001",
+		"headers": {
+			"Authorization": "Bearer PRIVATE_SAMPLE_TOKEN_0001",
+			"X-Api-Key": "SYNTHETIC_PRIVATE_PLACEHOLDER",
+			"Accept": "application/json"
+		},
+		"items": ["safe", "password=SYNTHETIC_PRIVATE_PLACEHOLDER"],
+		"conv_agent_key": "mainagent",
+		"api_key_hint": "sk-...1234",
+		"has_api_key": true,
+		"input_tokens": 123,
+		"big_id": 9007199254740993
+	}`)
+
+	got, err := Default().RedactJSON(raw)
+	if err != nil {
+		t.Fatalf("RedactJSON: %v", err)
+	}
+	if !json.Valid(got) {
+		t.Fatalf("RedactJSON produced invalid JSON: %s", string(got))
+	}
+	gotStr := string(got)
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(gotStr, secret) {
+			t.Errorf("secret %q leaked in %s", secret, gotStr)
+		}
+	}
+	for _, keep := range []string{
+		`"conv_agent_key":"mainagent"`,
+		`"api_key_hint":"sk-...1234"`,
+		`"has_api_key":true`,
+		`"input_tokens":123`,
+		`"big_id":9007199254740993`,
+		`"Accept":"application/json"`,
+		`"api_key":"[REDACTED]"`,
+		`"X-Api-Key":"[REDACTED]"`,
+		`"Authorization":"Bearer [REDACTED]"`,
+	} {
+		if !strings.Contains(gotStr, keep) {
+			t.Errorf("expected %s in %s", keep, gotStr)
+		}
+	}
+
+	// Clean payloads should be returned untouched without unnecessary re-encoding.
+	clean := []byte(`{"command":"echo ok","big_id":9007199254740993}`)
+	gotClean, err := Default().RedactJSON(clean)
+	if err != nil {
+		t.Fatalf("RedactJSON(clean): %v", err)
+	}
+	if string(gotClean) != string(clean) {
+		t.Errorf("clean JSON altered: got %s want %s", string(gotClean), string(clean))
+	}
+}

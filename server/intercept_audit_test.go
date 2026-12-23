@@ -477,3 +477,181 @@ func TestSanitizeCSVCell(t *testing.T) {
 		}
 	}
 }
+
+func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
+	_, tempDSN, drop := createDisposableTestDB(t, "intercept_redact")
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("%v", err)
+		}
+	})
+	d, err := db.Open(tempDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close disposable test db: %v", err)
+		}
+	})
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	operatorToken, _ := testAuthToken(t, s, db.RoleOperator)
+	reviewerToken, _ := testAuthToken(t, s, db.RoleReviewer)
+	adminToken, _ := testAuthToken(t, s, db.RoleAdmin)
+
+	scope := "approval-redact-http-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	rule, err := d.CreateInterceptRule(
+		"Rule Bearer PRIVATE_SAMPLE_TOKEN_0001", "tool_name", "string", "Bash", "ask",
+		"Rule matched api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", 1, true, false, 0, "deny",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	toolInput := []byte(`{"command":"curl -H 'Authorization: Bearer PRIVATE_SAMPLE_TOKEN_0001' https://example.invalid","api_key":"SYNTHETIC_PRIVATE_PLACEHOLDER"}`)
+	modelInput := json.RawMessage(`{"version":4,"tool_name":"Bash","arguments":{"command":"echo password=SYNTHETIC_PRIVATE_PLACEHOLDER"},"background":{"source":"user_message","text":"use Bearer PRIVATE_SAMPLE_TOKEN_0001"}}`)
+	audit := &db.InterceptAudit{
+		RunID:           "run-redact",
+		ToolUseID:       "call-redact",
+		Correlation:     "exact",
+		InputDigest:     "digest-redact",
+		UserMessage:     "please run with Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		Context:         []db.InterceptContextEntry{{Kind: "tool_result", Tool: "Bash", Text: "output api_key=SYNTHETIC_PRIVATE_PLACEHOLDER"}},
+		ModelInput:      modelInput,
+		InitialAction:   "ask",
+		InitialReason:   "initial Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		ExecutionStatus: "succeeded",
+		Output:          "stdout password=SYNTHETIC_PRIVATE_PLACEHOLDER",
+	}
+
+	pendingID, err := d.CreateInterceptPending(
+		rule.ID, 0, scope, "worker Bearer PRIVATE_SAMPLE_TOKEN_0001", "Bash",
+		toolInput, "reason api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", audit,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second decided item with secrets in reason + rationale for export & detail tests.
+	decidedID, err := d.CreateInterceptPending(
+		rule.ID, 0, scope, "worker api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", "Bash",
+		toolInput, "reason Bearer PRIVATE_SAMPLE_TOKEN_0001", audit,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decidedBody, _ := json.Marshal(map[string]any{
+		"decision":  "allowed",
+		"rationale": "approved with api_key=SYNTHETIC_PRIVATE_PLACEHOLDER and Bearer PRIVATE_SAMPLE_TOKEN_0001",
+	})
+	decReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", decidedID), bytes.NewReader(decidedBody))
+	decReq.Header.Set("Content-Type", "application/json")
+	decReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	decRec := httptest.NewRecorder()
+	h.ServeHTTP(decRec, decReq)
+	if decRec.Code != 200 {
+		t.Fatalf("decide failed: %d %s", decRec.Code, decRec.Body.String())
+	}
+	if err := d.CompleteIntercept(decidedID, "run-redact", "call-redact", "succeeded", "completed Bearer PRIVATE_SAMPLE_TOKEN_0001", false); err != nil {
+		t.Fatalf("CompleteIntercept: %v", err)
+	}
+
+	get := func(path, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	assertNoSecrets := func(label, body string) {
+		t.Helper()
+		for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+			if strings.Contains(body, secret) {
+				t.Errorf("%s leaked secret %q", label, secret)
+			}
+		}
+		if !strings.Contains(body, "[REDACTED]") {
+			t.Errorf("%s expected [REDACTED] placeholder in response", label)
+		}
+	}
+
+	// Verify uniform default masking across operator, reviewer, and admin roles
+	// for all 5 approval read endpoints.
+	roleTokens := map[string]string{
+		"operator": operatorToken,
+		"reviewer": reviewerToken,
+		"admin":    adminToken,
+	}
+	endpoints := []string{
+		"/api/intercept/pending",
+		fmt.Sprintf("/api/intercept/pending/%d", pendingID),
+		fmt.Sprintf("/api/intercept/task/%s", scope),
+		fmt.Sprintf("/api/intercept/task/%s?page=1&size=10", scope),
+		"/api/intercept/history?tool_name=Bash",
+		fmt.Sprintf("/api/intercept/history/%d", decidedID),
+	}
+	for role, tok := range roleTokens {
+		for _, ep := range endpoints {
+			rec := get(ep, tok)
+			if rec.Code != 200 {
+				t.Fatalf("%s %s: got %d %s", role, ep, rec.Code, rec.Body.String())
+			}
+			if !json.Valid(rec.Body.Bytes()) {
+				t.Fatalf("%s %s returned invalid JSON", role, ep)
+			}
+			assertNoSecrets(role+" "+ep, rec.Body.String())
+		}
+	}
+
+	// Verify detail endpoint's JSON sub-payloads parse cleanly.
+	detailRec := get(fmt.Sprintf("/api/intercept/history/%d", decidedID), reviewerToken)
+	var detail db.InterceptDetail
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if !json.Valid(detail.ToolInput) {
+		t.Fatalf("redacted tool_input is invalid JSON: %s", string(detail.ToolInput))
+	}
+	if detail.Audit == nil || !json.Valid(detail.Audit.ModelInput) {
+		t.Fatalf("redacted audit.model_input is invalid JSON")
+	}
+
+	// Verify JSON export masks reason, rationale, rule_name, agent_name and omits tool_input.
+	jsonExpRec := get("/api/intercept/history/export?format=json&task_id="+scope, reviewerToken)
+	if jsonExpRec.Code != 200 {
+		t.Fatalf("json export: got %d %s", jsonExpRec.Code, jsonExpRec.Body.String())
+	}
+	assertNoSecrets("json export", jsonExpRec.Body.String())
+	if strings.Contains(jsonExpRec.Body.String(), `"tool_input"`) {
+		t.Errorf("json export unexpectedly included tool_input")
+	}
+	var exported []interceptExportRecord
+	if err := json.Unmarshal(jsonExpRec.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("unmarshal json export: %v", err)
+	}
+	if len(exported) != 2 {
+		t.Fatalf("json export len=%d want 2", len(exported))
+	}
+
+	// Verify CSV export masks reason, rationale, rule_name, agent_name before CSV cell sanitization.
+	csvExpRec := get("/api/intercept/history/export?format=csv&task_id="+scope, reviewerToken)
+	if csvExpRec.Code != 200 {
+		t.Fatalf("csv export: got %d %s", csvExpRec.Code, csvExpRec.Body.String())
+	}
+	assertNoSecrets("csv export", csvExpRec.Body.String())
+	csvRows, err := csv.NewReader(strings.NewReader(csvExpRec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv export: %v", err)
+	}
+	if len(csvRows) != 3 {
+		t.Fatalf("csv export rows=%d want 3", len(csvRows))
+	}
+}

@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CrosshairIcon,
   Flag,
+  LockIcon,
   MessageSquare,
   PaperclipIcon,
   ShieldAlertIcon,
@@ -26,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import { containsRedactedPlaceholder } from "@/lib/intercept-audit";
 import { statusTextClasses } from "@/lib/status";
 import type { Activity, InterceptPending } from "@/lib/types";
 
@@ -270,7 +272,11 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     }
   }
 
-  const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
+  // Prefer the server-redacted pending.tool_input when pendingId is present so
+  // raw activity details never bypass server-side default redaction.
+  const displayInput = pendingId ? pending?.tool_input : detail?.input;
+  const inputStr = displayInput ? JSON.stringify(displayInput).slice(0, 200) : null;
+  const hasRedacted = containsRedactedPlaceholder([displayInput, pending?.reason, pending?.rationale]);
 
   const row = pending
     ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" }
@@ -282,12 +288,21 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
         <div className="flex items-start gap-2 min-w-0">
           <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
           <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-1.5 font-medium">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
               <span className="text-amber-700 dark:text-amber-400">审批请求</span>
               <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
                 {toolName}
               </code>
               {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
+              {hasRedacted ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded border bg-muted/60 px-1.5 py-0.5 font-normal text-[11px] text-muted-foreground"
+                  data-testid="intercept-card-redaction-notice"
+                >
+                  <LockIcon className="h-3 w-3 shrink-0 text-emerald-600" />
+                  敏感凭据已默认脱敏
+                </span>
+              ) : null}
             </div>
             {inputStr && <p className="font-mono text-muted-foreground truncate">{inputStr}</p>}
           </div>
@@ -343,7 +358,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           toolName={toolName}
           toolInput={
             (pending?.tool_input ??
-              (detail?.input && typeof detail.input === "object"
+              (!pendingId && detail?.input && typeof detail.input === "object"
                 ? (detail.input as Record<string, unknown>)
                 : null)) as Record<string, unknown> | null
           }

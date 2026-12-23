@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 // Rule status values for soft-delete revocation.
@@ -157,7 +159,7 @@ func (d *DB) InsertGovernanceAuditEventTx(ctx context.Context, tx *sql.Tx, ev Go
 	})
 	ev.Actor = in.Actor
 	ev.ActorRole = in.ActorRole
-	ev.Reason = in.Reason
+	ev.Reason = redact.Default().Redact(in.Reason)
 
 	if d.auditWriteHook != nil {
 		if err := d.auditWriteHook(tx, ev); err != nil {
@@ -217,7 +219,7 @@ func createAuditedRule[T any](
 	if err != nil {
 		return zero, err
 	}
-	afterSnap, err := marshalSnapshot(rule)
+	afterSnap, err := marshalSnapshot(redactRuleSnapshot(rule))
 	if err != nil {
 		return zero, err
 	}
@@ -279,11 +281,11 @@ func mutateAuditedRule[T any](
 	if err != nil {
 		return zero, err
 	}
-	beforeSnap, err := marshalSnapshot(beforeRule)
+	beforeSnap, err := marshalSnapshot(redactRuleSnapshot(beforeRule))
 	if err != nil {
 		return zero, err
 	}
-	afterSnap, err := marshalSnapshot(afterRule)
+	afterSnap, err := marshalSnapshot(redactRuleSnapshot(afterRule))
 	if err != nil {
 		return zero, err
 	}
@@ -593,5 +595,49 @@ func RedactNotificationChannel(ch *NotificationChannel, secretKeys []string) map
 		"config":       RedactConfigMap(cfg, secretKeys),
 		"filter":       filter,
 		"rate_per_min": ch.RatePerMin,
+	}
+}
+
+// RedactInterceptRule returns a copy of r with secret patterns scrubbed from
+// free-text fields while preserving non-secret regex syntax in Pattern.
+func RedactInterceptRule(r InterceptRule) InterceptRule {
+	red := redact.Default()
+	r.Name = red.Redact(r.Name)
+	r.Pattern = red.Redact(r.Pattern)
+	r.Message = red.Redact(r.Message)
+	r.RevocationReason = red.Redact(r.RevocationReason)
+	return r
+}
+
+// RedactAssetInterceptRule returns a copy of r with secret patterns scrubbed
+// from free-text fields.
+func RedactAssetInterceptRule(r AssetInterceptRule) AssetInterceptRule {
+	red := redact.Default()
+	r.Pattern = red.Redact(r.Pattern)
+	r.Note = red.Redact(r.Note)
+	r.RevocationReason = red.Redact(r.RevocationReason)
+	return r
+}
+
+func redactRuleSnapshot(v any) any {
+	switch rule := v.(type) {
+	case InterceptRule:
+		return RedactInterceptRule(rule)
+	case *InterceptRule:
+		if rule == nil {
+			return nil
+		}
+		redacted := RedactInterceptRule(*rule)
+		return &redacted
+	case AssetInterceptRule:
+		return RedactAssetInterceptRule(rule)
+	case *AssetInterceptRule:
+		if rule == nil {
+			return nil
+		}
+		redacted := RedactAssetInterceptRule(*rule)
+		return &redacted
+	default:
+		return v
 	}
 }

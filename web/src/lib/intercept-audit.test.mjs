@@ -1,13 +1,26 @@
 import {
   buildInterceptFilterParams,
+  containsRedactedPlaceholder,
   localDateTimeToRfc3339,
   MAX_RATIONALE_LENGTH,
+  REDACTED_PLACEHOLDER,
   resolutionTypeLabel,
   sanitizeCsvCell,
   validateApprovalRationale,
 } from "./intercept-audit.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
+
+test("containsRedactedPlaceholder detects [REDACTED] in nested strings, arrays, and objects", () => {
+  assert.equal(containsRedactedPlaceholder(null), false);
+  assert.equal(containsRedactedPlaceholder(undefined), false);
+  assert.equal(containsRedactedPlaceholder(123), false);
+  assert.equal(containsRedactedPlaceholder("plain text"), false);
+  assert.equal(containsRedactedPlaceholder(`Authorization: Bearer ${REDACTED_PLACEHOLDER}`), true);
+  assert.equal(containsRedactedPlaceholder({ command: "echo ok", headers: { auth: REDACTED_PLACEHOLDER } }), true);
+  assert.equal(containsRedactedPlaceholder([{ text: "safe" }, { text: `token=${REDACTED_PLACEHOLDER}` }]), true);
+  assert.equal(containsRedactedPlaceholder({ command: "echo ok", count: 2 }), false);
+});
 
 test("validateApprovalRationale rejects empty, whitespace, and oversized strings", () => {
   assert.equal(validateApprovalRationale("").valid, false);

@@ -3,6 +3,7 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -288,4 +289,119 @@ func (r *Redactor) RedactJSONFields(raw []byte, fields ...string) ([]byte, error
 		return raw, nil
 	}
 	return json.Marshal(obj)
+}
+
+var sensitiveJSONKeys = map[string]bool{
+	"api_key":             true,
+	"apikey":              true,
+	"api-key":             true,
+	"x-api-key":           true,
+	"access_token":        true,
+	"refresh_token":       true,
+	"id_token":            true,
+	"auth_token":          true,
+	"session_token":       true,
+	"bearer_token":        true,
+	"x-auth-token":        true,
+	"x-access-token":      true,
+	"x-secret-key":        true,
+	"client_secret":       true,
+	"secret_key":          true,
+	"private_key":         true,
+	"password":            true,
+	"passwd":              true,
+	"cookie":              true,
+	"set-cookie":          true,
+	"authorization":       true,
+	"proxy-authorization": true,
+	"token":               true,
+	"secret":              true,
+	"credential":          true,
+}
+
+func isSensitiveJSONKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	if strings.HasSuffix(k, "_hint") || strings.HasPrefix(k, "has_") ||
+		strings.HasSuffix(k, "_tokens") || strings.HasSuffix(k, "_count") ||
+		strings.HasPrefix(k, "max_tokens") || k == "session_header_key" {
+		return false
+	}
+	return sensitiveJSONKeys[k]
+}
+
+// RedactJSON parses any valid JSON payload, recursively redacts string leaf
+// values (and non-empty string values under sensitive credential keys) while
+// preserving numeric precision via json.Number, and re-marshals only if any
+// value changed.
+func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw, nil
+	}
+	if r == nil {
+		r = Default()
+	}
+	var val any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&val); err != nil {
+		return nil, err
+	}
+	redacted, changed := r.redactJSONValue(val)
+	if !changed {
+		return raw, nil
+	}
+	return json.Marshal(redacted)
+}
+
+func (r *Redactor) redactJSONValue(v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		out := r.Redact(typed)
+		return out, out != typed
+	case []any:
+		changed := false
+		for i, item := range typed {
+			next, c := r.redactJSONValue(item)
+			if c {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		for k, item := range typed {
+			if isSensitiveJSONKey(k) {
+				if s, ok := item.(string); ok && s != "" {
+					var next string
+					lk := strings.ToLower(strings.TrimSpace(k))
+					if lk == "authorization" || lk == "proxy-authorization" {
+						if red := r.Redact(s); red != s {
+							next = red
+						} else {
+							next = Placeholder
+						}
+					} else {
+						next = Placeholder
+					}
+					if next != s {
+						typed[k] = next
+						changed = true
+					}
+					continue
+				}
+			}
+			next, c := r.redactJSONValue(item)
+			if c {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
 }

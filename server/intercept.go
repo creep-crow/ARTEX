@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/redact"
 	"github.com/Autumn-27/norma/llm"
 )
 
@@ -236,6 +237,61 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 
 // --- pending (ask) ---
 
+func redactInterceptPending(red *redact.Redactor, p *db.InterceptPending) {
+	if p == nil {
+		return
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	p.ToolInput = redactRawJSON(red, p.ToolInput)
+	p.Reason = red.Redact(p.Reason)
+	p.Rationale = red.Redact(p.Rationale)
+	p.DecisionJustification = red.Redact(p.DecisionJustification)
+	p.AgentName = red.Redact(p.AgentName)
+}
+
+func redactInterceptApprovalRow(red *redact.Redactor, r *db.InterceptApprovalRow) {
+	if r == nil {
+		return
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	redactInterceptPending(red, &r.InterceptPending)
+	r.RuleName = red.Redact(r.RuleName)
+	r.ConvTitle = red.Redact(r.ConvTitle)
+}
+
+func redactInterceptAudit(red *redact.Redactor, a *db.InterceptAudit) {
+	if a == nil {
+		return
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	a.UserMessage = red.Redact(a.UserMessage)
+	for i := range a.Context {
+		a.Context[i].Text = red.Redact(a.Context[i].Text)
+	}
+	a.ModelInput = redactRawJSON(red, a.ModelInput)
+	a.InitialReason = red.Redact(a.InitialReason)
+	a.DecisionReason = red.Redact(a.DecisionReason)
+	a.DecisionJustification = red.Redact(a.DecisionJustification)
+	a.Rationale = red.Redact(a.Rationale)
+	a.Output = red.Redact(a.Output)
+	a.RuleName = red.Redact(a.RuleName)
+	a.ConvTitle = red.Redact(a.ConvTitle)
+}
+
+func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
+	if d == nil {
+		return
+	}
+	redactInterceptApprovalRow(red, &d.InterceptApprovalRow)
+	redactInterceptAudit(red, d.Audit)
+}
+
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -248,6 +304,10 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	}
 	if pending == nil {
 		pending = []db.InterceptPending{}
+	}
+	red := s.redactor()
+	for i := range pending {
+		redactInterceptPending(red, &pending[i])
 	}
 	writeJSON(w, 200, map[string]any{"pending": pending})
 }
@@ -271,6 +331,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	redactInterceptPending(s.redactor(), p)
 	writeJSON(w, 200, p)
 }
 
@@ -290,6 +351,7 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 400, err.Error())
 		return
 	}
+	red := s.redactor()
 	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListTaskIntercepts(taskID)
 		if err != nil {
@@ -298,6 +360,9 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 		}
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
+		}
+		for i := range items {
+			redactInterceptApprovalRow(red, &items[i])
 		}
 		writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
 		return
@@ -310,6 +375,9 @@ func (s *Server) interceptListTaskItems(w http.ResponseWriter, r *http.Request) 
 	}
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
+	}
+	for i := range items {
+		redactInterceptApprovalRow(red, &items[i])
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
@@ -325,6 +393,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	red := s.redactor()
 	if q.Get("page") == "" && q.Get("size") == "" && filter.IsEmpty() {
 		items, err := pg.ListAllIntercepts(200)
 		if err != nil {
@@ -333,6 +402,9 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		if items == nil {
 			items = []db.InterceptApprovalRow{}
+		}
+		for i := range items {
+			redactInterceptApprovalRow(red, &items[i])
 		}
 		writeJSON(w, 200, map[string]any{"items": items, "total": len(items)})
 		return
@@ -345,6 +417,9 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	if items == nil {
 		items = []db.InterceptApprovalRow{}
+	}
+	for i := range items {
+		redactInterceptApprovalRow(red, &items[i])
 	}
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
@@ -572,6 +647,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	red := s.redactor()
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	if format == "json" {
@@ -585,7 +661,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 				ApprovalID:     row.ID,
 				TaskID:         task,
 				ConversationID: row.ConversationID,
-				AgentName:      row.AgentName,
+				AgentName:      red.Redact(row.AgentName),
 				ToolName:       row.ToolName,
 				Status:         row.Status,
 				DecisionSource: row.DecisionSource,
@@ -596,9 +672,9 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 				DecidedByRole:  row.DecidedByRole,
 				DecidedAt:      row.DecidedAt,
 				CreatedAt:      row.CreatedAt,
-				Reason:         row.Reason,
-				Rationale:      row.Rationale,
-				RuleName:       row.RuleName,
+				Reason:         red.Redact(row.Reason),
+				Rationale:      red.Redact(row.Rationale),
+				RuleName:       red.Redact(row.RuleName),
 			})
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -637,7 +713,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			strconv.FormatInt(row.ID, 10),
 			sanitizeCSVCell(task),
 			convID,
-			sanitizeCSVCell(row.AgentName),
+			sanitizeCSVCell(red.Redact(row.AgentName)),
 			sanitizeCSVCell(row.ToolName),
 			sanitizeCSVCell(row.Status),
 			sanitizeCSVCell(row.DecisionSource),
@@ -648,9 +724,9 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			sanitizeCSVCell(row.DecidedByRole),
 			decidedAt,
 			row.CreatedAt.UTC().Format(time.RFC3339),
-			sanitizeCSVCell(row.Reason),
-			sanitizeCSVCell(row.Rationale),
-			sanitizeCSVCell(row.RuleName),
+			sanitizeCSVCell(red.Redact(row.Reason)),
+			sanitizeCSVCell(red.Redact(row.Rationale)),
+			sanitizeCSVCell(red.Redact(row.RuleName)),
 		})
 	}
 	cw.Flush()
@@ -810,6 +886,7 @@ func (s *Server) interceptDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
+	redactInterceptDetail(s.redactor(), detail)
 	writeJSON(w, 200, detail)
 }
 
