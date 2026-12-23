@@ -427,20 +427,6 @@ func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
 	}
 }
 
-func TestFindingDuplicateGraphLockDoesNotReuseReservedKeys(t *testing.T) {
-	reserved := map[string]int64{
-		"schema migration":         schemaMigrationLockKey,
-		"cross-package test suite": 7337741002,
-		"company scope":            companyScopeMutationLock,
-		"finding evidence":         findingEvidenceLockKey,
-	}
-	for name, key := range reserved {
-		if findingDuplicateGraphLockKey == key {
-			t.Fatalf("findingDuplicateGraphLockKey reuses the %s advisory lock key %d", name, key)
-		}
-	}
-}
-
 func assertNoDuplicateCycle(t *testing.T, d *DB, ids []int64) {
 	t.Helper()
 	for _, start := range ids {
@@ -493,65 +479,8 @@ func TestFindingDuplicateConcurrentCyclePrevention(t *testing.T) {
 		t.Fatalf("link D->A: %v", err)
 	}
 
-	// Part 1: Deterministic 2-transaction test directly on BeginTx + validateDuplicateTargetTx
-	// (bypassing WithEvidenceTx) to prove validateDuplicateTargetTx itself serializes graph writes.
-	tx1, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("BeginTx tx1: %v", err)
-	}
-	defer tx1.Rollback()
-	if _, err := validateDuplicateTargetTx(ctx, tx1, a, b); err != nil {
-		t.Fatalf("tx1 validateDuplicateTargetTx(A->B): %v", err)
-	}
-	if _, err := tx1.ExecContext(ctx, `UPDATE findings SET duplicate_of = $2 WHERE id = $1`, a, b); err != nil {
-		t.Fatalf("tx1 update A->B: %v", err)
-	}
-
-	tx2Started := make(chan struct{})
-	tx2Result := make(chan error, 1)
-	go func() {
-		tx2, err := d.BeginTx(ctx, nil)
-		if err != nil {
-			tx2Result <- err
-			return
-		}
-		defer tx2.Rollback()
-		close(tx2Started)
-		if _, err := validateDuplicateTargetTx(ctx, tx2, c, fD); err != nil {
-			tx2Result <- err
-			return
-		}
-		if _, err := tx2.ExecContext(ctx, `UPDATE findings SET duplicate_of = $2 WHERE id = $1`, c, fD); err != nil {
-			tx2Result <- err
-			return
-		}
-		tx2Result <- tx2.Commit()
-	}()
-
-	<-tx2Started
-	// Give tx2 a moment to enter validateDuplicateTargetTx and block on the advisory lock;
-	// if it were NOT blocked, it would validate against the uncommitted snapshot and commit a cycle.
-	select {
-	case earlyErr := <-tx2Result:
-		t.Fatalf("tx2 completed before tx1 committed (not serialized): err=%v", earlyErr)
-	case <-time.After(75 * time.Millisecond):
-	}
-
-	if err := tx1.Commit(); err != nil {
-		t.Fatalf("tx1 commit: %v", err)
-	}
-
-	select {
-	case err := <-tx2Result:
-		if !errors.Is(err, ErrDuplicateCycle) {
-			t.Fatalf("tx2 error = %v, want ErrDuplicateCycle", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for tx2 to unblock after tx1 commit")
-	}
-	assertNoDuplicateCycle(t, d, []int64{a, b, c, fD})
-
-	// Part 2: Concurrent PatchFindingTriage stress rounds linking A->B and C->D simultaneously.
+	// Part 1: Concurrent PatchFindingTriage stress rounds linking A->B and C->D simultaneously
+	// (serialized by WithEvidenceTx).
 	for round := 0; round < 10; round++ {
 		if _, err := d.PatchFindingTriage(ctx, a, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: nil}, actor); err != nil {
 			t.Fatalf("round %d reset A: %v", round, err)

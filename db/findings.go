@@ -826,9 +826,6 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 // rows affected (0 = no finding with that id).
 func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 	err = d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
-		if err := lockDuplicateGraphTx(context.Background(), tx); err != nil {
-			return err
-		}
 		if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
 			if errors.Is(err, ErrFindingNotFound) {
 				return nil
@@ -869,9 +866,6 @@ func (d *DB) DeleteFindingsBatch(ctx context.Context, ids []int64) (deletedIDs [
 		deletedSet[id] = true
 	}
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		if err := lockDuplicateGraphTx(ctx, tx); err != nil {
-			return err
-		}
 		for _, id := range sorted {
 			if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
 				if errors.Is(err, ErrFindingNotFound) {
@@ -908,9 +902,6 @@ func (d *DB) DeleteFindingsBatch(ctx context.Context, ids []int64) (deletedIDs [
 func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
 	var affected int64
 	err := d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
-		if err := lockDuplicateGraphTx(context.Background(), tx); err != nil {
-			return err
-		}
 		res, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
 		if err != nil {
 			return err
