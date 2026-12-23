@@ -20,6 +20,9 @@ const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "next/link") {
+      return nextResolve("next/link.js", context);
+    }
     if (specifier.startsWith("@/")) {
       const base = path.join(srcRoot, specifier.slice(2));
       for (const candidate of [
@@ -54,13 +57,16 @@ registerHooks({
 });
 
 const [
-  { Field, FieldDescription, FieldError, FieldLabel },
+  { Field, FieldDescription, FieldError, FieldLabel, FieldLegend, FieldSet },
   { Input },
   { Textarea },
   { NativeSelect, NativeSelectOption },
   { Checkbox },
   { Switch },
   { Select, SelectTrigger, SelectValue },
+  { AssetInterceptRulesEditor },
+  { TaskRewriteRulesEditor },
+  { TaskLLMProfileChain },
 ] = await Promise.all([
   import("@/components/ui/field"),
   import("@/components/ui/input"),
@@ -69,6 +75,9 @@ const [
   import("@/components/ui/checkbox"),
   import("@/components/ui/switch"),
   import("@/components/ui/select"),
+  import("@/components/asset-intercept-rules-editor"),
+  import("@/components/task-rewrite-rules-editor"),
+  import("@/components/task-llm-profile-chain"),
 ]);
 
 function captureDevWarnings(fn, env = "development") {
@@ -328,4 +337,267 @@ test("Standalone unlabeled form controls warn in development, skip hidden inputs
     "development",
   );
   assert.equal(labeledInput.warnings.length, 0, "Labeled standalone Input should not warn");
+});
+
+const noop = () => undefined;
+
+function collectAllIds(html) {
+  return [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+}
+
+function collectAllLabelFors(html) {
+  return [...html.matchAll(/<label\b[^>]*\bfor="([^"]+)"[^>]*>/g)].map((m) => m[1]);
+}
+
+function assertUniqueIdsAndValidLabelTargets(html, contextLabel) {
+  const ids = collectAllIds(html);
+  const seen = new Set();
+  const duplicates = [];
+  for (const id of ids) {
+    if (seen.has(id)) {
+      duplicates.push(id);
+    }
+    seen.add(id);
+  }
+  assert.deepEqual(duplicates, [], `${contextLabel}: rendered HTML must not contain duplicate DOM IDs`);
+
+  for (const forTarget of collectAllLabelFors(html)) {
+    assert.ok(seen.has(forTarget), `${contextLabel}: <label for="${forTarget}"> must point to an existing DOM id`);
+  }
+}
+
+test("Auto FieldLabel stays associated when a single control supplies an explicit id", () => {
+  const cases = [
+    {
+      name: "Input",
+      id: "explicit-input-id",
+      control: React.createElement(Input, { id: "explicit-input-id", placeholder: "example" }),
+      tagPattern: /<input\b[^>]*>/,
+    },
+    {
+      name: "Textarea",
+      id: "explicit-textarea-id",
+      control: React.createElement(Textarea, { id: "explicit-textarea-id", rows: 3 }),
+      tagPattern: /<textarea\b[^>]*>/,
+    },
+    {
+      name: "NativeSelect",
+      id: "explicit-native-select-id",
+      control: React.createElement(
+        NativeSelect,
+        { id: "explicit-native-select-id", defaultValue: "a" },
+        React.createElement(NativeSelectOption, { value: "a" }, "A"),
+      ),
+      tagPattern: /<select\b[^>]*>/,
+    },
+    {
+      name: "Checkbox",
+      id: "explicit-checkbox-id",
+      control: React.createElement(Checkbox, { id: "explicit-checkbox-id" }),
+      tagPattern: /<button\b[^>]*data-slot="checkbox"[^>]*>/,
+    },
+    {
+      name: "Switch",
+      id: "explicit-switch-id",
+      control: React.createElement(Switch, { id: "explicit-switch-id" }),
+      tagPattern: /<button\b[^>]*data-slot="switch"[^>]*>/,
+    },
+    {
+      name: "SelectTrigger",
+      id: "explicit-select-trigger-id",
+      control: React.createElement(
+        Select,
+        { defaultValue: "a" },
+        React.createElement(
+          SelectTrigger,
+          { id: "explicit-select-trigger-id" },
+          React.createElement(SelectValue, { placeholder: "请选择" }),
+        ),
+      ),
+      tagPattern: /<button\b[^>]*data-slot="select-trigger"[^>]*>/,
+    },
+  ];
+
+  for (const { name, id, control, tagPattern } of cases) {
+    const { result: html, warnings } = captureDevWarnings(() =>
+      renderToStaticMarkup(
+        React.createElement(
+          Field,
+          null,
+          React.createElement(FieldLabel, null, `${name} 自动标签`),
+          control,
+          React.createElement(FieldDescription, null, "辅助说明"),
+        ),
+      ),
+    );
+
+    assert.equal(warnings.length, 0, `${name}: should not emit dev warnings`);
+    assertUniqueIdsAndValidLabelTargets(html, `${name} explicit id`);
+
+    const labelFor = getAttr(findTagBySlot(html, "field-label"), "for");
+    const controlTag = html.match(tagPattern)?.[0];
+    const controlId = getAttr(controlTag, "id");
+    const descId = getAttr(findTagBySlot(html, "field-description"), "id");
+
+    assert.equal(controlId, id, `${name}: control should preserve explicit id`);
+    assert.equal(labelFor, id, `${name}: auto FieldLabel htmlFor should match control's explicit id`);
+    assert.equal(getAttr(controlTag, "aria-describedby"), descId, `${name}: aria-describedby should link description`);
+  }
+});
+
+test("Multi-row AssetInterceptRulesEditor in FieldSet uses group semantics with zero duplicate IDs", () => {
+  const twoRules = [
+    { action: "block", kind: "fuzzy_domain", pattern: ".gov.cn", note: "政府域名", enabled: true },
+    { action: "allow", kind: "exact_domain", pattern: "staging.example.com", note: "测试环境", enabled: true },
+  ];
+
+  const { result: html, warnings } = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(
+        FieldSet,
+        { className: "gap-2" },
+        React.createElement(FieldLegend, { variant: "label", className: "mb-0" }, "任务级拦截 / 允许规则"),
+        React.createElement(AssetInterceptRulesEditor, { value: twoRules, onChange: noop }),
+        React.createElement(FieldDescription, null, "应用模板时预填这些任务级规则。"),
+      ),
+    ),
+  );
+
+  assert.equal(warnings.length, 0, "Multi-row AssetInterceptRulesEditor in FieldSet should not emit dev warnings");
+  assertUniqueIdsAndValidLabelTargets(html, "AssetInterceptRulesEditor in FieldSet");
+  assert.match(html, /<fieldset\b[^>]*data-slot="field-set"/, "Should render fieldset group semantics");
+  assert.match(html, /<legend\b[^>]*data-slot="field-legend"/, "Should render legend for group label");
+  assert.equal(
+    collectAllIds(html).length,
+    0,
+    "Controls with distinct aria-labels should not emit unneeded duplicate IDs",
+  );
+
+  const selects = [...html.matchAll(/<select\b[^>]*>/g)].map((m) => m[0]);
+  const inputs = [...html.matchAll(/<input\b[^>]*>/g)].map((m) => m[0]);
+  assert.equal(selects.length, 4, "Two rules should render 4 select controls");
+  assert.equal(inputs.length, 4, "Two rules should render 4 input controls");
+
+  const ariaLabels = [...selects, ...inputs].map((tag) => getAttr(tag, "aria-label"));
+  assert.equal(new Set(ariaLabels).size, 8, "All 8 controls across 2 rows should have distinct aria-labels");
+});
+
+test("Multi-row editors and direct multi-control Fields never emit duplicate DOM IDs", () => {
+  const twoInterceptRules = [
+    { action: "block", kind: "fuzzy_domain", pattern: ".gov.cn", note: "", enabled: true },
+    { action: "allow", kind: "exact_ip", pattern: "203.0.113.10", note: "", enabled: true },
+  ];
+
+  const interceptInField = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(
+        Field,
+        null,
+        React.createElement(FieldLabel, null, "任务级拦截 / 允许规则"),
+        React.createElement(AssetInterceptRulesEditor, { value: twoInterceptRules, onChange: noop }),
+      ),
+    ),
+  );
+  assert.equal(interceptInField.warnings.length, 0);
+  const interceptControlIds = [...interceptInField.result.matchAll(/<(?:select|input)\b[^>]*\bid="([^"]+)"/g)].map(
+    (m) => m[1],
+  );
+  assert.deepEqual(
+    interceptControlIds,
+    [],
+    "Controls with distinct aria-labels inside AssetInterceptRulesEditor must not inherit shared field.controlId",
+  );
+
+  const directMultiControl = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(
+        Field,
+        null,
+        React.createElement(FieldLabel, null, "端口范围"),
+        React.createElement(Input, { "aria-label": "起始端口" }),
+        React.createElement(Input, { "aria-label": "结束端口" }),
+      ),
+    ),
+  );
+  assert.equal(directMultiControl.warnings.length, 0);
+  assertUniqueIdsAndValidLabelTargets(directMultiControl.result, "Direct multi-control Field");
+  assert.equal(
+    getAttr(findTagBySlot(directMultiControl.result, "field-label"), "for"),
+    null,
+    "Multi-control FieldLabel should not emit a shared htmlFor target",
+  );
+
+  const twoRewriteRules = [
+    {
+      name: "r1",
+      priority: 10,
+      enabled: true,
+      scope_type: "exact_host",
+      scope_pattern: "a.example.com",
+      methods: [],
+      section: "request_header",
+      action: "set",
+      match_key: "Cookie",
+      match_mode: "string",
+      match_pattern: "",
+      replace_value: "sid=1",
+    },
+    {
+      name: "r2",
+      priority: 20,
+      enabled: true,
+      scope_type: "exact_host",
+      scope_pattern: "b.example.com",
+      methods: [],
+      section: "request_header",
+      action: "set",
+      match_key: "Authorization",
+      match_mode: "string",
+      match_pattern: "",
+      replace_value: "Bearer secret",
+    },
+  ];
+
+  const rewriteInFieldSet = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(
+        FieldSet,
+        null,
+        React.createElement(FieldLegend, { variant: "label" }, "任务级代理替换规则"),
+        React.createElement(TaskRewriteRulesEditor, { value: twoRewriteRules, onChange: noop }),
+      ),
+    ),
+  );
+  assert.equal(rewriteInFieldSet.warnings.length, 0);
+  assertUniqueIdsAndValidLabelTargets(rewriteInFieldSet.result, "TaskRewriteRulesEditor in FieldSet");
+  assert.match(rewriteInFieldSet.result, /aria-label="删除第 1 条替换规则"/);
+  assert.match(rewriteInFieldSet.result, /aria-label="删除第 2 条替换规则"/);
+});
+
+test("TaskLLMProfileChain pairs active profile Label with SelectTrigger id", () => {
+  const profiles = [
+    { id: "1", name: "Primary", model: "gpt-5", is_default: true },
+    { id: "2", name: "Backup", model: "claude-4", is_default: false },
+  ];
+
+  const { result: html, warnings } = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(TaskLLMProfileChain, {
+        profiles,
+        value: ["1", "2"],
+        onValueChange: noop,
+        activeProfileId: "1",
+        onActiveProfileChange: noop,
+        inputId: "llm-chain-input",
+      }),
+    ),
+  );
+
+  assert.equal(warnings.length, 0);
+  assertUniqueIdsAndValidLabelTargets(html, "TaskLLMProfileChain");
+
+  const labelFor = getAttr(findTagBySlot(html, "label"), "for");
+  const triggerId = getAttr(findTagBySlot(html, "select-trigger"), "id");
+  assert.ok(labelFor, "Active profile label should have a for attribute");
+  assert.equal(triggerId, labelFor, "Active profile SelectTrigger id should match Label htmlFor");
 });

@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Switch as SwitchPrimitive } from "radix-ui"
 
-import { useFieldContext } from "@/components/ui/field"
+import { markFieldControl, useFieldControl } from "@/components/ui/field"
 import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 
@@ -16,9 +16,12 @@ function Switch({
 }: React.ComponentProps<typeof SwitchPrimitive.Root> & {
   size?: "sm" | "default"
 }) {
-  const field = useFieldContext()
-  const resolvedId = id ?? field?.controlId
-  const resolvedDescribedBy = ariaDescribedBy ?? field?.describedBy
+  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+    id,
+    "aria-describedby": ariaDescribedBy,
+    "aria-label": props["aria-label"],
+    "aria-labelledby": props["aria-labelledby"],
+  })
 
   if (
     process.env.NODE_ENV !== "production" &&
@@ -54,5 +57,7 @@ function Switch({
     </SwitchPrimitive.Root>
   )
 }
+
+markFieldControl(Switch)
 
 export { Switch }

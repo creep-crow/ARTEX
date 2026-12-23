@@ -19,6 +19,7 @@ import {
   ComboboxList,
   ComboboxValue,
 } from "@/components/ui/combobox";
+import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { LLMProfile } from "@/lib/types";
 
@@ -57,6 +58,7 @@ export function TaskLLMProfileChain({
 }: TaskLLMProfileChainProps) {
   const profilesByID = React.useMemo(() => new Map(profiles.map((profile) => [profile.id, profile])), [profiles]);
   const itemIDs = React.useMemo(() => profiles.map((profile) => profile.id), [profiles]);
+  const activeProfileSelectId = React.useId();
   const profilesUnavailable = profiles.length === 0;
   const currentProfileID = activeProfileId && value.includes(activeProfileId) ? activeProfileId : value[0];
   const currentIndex = value.indexOf(currentProfileID);
@@ -212,13 +214,15 @@ export function TaskLLMProfileChain({
 
       {onActiveProfileChange && value.length > 0 && (
         <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-          <span className="font-medium text-sm">当前配置</span>
+          <Label htmlFor={activeProfileSelectId} className="font-medium text-sm">
+            当前配置
+          </Label>
           <Select
             value={activeProfileId && value.includes(activeProfileId) ? activeProfileId : value[0]}
             onValueChange={onActiveProfileChange}
             disabled={disabled}
           >
-            <SelectTrigger aria-label="当前配置" size="sm" className="w-full sm:min-w-48 sm:max-w-64">
+            <SelectTrigger id={activeProfileSelectId} size="sm" className="w-full sm:min-w-48 sm:max-w-64">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

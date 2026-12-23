@@ -128,7 +128,7 @@ export function TaskRewriteRulesEditor({
                 size="icon"
                 variant="ghost"
                 className="size-8 shrink-0 text-destructive hover:text-destructive"
-                aria-label="删除此替换规则"
+                aria-label={`删除第 ${i + 1} 条替换规则`}
                 onClick={() => remove(i)}
               >
                 <Trash2Icon className="size-4" />
@@ -170,7 +170,7 @@ export function TaskRewriteRulesEditor({
                   {isSecret ? (
                     <button
                       type="button"
-                      aria-label={isRevealed ? "隐藏值" : "显示值"}
+                      aria-label={isRevealed ? `隐藏第 ${i + 1} 条替换规则的值` : `显示第 ${i + 1} 条替换规则的值`}
                       className="absolute inset-y-0 right-0 flex items-center px-2 text-muted-foreground hover:text-foreground"
                       onClick={() =>
                         setVisState((prev) => toggleDraftVisibilityRow(syncDraftVisibilityState(prev, value), rowKey))

@@ -251,7 +251,7 @@ function JudgeCard() {
             <Label htmlFor="judge-enabled" className="cursor-pointer text-sm font-semibold leading-tight">
               模型兜底审批
             </Label>
-            <p className="text-xs text-muted-foreground mt-0.5">
+            <p id="judge-enabled-desc" className="text-xs text-muted-foreground mt-0.5">
               在<span className="font-medium text-foreground">拦截范围</span>内、且
               <span className="font-medium text-foreground">没有任何拦截规则命中</span>的命令，才由模型做语义判断（放行
               / 转人工 / 拦截）
@@ -262,6 +262,7 @@ function JudgeCard() {
           <span className="text-xs text-muted-foreground">{cfg.enabled ? "已启用" : "未启用"}</span>
           <Switch
             id="judge-enabled"
+            aria-describedby="judge-enabled-desc"
             checked={cfg.enabled}
             disabled={loading}
             onCheckedChange={(v) => patch({ enabled: v })}
@@ -313,7 +314,9 @@ function JudgeCard() {
                   <Label htmlFor="judge-prompt" className="text-sm font-medium">
                     审批提示词
                   </Label>
-                  <p className="text-xs text-muted-foreground">模型据此判定 ALLOW / ASK / DENY，可直接编辑</p>
+                  <p id="judge-prompt-desc" className="text-xs text-muted-foreground">
+                    模型据此判定 ALLOW / ASK / DENY，可直接编辑
+                  </p>
                 </div>
                 <Button
                   variant="ghost"
@@ -327,6 +330,7 @@ function JudgeCard() {
               </div>
               <Textarea
                 id="judge-prompt"
+                aria-describedby="judge-prompt-desc"
                 className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
                 value={cfg.prompt}
                 onChange={(e) => patch({ prompt: e.target.value })}
@@ -970,10 +974,13 @@ export default function InterceptPage() {
                     <Label htmlFor="rule-timeout-enabled" className="cursor-pointer text-sm font-medium">
                       启用审批超时
                     </Label>
-                    <p className="text-xs text-muted-foreground">超时后自动处置，不再等待</p>
+                    <p id="rule-timeout-enabled-desc" className="text-xs text-muted-foreground">
+                      超时后自动处置，不再等待
+                    </p>
                   </div>
                   <Switch
                     id="rule-timeout-enabled"
+                    aria-describedby="rule-timeout-enabled-desc"
                     checked={form.timeout_enabled}
                     onCheckedChange={(v) => set({ timeout_enabled: v })}
                   />
