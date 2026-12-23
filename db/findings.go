@@ -35,6 +35,20 @@ type DBFinding struct {
 	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
 	CreatedAt       time.Time
 	TaskDescription string // populated via LEFT JOIN on tasks
+
+	AssigneeID            string
+	AssigneeName          string
+	AssigneeUsername      string
+	AssigneeRole          string
+	DuplicateOf           *int64
+	DuplicateOfName       string
+	SLAStartedAt          *time.Time
+	SLADueAt              *time.Time
+	RiskAcceptedUntil     *time.Time
+	LastStatusUpdatedAt   *time.Time
+	LastStatusUpdatedByID string
+	LastStatusUpdatedBy   string
+	LastStatusUpdatedRole string
 }
 
 // Finding triage states (findings.status).
@@ -117,21 +131,38 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	if nodeID > 0 {
 		nid = &nodeID
 	}
+	policy, pErr := d.GetFindingSLAPolicy()
+	if pErr != nil {
+		policy = DefaultFindingSLAPolicy()
+	}
+	slaDays := policy.DaysForSeverity(severity)
+	now := time.Now().UTC()
+	slaDueAt := now.Add(time.Duration(slaDays) * 24 * time.Hour)
 	var id int64
 	err := d.QueryRow(
-		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
+		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids, sla_started_at, sla_due_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
+		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON), now, slaDueAt,
 	).Scan(&id)
 	return id, err
 }
 
-// findingSelectCols is the column list (with task_description join) every finding
+const findingSelectJoins = `LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN users u ON f.assignee_id = u.id
+		LEFT JOIN findings dup ON f.duplicate_of = dup.id`
+
+const findingTriageSelectCols = `COALESCE(f.assignee_id, ''), COALESCE(u.display_name, ''), COALESCE(u.username, ''), COALESCE(u.role, ''),
+	       f.duplicate_of, COALESCE(NULLIF(dup.name, ''), dup.vulnclass, ''),
+	       f.sla_started_at, f.sla_due_at, f.risk_accepted_until,
+	       f.last_status_updated_at, COALESCE(f.last_status_updated_by_id, ''),
+	       COALESCE(f.last_status_updated_by_name, ''), COALESCE(f.last_status_updated_by_role, '')`
+
+// findingSelectCols is the column list (with task_description, assignee, and duplicate joins) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+	       (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id), ` + findingTriageSelectCols
 
 // findingExportSelectCols selects all finding fields including the full report
 // without a correlated traffic_count subquery, for callers that load traffic
@@ -139,14 +170,18 @@ const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.n
 const findingExportSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
-	       COALESCE(f.report, '')`
+	       COALESCE(f.report, ''), ` + findingTriageSelectCols
 
 func scanExportFinding(scanner interface{ Scan(...any) error }) (*DBFinding, error) {
 	f := &DBFinding{}
 	var aidsJSON string
 	if err := scanner.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.Report); err != nil {
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.Report,
+		&f.AssigneeID, &f.AssigneeName, &f.AssigneeUsername, &f.AssigneeRole,
+		&f.DuplicateOf, &f.DuplicateOfName,
+		&f.SLAStartedAt, &f.SLADueAt, &f.RiskAcceptedUntil,
+		&f.LastStatusUpdatedAt, &f.LastStatusUpdatedByID, &f.LastStatusUpdatedBy, &f.LastStatusUpdatedRole); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -164,7 +199,12 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription,
+			&f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.AssigneeID, &f.AssigneeName, &f.AssigneeUsername, &f.AssigneeRole,
+			&f.DuplicateOf, &f.DuplicateOfName,
+			&f.SLAStartedAt, &f.SLADueAt, &f.RiskAcceptedUntil,
+			&f.LastStatusUpdatedAt, &f.LastStatusUpdatedByID, &f.LastStatusUpdatedBy, &f.LastStatusUpdatedRole); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -182,7 +222,7 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	rows, err := d.Query(`
 		SELECT `+findingSelectCols+`
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		`+findingSelectJoins+`
 		ORDER BY f.created_at DESC
 		LIMIT $1`, limit)
 	if err != nil {
@@ -196,12 +236,14 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 // filter on that column". Sort is "severity" (severity desc, then newest) or
 // anything else (newest first).
 type FindingFilter struct {
-	Severity  string // high | medium | low
-	Status    string // pending | false_positive | ignored | resolved
-	VulnClass string
-	TaskID    string // 任务 id(字符串形式;空/非法 = 不按任务筛选)
-	Query     string // 名称/类型/摘要/证据/报告正文的模糊检索关键词
-	Sort      string // "severity" | "time"
+	Severity   string // critical | high | medium | low
+	Status     string // pending | false_positive | ignored | resolved | ...
+	VulnClass  string
+	TaskID     string // 任务 id(字符串形式;空/非法 = 不按任务筛选)
+	AssigneeID string // 负责人 user id 或 __unassigned__
+	SLAState   string // overdue | due_soon | on_track | closed | none
+	Query      string // 名称/类型/摘要/证据/报告正文的模糊检索关键词
+	Sort       string // "severity" | "time"
 	// AssetScope 是资产树的节点 key(a:<id> / c:<id> / r:<domain> / __none__),
 	// 选中一个节点等于选中它的整棵子树。空 = 不按资产筛选。
 	AssetScope string
@@ -239,6 +281,24 @@ func (f FindingFilter) where() (string, []any) {
 	} else if tid, err := strconv.ParseInt(f.TaskID, 10, 64); err == nil && tid > 0 {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
+	}
+	if f.AssigneeID == FindingUnassignedAssignee {
+		conds = append(conds, "(f.assignee_id IS NULL OR f.assignee_id = '')")
+	} else if aid := strings.TrimSpace(f.AssigneeID); aid != "" {
+		args = append(args, aid)
+		conds = append(conds, fmt.Sprintf("f.assignee_id = $%d", len(args)))
+	}
+	switch strings.TrimSpace(f.SLAState) {
+	case FindingSLAOverdue:
+		conds = append(conds, "COALESCE(f.status, 'pending') IN ('pending', 'in_progress', 'confirmed') AND f.sla_due_at IS NOT NULL AND f.sla_due_at < now()")
+	case FindingSLADueSoon:
+		conds = append(conds, "COALESCE(f.status, 'pending') IN ('pending', 'in_progress', 'confirmed') AND f.sla_due_at IS NOT NULL AND f.sla_due_at >= now() AND f.sla_due_at <= now() + INTERVAL '3 days'")
+	case FindingSLAOnTrack:
+		conds = append(conds, "COALESCE(f.status, 'pending') IN ('pending', 'in_progress', 'confirmed') AND f.sla_due_at IS NOT NULL AND f.sla_due_at > now() + INTERVAL '3 days'")
+	case FindingSLAClosed:
+		conds = append(conds, "COALESCE(f.status, 'pending') NOT IN ('pending', 'in_progress', 'confirmed')")
+	case FindingSLANone:
+		conds = append(conds, "COALESCE(f.status, 'pending') IN ('pending', 'in_progress', 'confirmed') AND f.sla_due_at IS NULL")
 	}
 	// 资产筛选:asset_ids 是 jsonb 数组,@> ANY(...) 能走 idx_findings_asset_ids。
 	switch {
@@ -311,9 +371,9 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 	q := fmt.Sprintf(`
 		SELECT %s
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id%s
+		%s%s
 		ORDER BY %s
-		LIMIT $%d OFFSET $%d`, findingSelectCols, where, order, len(args)+1, len(args)+2)
+		LIMIT $%d OFFSET $%d`, findingSelectCols, findingSelectJoins, where, order, len(args)+1, len(args)+2)
 	rows, err := d.Query(q, pageArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -532,7 +592,7 @@ func ListFindingsForExportTx(ctx context.Context, tx *sql.Tx, f FindingFilter, i
 	if len(ids) > 0 {
 		q = `SELECT ` + findingExportSelectCols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id
+			` + findingSelectJoins + `
 			WHERE f.id = ANY($1::bigint[])
 			` + order
 		args = []any{ids}
@@ -540,7 +600,7 @@ func ListFindingsForExportTx(ctx context.Context, tx *sql.Tx, f FindingFilter, i
 		where, wargs := f.where()
 		q = `SELECT ` + findingExportSelectCols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
+			` + findingSelectJoins + where + `
 			` + order
 		args = wargs
 	}
@@ -580,7 +640,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		}
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id
+			` + findingSelectJoins + `
 			WHERE f.id IN (` + strings.Join(ph, ",") + `)
 			` + order
 	} else {
@@ -591,7 +651,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		where, wargs := scoped.where()
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
+			` + findingSelectJoins + where + `
 			` + order
 		args = wargs
 	}
@@ -608,7 +668,12 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.AssigneeID, &f.AssigneeName, &f.AssigneeUsername, &f.AssigneeRole,
+			&f.DuplicateOf, &f.DuplicateOfName,
+			&f.SLAStartedAt, &f.SLADueAt, &f.RiskAcceptedUntil,
+			&f.LastStatusUpdatedAt, &f.LastStatusUpdatedByID, &f.LastStatusUpdatedBy, &f.LastStatusUpdatedRole,
+			&f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -623,6 +688,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 type FindingStats struct {
 	Total       int                 `json:"total"`
 	Pending     int                 `json:"pending"`
+	Overdue     int                 `json:"overdue"`
 	Critical    int                 `json:"critical"`
 	High        int                 `json:"high"`
 	Medium      int                 `json:"medium"`
@@ -649,11 +715,12 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	err := d.QueryRow(`SELECT
 		COUNT(*),
 		COUNT(*) FILTER (WHERE status = 'pending'),
+		COUNT(*) FILTER (WHERE COALESCE(status, 'pending') IN ('pending', 'in_progress', 'confirmed') AND sla_due_at IS NOT NULL AND sla_due_at < now()),
 		COUNT(*) FILTER (WHERE severity = 'critical'),
 		COUNT(*) FILTER (WHERE severity = 'high'),
 		COUNT(*) FILTER (WHERE severity = 'medium'),
 		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+		FROM findings`).Scan(&st.Total, &st.Pending, &st.Overdue, &st.Critical, &st.High, &st.Medium, &st.Low)
 	if err != nil {
 		return nil, err
 	}
@@ -732,11 +799,16 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	var aidsJSON string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		`+findingSelectJoins+`
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+		&f.AssigneeID, &f.AssigneeName, &f.AssigneeUsername, &f.AssigneeRole,
+		&f.DuplicateOf, &f.DuplicateOfName,
+		&f.SLAStartedAt, &f.SLADueAt, &f.RiskAcceptedUntil,
+		&f.LastStatusUpdatedAt, &f.LastStatusUpdatedByID, &f.LastStatusUpdatedBy, &f.LastStatusUpdatedRole,
+		&f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -758,6 +830,9 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 			if errors.Is(err, ErrFindingNotFound) {
 				return nil
 			}
+			return err
+		}
+		if err := repointDuplicateChildrenTx(context.Background(), tx, id, map[int64]bool{id: true}); err != nil {
 			return err
 		}
 		var nodeID sql.NullInt64
@@ -786,6 +861,10 @@ func (d *DB) DeleteFindingsBatch(ctx context.Context, ids []int64) (deletedIDs [
 	if len(sorted) == 0 {
 		return deletedIDs, missingIDs, nil
 	}
+	deletedSet := make(map[int64]bool, len(sorted))
+	for _, id := range sorted {
+		deletedSet[id] = true
+	}
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		for _, id := range sorted {
 			if err := LockFindingEvidenceTx(tx, id, nil); err != nil {
@@ -793,6 +872,9 @@ func (d *DB) DeleteFindingsBatch(ctx context.Context, ids []int64) (deletedIDs [
 					missingIDs = append(missingIDs, id)
 					continue
 				}
+				return err
+			}
+			if err := repointDuplicateChildrenTx(ctx, tx, id, deletedSet); err != nil {
 				return err
 			}
 			var nodeID sql.NullInt64

@@ -8,6 +8,7 @@ import {
   isCompanyScopeKind,
   normalizeCompanyScopeValue,
 } from "../company-scope";
+import { computeFindingSLASummary, DEFAULT_FINDING_SLA_POLICY } from "../finding-sla";
 import { formatRewriteMatchSummary, isSensitiveRewriteRule, sanitizeRewriteRuleFields } from "../rewrite-rules";
 import { redactBody, redactUrl } from "../traffic-utils";
 import type {
@@ -19,7 +20,10 @@ import type {
   CompanyScopeRule,
   Conversation,
   EvidenceBodyPreview,
+  FindingAssignee,
+  FindingNote,
   FindingRetest,
+  FindingSLAPolicy,
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
@@ -302,6 +306,40 @@ function mockMatchesStatus(status: number, token: string): boolean {
 }
 const mockTasks = structuredClone(D.tasks);
 const mockFindings = structuredClone(D.findings);
+let mockSLAPolicy: FindingSLAPolicy = { ...DEFAULT_FINDING_SLA_POLICY };
+const mockAssignees: FindingAssignee[] = [
+  { id: "u-sec-1", username: "linchen", display_name: "林晨", email: "linchen@acme.local", role: "operator" },
+  { id: "u-sec-2", username: "wangyue", display_name: "王越", email: "wangyue@acme.local", role: "admin" },
+  { id: "u-sec-3", username: "zhoumin", display_name: "周敏", email: "zhoumin@acme.local", role: "reviewer" },
+];
+let mockNextNoteId = 100;
+const mockFindingNotes: Record<string, FindingNote[]> = {
+  "f-1": [
+    {
+      id: 1,
+      finding_id: 1,
+      entry_type: "event",
+      event_kind: "assignee_changed",
+      body: "",
+      metadata: { to_name: "林晨" },
+      author_id: "u-sec-2",
+      author_name: "王越",
+      author_role: "admin",
+      created_at: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(),
+    },
+    {
+      id: 2,
+      finding_id: 1,
+      entry_type: "note",
+      body: "已在预发布环境复现，确认 `q` 参数直接拼接进入 MSSQL 查询语句。已同步研发排期，计划本周内切换为参数化查询并关闭详细报错回显。",
+      author_id: "u-sec-1",
+      author_name: "林晨",
+      author_role: "operator",
+      created_at: new Date(Date.now() - 18 * 60 * 60 * 1000).toISOString(),
+    },
+  ],
+};
+const mockNumericFindingId = (id: string) => Number(id.replace(/\D/g, "")) || 1;
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
@@ -809,11 +847,18 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   const status = q.get("status");
   const vulnclass = q.get("vulnclass");
   const taskID = q.get("task_id");
+  const assigneeID = q.get("assignee_id");
+  const slaState = q.get("sla_state");
   if (severity) list = list.filter((finding) => finding.severity === severity);
   if (status) list = list.filter((finding) => finding.status === status);
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
+  if (assigneeID === "__unassigned__") list = list.filter((finding) => !finding.assignee_id);
+  else if (assigneeID) list = list.filter((finding) => finding.assignee_id === assigneeID);
+  if (slaState) {
+    list = list.filter((finding) => computeFindingSLASummary(finding.status, finding.sla_due_at).state === slaState);
+  }
   return list;
 }
 
@@ -2301,6 +2346,48 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── exploration ──
   if (path === "/exploration/frontier") return D.frontier;
+  if (path === "/exploration/findings/assignees" && m === "GET") {
+    return { users: mockAssignees };
+  }
+  if (path === "/exploration/findings/sla-policy") {
+    if (m === "PUT") {
+      mockSLAPolicy = {
+        critical: Number(b.critical) || mockSLAPolicy.critical,
+        high: Number(b.high) || mockSLAPolicy.high,
+        medium: Number(b.medium) || mockSLAPolicy.medium,
+        low: Number(b.low) || mockSLAPolicy.low,
+      };
+    }
+    return mockSLAPolicy;
+  }
+  if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "notes") {
+    const fid = seg[2];
+    if (!mockFindingNotes[fid]) mockFindingNotes[fid] = [];
+    const list = mockFindingNotes[fid];
+    if (m === "GET") return { items: list };
+    if (m === "POST") {
+      const note: FindingNote = {
+        id: ++mockNextNoteId,
+        finding_id: mockNumericFindingId(fid),
+        entry_type: "note",
+        body: String(b.body ?? "").trim(),
+        author_id: "u-sec-2",
+        author_name: "王越",
+        author_role: "admin",
+        created_at: new Date().toISOString(),
+      };
+      list.push(note);
+      return note;
+    }
+    if (m === "PATCH" && seg[4]) {
+      const target = list.find((item) => String(item.id) === seg[4]);
+      if (target) {
+        target.body = String(b.body ?? target.body).trim();
+        target.updated_at = new Date().toISOString();
+      }
+      return target ?? {};
+    }
+  }
   if (path === "/exploration/findings/stats") {
     const vulnclasses = Array.from(new Set(mockFindings.map((f) => f.vulnclass))).sort();
     // 「按任务」下拉:有漏洞的任务 + 描述 + 条数(mock 任务 id 是字符串,直接当 id 用)。
@@ -2320,6 +2407,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       total: mockFindings.length,
       pending: mockFindings.filter((f) => f.status === "pending").length,
+      overdue: mockFindings.filter((f) => computeFindingSLASummary(f.status, f.sla_due_at).state === "overdue").length,
       critical: mockFindings.filter((f) => f.severity === "critical").length,
       high: mockFindings.filter((f) => f.severity === "high").length,
       medium: mockFindings.filter((f) => f.severity === "medium").length,
@@ -2581,10 +2669,101 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const f = mockFindings.find((x) => x.id === seg[2]);
     if (!f) return {};
     if (m === "PATCH") {
-      if (typeof b.status === "string") f.status = b.status as typeof f.status;
-      if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
+      if (!mockFindingNotes[f.id]) mockFindingNotes[f.id] = [];
+      const notes = mockFindingNotes[f.id];
+      const nowIso = new Date().toISOString();
+      const numFid = mockNumericFindingId(f.id);
+      if (typeof b.status === "string" && b.status !== f.status) {
+        const from = f.status;
+        f.status = b.status as typeof f.status;
+        f.last_status_updated_at = nowIso;
+        f.last_status_updated_by = "王越";
+        f.last_status_updated_role = "admin";
+        notes.push({
+          id: ++mockNextNoteId,
+          finding_id: numFid,
+          entry_type: "event",
+          event_kind: "status_changed",
+          body: "",
+          metadata: { from, to: f.status },
+          author_id: "u-sec-2",
+          author_name: "王越",
+          author_role: "admin",
+          created_at: nowIso,
+        });
+      }
+      if (typeof b.severity === "string" && b.severity !== f.severity) {
+        const from = f.severity;
+        f.severity = b.severity as typeof f.severity;
+        notes.push({
+          id: ++mockNextNoteId,
+          finding_id: numFid,
+          entry_type: "event",
+          event_kind: "severity_changed",
+          body: "",
+          metadata: { from, to: f.severity },
+          author_id: "u-sec-2",
+          author_name: "王越",
+          author_role: "admin",
+          created_at: nowIso,
+        });
+      }
       if (typeof b.name === "string") f.name = b.name;
       if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
+      if ("assignee_id" in b) {
+        const nextAssignee = b.assignee_id ? mockAssignees.find((u) => u.id === b.assignee_id) : undefined;
+        f.assignee_id = nextAssignee?.id;
+        f.assignee_name = nextAssignee?.display_name;
+        f.assignee_username = nextAssignee?.username;
+        notes.push({
+          id: ++mockNextNoteId,
+          finding_id: numFid,
+          entry_type: "event",
+          event_kind: "assignee_changed",
+          body: "",
+          metadata: { to_name: nextAssignee?.display_name ?? "" },
+          author_id: "u-sec-2",
+          author_name: "王越",
+          author_role: "admin",
+          created_at: nowIso,
+        });
+      }
+      if ("sla_due_at" in b) {
+        f.sla_due_at = typeof b.sla_due_at === "string" && b.sla_due_at ? b.sla_due_at : undefined;
+        notes.push({
+          id: ++mockNextNoteId,
+          finding_id: numFid,
+          entry_type: "event",
+          event_kind: "sla_changed",
+          body: "",
+          metadata: { to: f.sla_due_at ?? "" },
+          author_id: "u-sec-2",
+          author_name: "王越",
+          author_role: "admin",
+          created_at: nowIso,
+        });
+      }
+      if ("risk_accepted_until" in b) {
+        f.risk_accepted_until =
+          typeof b.risk_accepted_until === "string" && b.risk_accepted_until ? b.risk_accepted_until : undefined;
+      }
+      if ("duplicate_of" in b) {
+        f.duplicate_of = typeof b.duplicate_of === "string" && b.duplicate_of ? b.duplicate_of : undefined;
+        const dupTarget = f.duplicate_of ? mockFindings.find((x) => x.id === f.duplicate_of) : undefined;
+        f.duplicate_of_name = dupTarget?.name || dupTarget?.vulnclass;
+      }
+      if (typeof b.note === "string" && b.note.trim()) {
+        notes.push({
+          id: ++mockNextNoteId,
+          finding_id: numFid,
+          entry_type: "note",
+          body: b.note.trim(),
+          author_id: "u-sec-2",
+          author_name: "王越",
+          author_role: "admin",
+          created_at: nowIso,
+        });
+      }
     }
     const contextTaskId = q.get("context_task");
     const contextTask = contextTaskId ? mockTasks.find((item) => item.id === contextTaskId) : undefined;

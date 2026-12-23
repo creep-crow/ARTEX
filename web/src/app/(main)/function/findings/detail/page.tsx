@@ -5,12 +5,26 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ArrowUpRightIcon,
+  CheckIcon,
+  ClockIcon,
+  Link2Icon,
+  PencilIcon,
+  ShieldAlertIcon,
+  XIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { CopyButton } from "@/components/copy-button";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import {
+  FindingStatusTransitionDialog,
+  type FindingStatusTransitionPayload,
+} from "@/components/finding-status-transition-dialog";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
+import { FindingTriageTimeline } from "@/components/finding-triage-timeline";
 import { Markdown } from "@/components/markdown";
 import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { SectionErrorBoundary } from "@/components/section-error-boundary";
@@ -20,15 +34,28 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAsyncQuery } from "@/hooks/use-async-query";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api, isNotFoundError } from "@/lib/api";
+import {
+  assigneeInitials,
+  computeFindingSLASummary,
+  DEFAULT_FINDING_SLA_POLICY,
+  formatDateInputValue,
+  formatShortMonthDay,
+  RATIONALE_REQUIRED_STATUSES,
+  slaPolicyDaysForSeverity,
+  UNASSIGNED_ASSIGNEE,
+} from "@/lib/finding-sla";
 import { formatTimestamp } from "@/lib/format";
 import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
-import type { FindingStatus, Severity } from "@/lib/types";
+import type { FindingAssignee, FindingSLAPolicy, FindingStatus, Severity } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 import { FindingLineageView } from "./lineage";
 
@@ -85,39 +112,184 @@ function FindingDetailInner() {
   const setFinding = findingQuery.setData;
   const reload = findingQuery.retry;
 
+  const currentUser = useCurrentUser();
+  const [assignees, setAssignees] = React.useState<FindingAssignee[]>([]);
+  const [slaPolicy, setSlaPolicy] = React.useState<FindingSLAPolicy>(DEFAULT_FINDING_SLA_POLICY);
+  const [timelineVersion, setTimelineVersion] = React.useState(0);
+  const [pendingStatus, setPendingStatus] = React.useState<FindingStatus | null>(null);
+  const [submittingTransition, setSubmittingTransition] = React.useState(false);
+
+  const [editingSLA, setEditingSLA] = React.useState(false);
+  const [slaDueInput, setSlaDueInput] = React.useState("");
+  const [savingSLA, setSavingSLA] = React.useState(false);
+
+  const [editingRiskUntil, setEditingRiskUntil] = React.useState(false);
+  const [riskUntilInput, setRiskUntilInput] = React.useState("");
+  const [savingRiskUntil, setSavingRiskUntil] = React.useState(false);
+
+  const [editingDuplicate, setEditingDuplicate] = React.useState(false);
+  const [duplicateInput, setDuplicateInput] = React.useState("");
+  const [savingDuplicate, setSavingDuplicate] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    api
+      .findingAssignees()
+      .then((list) => {
+        if (active) setAssignees(list);
+      })
+      .catch(() => undefined);
+    api
+      .findingSLAPolicy()
+      .then((policy) => {
+        if (active) setSlaPolicy(policy);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const canEdit = Boolean(
+    finding && !finding.inherited && (currentUser.role === "operator" || currentUser.role === "admin"),
+  );
+
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
-      if (!finding || finding.inherited || next === finding.severity) return;
+      if (!finding || !canEdit || next === finding.severity) return;
       const prev = finding.severity;
       setFinding({ ...finding, severity: next });
       try {
         const updated = await api.setFindingSeverity(id, next);
         setFinding(updated);
+        setTimelineVersion((v) => v + 1);
         toast.success(`严重等级已改为「${statusMeta("severity", next).label}」`);
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, severity: prev } : cur));
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id, setFinding],
+    [canEdit, finding, id, setFinding],
   );
 
   const changeStatus = React.useCallback(
     async (next: FindingStatus) => {
-      if (!finding || finding.inherited || next === finding.status) return;
+      if (!finding || !canEdit || next === finding.status) return;
+      if (RATIONALE_REQUIRED_STATUSES.has(next)) {
+        setPendingStatus(next);
+        return;
+      }
       const prev = finding.status;
       setFinding({ ...finding, status: next });
       try {
         const updated = await api.setFindingStatus(id, next);
         setFinding(updated);
+        setTimelineVersion((v) => v + 1);
         toast.success(`处理状态已改为「${statusMeta("finding", next).label}」`);
       } catch (e) {
         setFinding((cur) => (cur ? { ...cur, status: prev } : cur));
         toast.error("更新失败：" + (e as Error).message);
       }
     },
-    [finding, id, setFinding],
+    [canEdit, finding, id, setFinding],
   );
+
+  const submitStatusTransition = React.useCallback(
+    async (payload: FindingStatusTransitionPayload) => {
+      if (!finding || !canEdit) return;
+      setSubmittingTransition(true);
+      try {
+        const updated = await api.updateFinding(id, payload);
+        setFinding(updated);
+        setPendingStatus(null);
+        setTimelineVersion((v) => v + 1);
+        toast.success(`处理状态已改为「${statusMeta("finding", payload.status).label}」`);
+      } catch (e) {
+        toast.error("更新失败：" + (e as Error).message);
+      } finally {
+        setSubmittingTransition(false);
+      }
+    },
+    [canEdit, finding, id, setFinding],
+  );
+
+  const changeAssignee = React.useCallback(
+    async (value: string) => {
+      if (!finding || !canEdit) return;
+      const nextId = value === UNASSIGNED_ASSIGNEE ? null : value;
+      if ((finding.assignee_id ?? null) === nextId) return;
+      try {
+        const updated = await api.updateFinding(id, { assignee_id: nextId });
+        setFinding(updated);
+        setTimelineVersion((v) => v + 1);
+        toast.success(
+          nextId
+            ? `负责人已指派为「${updated.assignee_name || updated.assignee_username || nextId}」`
+            : "已取消负责人指派",
+        );
+      } catch (e) {
+        toast.error("更新负责人失败：" + (e as Error).message);
+      }
+    },
+    [canEdit, finding, id, setFinding],
+  );
+
+  const saveSLADueAt = React.useCallback(async () => {
+    if (!finding || !canEdit) return;
+    setSavingSLA(true);
+    try {
+      const updated = await api.updateFinding(id, { sla_due_at: slaDueInput.trim() || null });
+      setFinding(updated);
+      setEditingSLA(false);
+      setTimelineVersion((v) => v + 1);
+      toast.success(slaDueInput.trim() ? "已更新修复 SLA 截止日期" : "已清除自定义 SLA 截止日期");
+    } catch (e) {
+      toast.error("更新 SLA 失败：" + (e as Error).message);
+    } finally {
+      setSavingSLA(false);
+    }
+  }, [canEdit, finding, id, setFinding, slaDueInput]);
+
+  const saveRiskAcceptedUntil = React.useCallback(async () => {
+    if (!finding || !canEdit) return;
+    setSavingRiskUntil(true);
+    try {
+      const updated = await api.updateFinding(id, { risk_accepted_until: riskUntilInput.trim() || null });
+      setFinding(updated);
+      setEditingRiskUntil(false);
+      setTimelineVersion((v) => v + 1);
+      toast.success(riskUntilInput.trim() ? "已更新风险接受截止日期" : "已清除风险接受截止日期");
+    } catch (e) {
+      toast.error("更新风险接受截止日期失败：" + (e as Error).message);
+    } finally {
+      setSavingRiskUntil(false);
+    }
+  }, [canEdit, finding, id, riskUntilInput, setFinding]);
+
+  const saveDuplicateOf = React.useCallback(async () => {
+    if (!finding || !canEdit) return;
+    const clean = duplicateInput.trim().replace(/^#/, "");
+    if (clean && (!/^\d+$/.test(clean) || Number(clean) <= 0)) {
+      toast.error("规范漏洞 ID 必须为正整数");
+      return;
+    }
+    if (clean === id) {
+      toast.error("漏洞不能将自身标记为重复项");
+      return;
+    }
+    setSavingDuplicate(true);
+    try {
+      const updated = await api.updateFinding(id, { duplicate_of: clean || null });
+      setFinding(updated);
+      setEditingDuplicate(false);
+      setTimelineVersion((v) => v + 1);
+      toast.success(clean ? `已关联重复自 #${clean}` : "已清除重复漏洞关联");
+    } catch (e) {
+      toast.error("更新重复关联失败：" + (e as Error).message);
+    } finally {
+      setSavingDuplicate(false);
+    }
+  }, [canEdit, duplicateInput, finding, id, setFinding]);
 
   const backButton = (
     <Button asChild variant="outline" size="sm">
@@ -178,6 +350,9 @@ function FindingDetailInner() {
   }
 
   const title = finding.name || finding.vulnclass || "未分类";
+  const slaSummary = computeFindingSLASummary(finding.status, finding.sla_due_at);
+  const slaPolicyDays = slaPolicyDaysForSeverity(finding.severity, slaPolicy);
+  const assigneeLabel = finding.assignee_name || finding.assignee_username || "";
 
   return (
     <Tabs
@@ -202,6 +377,22 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          {(slaSummary.state === "overdue" || slaSummary.state === "due_soon" || slaSummary.state === "on_track") && (
+            <Badge
+              variant="outline"
+              className={cn(
+                "gap-1 font-normal",
+                slaSummary.state === "overdue" && "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+                slaSummary.state === "due_soon" &&
+                  "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+                slaSummary.state === "on_track" &&
+                  "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+              )}
+            >
+              <ClockIcon className="size-3" />
+              SLA {slaSummary.shortLabel}
+            </Badge>
+          )}
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">来源任务 #{finding.source_task_id} · 只读</Badge>
           )}
@@ -223,7 +414,7 @@ function FindingDetailInner() {
             className="mb-4"
           />
         )}
-        {/* 概览：左（摘要 + 证据）/ 右（状态区） */}
+        {/* 概览：左（摘要 + 研判时间线 + 证据）/ 右（状态区） */}
         <TabsContent value="overview" className="mt-0">
           <div className="grid gap-4 lg:grid-cols-3">
             {/* 左栏 */}
@@ -236,7 +427,13 @@ function FindingDetailInner() {
                   <p className="text-sm leading-relaxed whitespace-pre-wrap">{finding.summary || "（无摘要）"}</p>
                 </CardContent>
               </Card>
-              <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={reload} />
+              <FindingTriageTimeline
+                key={`triage-${id}`}
+                findingId={id}
+                readOnly={!canEdit}
+                refreshTrigger={timelineVersion}
+              />
+              <FindingRetestPanel key={id} findingId={id} readOnly={!canEdit} onCompleted={reload} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">证据 / PoC</CardTitle>
@@ -255,7 +452,7 @@ function FindingDetailInner() {
                 key={id}
                 findingId={id}
                 contextTask={contextTaskId || undefined}
-                readOnly={finding.inherited}
+                readOnly={!canEdit}
                 onChanged={reload}
               />
               {/* 证据下方：详细报告(Markdown 渲染) */}
@@ -296,7 +493,7 @@ function FindingDetailInner() {
 
                 {/* 严重等级 */}
                 <FieldRow label="严重等级">
-                  {finding.inherited ? (
+                  {!canEdit ? (
                     <StatusBadge domain="severity" value={finding.severity} dot />
                   ) : (
                     <Select value={finding.severity} onValueChange={(v) => changeSeverity(v as Severity)}>
@@ -322,7 +519,7 @@ function FindingDetailInner() {
 
                 {/* 处理状态 */}
                 <FieldRow label="处理状态">
-                  {finding.inherited ? (
+                  {!canEdit ? (
                     <StatusBadge domain="finding" value={finding.status} dot />
                   ) : (
                     <Select value={finding.status} onValueChange={(v) => changeStatus(v as FindingStatus)}>
@@ -343,6 +540,262 @@ function FindingDetailInner() {
                         </SelectGroup>
                       </SelectContent>
                     </Select>
+                  )}
+                </FieldRow>
+
+                {/* 负责人 */}
+                <FieldRow label="负责人">
+                  {!canEdit ? (
+                    assigneeLabel ? (
+                      <span className="inline-flex items-center gap-1.5 text-sm font-medium">
+                        <span className="inline-flex size-5 items-center justify-center rounded-full bg-primary/10 text-[10px] font-semibold text-primary">
+                          {assigneeInitials(finding.assignee_name, finding.assignee_username)}
+                        </span>
+                        {assigneeLabel}
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground">未指派</span>
+                    )
+                  ) : (
+                    <Select
+                      value={finding.assignee_id || UNASSIGNED_ASSIGNEE}
+                      onValueChange={(v) => void changeAssignee(v)}
+                    >
+                      <SelectTrigger
+                        size="sm"
+                        aria-label="负责人"
+                        className="h-7 w-auto max-w-[13rem] border-none px-1 shadow-none"
+                      >
+                        {assigneeLabel ? (
+                          <span className="inline-flex items-center gap-1.5 truncate text-sm font-medium">
+                            <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-semibold text-primary">
+                              {assigneeInitials(finding.assignee_name, finding.assignee_username)}
+                            </span>
+                            <span className="truncate">{assigneeLabel}</span>
+                          </span>
+                        ) : (
+                          <span className="text-muted-foreground">未指派</span>
+                        )}
+                      </SelectTrigger>
+                      <SelectContent position="popper" align="end">
+                        <SelectGroup>
+                          <SelectItem value={UNASSIGNED_ASSIGNEE}>未指派</SelectItem>
+                          {assignees.map((u) => (
+                            <SelectItem key={u.id} value={u.id}>
+                              {u.display_name || u.username}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  )}
+                </FieldRow>
+
+                {/* 修复 SLA */}
+                <div className="flex flex-col gap-2 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">修复 SLA</span>
+                    {canEdit && !editingSLA && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 text-muted-foreground hover:text-foreground"
+                        aria-label="编辑 SLA 截止日期"
+                        onClick={() => {
+                          setSlaDueInput(formatDateInputValue(finding.sla_due_at));
+                          setEditingSLA(true);
+                        }}
+                      >
+                        <PencilIcon className="size-3.5" />
+                      </Button>
+                    )}
+                  </div>
+                  <div
+                    className={cn(
+                      "rounded-md border px-2.5 py-2 text-xs",
+                      slaSummary.state === "overdue" &&
+                        "border-rose-500/30 bg-rose-500/10 text-rose-800 dark:text-rose-200",
+                      slaSummary.state === "due_soon" &&
+                        "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+                      slaSummary.state === "on_track" &&
+                        "border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200",
+                      (slaSummary.state === "closed" || slaSummary.state === "none") &&
+                        "border-border bg-muted/40 text-muted-foreground",
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <ClockIcon className="size-3.5 shrink-0" />
+                      <span>{slaSummary.label}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] opacity-80">
+                      策略：{statusMeta("severity", finding.severity).label} {slaPolicyDays} 天
+                    </p>
+                  </div>
+                  {editingSLA && canEdit && (
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        type="date"
+                        value={slaDueInput}
+                        onChange={(e) => setSlaDueInput(e.target.value)}
+                        aria-label="自定义 SLA 截止日期"
+                        className="h-7 flex-1 text-xs"
+                        disabled={savingSLA}
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        className="size-7"
+                        disabled={savingSLA}
+                        aria-label="保存 SLA 截止日期"
+                        onClick={() => void saveSLADueAt()}
+                      >
+                        <CheckIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        disabled={savingSLA}
+                        aria-label="取消编辑 SLA"
+                        onClick={() => setEditingSLA(false)}
+                      >
+                        <XIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                {/* 风险接受截止（当状态为 risk_accepted 或已设置时显示） */}
+                {(finding.status === "risk_accepted" || finding.risk_accepted_until) && (
+                  <FieldRow label="风险接受截止">
+                    {editingRiskUntil && canEdit ? (
+                      <div className="flex items-center gap-1">
+                        <Input
+                          type="date"
+                          value={riskUntilInput}
+                          onChange={(e) => setRiskUntilInput(e.target.value)}
+                          aria-label="风险接受截止日期"
+                          className="h-7 w-32 text-xs"
+                          disabled={savingRiskUntil}
+                        />
+                        <Button
+                          type="button"
+                          size="icon"
+                          className="size-7"
+                          disabled={savingRiskUntil}
+                          aria-label="保存风险接受截止日期"
+                          onClick={() => void saveRiskAcceptedUntil()}
+                        >
+                          <CheckIcon className="size-3.5" />
+                        </Button>
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="size-7"
+                          disabled={savingRiskUntil}
+                          aria-label="取消"
+                          onClick={() => setEditingRiskUntil(false)}
+                        >
+                          <XIcon className="size-3.5" />
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <span className="tabular-nums text-xs">
+                          {finding.risk_accepted_until
+                            ? formatShortMonthDay(finding.risk_accepted_until) || finding.risk_accepted_until
+                            : "未设置"}
+                        </span>
+                        {canEdit && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-6 text-muted-foreground hover:text-foreground"
+                            aria-label="编辑风险接受截止日期"
+                            onClick={() => {
+                              setRiskUntilInput(formatDateInputValue(finding.risk_accepted_until));
+                              setEditingRiskUntil(true);
+                            }}
+                          >
+                            <PencilIcon className="size-3" />
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </FieldRow>
+                )}
+
+                {/* 重复自 */}
+                <FieldRow label="重复自">
+                  {editingDuplicate && canEdit ? (
+                    <div className="flex items-center gap-1">
+                      <Input
+                        value={duplicateInput}
+                        onChange={(e) => setDuplicateInput(e.target.value)}
+                        placeholder="规范漏洞 ID"
+                        aria-label="重复自漏洞 ID"
+                        className="h-7 w-28 font-mono text-xs"
+                        disabled={savingDuplicate}
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        className="size-7"
+                        disabled={savingDuplicate}
+                        aria-label="保存重复关联"
+                        onClick={() => void saveDuplicateOf()}
+                      >
+                        <CheckIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        className="size-7"
+                        disabled={savingDuplicate}
+                        aria-label="取消"
+                        onClick={() => setEditingDuplicate(false)}
+                      >
+                        <XIcon className="size-3.5" />
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      {finding.duplicate_of ? (
+                        <Link
+                          href={`/function/findings/detail?id=${finding.duplicate_of}`}
+                          className="inline-flex max-w-[12rem] items-center gap-1 font-mono text-xs text-primary hover:underline"
+                          title={finding.duplicate_of_name || `#${finding.duplicate_of}`}
+                        >
+                          <Link2Icon className="size-3 shrink-0" />
+                          <span className="truncate">
+                            #{finding.duplicate_of}
+                            {finding.duplicate_of_name ? ` · ${finding.duplicate_of_name}` : ""}
+                          </span>
+                        </Link>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">无</span>
+                      )}
+                      {canEdit && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="size-6 text-muted-foreground hover:text-foreground"
+                          aria-label="编辑重复漏洞关联"
+                          onClick={() => {
+                            setDuplicateInput(finding.duplicate_of ?? "");
+                            setEditingDuplicate(true);
+                          }}
+                        >
+                          <PencilIcon className="size-3" />
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </FieldRow>
 
@@ -394,6 +847,17 @@ function FindingDetailInner() {
                 <FieldRow label="发现时间">
                   <span className="tabular-nums">{formatTimestamp(finding.ts, { style: "zh-full" })}</span>
                 </FieldRow>
+
+                {finding.last_status_updated_by && (
+                  <FieldRow label="最后研判">
+                    <span className="text-xs text-muted-foreground">
+                      {finding.last_status_updated_by}
+                      {finding.last_status_updated_at
+                        ? ` · ${formatTimestamp(finding.last_status_updated_at, { style: "zh-short" })}`
+                        : ""}
+                    </span>
+                  </FieldRow>
+                )}
               </CardContent>
             </Card>
           </div>
@@ -406,6 +870,20 @@ function FindingDetailInner() {
           </SectionErrorBoundary>
         </TabsContent>
       </div>
+
+      {pendingStatus && (
+        <FindingStatusTransitionDialog
+          open={pendingStatus !== null}
+          findingId={finding.id}
+          findingTitle={title}
+          targetStatus={pendingStatus}
+          initialDuplicateOf={finding.duplicate_of ?? ""}
+          initialRiskAcceptedUntil={finding.risk_accepted_until ?? ""}
+          submitting={submittingTransition}
+          onClose={() => setPendingStatus(null)}
+          onSubmit={submitStatusTransition}
+        />
+      )}
     </Tabs>
   );
 }

@@ -1725,3 +1725,55 @@ CREATE INDEX IF NOT EXISTS idx_auth_audit_events_created_at
     ON auth_audit_events(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_audit_events_event
     ON auth_audit_events(event, created_at DESC);
+
+-- =====================================================================
+-- T. Finding Triage: Owners, Duplicates, Severity SLAs, Notes & Activity
+-- =====================================================================
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS duplicate_of BIGINT REFERENCES findings(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS sla_started_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS sla_due_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS risk_accepted_until TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_role TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_findings_assignee ON findings(assignee_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_sla_due ON findings(sla_due_at) WHERE sla_due_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_duplicate_of ON findings(duplicate_of) WHERE duplicate_of IS NOT NULL;
+
+-- Backfill SLA deadlines for existing open findings using created_at plus the
+-- DefectDojo-aligned default severity window without altering closed findings.
+UPDATE findings
+SET sla_started_at = COALESCE(sla_started_at, created_at),
+    sla_due_at = created_at + CASE severity
+        WHEN 'critical' THEN INTERVAL '7 days'
+        WHEN 'high' THEN INTERVAL '30 days'
+        WHEN 'medium' THEN INTERVAL '90 days'
+        WHEN 'low' THEN INTERVAL '120 days'
+        ELSE INTERVAL '90 days'
+    END
+WHERE sla_due_at IS NULL
+  AND COALESCE(status, 'pending') IN ('pending', 'in_progress', 'confirmed');
+
+CREATE TABLE IF NOT EXISTS finding_notes (
+    id             BIGSERIAL PRIMARY KEY,
+    finding_id     BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    entry_type     TEXT NOT NULL DEFAULT 'note' CHECK (entry_type IN ('note', 'event')),
+    body           TEXT NOT NULL DEFAULT '',
+    event_kind     TEXT NOT NULL DEFAULT '',
+    metadata       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    author_id      TEXT REFERENCES users(id) ON DELETE SET NULL,
+    author_name    TEXT NOT NULL DEFAULT '',
+    author_role    TEXT NOT NULL DEFAULT '',
+    edited_by_id   TEXT REFERENCES users(id) ON DELETE SET NULL,
+    edited_by_name TEXT NOT NULL DEFAULT '',
+    edited_by_role TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ,
+    edited_at      TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_finding_notes_finding_time
+    ON finding_notes(finding_id, created_at ASC, id ASC);
+

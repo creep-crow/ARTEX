@@ -322,14 +322,27 @@ type FindingDTO struct {
 	Evidence  string `json:"evidence"`
 	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
 
-	IntentID        string            `json:"intent_id,omitempty"`
-	ParamID         string            `json:"param_id,omitempty"`
-	TaskID          string            `json:"task_id,omitempty"`
-	TaskDescription string            `json:"task_description,omitempty"`
-	SourceTaskID    string            `json:"source_task_id,omitempty"`
-	Inherited       bool              `json:"inherited,omitempty"`
-	Assets          []FindingAssetDTO `json:"assets,omitempty"`
-	TS              string            `json:"ts"`
+	IntentID              string            `json:"intent_id,omitempty"`
+	ParamID               string            `json:"param_id,omitempty"`
+	TaskID                string            `json:"task_id,omitempty"`
+	TaskDescription       string            `json:"task_description,omitempty"`
+	SourceTaskID          string            `json:"source_task_id,omitempty"`
+	Inherited             bool              `json:"inherited,omitempty"`
+	Assets                []FindingAssetDTO `json:"assets,omitempty"`
+	TS                    string            `json:"ts"`
+	AssigneeID            string            `json:"assignee_id,omitempty"`
+	AssigneeName          string            `json:"assignee_name,omitempty"`
+	AssigneeUsername      string            `json:"assignee_username,omitempty"`
+	AssigneeRole          string            `json:"assignee_role,omitempty"`
+	DuplicateOf           string            `json:"duplicate_of,omitempty"`
+	DuplicateOfName       string            `json:"duplicate_of_name,omitempty"`
+	SLAStartedAt          string            `json:"sla_started_at,omitempty"`
+	SLADueAt              string            `json:"sla_due_at,omitempty"`
+	SLAState              string            `json:"sla_state,omitempty"`
+	RiskAcceptedUntil     string            `json:"risk_accepted_until,omitempty"`
+	LastStatusUpdatedAt   string            `json:"last_status_updated_at,omitempty"`
+	LastStatusUpdatedBy   string            `json:"last_status_updated_by,omitempty"`
+	LastStatusUpdatedRole string            `json:"last_status_updated_role,omitempty"`
 }
 
 // FindingAssetDTO is one asset a finding is anchored to, pre-labelled for display.
@@ -451,14 +464,37 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		FindingID:    i64s(f.ID),
 		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
-		VulnClass: f.VulnClass,
-		Name:      f.Name,
-		Severity:  f.Severity,
-		Status:    status,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		VulnClass:             f.VulnClass,
+		Name:                  f.Name,
+		Severity:              f.Severity,
+		Status:                status,
+		Summary:               f.Summary,
+		Evidence:              f.Evidence,
+		Report:                f.Report,
+		TS:                    rfc3339(f.CreatedAt),
+		AssigneeID:            f.AssigneeID,
+		AssigneeName:          f.AssigneeName,
+		AssigneeUsername:      f.AssigneeUsername,
+		AssigneeRole:          f.AssigneeRole,
+		DuplicateOfName:       f.DuplicateOfName,
+		SLAState:              db.ComputeFindingSLAState(status, f.SLADueAt, time.Now().UTC()),
+		LastStatusUpdatedBy:   f.LastStatusUpdatedBy,
+		LastStatusUpdatedRole: f.LastStatusUpdatedRole,
+	}
+	if f.DuplicateOf != nil && *f.DuplicateOf > 0 {
+		d.DuplicateOf = i64s(*f.DuplicateOf)
+	}
+	if f.SLAStartedAt != nil {
+		d.SLAStartedAt = rfc3339(*f.SLAStartedAt)
+	}
+	if f.SLADueAt != nil {
+		d.SLADueAt = rfc3339(*f.SLADueAt)
+	}
+	if f.RiskAcceptedUntil != nil {
+		d.RiskAcceptedUntil = rfc3339(*f.RiskAcceptedUntil)
+	}
+	if f.LastStatusUpdatedAt != nil {
+		d.LastStatusUpdatedAt = rfc3339(*f.LastStatusUpdatedAt)
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {

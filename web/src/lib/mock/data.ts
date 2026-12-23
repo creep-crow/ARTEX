@@ -583,6 +583,13 @@ function assetRef(id: number): FindingAsset {
   };
 }
 
+const MOCK_DAY_MS = 24 * 60 * 60 * 1000;
+const mockIsoOffsetDays = (days: number) => {
+  const now = new Date();
+  const utcMidnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  return new Date(utcMidnight + days * MOCK_DAY_MS).toISOString();
+};
+
 // ── Findings ─────────────────────────────────────────────────────────────────
 export const findings: Finding[] = [
   {
@@ -592,6 +599,15 @@ export const findings: Finding[] = [
     name: "官网搜索接口报错型 SQL 注入",
     severity: "high",
     status: "pending",
+    assignee_id: "u-sec-1",
+    assignee_username: "linchen",
+    assignee_name: "林晨",
+    sla_started_at: mockIsoOffsetDays(-32),
+    sla_due_at: mockIsoOffsetDays(-2),
+    sla_state: "overdue",
+    last_status_updated_by: "林晨",
+    last_status_updated_role: "operator",
+    last_status_updated_at: mockIsoOffsetDays(-1),
     report:
       '## 漏洞概述\n\n`www.acme.com/search` 的 `q` 参数存在**报错型 SQL 注入**（MSSQL），可读取数据库版本、库结构乃至敏感数据。\n\n## 影响\n\n- 可读取 `acme_prod` 库的表结构与用户/订单数据\n- 报错回显便于快速构造利用，风险高\n\n## 复现步骤\n\n1. 触发报错注入：\n\n```\nGET /search?q=1\' AND 1=CONVERT(int,@@version)--\n```\n\n2. 响应回显 MSSQL 版本报错，确认可注入\n3. 进一步枚举库：`sqlmap -u "https://www.acme.com/search?q=1" --dbs`\n\n## 修复建议\n\n- 全部改用参数化查询/预编译语句，杜绝字符串拼接\n- 关闭生产环境详细报错回显\n- 数据库账号最小权限，禁用 `xp_cmdshell` 等危险扩展\n',
     summary: "www.acme.com/search q 参数存在报错型 SQL 注入",
@@ -607,6 +623,12 @@ export const findings: Finding[] = [
     vulnclass: "IDOR",
     severity: "high",
     status: "pending",
+    assignee_id: "u-sec-2",
+    assignee_username: "wangyue",
+    assignee_name: "王越",
+    sla_started_at: mockIsoOffsetDays(-28),
+    sla_due_at: mockIsoOffsetDays(2),
+    sla_state: "due_soon",
     summary: "api.acme.com/v1/orders?id= 可越权读取他人订单",
     evidence: "将 id=1001 改为 id=1002 返回他人订单（含收货地址、手机号），无归属校验。",
     intent_id: "i-5",
@@ -620,6 +642,12 @@ export const findings: Finding[] = [
     vulnclass: "Weak JWT",
     severity: "high",
     status: "pending",
+    assignee_id: "u-sec-1",
+    assignee_username: "linchen",
+    assignee_name: "林晨",
+    sla_started_at: mockIsoOffsetDays(-12),
+    sla_due_at: mockIsoOffsetDays(18),
+    sla_state: "on_track",
     summary: "API JWT 使用弱密钥、可离线爆破伪造",
     evidence: "HS256，密钥 'secret'，john 5 秒破解 → 可伪造任意 sub 越权。",
     task_id: "t-acme-api",
@@ -632,6 +660,9 @@ export const findings: Finding[] = [
     vulnclass: "Reflected XSS",
     severity: "medium",
     status: "pending",
+    sla_started_at: mockIsoOffsetDays(-10),
+    sla_due_at: mockIsoOffsetDays(80),
+    sla_state: "on_track",
     summary: "搜索页对 q 参数未转义，反射型 XSS",
     evidence: "q=<script>alert(document.domain)</script> 原样回显于结果标题。",
     task_id: "t-acme-web",

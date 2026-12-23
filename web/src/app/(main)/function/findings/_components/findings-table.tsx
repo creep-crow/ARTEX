@@ -7,6 +7,7 @@ import Link from "next/link";
 import {
   ArrowUpRightIcon,
   ChevronRightIcon,
+  ClockIcon,
   FileTextIcon,
   FlaskConicalIcon,
   RotateCcwIcon,
@@ -36,6 +37,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { assigneeInitials, computeFindingSLASummary } from "@/lib/finding-sla";
 import { formatTimestamp } from "@/lib/format";
 import { statusMeta } from "@/lib/status";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
@@ -78,7 +80,7 @@ export function isSameFinding(left: Finding, right: Finding): boolean {
   return findingRowKey(left) === findingRowKey(right);
 }
 
-const COLUMN_COUNT = 9;
+const COLUMN_COUNT = 11;
 
 interface FindingsTableProps {
   items: Finding[];
@@ -98,6 +100,8 @@ interface FindingsTableProps {
   activeRetests: Record<string, ActiveFindingRetest>;
   onDeepen: (finding: Finding) => void;
   onDelete: (finding: Finding) => void;
+  /** 是否只读（例如 reviewer 角色）。 */
+  readOnly?: boolean;
   /** 全选框的无障碍标签,平铺视图与分组视图措辞不同。 */
   selectAllLabel?: string;
 }
@@ -121,6 +125,7 @@ export function FindingsTable({
   activeRetests,
   onDeepen,
   onDelete,
+  readOnly = false,
   selectAllLabel = "选择当前页全部",
 }: FindingsTableProps) {
   const selectableIds = items.map((finding) => finding.finding_id).filter((id): id is string => Boolean(id));
@@ -134,7 +139,7 @@ export function FindingsTable({
 
   return (
     /* 固定列宽保证展开内容不撑开表格；窄屏只在表格内部横向滚动。 */
-    <Table className="min-w-[60rem] table-fixed">
+    <Table className="min-w-[66rem] table-fixed">
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">
@@ -144,16 +149,18 @@ export function FindingsTable({
               aria-label={selectAllLabel}
             />
           </TableHead>
-          <TableHead className="w-10">
+          <TableHead className="w-8">
             <span className="sr-only">展开</span>
           </TableHead>
           <TableHead className="w-20">严重度</TableHead>
           <TableHead>漏洞名称</TableHead>
-          <TableHead className="w-44">资产</TableHead>
-          <TableHead className="w-28">状态</TableHead>
-          <TableHead className="w-32">所属任务</TableHead>
-          <TableHead className="w-24">时间</TableHead>
-          <TableHead className="w-48">操作</TableHead>
+          <TableHead className="w-32">资产</TableHead>
+          <TableHead className="w-24">状态</TableHead>
+          <TableHead className="w-24">负责人</TableHead>
+          <TableHead className="w-24">修复 SLA</TableHead>
+          <TableHead className="w-28">所属任务</TableHead>
+          <TableHead className="w-22">时间</TableHead>
+          <TableHead className="w-40">操作</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -234,7 +241,7 @@ export function FindingsTable({
                   )}
                 </TableCell>
                 <TableCell className="relative z-10">
-                  {f.finding_id ? (
+                  {f.finding_id && !readOnly && !f.inherited ? (
                     <Select value={f.status} onValueChange={(v) => onStatusChange(f, v as FindingStatus)}>
                       <SelectTrigger
                         size="sm"
@@ -254,6 +261,58 @@ export function FindingsTable({
                   ) : (
                     <StatusBadge domain="finding" value={f.status} dot />
                   )}
+                </TableCell>
+                <TableCell>
+                  {f.assignee_name || f.assignee_username ? (
+                    <span
+                      className="inline-flex max-w-full items-center gap-1.5 text-xs"
+                      title={f.assignee_name || f.assignee_username}
+                    >
+                      <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-[10px] font-semibold text-primary">
+                        {assigneeInitials(f.assignee_name, f.assignee_username)}
+                      </span>
+                      <span className="truncate">{f.assignee_name || f.assignee_username}</span>
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">未指派</span>
+                  )}
+                </TableCell>
+                <TableCell>
+                  {(() => {
+                    const sla = computeFindingSLASummary(f.status, f.sla_due_at);
+                    if (sla.state === "overdue") {
+                      return (
+                        <Badge
+                          variant="outline"
+                          className="gap-1 border-rose-500/30 bg-rose-500/10 text-[11px] font-normal text-rose-700 dark:text-rose-300"
+                          title={sla.label}
+                        >
+                          <ClockIcon className="size-3" />
+                          {sla.shortLabel}
+                        </Badge>
+                      );
+                    }
+                    if (sla.state === "due_soon") {
+                      return (
+                        <Badge
+                          variant="outline"
+                          className="gap-1 border-amber-500/30 bg-amber-500/10 text-[11px] font-normal text-amber-700 dark:text-amber-300"
+                          title={sla.label}
+                        >
+                          <ClockIcon className="size-3" />
+                          {sla.shortLabel}
+                        </Badge>
+                      );
+                    }
+                    if (sla.state === "on_track") {
+                      return (
+                        <span className="text-xs text-emerald-700 tabular-nums dark:text-emerald-400" title={sla.label}>
+                          {sla.shortLabel}
+                        </span>
+                      );
+                    }
+                    return <span className="text-xs text-muted-foreground">{sla.shortLabel}</span>;
+                  })()}
                 </TableCell>
                 <TableCell>
                   {f.task_id ? (
@@ -282,19 +341,19 @@ export function FindingsTable({
                         </Link>
                       </Button>
                     ) : null}
-                    {!retest && f.finding_id && !f.inherited ? (
+                    {!readOnly && !retest && f.finding_id && !f.inherited ? (
                       <Button size="sm" variant="ghost" onClick={() => onRetest(f)} title="在独立会话中复测该漏洞">
                         <RotateCcwIcon data-icon="inline-start" />
                         复测
                       </Button>
                     ) : null}
-                    {f.finding_id && f.task_id && (
+                    {!readOnly && f.finding_id && f.task_id && (
                       <Button size="sm" variant="ghost" onClick={() => onDeepen(f)}>
                         <FlaskConicalIcon data-icon="inline-start" />
                         深入
                       </Button>
                     )}
-                    {f.finding_id && (
+                    {!readOnly && f.finding_id && (
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button
@@ -333,8 +392,8 @@ export function FindingsTable({
                       被强制单行、直接溢出单元格。 */}
                   <TableCell colSpan={COLUMN_COUNT} className="bg-muted/30 whitespace-normal">
                     <div className="flex flex-col gap-2 px-2 py-1">
-                      {/* 行内编辑:名称/类别/严重等级,可改并保存(仅独立 finding 行)。 */}
-                      {f.finding_id && edit && (
+                      {/* 行内编辑:名称/类别/严重等级,可改并保存(仅独立 finding 行且有编辑权限)。 */}
+                      {!readOnly && !f.inherited && f.finding_id && edit && (
                         <div className="flex flex-wrap items-end gap-3 rounded-md border bg-background px-3 py-2.5">
                           <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
                             <Label className="text-xs text-muted-foreground">漏洞名称</Label>

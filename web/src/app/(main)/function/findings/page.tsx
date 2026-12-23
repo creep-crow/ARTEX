@@ -18,6 +18,10 @@ import {
 import { toast } from "sonner";
 
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
+import {
+  FindingStatusTransitionDialog,
+  type FindingStatusTransitionPayload,
+} from "@/components/finding-status-transition-dialog";
 import { StaleDataBanner } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
@@ -38,9 +42,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { RATIONALE_REQUIRED_STATUSES, UNASSIGNED_ASSIGNEE } from "@/lib/finding-sla";
 import {
   partitionSelectedIds,
   pruneSelectionAfterBatchDelete,
@@ -54,7 +60,9 @@ import type {
   ActiveFindingRetest,
   Finding,
   FindingAssetNode,
+  FindingAssignee,
   FindingGroup,
+  FindingSLAState,
   FindingStats,
   FindingStatus,
   Severity,
@@ -143,11 +151,23 @@ const EMPTY_STATS: FindingStats = {
 };
 
 export default function FindingsPage() {
+  const currentUser = useCurrentUser();
+  const isReadOnly = currentUser.role === "reviewer";
   const [view, setView] = React.useState<FindingView>("flat");
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
   const [vulnclass, setVulnclass] = React.useState<string>("all");
   const [task, setTask] = React.useState<string>("all");
+  const [assigneeId, setAssigneeId] = React.useState<string>("all");
+  const [slaState, setSlaState] = React.useState<"all" | Extract<FindingSLAState, "overdue" | "due_soon" | "on_track">>(
+    "all",
+  );
+  const [assignees, setAssignees] = React.useState<FindingAssignee[]>([]);
+  const [pendingStatusTransition, setPendingStatusTransition] = React.useState<{
+    finding: Finding;
+    targetStatus: FindingStatus;
+  } | null>(null);
+  const [submittingTransition, setSubmittingTransition] = React.useState(false);
   const [sort, setSort] = React.useState<"severity" | "time">("severity");
   const [search, setSearch] = React.useState("");
   const [query, setQuery] = React.useState("");
@@ -179,9 +199,22 @@ export default function FindingsPage() {
   const retestRefreshVersion = React.useRef(0);
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
-  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query]);
+  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, assigneeId, slaState, sort, query]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
+
+  React.useEffect(() => {
+    let active = true;
+    api
+      .findingAssignees()
+      .then((list) => {
+        if (active) setAssignees(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // 一个轻量请求覆盖所有行/视图，避免逐行拉取完整复测历史；等待上一轮完成再轮询。
   React.useEffect(() => {
@@ -219,6 +252,8 @@ export default function FindingsPage() {
           status?: unknown;
           vulnclass?: unknown;
           task?: unknown;
+          assigneeId?: unknown;
+          slaState?: unknown;
           sort?: unknown;
         };
         if (FINDING_VIEWS.includes(parsed.view as FindingView)) setView(parsed.view as FindingView);
@@ -230,6 +265,15 @@ export default function FindingsPage() {
         }
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
+        if (typeof parsed.assigneeId === "string" && parsed.assigneeId) setAssigneeId(parsed.assigneeId);
+        if (
+          parsed.slaState === "all" ||
+          parsed.slaState === "overdue" ||
+          parsed.slaState === "due_soon" ||
+          parsed.slaState === "on_track"
+        ) {
+          setSlaState(parsed.slaState);
+        }
         if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
       } catch {
         // Ignore malformed or legacy preferences and retain the defaults.
@@ -242,9 +286,9 @@ export default function FindingsPage() {
     if (!preferencesHydrated) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
-      JSON.stringify({ view, severity, status, vulnclass, task, sort }),
+      JSON.stringify({ view, severity, status, vulnclass, task, assigneeId, slaState, sort }),
     );
-  }, [preferencesHydrated, severity, sort, status, task, view, vulnclass]);
+  }, [assigneeId, preferencesHydrated, severity, slaState, sort, status, task, view, vulnclass]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);
@@ -341,7 +385,16 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, vulnclass, task, query, sort },
+        filters: {
+          severity,
+          status,
+          vulnclass,
+          task,
+          assignee: assigneeId === "all" ? undefined : assigneeId,
+          slaState: slaState === "all" ? undefined : slaState,
+          query,
+          sort,
+        },
         ids: [...selectedIds],
       });
       setExportOpen(false);
@@ -383,6 +436,8 @@ export default function FindingsPage() {
         status,
         vulnclass,
         task,
+        assignee: assigneeId === "all" ? undefined : assigneeId,
+        slaState: slaState === "all" ? undefined : slaState,
         query,
         sort,
         assetScope: activeAssetScope ?? undefined,
@@ -394,7 +449,20 @@ export default function FindingsPage() {
       // Polling keeps the last successful snapshot visible.
       setFlat((current) => ({ ...current, loading: false }));
     }
-  }, [activeAssetScope, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
+  }, [
+    activeAssetScope,
+    assigneeId,
+    filterFingerprint,
+    flatPage,
+    flatPageSize,
+    query,
+    severity,
+    slaState,
+    sort,
+    status,
+    task,
+    vulnclass,
+  ]);
 
   // loadAssetTree 取整棵资产树。树不随选中节点变化(否则选一下就塌成一条链),
   // 所以这里不带 assetScope。
@@ -404,7 +472,16 @@ export default function FindingsPage() {
     const request = ++assetTreeRequest.current;
     setAssetTree((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort });
+      const result = await api.findingAssetTree({
+        severity,
+        status,
+        vulnclass,
+        task,
+        assignee: assigneeId === "all" ? undefined : assigneeId,
+        slaState: slaState === "all" ? undefined : slaState,
+        query,
+        sort,
+      });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree({
         nodes: result.nodes ?? [],
@@ -419,7 +496,7 @@ export default function FindingsPage() {
       setAssetTree((current) => ({ ...current, loading: false }));
       toast.error(`资产树加载失败：${(e as Error).message}`);
     }
-  }, [filterFingerprint, severity, status, vulnclass, task, query, sort]);
+  }, [assigneeId, filterFingerprint, query, severity, slaState, sort, status, task, vulnclass]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -433,6 +510,8 @@ export default function FindingsPage() {
         status,
         vulnclass,
         task,
+        assignee: assigneeId === "all" ? undefined : assigneeId,
+        slaState: slaState === "all" ? undefined : slaState,
         query,
         sort,
       });
@@ -443,7 +522,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
+  }, [assigneeId, filterFingerprint, page, pageSize, query, severity, slaState, sort, status, task, vulnclass]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -470,6 +549,8 @@ export default function FindingsPage() {
           status,
           vulnclass,
           task: key,
+          assignee: assigneeId === "all" ? undefined : assigneeId,
+          slaState: slaState === "all" ? undefined : slaState,
           query,
           sort,
         });
@@ -502,7 +583,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [filterFingerprint, severity, status, vulnclass, query, sort],
+    [assigneeId, filterFingerprint, query, severity, slaState, sort, status, vulnclass],
   );
 
   React.useEffect(() => {
@@ -752,6 +833,10 @@ export default function FindingsPage() {
   const updateStatus = React.useCallback(
     async (f: Finding, next: FindingStatus) => {
       if (!f.finding_id || next === f.status) return;
+      if (RATIONALE_REQUIRED_STATUSES.has(next)) {
+        setPendingStatusTransition({ finding: f, targetStatus: next });
+        return;
+      }
       const prev = f.status;
       setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, status: next } : x)));
       try {
@@ -771,6 +856,31 @@ export default function FindingsPage() {
       }
     },
     [refreshAfterMutation, refreshStats, setFindings, status],
+  );
+
+  const submitStatusTransition = React.useCallback(
+    async (payload: FindingStatusTransitionPayload) => {
+      if (!pendingStatusTransition?.finding.finding_id) return;
+      const target = pendingStatusTransition.finding;
+      setSubmittingTransition(true);
+      try {
+        await api.updateFinding(target.finding_id as string, payload);
+        toast.success(`已标记为「${statusMeta("finding", payload.status).label}」`);
+        setPendingStatusTransition(null);
+        refreshStats();
+        if (status !== "all" && payload.status !== status) {
+          setFindings((cur) => cur.filter((x) => !isSameFinding(x, target)));
+          setTotal((t) => Math.max(0, t - 1));
+          setFlat((cur) => ({ ...cur, total: Math.max(0, cur.total - 1) }));
+        }
+        refreshAfterMutation(target);
+      } catch (e) {
+        toast.error(`更新失败：${(e as Error).message}`);
+      } finally {
+        setSubmittingTransition(false);
+      }
+    },
+    [pendingStatusTransition, refreshAfterMutation, refreshStats, setFindings, status],
   );
 
   // 行内展开的详细报告缓存按全局稳定行键存。report 是大段 Markdown,列表查询不带它,
@@ -918,6 +1028,7 @@ export default function FindingsPage() {
     activeRetests,
     onDeepen: openDeepen,
     onDelete: deleteFinding,
+    readOnly: isReadOnly,
   };
 
   // 平铺视图与资产视图右侧是同一张表 + 同一份分页,只是筛选条件不同。
@@ -1102,6 +1213,44 @@ export default function FindingsPage() {
               })}
             </SelectContent>
           </Select>
+
+          <Select value={assigneeId} onValueChange={setAssigneeId}>
+            <SelectTrigger size="sm" aria-label="按负责人筛选" className="w-36">
+              <SelectValue placeholder="负责人" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部负责人</SelectItem>
+              <SelectItem value={UNASSIGNED_ASSIGNEE}>未指派</SelectItem>
+              {assignees.map((u) => (
+                <SelectItem key={u.id} value={u.id}>
+                  {u.display_name || u.username}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select value={slaState} onValueChange={(v) => setSlaState(v as "all" | "overdue" | "due_soon" | "on_track")}>
+            <SelectTrigger size="sm" aria-label="按 SLA 状态筛选" className="w-32">
+              <SelectValue placeholder="SLA 状态" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部 SLA</SelectItem>
+              <SelectItem value="overdue">已逾期</SelectItem>
+              <SelectItem value="due_soon">即将到期</SelectItem>
+              <SelectItem value="on_track">正常期内</SelectItem>
+            </SelectContent>
+          </Select>
+
+          <Button
+            type="button"
+            size="sm"
+            variant={slaState === "overdue" ? "destructive" : "outline"}
+            onClick={() => setSlaState((cur) => (cur === "overdue" ? "all" : "overdue"))}
+            aria-pressed={slaState === "overdue"}
+          >
+            <ClockIcon data-icon="inline-start" />
+            已逾期{typeof stats.overdue === "number" ? ` (${stats.overdue})` : ""}
+          </Button>
 
           <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "time")}>
             <SelectTrigger size="sm" aria-label="排序方式" className="w-36">
@@ -1389,6 +1538,24 @@ export default function FindingsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {pendingStatusTransition?.finding.finding_id ? (
+        <FindingStatusTransitionDialog
+          open={pendingStatusTransition !== null}
+          findingId={pendingStatusTransition.finding.finding_id}
+          findingTitle={
+            pendingStatusTransition.finding.name ||
+            pendingStatusTransition.finding.vulnclass ||
+            pendingStatusTransition.finding.summary
+          }
+          targetStatus={pendingStatusTransition.targetStatus}
+          initialDuplicateOf={pendingStatusTransition.finding.duplicate_of ?? ""}
+          initialRiskAcceptedUntil={pendingStatusTransition.finding.risk_accepted_until ?? ""}
+          submitting={submittingTransition}
+          onClose={() => setPendingStatusTransition(null)}
+          onSubmit={submitStatusTransition}
+        />
+      ) : null}
 
       <Dialog open={exportOpen} onOpenChange={setExportOpen}>
         <DialogContent>
