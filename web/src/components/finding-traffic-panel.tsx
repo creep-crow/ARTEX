@@ -2,9 +2,10 @@
 
 import * as React from "react";
 
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowLeftRightIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { HttpDiffDialog } from "@/components/http-diff-dialog";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -48,6 +49,7 @@ export function FindingTrafficPanel({
   const [data, setData] = React.useState<FindingTraffic | null>(null);
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
+  const [comparing, setComparing] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
   const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
@@ -100,14 +102,28 @@ export function FindingTrafficPanel({
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle>关联流量 {data ? `(${data.bindings.length})` : ""}</CardTitle>
-            {!readOnly ? (
-              <Button variant="outline" size="sm" disabled={!data || busy} onClick={() => setAdding(true)}>
-                <PlusIcon data-icon="inline-start" />
-                绑定流量
-              </Button>
-            ) : (
-              <Badge variant="outline">继承证据 · 只读</Badge>
-            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {data && data.bindings.length >= 2 ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setComparing(true)}
+                  data-testid="finding-compare-evidence-btn"
+                >
+                  <ArrowLeftRightIcon data-icon="inline-start" />
+                  对比证据
+                </Button>
+              ) : null}
+              {!readOnly ? (
+                <Button variant="outline" size="sm" disabled={!data || busy} onClick={() => setAdding(true)}>
+                  <PlusIcon data-icon="inline-start" />
+                  绑定流量
+                </Button>
+              ) : (
+                <Badge variant="outline">继承证据 · 只读</Badge>
+              )}
+            </div>
           </div>
           <CardDescription>按复现顺序组织请求与响应。清理原始流量后，已绑定证据仍然保留。</CardDescription>
         </CardHeader>
@@ -228,6 +244,16 @@ export function FindingTrafficPanel({
         contextTask={contextTask}
         onClose={() => setPreview(null)}
       />
+      {comparing && data && data.bindings.length >= 2 ? (
+        <HttpDiffDialog
+          mode="finding"
+          open={comparing}
+          findingId={findingId}
+          contextTask={contextTask}
+          bindings={data.bindings}
+          onClose={() => setComparing(false)}
+        />
+      ) : null}
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {

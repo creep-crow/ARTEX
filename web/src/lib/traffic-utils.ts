@@ -265,44 +265,318 @@ export function redactTextPatterns(text: string): string {
     .replace(RE_TEXT_SECRET_KV, `$1=${REDACTED_PLACEHOLDER}`);
 }
 
-function redactJsonValue(value: unknown): { value: unknown; changed: boolean } {
-  if (Array.isArray(value)) {
-    let changed = false;
-    const next = value.map((item) => {
-      const r = redactJsonValue(item);
-      if (r.changed) changed = true;
-      return r.value;
-    });
-    return { value: changed ? next : value, changed };
-  }
-  if (value && typeof value === "object") {
-    let changed = false;
-    const next: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (isSensitiveKey(k)) {
-        if (v !== null && v !== undefined && v !== "") {
-          next[k] = REDACTED_PLACEHOLDER;
-          changed = true;
-        } else {
-          next[k] = v;
+const MAX_REDACT_JSON_DEPTH = 512;
+
+type RedactJsonTokenKind =
+  | "lbrace"
+  | "rbrace"
+  | "lbracket"
+  | "rbracket"
+  | "colon"
+  | "comma"
+  | "string"
+  | "number"
+  | "literal";
+
+interface RedactJsonToken {
+  kind: RedactJsonTokenKind;
+  start: number;
+  end: number;
+}
+
+function isJsonHexDigit(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function tokenizeJsonSpans(input: string): RedactJsonToken[] | null {
+  const tokens: RedactJsonToken[] = [];
+  const len = input.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = input.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === 0x7b) {
+      tokens.push({ kind: "lbrace", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === 0x7d) {
+      tokens.push({ kind: "rbrace", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === 0x5b) {
+      tokens.push({ kind: "lbracket", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === 0x5d) {
+      tokens.push({ kind: "rbracket", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === 0x3a) {
+      tokens.push({ kind: "colon", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    if (ch === 0x2c) {
+      tokens.push({ kind: "comma", start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+
+    if (ch === 0x22) {
+      const start = i;
+      i += 1;
+      let closed = false;
+      while (i < len) {
+        const c = input.charCodeAt(i);
+        if (c === 0x22) {
+          i += 1;
+          closed = true;
+          break;
         }
-        continue;
+        if (c === 0x5c) {
+          i += 1;
+          if (i >= len) return null;
+          const esc = input.charCodeAt(i);
+          if (
+            esc === 0x22 ||
+            esc === 0x5c ||
+            esc === 0x2f ||
+            esc === 0x62 ||
+            esc === 0x66 ||
+            esc === 0x6e ||
+            esc === 0x72 ||
+            esc === 0x74
+          ) {
+            i += 1;
+          } else if (esc === 0x75) {
+            if (i + 4 >= len) return null;
+            for (let k = 1; k <= 4; k += 1) {
+              if (!isJsonHexDigit(input.charCodeAt(i + k))) return null;
+            }
+            i += 5;
+          } else {
+            return null;
+          }
+          continue;
+        }
+        if (c < 0x20) return null;
+        i += 1;
       }
-      const r = redactJsonValue(v);
-      if (r.changed) changed = true;
-      next[k] = r.value;
+      if (!closed) return null;
+      tokens.push({ kind: "string", start, end: i });
+      continue;
     }
-    return { value: changed ? next : value, changed };
-  }
-  if (typeof value === "string") {
-    if (/^https?:\/\//i.test(value)) {
-      const ru = redactUrl(value);
-      if (ru !== value) return { value: ru, changed: true };
+
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      const start = i;
+      if (ch === 0x2d) {
+        i += 1;
+        if (i >= len) return null;
+      }
+      const firstDigit = input.charCodeAt(i);
+      if (firstDigit === 0x30) {
+        i += 1;
+        if (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
+          return null;
+        }
+      } else if (firstDigit >= 0x31 && firstDigit <= 0x39) {
+        i += 1;
+        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
+          i += 1;
+        }
+      } else {
+        return null;
+      }
+
+      if (i < len && input.charCodeAt(i) === 0x2e) {
+        i += 1;
+        const fracStart = i;
+        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
+          i += 1;
+        }
+        if (i === fracStart) return null;
+      }
+
+      if (i < len && (input.charCodeAt(i) === 0x65 || input.charCodeAt(i) === 0x45)) {
+        i += 1;
+        if (i < len && (input.charCodeAt(i) === 0x2b || input.charCodeAt(i) === 0x2d)) {
+          i += 1;
+        }
+        const expStart = i;
+        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
+          i += 1;
+        }
+        if (i === expStart) return null;
+      }
+
+      tokens.push({ kind: "number", start, end: i });
+      continue;
     }
-    const rt = redactTextPatterns(value);
-    return { value: rt, changed: rt !== value };
+
+    if (input.startsWith("true", i)) {
+      tokens.push({ kind: "literal", start: i, end: i + 4 });
+      i += 4;
+      continue;
+    }
+    if (input.startsWith("false", i)) {
+      tokens.push({ kind: "literal", start: i, end: i + 5 });
+      i += 5;
+      continue;
+    }
+    if (input.startsWith("null", i)) {
+      tokens.push({ kind: "literal", start: i, end: i + 4 });
+      i += 4;
+      continue;
+    }
+
+    return null;
   }
-  return { value, changed: false };
+
+  return tokens;
+}
+
+function redactJsonBodyLossless(body: string): string | null {
+  const tokens = tokenizeJsonSpans(body);
+  if (!tokens || tokens.length === 0) return null;
+
+  const replacements: Array<{ start: number; end: number; replacement: string }> = [];
+  const redactedJsonString = JSON.stringify(REDACTED_PLACEHOLDER);
+  let pos = 0;
+
+  const parseValue = (depth: number, collect: boolean): { start: number; end: number } | null => {
+    if (depth > MAX_REDACT_JSON_DEPTH || pos >= tokens.length) return null;
+    const tok = tokens[pos];
+
+    if (tok.kind === "lbrace") {
+      const start = tok.start;
+      pos += 1;
+      if (pos < tokens.length && tokens[pos].kind === "rbrace") {
+        const end = tokens[pos].end;
+        pos += 1;
+        return { start, end };
+      }
+      while (true) {
+        if (pos >= tokens.length || tokens[pos].kind !== "string") return null;
+        const keyTok = tokens[pos];
+        pos += 1;
+
+        if (pos >= tokens.length || tokens[pos].kind !== "colon") return null;
+        pos += 1;
+
+        let decodedKey: string;
+        try {
+          decodedKey = JSON.parse(body.slice(keyTok.start, keyTok.end)) as string;
+        } catch {
+          return null;
+        }
+
+        const sensitive = collect && isSensitiveKey(decodedKey);
+        const valTokIdx = pos;
+        const valSpan = parseValue(depth + 1, collect && !sensitive);
+        if (!valSpan) return null;
+
+        if (sensitive) {
+          const firstTok = tokens[valTokIdx];
+          const isNull = firstTok.kind === "literal" && body.slice(firstTok.start, firstTok.end) === "null";
+          let isEmptyString = false;
+          if (firstTok.kind === "string") {
+            try {
+              isEmptyString = (JSON.parse(body.slice(firstTok.start, firstTok.end)) as string) === "";
+            } catch {
+              return null;
+            }
+          }
+          if (!isNull && !isEmptyString) {
+            replacements.push({ start: valSpan.start, end: valSpan.end, replacement: redactedJsonString });
+          }
+        }
+
+        if (pos < tokens.length && tokens[pos].kind === "comma") {
+          pos += 1;
+          continue;
+        }
+        break;
+      }
+      if (pos >= tokens.length || tokens[pos].kind !== "rbrace") return null;
+      const end = tokens[pos].end;
+      pos += 1;
+      return { start, end };
+    }
+
+    if (tok.kind === "lbracket") {
+      const start = tok.start;
+      pos += 1;
+      if (pos < tokens.length && tokens[pos].kind === "rbracket") {
+        const end = tokens[pos].end;
+        pos += 1;
+        return { start, end };
+      }
+      while (true) {
+        if (!parseValue(depth + 1, collect)) return null;
+        if (pos < tokens.length && tokens[pos].kind === "comma") {
+          pos += 1;
+          continue;
+        }
+        break;
+      }
+      if (pos >= tokens.length || tokens[pos].kind !== "rbracket") return null;
+      const end = tokens[pos].end;
+      pos += 1;
+      return { start, end };
+    }
+
+    if (tok.kind === "string") {
+      pos += 1;
+      if (collect) {
+        let decoded: string;
+        try {
+          decoded = JSON.parse(body.slice(tok.start, tok.end)) as string;
+        } catch {
+          return null;
+        }
+        if (/^https?:\/\//i.test(decoded)) {
+          const ru = redactUrl(decoded);
+          if (ru !== decoded) {
+            replacements.push({ start: tok.start, end: tok.end, replacement: JSON.stringify(ru) });
+            return { start: tok.start, end: tok.end };
+          }
+        }
+        const rt = redactTextPatterns(decoded);
+        if (rt !== decoded) {
+          replacements.push({ start: tok.start, end: tok.end, replacement: JSON.stringify(rt) });
+        }
+      }
+      return { start: tok.start, end: tok.end };
+    }
+
+    if (tok.kind === "number" || tok.kind === "literal") {
+      pos += 1;
+      return { start: tok.start, end: tok.end };
+    }
+
+    return null;
+  };
+
+  if (!parseValue(0, true) || pos !== tokens.length) return null;
+  if (replacements.length === 0) return body;
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (const r of replacements) {
+    chunks.push(body.slice(cursor, r.start), r.replacement);
+    cursor = r.end;
+  }
+  chunks.push(body.slice(cursor));
+  return chunks.join("");
 }
 
 export function redactBody(body: string, contentType?: string): string {
@@ -311,13 +585,11 @@ export function redactBody(body: string, contentType?: string): string {
   const trimmed = body.trim();
 
   if (ct.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(body);
-      const { value, changed } = redactJsonValue(parsed);
-      return changed ? JSON.stringify(value) : body;
-    } catch {
-      // Fall through to text pattern redaction for truncated or non-JSON bodies.
+    const redacted = redactJsonBodyLossless(body);
+    if (redacted !== null) {
+      return redacted;
     }
+    // Fall through to text pattern redaction for truncated or non-JSON bodies.
   }
 
   if (ct.includes("application/x-www-form-urlencoded")) {
