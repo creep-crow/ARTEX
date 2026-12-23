@@ -1646,7 +1646,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 <span
                   className={cn(
                     "inline-flex items-center gap-1 text-[10px]",
-                    sseLive ? "text-emerald-500" : "text-amber-500",
+                    sseLive ? "text-status-success-foreground" : "text-status-warning-foreground",
                   )}
                   title={sseLive ? "实时连接正常" : "实时连接中断，正在自动重连（历史仍可见）"}
                 >
@@ -1922,7 +1922,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     加载活动流…
                   </div>
                 ) : activeState?.error ? (
-                  <div className="flex items-center gap-2 pl-9 text-xs text-red-500">
+                  <div className="flex items-center gap-2 pl-9 text-xs text-status-destructive-foreground">
                     <CircleXIcon className="size-3.5" />
                     加载失败：{activeState.error}
                     <Button

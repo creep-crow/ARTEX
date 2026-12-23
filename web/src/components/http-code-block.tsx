@@ -12,6 +12,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { httpStatusTone } from "@/lib/status";
 import {
   buildCurlCommand,
   type CurlShellMode,
@@ -23,14 +24,6 @@ import {
 } from "@/lib/traffic-utils";
 import { cn, copyText } from "@/lib/utils";
 
-function statusTone(status: number) {
-  if (status >= 500) return "text-red-500";
-  if (status >= 400) return "text-amber-500";
-  if (status >= 300) return "text-blue-500";
-  if (status >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
-}
-
 function StartLine({ line }: { line: string }) {
   const response = /^(HTTP\/\S+)(\s+)(\d{3})(.*)$/.exec(line);
   if (response) {
@@ -38,7 +31,7 @@ function StartLine({ line }: { line: string }) {
       <>
         <span className="text-muted-foreground">{response[1]}</span>
         {response[2]}
-        <span className={statusTone(Number(response[3]))}>{response[3]}</span>
+        <span className={httpStatusTone(Number(response[3]))}>{response[3]}</span>
         {response[4]}
       </>
     );

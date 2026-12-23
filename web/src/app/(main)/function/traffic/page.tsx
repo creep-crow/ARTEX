@@ -52,6 +52,7 @@ import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visib
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
+import { httpStatusTone } from "@/lib/status";
 import {
   buildExclusionChips,
   buildTrafficPageUrl,
@@ -76,14 +77,6 @@ import type {
   TrafficResp,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function statusTone(status: number) {
-  if (status >= 500) return "text-status-destructive-foreground";
-  if (status >= 400) return "text-status-warning-foreground";
-  if (status >= 300) return "text-status-info-foreground";
-  if (status >= 200) return "text-status-success-foreground";
-  return "text-muted-foreground";
-}
 
 function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
@@ -1327,7 +1320,9 @@ export default function TrafficPage() {
                           </TableRowTrigger>
                         </TableCell>
                         <TableCell>
-                          <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>
+                          <span
+                            className={cn("font-mono text-xs font-semibold tabular-nums", httpStatusTone(e.status))}
+                          >
                             {e.status}
                           </span>
                         </TableCell>
@@ -1394,7 +1389,7 @@ export default function TrafficPage() {
               <SheetHeader className="border-b px-5 py-4">
                 <div className="flex flex-wrap items-center gap-2 pr-8">
                   <MethodBadge method={selected.method} />
-                  <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
+                  <Badge variant="secondary" className={cn("font-mono tabular-nums", httpStatusTone(selected.status))}>
                     {selected.status}
                   </Badge>
                   <span className="text-xs text-muted-foreground tabular-nums">

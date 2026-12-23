@@ -338,12 +338,12 @@ function AssetSheet({
                   <DetailRow label="测试状态">
                     {node.in_scope ? (
                       node.tested ? (
-                        <span className="text-emerald-600 dark:text-emerald-400">已测试</span>
+                        <span className="text-status-success-foreground">已测试</span>
                       ) : (
-                        <span className="text-neutral-500">未测试</span>
+                        <span className="text-muted-foreground">未测试</span>
                       )
                     ) : (
-                      <span className="text-neutral-400">范围外（连接节点）</span>
+                      <span className="text-muted-foreground">范围外（连接节点）</span>
                     )}
                   </DetailRow>
                   <DetailRow label="域名">{node.domain}</DetailRow>
@@ -639,8 +639,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
               {coverageEnabled && (
                 <>
                   {" "}
-                  · 已测{" "}
-                  <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">{tested}</span>
+                  · 已测 <span className="font-semibold tabular-nums text-status-success-foreground">{tested}</span>
                 </>
               )}
             </span>

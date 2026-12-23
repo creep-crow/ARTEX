@@ -367,7 +367,7 @@ function AssetTreeRow({
           </span>
         )}
         {node.high > 0 && (
-          <span className="text-red-500" title={`高危 ${node.high}`}>
+          <span className="text-status-destructive-foreground" title={`高危 ${node.high}`}>
             {node.high}
           </span>
         )}
