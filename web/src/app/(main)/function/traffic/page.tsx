@@ -122,6 +122,8 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const currentUser = useCurrentUser();
+  const canManageRewriteRules = currentUser.can("traffic.rewrite_rules.write");
+  const canWriteSettings = currentUser.can("settings.write");
   const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
   const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
@@ -860,16 +862,22 @@ export default function TrafficPage() {
         </div>
 
         {activeTab === "rules" ? (
-          <Button
-            size="sm"
-            onClick={() => {
-              setEditingRule(null);
-              setRuleDrawerOpen(true);
-            }}
-          >
-            <PlusIcon className="size-3.5" />
-            新建规则
-          </Button>
+          canManageRewriteRules ? (
+            <Button
+              size="sm"
+              onClick={() => {
+                setEditingRule(null);
+                setRuleDrawerOpen(true);
+              }}
+            >
+              <PlusIcon className="size-3.5" />
+              新建规则
+            </Button>
+          ) : (
+            <Badge variant="outline" className="text-muted-foreground text-xs font-normal">
+              只读视图
+            </Badge>
+          )
         ) : null}
       </div>
 
@@ -877,6 +885,9 @@ export default function TrafficPage() {
         <MatchReplaceRulesPanel
           rules={rewriteRules}
           loading={rulesLoading}
+          canManage={canManageRewriteRules}
+          canEnableCapture={canWriteSettings}
+          roleLabel={currentUser.role}
           trafficCaptureEnabled={Boolean(traffic?.enabled)}
           enablingCapture={enablingCapture}
           onEnableCapture={() => void handleEnableCapture()}

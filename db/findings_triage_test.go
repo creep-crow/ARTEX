@@ -268,6 +268,35 @@ func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
 	d, _, _ := openIsolatedAuthTestDB(t)
 	ctx := t.Context()
 	actor := TriageActor{Name: "Alice", Role: RoleOperator}
+	noSleep := func(time.Duration) {}
+
+	// 0. Exact regression: add a high-severity open finding under default policy (30d),
+	// clear sla_due_at with FindingTriagePatch{SetSLADueAt: true}, assert GetFinding returns
+	// nil SLADueAt, then run applySchemaWithRetry and confirm SLADueAt stays nil.
+	fHighDefault, err := d.AddFinding(0, 0, "sqli", "Cleared High Default Policy", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatalf("AddFinding high default: %v", err)
+	}
+	if _, err := d.PatchFindingTriage(ctx, fHighDefault, FindingTriagePatch{SetSLADueAt: true}, actor); err != nil {
+		t.Fatalf("PatchFindingTriage clear high default SLA: %v", err)
+	}
+	highClearedBefore, err := d.GetFinding(fHighDefault)
+	if err != nil || highClearedBefore == nil {
+		t.Fatalf("GetFinding highClearedBefore: f=%+v err=%v", highClearedBefore, err)
+	}
+	if highClearedBefore.SLADueAt != nil {
+		t.Fatalf("expected nil SLADueAt immediately after clear, got %v", *highClearedBefore.SLADueAt)
+	}
+	if err := applySchemaWithRetry(ctx, d.DB, noSleep); err != nil {
+		t.Fatalf("applySchemaWithRetry after default-policy clear: %v", err)
+	}
+	highClearedAfter, err := d.GetFinding(fHighDefault)
+	if err != nil || highClearedAfter == nil {
+		t.Fatalf("GetFinding highClearedAfter: f=%+v err=%v", highClearedAfter, err)
+	}
+	if highClearedAfter.SLADueAt != nil {
+		t.Fatalf("cleared high-severity SLADueAt returned after applySchemaWithRetry: got %v, want nil", *highClearedAfter.SLADueAt)
+	}
 
 	// 1. Configure a custom SLA policy distinct from defaults (7/30/90/120).
 	if _, err := d.SetFindingSLAPolicyAudited(ctx, FindingSLAPolicy{
@@ -311,10 +340,10 @@ func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
 		t.Fatalf("expected nil SLADueAt immediately after clear, got %v", *clearedBefore.SLADueAt)
 	}
 
-	// 4. Re-run schemaSQL initialization twice (simulating server restarts).
+	// 4. Re-run applySchemaWithRetry twice (simulating server restarts).
 	for i := 1; i <= 2; i++ {
-		if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
-			t.Fatalf("re-run schemaSQL #%d: %v", i, err)
+		if err := applySchemaWithRetry(ctx, d.DB, noSleep); err != nil {
+			t.Fatalf("re-run applySchemaWithRetry #%d: %v", i, err)
 		}
 	}
 
@@ -351,8 +380,8 @@ func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
 	if _, err := d.ExecContext(ctx, `UPDATE findings SET sla_started_at = NULL`); err != nil {
 		t.Fatalf("clear sla_started_at to simulate legacy schema: %v", err)
 	}
-	if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
-		t.Fatalf("run legacy upgrade schemaSQL: %v", err)
+	if err := applySchemaWithRetry(ctx, d.DB, noSleep); err != nil {
+		t.Fatalf("run legacy upgrade applySchemaWithRetry: %v", err)
 	}
 
 	// Legacy open rows must be backfilled using the custom policy (3d critical, 14d high),
@@ -386,8 +415,8 @@ func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
 	}, actor); err != nil {
 		t.Fatalf("PatchFindingTriage clear after upgrade: %v", err)
 	}
-	if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
-		t.Fatalf("re-run schemaSQL after upgrade clear: %v", err)
+	if err := applySchemaWithRetry(ctx, d.DB, noSleep); err != nil {
+		t.Fatalf("re-run applySchemaWithRetry after upgrade clear: %v", err)
 	}
 	finalCleared, err := d.GetFinding(fCleared)
 	if err != nil || finalCleared == nil {

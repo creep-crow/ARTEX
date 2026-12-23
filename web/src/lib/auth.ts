@@ -1,5 +1,42 @@
 import type { UserAccount, UserRole } from "@/lib/types";
 
+export type Capability =
+  | "settings.write"
+  | "updates.read"
+  | "updates.write"
+  | "users.manage"
+  | "traffic.rewrite_rules.write"
+  | "governance.audit.read"
+  | "governance.approvals.decide"
+  | "governance.rules.write"
+  | "tasks.write"
+  | "tasks.rewrite_rules.write"
+  | "assets.write"
+  | "findings.write"
+  | "traffic.presets.write"
+  | "traffic.delete"
+  | "traffic.delete_all";
+
+export type CapabilityMap = Record<string, boolean>;
+
+export const ALL_CAPABILITIES: readonly Capability[] = [
+  "settings.write",
+  "updates.read",
+  "updates.write",
+  "users.manage",
+  "traffic.rewrite_rules.write",
+  "governance.audit.read",
+  "governance.approvals.decide",
+  "governance.rules.write",
+  "tasks.write",
+  "tasks.rewrite_rules.write",
+  "assets.write",
+  "findings.write",
+  "traffic.presets.write",
+  "traffic.delete",
+  "traffic.delete_all",
+] as const;
+
 export interface CurrentUser {
   id: string;
   name: string;
@@ -7,7 +44,10 @@ export interface CurrentUser {
   email: string;
   avatar: string;
   role: UserRole;
+  capabilities?: CapabilityMap;
 }
+
+const MOCK_CAPABILITIES: CapabilityMap = Object.fromEntries(ALL_CAPABILITIES.map((cap) => [cap, true]));
 
 const MOCK_USER: CurrentUser = {
   id: "usr-mock-admin",
@@ -16,15 +56,48 @@ const MOCK_USER: CurrentUser = {
   email: "admin@example.invalid",
   avatar: "",
   role: "admin",
+  capabilities: MOCK_CAPABILITIES,
 };
+
+const ROLE_DISPLAY_LABELS: Record<UserRole, string> = {
+  admin: "管理员 (admin)",
+  operator: "运维 (operator)",
+  reviewer: "审阅者 (reviewer)",
+};
+
+export function formatRoleLabel(role?: UserRole | string): string {
+  if (!role) return "当前用户";
+  return ROLE_DISPLAY_LABELS[role as UserRole] ?? role;
+}
 
 function isValidRole(value: unknown): value is UserRole {
   return value === "reviewer" || value === "operator" || value === "admin";
 }
 
-export function toCurrentUser(user: UserAccount | CurrentUser): CurrentUser {
+export function normalizeCapabilities(raw: unknown): CapabilityMap | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: CapabilityMap = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "boolean") {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+export function hasCapability(
+  user: Pick<CurrentUser, "id" | "capabilities"> | null | undefined,
+  capability: Capability | string,
+): boolean {
+  if (!user || !user.id || !user.capabilities) return false;
+  return user.capabilities[capability] === true;
+}
+
+export function toCurrentUser(user: UserAccount | CurrentUser, capabilities?: CapabilityMap): CurrentUser {
   const displayName = "display_name" in user ? user.display_name : user.name;
-  return {
+  const resolvedCapabilities =
+    capabilities ?? ("capabilities" in user ? normalizeCapabilities(user.capabilities) : undefined);
+  const normalized: CurrentUser = {
     id: user.id,
     name: displayName || user.username,
     username: user.username,
@@ -32,6 +105,10 @@ export function toCurrentUser(user: UserAccount | CurrentUser): CurrentUser {
     avatar: "avatar" in user ? (user.avatar ?? "") : "",
     role: isValidRole(user.role) ? user.role : "reviewer",
   };
+  if (resolvedCapabilities !== undefined) {
+    normalized.capabilities = resolvedCapabilities;
+  }
+  return normalized;
 }
 
 const LEGACY_TOKEN_KEY = "artex_token";
@@ -77,7 +154,7 @@ export const auth = {
   async fetchCurrentUser(force = false): Promise<CurrentUser | null> {
     clearLegacyStoredToken();
     if (process.env.NEXT_PUBLIC_MOCK === "1") return MOCK_USER;
-    if (!force && cachedUser) return cachedUser;
+    if (!force && cachedUser && cachedUser.capabilities !== undefined) return cachedUser;
     if (!force && inflightMe !== null) return inflightMe;
 
     inflightMe = fetch("/api/auth/me", {
@@ -93,12 +170,14 @@ export const auth = {
         const data = (await res.json()) as {
           authenticated?: boolean;
           user?: UserAccount | CurrentUser;
+          capabilities?: unknown;
         };
         if (data.authenticated === false || !data.user) {
           cachedUser = null;
           return null;
         }
-        const normalized = toCurrentUser(data.user);
+        const capabilities = normalizeCapabilities(data.capabilities) ?? {};
+        const normalized = toCurrentUser(data.user, capabilities);
         cachedUser = normalized;
         return normalized;
       })

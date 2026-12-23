@@ -40,7 +40,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       if (!("subItems" in item) || !item.subItems) return item;
       return {
         ...item,
-        subItems: item.subItems.filter((sub) => sub.id !== "users" || currentUser.role === "admin"),
+        subItems: item.subItems.filter((sub) => sub.id !== "users" || currentUser.can("users.manage")),
       };
     }),
   }));

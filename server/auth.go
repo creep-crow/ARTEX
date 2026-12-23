@@ -1106,12 +1106,14 @@ func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
 			"authenticated": true,
 			"user":          user,
 			"session_id":    actor.SessionID,
+			"capabilities":  s.capabilitiesForRole(user.Role),
 		})
 		return
 	}
 	writeJSON(w, 200, map[string]any{
 		"authenticated": true,
 		"session_id":    actor.SessionID,
+		"capabilities":  s.capabilitiesForRole(actor.Role),
 		"user": map[string]any{
 			"id":           actor.ID,
 			"username":     actor.Username,

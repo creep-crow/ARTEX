@@ -84,6 +84,175 @@ func (rr *rbacRouter) Handle(pattern string, roles []string, fn http.HandlerFunc
 	rr.mux.HandleFunc(pattern, fn)
 }
 
+// Allows returns true when the given role is explicitly permitted for pattern.
+func (rr *rbacRouter) Allows(pattern, role string) bool {
+	if rr == nil || pattern == "" || !db.ValidRole(role) {
+		return false
+	}
+	roles, ok := rr.routePolicies[pattern]
+	if !ok {
+		return false
+	}
+	return roles[role]
+}
+
+// AllowsAll returns true when every pattern in patterns is explicitly permitted for role.
+func (rr *rbacRouter) AllowsAll(patterns []string, role string) bool {
+	if len(patterns) == 0 {
+		return false
+	}
+	for _, pattern := range patterns {
+		if !rr.Allows(pattern, role) {
+			return false
+		}
+	}
+	return true
+}
+
+type capabilitySpec struct {
+	name     string
+	patterns []string
+}
+
+// capabilitySpecs maps UI capability identifiers to the authoritative API route
+// patterns enforced by rbacRouter. Deriving capabilities from routePolicies
+// keeps GET /api/auth/me automatically in sync whenever role policies change.
+var capabilitySpecs = []capabilitySpec{
+	{
+		name: "settings.write",
+		patterns: []string{
+			"PUT /api/settings",
+			"POST /api/settings/web-search/test",
+			"POST /api/settings/python/detect",
+			"PUT /api/exploration/findings/sla-policy",
+		},
+	},
+	{
+		name:     "updates.read",
+		patterns: []string{"GET /api/update/check"},
+	},
+	{
+		name: "updates.write",
+		patterns: []string{
+			"POST /api/update/apply",
+			"POST /api/update/rollback",
+		},
+	},
+	{
+		name: "users.manage",
+		patterns: []string{
+			"GET /api/users",
+			"POST /api/users",
+			"PATCH /api/users/{id}",
+			"DELETE /api/users/{id}",
+		},
+	},
+	{
+		name: "traffic.rewrite_rules.write",
+		patterns: []string{
+			"POST /api/traffic/rewrite-rules",
+			"PUT /api/traffic/rewrite-rules/{id}",
+			"DELETE /api/traffic/rewrite-rules/{id}",
+			"POST /api/traffic/rewrite-rules/{id}/toggle",
+			"POST /api/traffic/rewrite-rules/{id}/reveal",
+			"POST /api/traffic/rewrite-rules/reorder",
+		},
+	},
+	{
+		name: "governance.audit.read",
+		patterns: []string{
+			"GET /api/governance/audit-events",
+			"GET /api/audit/governance",
+		},
+	},
+	{
+		name:     "governance.approvals.decide",
+		patterns: []string{"POST /api/intercept/pending/{id}/decide"},
+	},
+	{
+		name: "governance.rules.write",
+		patterns: []string{
+			"POST /api/intercept/rules",
+			"PUT /api/intercept/rules/{id}",
+			"DELETE /api/intercept/rules/{id}",
+		},
+	},
+	{
+		name: "tasks.write",
+		patterns: []string{
+			"POST /api/tasks",
+			"PATCH /api/tasks/{id}",
+			"DELETE /api/tasks/{id}",
+			"POST /api/tasks/{id}/control",
+		},
+	},
+	{
+		name: "tasks.rewrite_rules.write",
+		patterns: []string{
+			"POST /api/tasks/{id}/rewrite-rules",
+			"PUT /api/tasks/{id}/rewrite-rules/{rid}",
+			"DELETE /api/tasks/{id}/rewrite-rules/{rid}",
+			"POST /api/tasks/{id}/rewrite-rules/{rid}/toggle",
+			"POST /api/tasks/{id}/rewrite-rules/{rid}/reveal",
+			"POST /api/tasks/{id}/rewrite-rules/reorder",
+		},
+	},
+	{
+		name: "assets.write",
+		patterns: []string{
+			"POST /api/assets",
+			"POST /api/assets/import",
+			"DELETE /api/assets",
+		},
+	},
+	{
+		name: "findings.write",
+		patterns: []string{
+			"PATCH /api/exploration/findings/{id}",
+			"DELETE /api/exploration/findings/{id}",
+			"POST /api/exploration/findings/{id}/deepen",
+		},
+	},
+	{
+		name: "traffic.presets.write",
+		patterns: []string{
+			"POST /api/traffic/presets",
+			"PATCH /api/traffic/presets/{id}",
+			"DELETE /api/traffic/presets/{id}",
+		},
+	},
+	{
+		name: "traffic.delete",
+		patterns: []string{
+			"DELETE /api/traffic",
+			"DELETE /api/traffic/hosts",
+		},
+	},
+	{
+		name:     "traffic.delete_all",
+		patterns: []string{"DELETE /api/traffic/all"},
+	},
+}
+
+// Capabilities derives the capability manifest for role directly from the
+// router's declared route policies.
+func (rr *rbacRouter) Capabilities(role string) map[string]bool {
+	caps := make(map[string]bool, len(capabilitySpecs))
+	for _, spec := range capabilitySpecs {
+		caps[spec.name] = rr.AllowsAll(spec.patterns, role)
+	}
+	return caps
+}
+
+// CapabilityPatterns returns a copy of capability names to their route patterns (for tests).
+func CapabilityPatterns() map[string][]string {
+	out := make(map[string][]string, len(capabilitySpecs))
+	for _, spec := range capabilitySpecs {
+		out[spec.name] = append([]string(nil), spec.patterns...)
+	}
+	return out
+}
+
 // IsPublic returns true when the matched ServeMux pattern is explicitly public.
 func (rr *rbacRouter) IsPublic(pattern string) bool {
 	return pattern != "" && rr.publicRoutes[pattern]

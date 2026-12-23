@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { RewriteRuleDrawer } from "@/components/rewrite-rule-drawer";
 import {
   AlertDialog,
@@ -32,6 +33,7 @@ import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import {
   formatRewriteMatchSummary,
   isSensitiveRewriteRule,
@@ -45,6 +47,9 @@ import { cn } from "@/lib/utils";
 interface MatchReplaceRulesPanelProps {
   rules: ProxyRewriteRule[];
   loading: boolean;
+  canManage?: boolean;
+  canEnableCapture?: boolean;
+  roleLabel?: string;
   trafficCaptureEnabled: boolean;
   enablingCapture: boolean;
   onEnableCapture: () => void;
@@ -58,6 +63,9 @@ interface MatchReplaceRulesPanelProps {
 export function MatchReplaceRulesPanel({
   rules,
   loading,
+  canManage = false,
+  canEnableCapture = false,
+  roleLabel,
   trafficCaptureEnabled,
   enablingCapture,
   onEnableCapture,
@@ -185,6 +193,13 @@ export function MatchReplaceRulesPanel({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
+      {!canManage ? (
+        <PermissionNotice
+          variant="banner"
+          description={`当前角色为${formatRoleLabel(roleLabel)}，全局 Match & Replace 替换规则为只读，如需新增、调整、启停或查看敏感明文请联系管理员。`}
+        />
+      ) : null}
+
       {!trafficCaptureEnabled && activeCount > 0 ? (
         <div
           role="alert"
@@ -201,14 +216,16 @@ export function MatchReplaceRulesPanel({
               </p>
             </div>
           </div>
-          <Button size="sm" onClick={onEnableCapture} disabled={enablingCapture} className="shrink-0">
-            {enablingCapture ? (
-              <Loader2Icon className="size-3.5 animate-spin" />
-            ) : (
-              <RadioTowerIcon className="size-3.5" />
-            )}
-            一键开启流量捕获
-          </Button>
+          {canEnableCapture ? (
+            <Button size="sm" onClick={onEnableCapture} disabled={enablingCapture} className="shrink-0">
+              {enablingCapture ? (
+                <Loader2Icon className="size-3.5 animate-spin" />
+              ) : (
+                <RadioTowerIcon className="size-3.5" />
+              )}
+              一键开启流量捕获
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
@@ -224,16 +241,16 @@ export function MatchReplaceRulesPanel({
                 <TableHead className="w-32">动作</TableHead>
                 <TableHead>匹配 / 值</TableHead>
                 <TableHead className="w-20 text-center">启用</TableHead>
-                <TableHead className="w-24 text-right">操作</TableHead>
+                {canManage ? <TableHead className="w-24 text-right">操作</TableHead> : null}
               </TableRow>
             </TableHeader>
             <TableBody>
               {rules.map((rule, index) => {
                 const sensitive = isSensitiveRewriteRule(rule);
-                const revealedData = revealedSecrets[rule.id];
+                const revealedData = canManage ? revealedSecrets[rule.id] : undefined;
                 const revealed = Boolean(revealedData);
                 const displayRule = revealedData ? { ...rule, ...revealedData } : rule;
-                const isEditing = drawerOpen && editingRule?.id === rule.id;
+                const isEditing = canManage && drawerOpen && editingRule?.id === rule.id;
                 return (
                   <TableRow key={rule.id} className={cn(isEditing && "bg-accent/60")}>
                     <TableCell>
@@ -241,28 +258,30 @@ export function MatchReplaceRulesPanel({
                         <span className="w-8 font-mono text-xs text-muted-foreground tabular-nums">
                           {rule.priority}
                         </span>
-                        <div className="flex items-center">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label="上移优先级"
-                            disabled={index === 0 || reordering}
-                            onClick={() => void handleMove(index, -1)}
-                          >
-                            <ArrowUpIcon className="size-3" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            aria-label="下移优先级"
-                            disabled={index === rules.length - 1 || reordering}
-                            onClick={() => void handleMove(index, 1)}
-                          >
-                            <ArrowDownIcon className="size-3" />
-                          </Button>
-                        </div>
+                        {canManage ? (
+                          <div className="flex items-center">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label="上移优先级"
+                              disabled={index === 0 || reordering}
+                              onClick={() => void handleMove(index, -1)}
+                            >
+                              <ArrowUpIcon className="size-3" />
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              aria-label="下移优先级"
+                              disabled={index === rules.length - 1 || reordering}
+                              onClick={() => void handleMove(index, 1)}
+                            >
+                              <ArrowDownIcon className="size-3" />
+                            </Button>
+                          </div>
+                        ) : null}
                       </div>
                     </TableCell>
                     <TableCell className="font-medium">{rule.name}</TableCell>
@@ -294,7 +313,7 @@ export function MatchReplaceRulesPanel({
                     <TableCell className="max-w-xs">
                       <div className="inline-flex max-w-full items-center gap-1.5 font-mono text-xs text-foreground/90">
                         <span className="truncate">{formatRewriteMatchSummary(displayRule, revealed)}</span>
-                        {sensitive ? (
+                        {canManage && sensitive ? (
                           <button
                             type="button"
                             disabled={revealingId === rule.id}
@@ -314,44 +333,54 @@ export function MatchReplaceRulesPanel({
                       </div>
                     </TableCell>
                     <TableCell className="text-center">
-                      <Switch
-                        aria-label={`启用规则 ${rule.name}`}
-                        checked={rule.enabled}
-                        onCheckedChange={(checked) => void handleToggle(rule, checked)}
-                      />
+                      {canManage ? (
+                        <Switch
+                          aria-label={`启用规则 ${rule.name}`}
+                          checked={rule.enabled}
+                          onCheckedChange={(checked) => void handleToggle(rule, checked)}
+                        />
+                      ) : (
+                        <Badge variant={rule.enabled ? "secondary" : "outline"} className="text-[11px] font-normal">
+                          {rule.enabled ? "已启用" : "已停用"}
+                        </Badge>
+                      )}
                     </TableCell>
-                    <TableCell className="text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`编辑规则 ${rule.name}`}
-                          onClick={() => onEditRule(rule)}
-                        >
-                          <PencilIcon className="size-3.5" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          aria-label={`删除规则 ${rule.name}`}
-                          className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                          onClick={() => setPendingDelete(rule)}
-                        >
-                          <Trash2Icon className="size-3.5" />
-                        </Button>
-                      </div>
-                    </TableCell>
+                    {canManage ? (
+                      <TableCell className="text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`编辑规则 ${rule.name}`}
+                            onClick={() => onEditRule(rule)}
+                          >
+                            <PencilIcon className="size-3.5" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            aria-label={`删除规则 ${rule.name}`}
+                            className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                            onClick={() => setPendingDelete(rule)}
+                          >
+                            <Trash2Icon className="size-3.5" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    ) : null}
                   </TableRow>
                 );
               })}
               {rules.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={canManage ? 8 : 7} className="py-12 text-center text-sm text-muted-foreground">
                     {loading
                       ? "加载替换规则中…"
-                      : "暂无全局替换规则。点击右上角「新建规则」自动注入认证头、Cookie 或改写响应。"}
+                      : canManage
+                        ? "暂无全局替换规则。点击右上角「新建规则」自动注入认证头、Cookie 或改写响应。"
+                        : "暂无全局替换规则。"}
                   </TableCell>
                 </TableRow>
               ) : null}
@@ -360,39 +389,43 @@ export function MatchReplaceRulesPanel({
         </div>
       </Card>
 
-      <RewriteRuleDrawer
-        open={drawerOpen}
-        onOpenChange={onDrawerOpenChange}
-        editing={editingRule}
-        defaultPriority={nextPriority}
-        onReveal={(id) => api.revealTrafficRewriteRule(id)}
-        onSubmit={handleSubmit}
-      />
+      {canManage ? (
+        <>
+          <RewriteRuleDrawer
+            open={drawerOpen}
+            onOpenChange={onDrawerOpenChange}
+            editing={editingRule}
+            defaultPriority={nextPriority}
+            onReveal={(id) => api.revealTrafficRewriteRule(id)}
+            onSubmit={handleSubmit}
+          />
 
-      <AlertDialog open={pendingDelete !== null} onOpenChange={(open) => !open && setPendingDelete(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>删除替换规则？</AlertDialogTitle>
-            <AlertDialogDescription>
-              确定删除规则「{pendingDelete?.name}」（作用范围：{pendingDelete?.scope_pattern}
-              ）？删除后将立即从运行中的代理移除。
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
-            <AlertDialogAction
-              variant="destructive"
-              disabled={deleting}
-              onClick={(e) => {
-                e.preventDefault();
-                void confirmDelete();
-              }}
-            >
-              {deleting ? "删除中…" : "删除"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+          <AlertDialog open={pendingDelete !== null} onOpenChange={(open) => !open && setPendingDelete(null)}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>删除替换规则？</AlertDialogTitle>
+                <AlertDialogDescription>
+                  确定删除规则「{pendingDelete?.name}」（作用范围：{pendingDelete?.scope_pattern}
+                  ）？删除后将立即从运行中的代理移除。
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
+                <AlertDialogAction
+                  variant="destructive"
+                  disabled={deleting}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    void confirmDelete();
+                  }}
+                >
+                  {deleting ? "删除中…" : "删除"}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </>
+      ) : null}
     </div>
   );
 }

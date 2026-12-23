@@ -6,6 +6,7 @@ import Link from "next/link";
 
 import { ArrowUpCircleIcon } from "lucide-react";
 
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 
 /**
@@ -19,9 +20,15 @@ import { api } from "@/lib/api";
  * 查询失败一律静默：顶栏不是报错的地方，用户进设置页点「检查更新」会看到原因。
  */
 export function UpdateBadge() {
+  const { can, loading } = useCurrentUser();
+  const canReadUpdates = !loading && can("updates.read");
   const [latest, setLatest] = React.useState("");
 
   React.useEffect(() => {
+    if (!canReadUpdates) {
+      setLatest("");
+      return;
+    }
     let alive = true;
     api
       .checkUpdate()
@@ -35,9 +42,9 @@ export function UpdateBadge() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [canReadUpdates]);
 
-  if (!latest) return null;
+  if (!canReadUpdates || !latest) return null;
 
   return (
     <Link
