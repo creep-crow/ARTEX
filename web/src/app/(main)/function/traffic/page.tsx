@@ -4,6 +4,7 @@ import * as React from "react";
 
 import {
   ArrowDownWideNarrowIcon,
+  ArrowLeftRightIcon,
   ArrowUpNarrowWideIcon,
   DownloadIcon,
   EraserIcon,
@@ -19,6 +20,7 @@ import {
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
+import { HttpDiffDialog } from "@/components/http-diff-dialog";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
 import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
@@ -140,7 +142,9 @@ export default function TrafficPage() {
   const [enablingCapture, setEnablingCapture] = React.useState(false);
 
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
+  const [selectedExchangeCache, setSelectedExchangeCache] = React.useState<Record<string, TrafficExchange>>({});
   const [linking, setLinking] = React.useState(false);
+  const [comparing, setComparing] = React.useState(false);
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
 
@@ -1176,6 +1180,30 @@ export default function TrafficPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm text-muted-foreground">已选 {selectedFlows.size} 条流量</span>
+            {selectedFlows.size === 2 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                className="border-primary/50 font-medium text-foreground"
+                onClick={() => setComparing(true)}
+                data-testid="traffic-compare-btn"
+              >
+                <ArrowLeftRightIcon className="size-3.5" />
+                对比流量
+              </Button>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">
+                    <Button variant="outline" size="sm" disabled data-testid="traffic-compare-btn">
+                      <ArrowLeftRightIcon className="size-3.5" />
+                      对比流量
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>请选择恰好 2 条流量进行对比</TooltipContent>
+              </Tooltip>
+            )}
             <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
               关联到漏洞
             </Button>
@@ -1189,7 +1217,14 @@ export default function TrafficPage() {
               导出 HAR
             </Button>
             {selectedFlows.size > 0 ? (
-              <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  setSelectedFlows(new Set());
+                  setSelectedExchangeCache({});
+                }}
+              >
                 清空选择
               </Button>
             ) : null}
@@ -1205,7 +1240,7 @@ export default function TrafficPage() {
                         <Checkbox
                           aria-label="选择本页流量"
                           checked={exchanges.length > 0 && exchanges.every((e) => selectedFlows.has(e.id))}
-                          onCheckedChange={(checked) =>
+                          onCheckedChange={(checked) => {
                             setSelectedFlows((previous) => {
                               const next = new Set(previous);
                               for (const e of exchanges) {
@@ -1213,8 +1248,15 @@ export default function TrafficPage() {
                                 else next.delete(e.id);
                               }
                               return next;
-                            })
-                          }
+                            });
+                            if (checked === true) {
+                              setSelectedExchangeCache((previous) => {
+                                const next = { ...previous };
+                                for (const e of exchanges) next[e.id] = e;
+                                return next;
+                              });
+                            }
+                          }}
                         />
                       </TableHead>
                       <SortableHead
@@ -1255,14 +1297,17 @@ export default function TrafficPage() {
                           <Checkbox
                             aria-label={`选择流量 ${e.id}`}
                             checked={selectedFlows.has(e.id)}
-                            onCheckedChange={(checked) =>
+                            onCheckedChange={(checked) => {
                               setSelectedFlows((previous) => {
                                 const next = new Set(previous);
                                 if (checked === true) next.add(e.id);
                                 else next.delete(e.id);
                                 return next;
-                              })
-                            }
+                              });
+                              if (checked === true) {
+                                setSelectedExchangeCache((previous) => ({ ...previous, [e.id]: e }));
+                              }
+                            }}
                           />
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground tabular-nums">
@@ -1311,9 +1356,37 @@ export default function TrafficPage() {
         <LinkTrafficDialog
           trafficIds={[...selectedFlows]}
           onClose={() => setLinking(false)}
-          onBound={() => setSelectedFlows(new Set())}
+          onBound={() => {
+            setSelectedFlows(new Set());
+            setSelectedExchangeCache({});
+          }}
         />
       ) : null}
+      {comparing && selectedFlows.size === 2
+        ? (() => {
+            const [idA, idB] = [...selectedFlows];
+            const resolve = (id: string): TrafficExchange =>
+              exchanges.find((e) => e.id === id) ??
+              selectedExchangeCache[id] ?? {
+                id,
+                ts: "",
+                host: "",
+                method: "GET",
+                url: id,
+                status: 0,
+                content_type: "",
+                resp_len: 0,
+              };
+            return (
+              <HttpDiffDialog
+                mode="traffic"
+                open={comparing}
+                exchanges={[resolve(idA), resolve(idB)]}
+                onClose={() => setComparing(false)}
+              />
+            );
+          })()
+        : null}
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
         <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
           {selected && (
