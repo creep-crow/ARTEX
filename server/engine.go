@@ -163,6 +163,7 @@ type workExecution struct {
 	cancel context.CancelCauseFunc
 	done   chan error
 	action string // user action: pause | cancel
+	audit  *db.GovernanceAuditInput
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -404,11 +405,17 @@ func (e *Engine) registerWork(intentID int64, cancel context.CancelCauseFunc) {
 // must be called after the final intent state write so a waiting cancel handler can
 // safely delete the worker's blackboard output without racing a late write.
 func (e *Engine) detachWork(intentID int64) (action string, complete func(error)) {
+	action, _, complete = e.detachWorkWithAudit(intentID)
+	return action, complete
+}
+
+func (e *Engine) detachWorkWithAudit(intentID int64) (action string, audit *db.GovernanceAuditInput, complete func(error)) {
 	e.workMu.Lock()
 	run := e.work[intentID]
 	if run != nil {
 		delete(e.work, intentID)
 		action = run.action
+		audit = run.audit
 		run.cancel(agent.AbortWorkFinished) // release resources (no-op if already cancelled)
 	}
 	e.workMu.Unlock()
@@ -416,15 +423,22 @@ func (e *Engine) detachWork(intentID int64) (action string, complete func(error)
 	delete(e.steerBox, intentID) // drop any undelivered steering for a finished work
 	e.steerMu.Unlock()
 	if run == nil {
-		return action, func(error) {}
+		return action, nil, func(error) {}
 	}
-	return action, func(err error) { run.done <- err }
+	return action, audit, func(err error) { run.done <- err }
 }
 
 // ControlWork requests a user-visible pause or cancellation and waits until the
 // worker has fully stopped writing. Cancellation cleanup is performed by the API
 // handler after this returns; pause state is committed by runWorkerStep itself.
 func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string) error {
+	return e.ControlWorkAudited(ctx, intentID, action, nil)
+}
+
+// ControlWorkAudited is like ControlWork and propagates operator audit metadata
+// to worker pause settlement so the state transition and governance_audit_events
+// row commit inside the same SQL transaction.
+func (e *Engine) ControlWorkAudited(ctx context.Context, intentID int64, action string, audit *db.GovernanceAuditInput) error {
 	if action != "pause" && action != "cancel" {
 		return fmt.Errorf("unsupported work action %q", action)
 	}
@@ -442,6 +456,10 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 		return fmt.Errorf("%w: 意图 %d 正在执行 %s 操作", errWorkControlConflict, intentID, run.action)
 	}
 	run.action = action
+	if audit != nil {
+		auditCopy := *audit
+		run.audit = &auditCopy
+	}
 	done := run.done
 	cause := error(agent.AbortWorkPausedByUser)
 	if action == "cancel" {
@@ -472,12 +490,24 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 	e.workMu.Lock()
 	if current := e.work[intentID]; current == run && current.action == action {
 		current.action = ""
+		current.audit = nil
 	}
 	e.workMu.Unlock()
 }
 
 func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
 	changed, err := store.CompareAndSetIntentState(intentID, expected, state)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态", db.ErrIntentStateConflict, intentID, expected)
+	}
+	return nil
+}
+
+func transitionIntentStateAudited(ctx context.Context, store *db.ExplorationStore, taskID string, intentID int64, expected, state, action string, audit *db.GovernanceAuditInput) error {
+	changed, err := store.CompareAndSetIntentStateAudited(ctx, intentID, expected, state, taskID, action, audit)
 	if err != nil {
 		return err
 	}
@@ -1050,7 +1080,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
 	killed := workCtx.Err() != nil && ectx.Err() == nil
-	action, completeWork := e.detachWork(intent.ID)
+	action, pauseAudit, completeWork := e.detachWorkWithAudit(intent.ID)
 	// A caller may stop waiting and release its in-memory reservation before the
 	// agent honors cancellation. The named context cause remains authoritative and
 	// still settles the stopped run into a recoverable state.
@@ -1065,7 +1095,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
 	if action == "pause" {
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		if pauseAudit != nil {
+			controlErr = transitionIntentStateAudited(context.Background(), t.Store, t.ID, intent.ID, "running", "paused", "intent.paused", pauseAudit)
+		} else {
+			controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		}
 		if controlErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 暂停状态落库失败: %v", name, t.ID, intent.ID, controlErr)
 			return true

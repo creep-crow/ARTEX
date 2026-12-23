@@ -97,17 +97,21 @@ func (s *Server) runningTaskCount(excludeID string) int {
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false)
+	return s.admitTaskWhen(context.Background(), t, mode, false, nil, nil)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true)
+	return s.admitTaskWhen(context.Background(), t, "resume", true, nil, nil)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
+func (s *Server) admitPausedTaskAudited(ctx context.Context, t *Task, audit *db.GovernanceAuditInput, extraMeta map[string]any) (queued bool, err error) {
+	return s.admitTaskWhen(ctx, t, "resume", true, audit, extraMeta)
+}
+
+func (s *Server) admitTaskWhen(ctx context.Context, t *Task, mode string, requirePaused bool, audit *db.GovernanceAuditInput, extraMeta map[string]any) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -151,7 +155,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+		if err := s.m.ApplyTaskAdmissionAudited(ctx, t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, audit, "task.resumed", extraMeta); err != nil {
 			return false, err
 		}
 		s.startAdmittedTask(t, "resume")
@@ -185,7 +189,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	if wasTerminal {
 		status = "running"
 	}
-	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+	if err := s.m.ApplyTaskAdmissionAudited(ctx, t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, audit, "task.resumed", extraMeta); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}

@@ -2,11 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -86,14 +90,26 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 	return "resume"
 }
 
+func newBatchCorrelationID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("batch-%d", time.Now().UnixNano())
+	}
+	return "batch-" + hex.EncodeToString(b[:])
+}
+
 // applyTaskControl is shared by the single and batch endpoints. Task resume is
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
 func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
-	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
+	return s.applyTaskControlAudited(context.Background(), t, action, agent.AbortPausedByUser, nil, nil)
 }
 
 func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
+	return s.applyTaskControlAudited(context.Background(), t, action, pauseCause, nil, nil)
+}
+
+func (s *Server) applyTaskControlAudited(ctx context.Context, t *Task, action string, pauseCause error, audit *db.GovernanceAuditInput, batchMeta map[string]any) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -123,7 +139,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			pauseCause = agent.AbortPausedByUser
 		}
 		s.engine.Pause(t.ID, pauseCause)
-		if err := s.m.ApplyTaskPause(t.ID); err != nil {
+		if err := s.m.ApplyTaskPauseAudited(ctx, t.ID, audit, batchMeta); err != nil {
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)
 			}
@@ -136,7 +152,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
-		queued, err := s.admitPausedTask(t)
+		queued, err := s.admitPausedTaskAudited(ctx, t, audit, batchMeta)
 		if err != nil {
 			return out, err
 		}
@@ -164,6 +180,10 @@ func intentSummaryOf(n *db.Node) string {
 }
 
 func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, action, reason, mode string) (intentControlResult, error) {
+	return s.applyIntentControlAudited(ctx, t, iid, action, reason, mode, nil)
+}
+
+func (s *Server) applyIntentControlAudited(ctx context.Context, t *Task, iid int64, action, reason, mode string, audit *db.GovernanceAuditInput) (intentControlResult, error) {
 	out := intentControlResult{ID: iid}
 	node, err := t.Store.GetNode(iid)
 	if err != nil {
@@ -183,7 +203,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if node.State != "running" {
 			return out, fmt.Errorf("仅运行中的意图可以暂停")
 		}
-		if err := s.engine.ControlWork(ctx, iid, "pause"); err != nil {
+		if err := s.engine.ControlWorkAudited(ctx, iid, "pause", audit); err != nil {
 			return out, err
 		}
 		out.State = "paused"
@@ -191,7 +211,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if node.State != "paused" {
 			return out, fmt.Errorf("仅已暂停的意图可以恢复")
 		}
-		changed, err := t.Store.CompareAndSetIntentState(iid, "paused", "open")
+		changed, err := t.Store.CompareAndSetIntentStateAudited(ctx, iid, "paused", "open", t.ID, "intent.resumed", audit)
 		if err != nil {
 			return out, err
 		}
@@ -221,7 +241,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		}
 		summary := intentSummaryOf(node)
 		if mode == "hard" {
-			cleanup, err := t.Store.CancelIntent(iid)
+			cleanup, err := t.Store.CancelIntentAudited(ctx, iid, t.ID, reason, audit)
 			if err != nil {
 				return out, err
 			}
@@ -230,7 +250,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			out.Deleted = &cleanup
 			out.State = "" // 节点已删除,前端据 Deleted 从列表移除
 		} else {
-			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
+			if _, err := t.Store.SoftDeleteIntentAudited(ctx, iid, t.ID, reason, audit); err != nil {
 				return out, err
 			}
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
@@ -248,6 +268,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		TaskIDs []string `json:"task_ids"`
 		Action  string   `json:"action"`
+		Reason  string   `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -261,6 +282,12 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	if len(taskIDs) == 0 || len(taskIDs) > maxBatchControlIDs {
 		writeErr(w, 400, fmt.Sprintf("task_ids 数量必须为 1-%d", maxBatchControlIDs))
 		return
+	}
+	audit := s.auditInput(r, req.Reason)
+	batchID := newBatchCorrelationID()
+	batchMeta := map[string]any{
+		"batch_id":   batchID,
+		"batch_size": len(taskIDs),
 	}
 	items := make([]batchControlItem, 0, len(taskIDs))
 	for _, parsed := range taskIDs {
@@ -276,8 +303,12 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 			items = append(items, item)
 			continue
 		}
-		result, err := s.applyTaskControl(t, req.Action)
+		result, err := s.applyTaskControlAudited(r.Context(), t, req.Action, agent.AbortPausedByUser, &audit, batchMeta)
 		if err != nil {
+			if errors.Is(err, db.ErrAuditWriteFailed) {
+				writeErr(w, 500, err.Error())
+				return
+			}
 			item.Error = err.Error()
 		} else {
 			item.OK, item.Status, item.Queued = true, result.Status, result.Queued

@@ -21,9 +21,10 @@ const (
 
 // Sentinel errors for governed policy mutations.
 var (
-	ErrRuleNotFound   = errors.New("rule not found")
-	ErrRuleRevoked    = errors.New("rule is already revoked")
-	ErrReasonRequired = errors.New("change reason is required")
+	ErrRuleNotFound     = errors.New("rule not found")
+	ErrRuleRevoked      = errors.New("rule is already revoked")
+	ErrReasonRequired   = errors.New("change reason is required")
+	ErrAuditWriteFailed = errors.New("governance audit write failed")
 )
 
 // GovernanceAuditEvent represents one immutable row in governance_audit_events.
@@ -161,7 +162,7 @@ func (d *DB) InsertGovernanceAuditEventTx(ctx context.Context, tx *sql.Tx, ev Go
 
 	if d.auditWriteHook != nil {
 		if err := d.auditWriteHook(tx, ev); err != nil {
-			return GovernanceAuditEvent{}, err
+			return GovernanceAuditEvent{}, fmt.Errorf("%w: %w", ErrAuditWriteFailed, err)
 		}
 	}
 
@@ -191,7 +192,11 @@ RETURNING `+governanceAuditCols,
 			nullableJSONParam(ev.BeforeSnapshot), nullableJSONParam(ev.AfterSnapshot),
 		)
 	}
-	return scanGovernanceAuditEvent(row)
+	out, err := scanGovernanceAuditEvent(row)
+	if err != nil {
+		return GovernanceAuditEvent{}, fmt.Errorf("%w: %w", ErrAuditWriteFailed, err)
+	}
+	return out, nil
 }
 
 func createAuditedRule[T any](
