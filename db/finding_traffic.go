@@ -324,7 +324,7 @@ func FindingsExportEvidenceTx(ctx context.Context, tx *sql.Tx, findingIDs []int6
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+findingExportSelectCols+`
 FROM findings f
-LEFT JOIN tasks t ON f.task_id = t.id
+`+findingSelectJoins+`
 WHERE f.id = ANY($1::bigint[])`, findingIDs)
 	if err != nil {
 		return nil, err

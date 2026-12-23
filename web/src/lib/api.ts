@@ -58,15 +58,19 @@ import type {
   ExplorationNodeQuery,
   Finding,
   FindingAssetTree,
+  FindingAssignee,
   FindingDeepenResponse,
   FindingGroupsPage,
+  FindingNote,
   FindingQuery,
   FindingRetest,
+  FindingSLAPolicy,
   FindingStats,
   FindingStatus,
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  FindingTriagePatch,
   GovernanceAuditEntry,
   IntentAsset,
   InterceptApprovalFilter,
@@ -269,6 +273,8 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.status && q.status !== "all") p.set("status", q.status);
   if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
   if (q.task && q.task !== "all") p.set("task_id", q.task);
+  if (q.assignee && q.assignee !== "all") p.set("assignee_id", q.assignee);
+  if (q.slaState && q.slaState !== "all") p.set("sla_state", q.slaState);
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
@@ -881,18 +887,35 @@ export const api = {
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
+  findingSLAPolicy: () => get<FindingSLAPolicy>("/exploration/findings/sla-policy"),
+  updateFindingSLAPolicy: (policy: FindingSLAPolicy & { reason?: string }) =>
+    put<FindingSLAPolicy>("/exploration/findings/sla-policy", policy),
+  findingAssignees: () =>
+    get<{ users: FindingAssignee[] }>("/exploration/findings/assignees").then((r) => arr(r.users)),
+  findingNotes: (id: string) =>
+    get<{ items: FindingNote[] }>(`/exploration/findings/${encodeURIComponent(id)}/notes`).then((r) => arr(r.items)),
+  createFindingNote: (id: string, body: string) =>
+    post<FindingNote>(`/exploration/findings/${encodeURIComponent(id)}/notes`, { body }),
+  editFindingNote: (id: string, noteId: number, body: string) =>
+    patch<FindingNote>(`/exploration/findings/${encodeURIComponent(id)}/notes/${noteId}`, { body }),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
-  // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
-  updateFinding: (
-    id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
-  ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  // 一次保存漏洞的名称/类别/严重等级/研判元数据(发现列表与详情页共用),只传出现的字段。
+  updateFinding: (id: string, fields: FindingTriagePatch) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   // 批量修改漏洞状态（单事务 + 原子通知事件，单次最多 200 条）。
-  batchSetFindingStatus: (ids: string[], status: FindingStatus) =>
-    patch<BatchFindingStatusResponse>("/exploration/findings/batch/status", { ids, status }),
+  batchSetFindingStatus: (
+    ids: string[],
+    status: FindingStatus,
+    extra?: {
+      note?: string;
+      assignee_id?: string | null;
+      sla_due_at?: string | null;
+      risk_accepted_until?: string | null;
+      duplicate_of?: string | number | null;
+    },
+  ) => patch<BatchFindingStatusResponse>("/exploration/findings/batch/status", { ids, status, ...extra }),
   // 批量删除漏洞与来源探索节点（单事务，单次最多 200 条）。
   batchDeleteFindings: (ids: string[]) =>
     post<BatchFindingDeleteResponse>("/exploration/findings/batch/delete", { ids }),

@@ -124,6 +124,7 @@ var capabilitySpecs = []capabilitySpec{
 			"PUT /api/settings",
 			"POST /api/settings/web-search/test",
 			"POST /api/settings/python/detect",
+			"PUT /api/exploration/findings/sla-policy",
 		},
 	},
 	{

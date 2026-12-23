@@ -489,6 +489,53 @@ export interface FindingAsset {
   label: string;
 }
 
+export type FindingSLAState = "overdue" | "due_soon" | "on_track" | "closed" | "none";
+
+export interface FindingSLAPolicy {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+}
+
+export interface FindingAssignee {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  role: UserRole;
+}
+
+export interface FindingNote {
+  id: number;
+  finding_id: number;
+  entry_type: "note" | "event";
+  body: string;
+  event_kind?: string;
+  metadata?: Record<string, unknown>;
+  author_id?: string;
+  author_name: string;
+  author_role: string;
+  edited_by_id?: string;
+  edited_by_name?: string;
+  edited_by_role?: string;
+  created_at: string;
+  updated_at?: string;
+  edited_at?: string;
+}
+
+export interface FindingTriagePatch {
+  name?: string;
+  vulnclass?: string;
+  severity?: Severity;
+  status?: FindingStatus;
+  note?: string;
+  assignee_id?: string | null;
+  sla_due_at?: string | null;
+  risk_accepted_until?: string | null;
+  duplicate_of?: string | number | null;
+}
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -511,6 +558,19 @@ export interface Finding {
   inherited?: boolean;
   assets?: FindingAsset[];
   ts: string;
+  assignee_id?: string;
+  assignee_name?: string;
+  assignee_username?: string;
+  assignee_role?: string;
+  duplicate_of?: string;
+  duplicate_of_name?: string;
+  sla_started_at?: string;
+  sla_due_at?: string;
+  sla_state?: FindingSLAState;
+  risk_accepted_until?: string;
+  last_status_updated_at?: string;
+  last_status_updated_by?: string;
+  last_status_updated_role?: string;
 }
 
 // FindingsPage 是发现列表的服务端分页响应。
@@ -568,6 +628,7 @@ export interface BatchFindingDeleteResponse {
 export interface FindingStats {
   total: number;
   pending: number;
+  overdue?: number;
   critical: number;
   high: number;
   medium: number;
@@ -593,6 +654,8 @@ export interface FindingQuery {
   status?: "all" | FindingStatus;
   vulnclass?: string;
   task?: string; // 任务 id;"all"/空 = 不按任务筛选
+  assignee?: string; // 负责人 id 或 "__unassigned__";"all"/空 = 不筛选
+  slaState?: "all" | FindingSLAState;
   query?: string;
   sort?: "severity" | "time";
   // 资产树节点 key;选中一个节点 = 选中它的整棵子树。空 = 不按资产筛选。
@@ -1043,6 +1106,7 @@ export interface TrafficFilterPreset {
 }
 // ---- App settings (runtime toggles) ----
 export interface Settings {
+  finding_sla_days?: FindingSLAPolicy;
   traffic_capture: boolean;
   active_rewrite_rules?: number;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定

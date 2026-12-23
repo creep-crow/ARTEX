@@ -803,9 +803,15 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("GET /api/exploration/findings/asset-tree", rolesAll, s.findingAssetTree)
 	rr.Handle("GET /api/exploration/findings/stats", rolesAll, s.findingStats)
 	rr.Handle("GET /api/exploration/findings/export", rolesAll, s.findingsExport)
+	rr.Handle("GET /api/exploration/findings/sla-policy", rolesAll, s.getFindingSLAPolicy)
+	rr.Handle("PUT /api/exploration/findings/sla-policy", rolesAdminOnly, s.putFindingSLAPolicy)
+	rr.Handle("GET /api/exploration/findings/assignees", rolesAll, s.listFindingAssignees)
 	s.registerFindingTraffic(rr)
 	rr.Handle("GET /api/exploration/findings/{id}", rolesAll, s.getFinding)
 	rr.Handle("GET /api/exploration/findings/{id}/lineage", rolesAll, s.findingLineage)
+	rr.Handle("GET /api/exploration/findings/{id}/notes", rolesAll, s.listFindingNotes)
+	rr.Handle("POST /api/exploration/findings/{id}/notes", rolesOperatorAdmin, s.createFindingNote)
+	rr.Handle("PATCH /api/exploration/findings/{id}/notes/{noteId}", rolesOperatorAdmin, s.editFindingNote)
 	rr.Handle("POST /api/exploration/findings/{id}/deepen", rolesOperatorAdmin, s.deepenFinding)
 	rr.Handle("GET /api/exploration/findings/{id}/retests", rolesAll, s.listFindingRetests)
 	rr.Handle("GET /api/exploration/findings/retests/active", rolesAll, s.listActiveFindingRetests)
@@ -2424,10 +2430,10 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"nodes": taskNodeDTOs(nodes), "edges": edgeDTOs(edges)})
 }
 
-// patchFinding partially updates a finding: any subset of {status, severity}.
-// The id is the standalone findings-table id (DTO finding_id). Severity edits are
-// mirrored onto the originating exploration node so the per-task view stays in
-// sync. Returns the updated finding DTO.
+// patchFinding partially updates a finding atomically: any subset of {status,
+// severity, name, vulnclass, note, assignee_id, sla_due_at, risk_accepted_until,
+// duplicate_of}. The id is the standalone findings-table id (DTO finding_id).
+// Returns the updated finding DTO.
 func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
@@ -2435,77 +2441,87 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status    *string `json:"status"`
-		Severity  *string `json:"severity"`
-		Name      *string `json:"name"`
-		VulnClass *string `json:"vulnclass"`
+		Status            *string          `json:"status"`
+		Severity          *string          `json:"severity"`
+		Name              *string          `json:"name"`
+		VulnClass         *string          `json:"vulnclass"`
+		Note              *string          `json:"note"`
+		AssigneeID        *json.RawMessage `json:"assignee_id"`
+		SLADueAt          *json.RawMessage `json:"sla_due_at"`
+		RiskAcceptedUntil *json.RawMessage `json:"risk_accepted_until"`
+		DuplicateOf       *json.RawMessage `json:"duplicate_of"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass")
+	patch := db.FindingTriagePatch{
+		Status:    body.Status,
+		Severity:  body.Severity,
+		Name:      body.Name,
+		VulnClass: body.VulnClass,
+	}
+	if body.Note != nil {
+		patch.Note = *body.Note
+	}
+	if body.Status != nil && !db.ValidFindingStatus(*body.Status) {
+		writeErr(w, 400, "bad status: "+*body.Status)
 		return
 	}
-	if body.Status != nil {
-		if !db.ValidFindingStatus(*body.Status) {
-			writeErr(w, 400, "bad status: "+*body.Status)
-			return
-		}
-		// 走带通知的版本：状态更新与「状态变更推送事件」在同一事务里落库，
-		// 避免出现状态已改而推送事件丢失的窗口。事件登记失败不影响状态更新，
-		// 所以只记日志、不向调用方报错。
-		from, found, notified, err := s.m.pg.SetFindingStatusWithNotify(r.Context(), id, *body.Status)
-		if err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		if !found {
-			writeErr(w, 404, "finding not found")
-			return
-		}
-		if !notified && from != *body.Status {
-			log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, from, *body.Status)
-		}
+	if body.Severity != nil && !db.ValidSeverity(*body.Severity) {
+		writeErr(w, 400, "bad severity: "+*body.Severity)
+		return
 	}
-	if body.Severity != nil {
-		if !db.ValidSeverity(*body.Severity) {
-			writeErr(w, 400, "bad severity: "+*body.Severity)
-			return
-		}
-		n, err := s.m.pg.SetFindingSeverity(id, *body.Severity)
+	if body.AssigneeID != nil {
+		aid, err := parseOptionalTriageString(*body.AssigneeID)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			writeErr(w, 400, "assignee_id: "+err.Error())
 			return
 		}
-		if n == 0 {
-			writeErr(w, 404, "finding not found")
-			return
-		}
+		patch.SetAssignee = true
+		patch.AssigneeID = aid
 	}
-	if body.Name != nil {
-		n, err := s.m.pg.SetFindingName(id, strings.TrimSpace(*body.Name))
+	if body.SLADueAt != nil {
+		due, err := parseOptionalTriageTimestamp(*body.SLADueAt)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			writeErr(w, 400, "sla_due_at: "+err.Error())
 			return
 		}
-		if n == 0 {
-			writeErr(w, 404, "finding not found")
-			return
-		}
+		patch.SetSLADueAt = true
+		patch.SLADueAt = due
 	}
-	if body.VulnClass != nil {
-		n, err := s.m.pg.SetFindingVulnClass(id, strings.TrimSpace(*body.VulnClass))
+	if body.RiskAcceptedUntil != nil {
+		until, err := parseOptionalTriageTimestamp(*body.RiskAcceptedUntil)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			writeErr(w, 400, "risk_accepted_until: "+err.Error())
 			return
 		}
-		if n == 0 {
-			writeErr(w, 404, "finding not found")
-			return
-		}
+		patch.SetRiskAcceptedUntil = true
+		patch.RiskAcceptedUntil = until
 	}
+	if body.DuplicateOf != nil {
+		dupID, err := parseOptionalFindingRef(*body.DuplicateOf)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		patch.SetDuplicateOf = true
+		patch.DuplicateOf = dupID
+	}
+	if !patch.HasMutations() {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/assignee_id/sla_due_at/risk_accepted_until/duplicate_of/note")
+		return
+	}
+
+	res, err := s.m.pg.PatchFindingTriage(r.Context(), id, patch, s.triageActorFromRequest(r))
+	if err != nil {
+		writeFindingTriageErr(w, err)
+		return
+	}
+	if body.Status != nil && !res.Notified && res.StatusFrom != *body.Status {
+		log.Printf("[notify] 状态变更事件未登记 finding=%d %s→%s（状态已更新）", id, res.StatusFrom, *body.Status)
+	}
+
 	f, err := s.m.pg.GetFinding(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2598,8 +2614,13 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var body struct {
-		IDs    []json.RawMessage `json:"ids"`
-		Status string            `json:"status"`
+		IDs               []json.RawMessage `json:"ids"`
+		Status            string            `json:"status"`
+		Note              *string           `json:"note"`
+		AssigneeID        *json.RawMessage  `json:"assignee_id"`
+		SLADueAt          *json.RawMessage  `json:"sla_due_at"`
+		RiskAcceptedUntil *json.RawMessage  `json:"risk_accepted_until"`
+		DuplicateOf       *json.RawMessage  `json:"duplicate_of"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -2614,9 +2635,51 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	res, err := pg.BatchSetFindingStatusWithNotify(r.Context(), ids, body.Status)
+	input := db.BatchFindingTriageInput{
+		Status: body.Status,
+	}
+	if body.Note != nil {
+		input.Note = *body.Note
+	}
+	if body.AssigneeID != nil {
+		aid, parseErr := parseOptionalTriageString(*body.AssigneeID)
+		if parseErr != nil {
+			writeErr(w, 400, "assignee_id: "+parseErr.Error())
+			return
+		}
+		input.SetAssignee = true
+		input.AssigneeID = aid
+	}
+	if body.SLADueAt != nil {
+		due, parseErr := parseOptionalTriageTimestamp(*body.SLADueAt)
+		if parseErr != nil {
+			writeErr(w, 400, "sla_due_at: "+parseErr.Error())
+			return
+		}
+		input.SetSLADueAt = true
+		input.SLADueAt = due
+	}
+	if body.RiskAcceptedUntil != nil {
+		until, parseErr := parseOptionalTriageTimestamp(*body.RiskAcceptedUntil)
+		if parseErr != nil {
+			writeErr(w, 400, "risk_accepted_until: "+parseErr.Error())
+			return
+		}
+		input.SetRiskAcceptedUntil = true
+		input.RiskAcceptedUntil = until
+	}
+	if body.DuplicateOf != nil {
+		dupID, parseErr := parseOptionalFindingRef(*body.DuplicateOf)
+		if parseErr != nil {
+			writeErr(w, 400, parseErr.Error())
+			return
+		}
+		input.SetDuplicateOf = true
+		input.DuplicateOf = dupID
+	}
+	res, err := pg.BatchPatchFindingTriage(r.Context(), ids, input, s.triageActorFromRequest(r))
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeFindingTriageErr(w, err)
 		return
 	}
 	for _, id := range res.NotifyFailedIDs {
@@ -3698,7 +3761,12 @@ func (s *Server) settingsPayload() map[string]any {
 		activeRewriteRules, _ = s.m.pg.CountActiveProxyRewriteRules()
 	}
 	retPolicy := s.m.RetentionPolicy()
+	slaPolicy, slaErr := s.m.pg.GetFindingSLAPolicy()
+	if slaErr != nil {
+		slaPolicy = db.DefaultFindingSLAPolicy()
+	}
 	return map[string]any{
+		"finding_sla_days":                 slaPolicy,
 		"traffic_capture":                  s.m.TrafficEnabled(),
 		"active_rewrite_rules":             activeRewriteRules,
 		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
@@ -3811,10 +3879,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
-		Reason           string  `json:"reason"`
+		NotifyEnabled    *bool                `json:"notify_enabled"`
+		NotifyBaseURL    *string              `json:"notify_public_base_url"`
+		NotifyDigestMins *int                 `json:"notify_digest_interval_min"`
+		FindingSLADays   *db.FindingSLAPolicy `json:"finding_sla_days"`
+		Reason           string               `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3834,6 +3903,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.NotifyEnabled != nil {
 		updates[settingNotifyEnabled] = strconv.FormatBool(*req.NotifyEnabled)
+	}
+	if req.FindingSLADays != nil {
+		if err := req.FindingSLADays.Validate(); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		updates[db.SettingFindingSLACriticalDays] = strconv.Itoa(req.FindingSLADays.Critical)
+		updates[db.SettingFindingSLAHighDays] = strconv.Itoa(req.FindingSLADays.High)
+		updates[db.SettingFindingSLAMediumDays] = strconv.Itoa(req.FindingSLADays.Medium)
+		updates[db.SettingFindingSLALowDays] = strconv.Itoa(req.FindingSLADays.Low)
 	}
 	if req.NotifyBaseURL != nil {
 		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))

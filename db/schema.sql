@@ -1725,3 +1725,98 @@ CREATE INDEX IF NOT EXISTS idx_auth_audit_events_created_at
     ON auth_audit_events(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_auth_audit_events_event
     ON auth_audit_events(event, created_at DESC);
+
+-- =====================================================================
+-- T. Finding Triage: Owners, Duplicates, Severity SLAs, Notes & Activity
+-- =====================================================================
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS assignee_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS duplicate_of BIGINT REFERENCES findings(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS sla_started_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS risk_accepted_until TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_at TIMESTAMPTZ;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_status_updated_by_role TEXT NOT NULL DEFAULT '';
+
+-- One-time SLA deadline backfill: schema.sql executes on every startup, so only
+-- backfill legacy open rows when adding sla_due_at for the first time. Subsequent
+-- startups must preserve explicitly cleared (NULL) sla_due_at values. Respects
+-- any custom workspace SLA policy already stored in settings.
+DO $$
+DECLARE
+    critical_days INT := 7;
+    high_days     INT := 30;
+    medium_days   INT := 90;
+    low_days      INT := 120;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'findings'
+          AND column_name = 'sla_due_at'
+    ) THEN
+        ALTER TABLE findings ADD COLUMN sla_due_at TIMESTAMPTZ;
+
+        SELECT COALESCE((
+            SELECT btrim(value)::int FROM settings
+            WHERE key = 'finding.sla.critical_days'
+              AND btrim(value) ~ '^[0-9]{1,4}$'
+              AND btrim(value)::int BETWEEN 1 AND 3650
+        ), 7) INTO critical_days;
+        SELECT COALESCE((
+            SELECT btrim(value)::int FROM settings
+            WHERE key = 'finding.sla.high_days'
+              AND btrim(value) ~ '^[0-9]{1,4}$'
+              AND btrim(value)::int BETWEEN 1 AND 3650
+        ), 30) INTO high_days;
+        SELECT COALESCE((
+            SELECT btrim(value)::int FROM settings
+            WHERE key = 'finding.sla.medium_days'
+              AND btrim(value) ~ '^[0-9]{1,4}$'
+              AND btrim(value)::int BETWEEN 1 AND 3650
+        ), 90) INTO medium_days;
+        SELECT COALESCE((
+            SELECT btrim(value)::int FROM settings
+            WHERE key = 'finding.sla.low_days'
+              AND btrim(value) ~ '^[0-9]{1,4}$'
+              AND btrim(value)::int BETWEEN 1 AND 3650
+        ), 120) INTO low_days;
+
+        UPDATE findings
+        SET sla_started_at = COALESCE(sla_started_at, created_at),
+            sla_due_at = created_at + make_interval(days => CASE LOWER(BTRIM(severity))
+                WHEN 'critical' THEN critical_days
+                WHEN 'high'     THEN high_days
+                WHEN 'medium'   THEN medium_days
+                WHEN 'low'      THEN low_days
+                ELSE medium_days
+            END)
+        WHERE sla_due_at IS NULL
+          AND COALESCE(status, 'pending') IN ('pending', 'in_progress', 'confirmed');
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_findings_assignee ON findings(assignee_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_sla_due ON findings(sla_due_at) WHERE sla_due_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_duplicate_of ON findings(duplicate_of) WHERE duplicate_of IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS finding_notes (
+    id             BIGSERIAL PRIMARY KEY,
+    finding_id     BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    entry_type     TEXT NOT NULL DEFAULT 'note' CHECK (entry_type IN ('note', 'event')),
+    body           TEXT NOT NULL DEFAULT '',
+    event_kind     TEXT NOT NULL DEFAULT '',
+    metadata       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    author_id      TEXT REFERENCES users(id) ON DELETE SET NULL,
+    author_name    TEXT NOT NULL DEFAULT '',
+    author_role    TEXT NOT NULL DEFAULT '',
+    edited_by_id   TEXT REFERENCES users(id) ON DELETE SET NULL,
+    edited_by_name TEXT NOT NULL DEFAULT '',
+    edited_by_role TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ,
+    edited_at      TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_finding_notes_finding_time
+    ON finding_notes(finding_id, created_at ASC, id ASC);
+

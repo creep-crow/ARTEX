@@ -7,6 +7,7 @@ import Link from "next/link";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
+  ClockIcon,
   CpuIcon,
   FlaskConicalIcon,
   KeyboardIcon,
@@ -27,7 +28,8 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import { DEFAULT_FINDING_SLA_POLICY } from "@/lib/finding-sla";
+import type { FindingSLAPolicy, Settings } from "@/lib/types";
 
 import { AppearanceCard } from "./_components/appearance-card";
 import { UpdateCard } from "./_components/update-card";
@@ -64,25 +66,84 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // 漏洞修复 SLA 策略（天）。
+  const [slaPolicy, setSlaPolicy] = React.useState<{
+    critical: string;
+    high: string;
+    medium: string;
+    low: string;
+  }>({
+    critical: String(DEFAULT_FINDING_SLA_POLICY.critical),
+    high: String(DEFAULT_FINDING_SLA_POLICY.high),
+    medium: String(DEFAULT_FINDING_SLA_POLICY.medium),
+    low: String(DEFAULT_FINDING_SLA_POLICY.low),
+  });
+  const [savingSLAPolicy, setSavingSLAPolicy] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
-  const apply = React.useCallback((s: Settings) => {
-    setTrafficCapture(!!s.traffic_capture);
-    setActiveRewriteRules(s.active_rewrite_rules ?? 0);
-    setAgentTrafficBinding(!!s.agent_traffic_binding);
-    setWebSearch(!!s.web_search_enabled);
-    setBackend(s.web_search_backend || "ddgs");
-    setBraveKeySet(!!s.brave_key_set);
-    setTavilyKeySet(!!s.tavily_key_set);
-    setProxyInput(s.web_search_proxy ?? "");
-    setGlobalProxyInput(s.global_proxy ?? "");
-    setPyInterp(s.python_interpreter ?? "");
-    setWorkers(String(s.workers ?? 3));
-    setInjectPlanner(s.constraints_inject_planner !== false);
-    setInjectWorker(s.constraints_inject_worker !== false);
-    setNoaCompaction(!!s.noa_compaction);
+  const applySLAPolicy = React.useCallback((p?: FindingSLAPolicy | null) => {
+    if (!p) return;
+    setSlaPolicy({
+      critical: String(p.critical),
+      high: String(p.high),
+      medium: String(p.medium),
+      low: String(p.low),
+    });
   }, []);
+
+  const apply = React.useCallback(
+    (s: Settings) => {
+      setTrafficCapture(!!s.traffic_capture);
+      setActiveRewriteRules(s.active_rewrite_rules ?? 0);
+      setAgentTrafficBinding(!!s.agent_traffic_binding);
+      setWebSearch(!!s.web_search_enabled);
+      setBackend(s.web_search_backend || "ddgs");
+      setBraveKeySet(!!s.brave_key_set);
+      setTavilyKeySet(!!s.tavily_key_set);
+      setProxyInput(s.web_search_proxy ?? "");
+      setGlobalProxyInput(s.global_proxy ?? "");
+      setPyInterp(s.python_interpreter ?? "");
+      setWorkers(String(s.workers ?? 3));
+      setInjectPlanner(s.constraints_inject_planner !== false);
+      setInjectWorker(s.constraints_inject_worker !== false);
+      setNoaCompaction(!!s.noa_compaction);
+      if (s.finding_sla_days) applySLAPolicy(s.finding_sla_days);
+    },
+    [applySLAPolicy],
+  );
+
+  const saveSLAPolicy = () => {
+    if (!canWriteSettings) return;
+    const next: FindingSLAPolicy = {
+      critical: Number(slaPolicy.critical),
+      high: Number(slaPolicy.high),
+      medium: Number(slaPolicy.medium),
+      low: Number(slaPolicy.low),
+    };
+    if (
+      !Number.isInteger(next.critical) ||
+      next.critical <= 0 ||
+      !Number.isInteger(next.high) ||
+      next.high <= 0 ||
+      !Number.isInteger(next.medium) ||
+      next.medium <= 0 ||
+      !Number.isInteger(next.low) ||
+      next.low <= 0
+    ) {
+      toast.error("各严重等级的 SLA 天数必须是大于 0 的整数");
+      return;
+    }
+    setSavingSLAPolicy(true);
+    api
+      .updateFindingSLAPolicy(next)
+      .then((saved) => {
+        applySLAPolicy(saved);
+        toast.success("已保存漏洞修复 SLA 策略");
+      })
+      .catch((e) => toast.error("保存失败：" + (e as Error).message))
+      .finally(() => setSavingSLAPolicy(false));
+  };
 
   const saveWorkers = () => {
     if (!canWriteSettings) return;
@@ -130,7 +191,11 @@ export default function SystemSettingsPage() {
       .then(apply)
       .catch(() => undefined)
       .finally(() => setLoaded(true));
-  }, [apply]);
+    api
+      .findingSLAPolicy()
+      .then(applySLAPolicy)
+      .catch(() => undefined);
+  }, [apply, applySLAPolicy]);
 
   const toggleTraffic = (v: boolean) => {
     if (!canWriteSettings) return;
@@ -454,6 +519,54 @@ export default function SystemSettingsPage() {
                 disabled={globalDisabled || saving}
                 onCheckedChange={toggleAgentTrafficBinding}
               />
+            </CardContent>
+          </Card>
+
+          <Card className="mb-4 break-inside-avoid md:mb-6">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <ClockIcon className="size-4" />
+                漏洞修复 SLA 策略
+              </CardTitle>
+              <CardDescription>
+                按严重等级配置默认修复期限（天）。新发现入库或严重等级变更时自动按此策略计算截止时间；单条漏洞可在详情页手动覆盖。
+                {isReadOnly ? " 当前角色仅可查看，修改需管理员权限。" : null}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {(
+                  [
+                    ["critical", "严重（天）"],
+                    ["high", "高危（天）"],
+                    ["medium", "中危（天）"],
+                    ["low", "低危（天）"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <div key={key} className="flex flex-col gap-1">
+                    <Label htmlFor={`sla-policy-${key}`} className="text-xs text-muted-foreground">
+                      {label}
+                    </Label>
+                    <Input
+                      id={`sla-policy-${key}`}
+                      type="number"
+                      min={1}
+                      max={3650}
+                      className="font-mono text-sm"
+                      value={slaPolicy[key]}
+                      disabled={globalDisabled || savingSLAPolicy}
+                      onChange={(e) => setSlaPolicy((cur) => ({ ...cur, [key]: e.target.value }))}
+                    />
+                  </div>
+                ))}
+              </div>
+              {canWriteSettings ? (
+                <div className="flex justify-end">
+                  <Button type="button" onClick={saveSLAPolicy} disabled={globalDisabled || savingSLAPolicy}>
+                    {savingSLAPolicy ? "保存中…" : "保存 SLA 策略"}
+                  </Button>
+                </div>
+              ) : null}
             </CardContent>
           </Card>
 
