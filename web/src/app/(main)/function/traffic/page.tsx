@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  AlertCircleIcon,
   ArrowDownWideNarrowIcon,
   ArrowLeftRightIcon,
   ArrowUpNarrowWideIcon,
@@ -23,7 +24,9 @@ import { HttpCodeBlock } from "@/components/http-code-block";
 import { HttpDiffDialog } from "@/components/http-diff-dialog";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
+import { QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -50,9 +53,18 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatApiError } from "@/lib/api-error";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { httpStatusTone } from "@/lib/status";
+import {
+  formatTrafficDeleteError,
+  formatTrafficDeleteSuccess,
+  getTrafficHeaderState,
+  resolveRewriteRulesError,
+  resolveTrafficPollOutcome,
+  type TrafficDeleteMode,
+} from "@/lib/traffic-error-state";
 import {
   buildExclusionChips,
   buildTrafficPageUrl,
@@ -130,6 +142,9 @@ export default function TrafficPage() {
   }, []);
   const [rewriteRules, setRewriteRules] = React.useState<ProxyRewriteRule[]>([]);
   const [rulesLoading, setRulesLoading] = React.useState(false);
+  const [rulesError, setRulesError] = React.useState<unknown>(null);
+  const [rulesRefreshError, setRulesRefreshError] = React.useState<unknown>(null);
+  const hasLoadedRulesRef = React.useRef(false);
   const [ruleDrawerOpen, setRuleDrawerOpen] = React.useState(false);
   const [editingRule, setEditingRule] = React.useState<ProxyRewriteRule | null>(null);
   const [enablingCapture, setEnablingCapture] = React.useState(false);
@@ -188,9 +203,16 @@ export default function TrafficPage() {
   const [sort, setSort] = useStoredSortPreference<SortField>(SORT_STORAGE_KEY, SORT_FIELDS, "ts", "desc");
 
   const [traffic, setTraffic] = React.useState<TrafficResp | null>(null);
+  const [trafficError, setTrafficError] = React.useState<unknown>(null);
+  const [trafficRefreshError, setTrafficRefreshError] = React.useState<unknown>(null);
+  const [hostsError, setHostsError] = React.useState<unknown>(null);
+  const [trafficRefreshing, setTrafficRefreshing] = React.useState(false);
+  const hasLoadedTrafficRef = React.useRef(false);
   const [selected, setSelected] = React.useState<TrafficExchange | null>(null);
   const [detail, setDetail] = React.useState<TrafficDetail | null>(null);
   const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<unknown>(null);
+  const detailReqSeqRef = React.useRef(0);
   const [exportingHar, setExportingHar] = React.useState(false);
 
   const [hosts, setHosts] = React.useState<TrafficHost[]>([]); // target picker
@@ -198,7 +220,8 @@ export default function TrafficPage() {
   const [pickerOpen, setPickerOpen] = React.useState(false);
   const [hostCountSortDirection, setHostCountSortDirection] = React.useState<HostCountSortDirection>("desc");
 
-  const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
+  const [deleteMode, setDeleteMode] = React.useState<TrafficDeleteMode | null>(null); // null = dialog closed
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
 
@@ -534,32 +557,50 @@ export default function TrafficPage() {
   // through history isn't yanked out from under the user.
   const loadTraffic = React.useCallback(
     async (ctx: VisibilityPollContext) => {
-      const [trafficResult, hostsResult] = await Promise.allSettled([
-        api.traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          mimeTypes,
-          hideStatic,
-          inScope,
-          scopeTaskId,
-          excludeHosts,
-          excludePaths,
-          excludeStatus,
-          excludeMimes,
-          sort: sort.field,
-          order: sort.direction,
-        }),
-        api.trafficHosts(),
-      ]);
-      if (!ctx.isCurrent()) return;
-      if (trafficResult.status === "fulfilled") {
-        setTraffic(trafficResult.value);
-      }
-      if (hostsResult.status === "fulfilled") {
-        setHosts(hostsResult.value.hosts ?? []);
+      setTrafficRefreshing(true);
+      try {
+        const [trafficResult, hostsResult] = await Promise.allSettled([
+          api.traffic(page, size, hostQ, method, queryQ, {
+            body: bodyQ,
+            path: pathQ,
+            status: statusFilter,
+            respMin: respMinQ,
+            respMax: respMaxQ,
+            mimeTypes,
+            hideStatic,
+            inScope,
+            scopeTaskId,
+            excludeHosts,
+            excludePaths,
+            excludeStatus,
+            excludeMimes,
+            sort: sort.field,
+            order: sort.direction,
+          }),
+          api.trafficHosts(),
+        ]);
+        if (!ctx.isCurrent()) return;
+        const outcome = resolveTrafficPollOutcome({
+          hasLoadedTraffic: hasLoadedTrafficRef.current,
+          currentTraffic: null,
+          currentHosts: [],
+          trafficResult,
+          hostsResult,
+        });
+        if (trafficResult.status === "fulfilled") {
+          hasLoadedTrafficRef.current = true;
+          setTraffic(trafficResult.value);
+        }
+        setTrafficError(outcome.trafficError);
+        setTrafficRefreshError(outcome.trafficRefreshError);
+        if (hostsResult.status === "fulfilled") {
+          setHosts(hostsResult.value.hosts ?? []);
+        }
+        setHostsError(outcome.hostsError);
+      } finally {
+        if (ctx.isCurrent()) {
+          setTrafficRefreshing(false);
+        }
       }
     },
     [
@@ -635,7 +676,7 @@ export default function TrafficPage() {
     ],
   );
 
-  useVisibilityPoll(loadTraffic, {
+  const { refresh: refreshTraffic } = useVisibilityPoll(loadTraffic, {
     intervalMs: 5_000,
     enabled: page === 0,
     immediate: true,
@@ -665,9 +706,19 @@ export default function TrafficPage() {
       }[deleteMode]
     : "";
 
+  const openDeleteDialog = (mode: TrafficDeleteMode) => {
+    setDeleteError(null);
+    setDeleteMode(mode);
+  };
+
+  const closeDeleteDialog = () => {
+    setDeleteMode(null);
+    setDeleteError(null);
+  };
+
   // `reclaimed` only comes back from the full purge; the host-scoped deletions
   // report the row count alone.
-  const requestDelete = (mode: "filter" | "selected" | "all"): Promise<{ deleted: number; reclaimed?: number }> => {
+  const requestDelete = (mode: TrafficDeleteMode): Promise<{ deleted: number; reclaimed?: number }> => {
     if (mode === "all") return api.trafficDeleteAll();
     if (mode === "selected") return api.trafficDeleteHosts(selectedHosts);
     return api.trafficDeleteHost(hostQ);
@@ -676,60 +727,72 @@ export default function TrafficPage() {
   const confirmDelete = () => {
     if (!deleteMode) return;
     setDeleting(true);
+    setDeleteError(null);
     const mode = deleteMode;
     requestDelete(mode)
       .then((r) => {
+        setDeleteError(null);
         setDeleteMode(null);
         setSelected(null);
         setDetail(null);
+        setDetailError(null);
         if (mode !== "filter") {
           setSelectedHosts([]);
           setPickerOpen(false);
         }
-        if (mode === "all") {
-          // Reclaimed space is the whole point of compacting an emptied index, so say so.
-          const reclaimed = r.reclaimed ?? 0;
-          const freed =
-            reclaimed > 0 ? `，释放 ${formatBytes(reclaimed, { maxUnit: "GB", zeroFallback: "0 B" })} 存储` : "";
-          toast.success(`已清空 ${r.deleted} 条流量${freed}`);
-        }
+        toast.success(
+          formatTrafficDeleteSuccess(mode, r, (bytes) => formatBytes(bytes, { maxUnit: "GB", zeroFallback: "0 B" })),
+        );
         setPage(0);
         setReloadTick((t) => t + 1);
       })
       .catch((e) => {
         // Keep the confirmation open so the user can retry a failed deletion.
-        if (mode === "all") toast.error(`清空失败：${(e as Error).message}`);
+        const formatted = formatTrafficDeleteError(mode, e, formatApiError);
+        setDeleteError(formatted.detail);
+        toast.error(formatted.toastMessage);
       })
       .finally(() => setDeleting(false));
   };
 
+  const fetchExchangeDetail = React.useCallback((exchangeId: string, preserveError: boolean) => {
+    const seq = ++detailReqSeqRef.current;
+    setDetailLoading(true);
+    if (!preserveError) {
+      setDetail(null);
+      setDetailError(null);
+    }
+    api
+      .trafficExchange(exchangeId)
+      .then((d) => {
+        if (detailReqSeqRef.current !== seq) return;
+        setDetail(d);
+        setDetailError(null);
+      })
+      .catch((err) => {
+        if (detailReqSeqRef.current !== seq) return;
+        setDetail(null);
+        setDetailError(err);
+      })
+      .finally(() => {
+        if (detailReqSeqRef.current === seq) setDetailLoading(false);
+      });
+  }, []);
+
   // Lazy-load the raw request/response for the selected exchange.
   React.useEffect(() => {
     if (!selected) {
+      detailReqSeqRef.current += 1;
       setDetail(null);
+      setDetailError(null);
+      setDetailLoading(false);
       return;
     }
-    let alive = true;
-    setDetailLoading(true);
-    setDetail(null);
-    api
-      .trafficExchange(selected.id)
-      .then((d) => {
-        if (!alive) return;
-        setDetail(d);
-      })
-      .catch(() => {
-        if (alive) {
-          setDetail({ req: "（无法加载报文）", resp: "" });
-        }
-      })
-      .finally(() => {
-        if (alive) setDetailLoading(false);
-      });
+    fetchExchangeDetail(selected.id, false);
     return () => {
-      alive = false;
+      detailReqSeqRef.current += 1;
     };
-  }, [selected]);
+  }, [selected, fetchExchangeDetail]);
 
   const handleExportHar = async (ids: string[]) => {
     if (ids.length === 0 || exportingHar) return;
@@ -749,9 +812,14 @@ export default function TrafficPage() {
     setRulesLoading(true);
     try {
       const resp = await api.trafficRewriteRules();
+      hasLoadedRulesRef.current = true;
       setRewriteRules(resp.rules);
-    } catch {
-      // Keep last successful snapshot on transient refresh failure.
+      setRulesError(null);
+      setRulesRefreshError(null);
+    } catch (err) {
+      const next = resolveRewriteRulesError(hasLoadedRulesRef.current, err);
+      setRulesError(next.error);
+      setRulesRefreshError(next.refreshError);
     } finally {
       setRulesLoading(false);
     }
@@ -769,7 +837,7 @@ export default function TrafficPage() {
       setReloadTick((t) => t + 1);
       await loadRewriteRules();
     } catch (e) {
-      toast.error(`开启失败：${(e as Error).message}`);
+      toast.error(`开启失败：${formatApiError(e)}`);
     } finally {
       setEnablingCapture(false);
     }
@@ -789,6 +857,20 @@ export default function TrafficPage() {
   const pageCount = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + exchanges.length;
+  const headerState = getTrafficHeaderState(traffic, trafficError);
+  const staleBannerError = trafficRefreshError ?? hostsError;
+  let headerBadgeClass = "border-transparent bg-muted text-muted-foreground";
+  if (headerState.kind === "enabled") {
+    headerBadgeClass = "border-status-success-border bg-status-success text-status-success-foreground";
+  } else if (headerState.kind === "error") {
+    headerBadgeClass = "border-destructive/30 bg-destructive/10 text-destructive";
+  }
+  let headerBadgeIcon = <RadioTowerIcon className="size-3.5" />;
+  if (headerState.kind === "error") {
+    headerBadgeIcon = <AlertCircleIcon className="size-3.5" />;
+  } else if (headerState.kind === "loading") {
+    headerBadgeIcon = <Loader2Icon className="size-3.5 animate-spin" />;
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -801,17 +883,21 @@ export default function TrafficPage() {
           <span
             className={cn(
               "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-xs font-medium",
-              traffic?.enabled
-                ? "border-status-success-border bg-status-success text-status-success-foreground"
-                : "border-transparent bg-muted text-muted-foreground",
+              headerBadgeClass,
             )}
           >
-            <RadioTowerIcon className="size-3.5" />
-            {traffic?.enabled ? "录制中" : "已停用"}
+            {headerBadgeIcon}
+            {headerState.label}
           </span>
           {traffic?.proxy && <span className="font-mono text-xs text-muted-foreground">{traffic.proxy}</span>}
           <span className="text-xs text-muted-foreground">
-            共 <span className="tabular-nums">{traffic?.count ?? 0}</span> 条
+            {headerState.kind === "enabled" || headerState.kind === "disabled" ? (
+              <>
+                共 <span className="tabular-nums">{headerState.count}</span> 条
+              </>
+            ) : (
+              headerState.countText
+            )}
           </span>
         </div>
       </div>
@@ -882,6 +968,8 @@ export default function TrafficPage() {
         <MatchReplaceRulesPanel
           rules={rewriteRules}
           loading={rulesLoading}
+          error={rulesError}
+          refreshError={rulesRefreshError}
           canManage={canManageRewriteRules}
           canEnableCapture={canWriteSettings}
           roleLabel={currentUser.role}
@@ -957,7 +1045,22 @@ export default function TrafficPage() {
                 </div>
                 <div className="max-h-64 overflow-y-auto">
                   {hosts.length === 0 ? (
-                    <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
+                    hostsError !== null ? (
+                      <div className="flex flex-col items-center gap-2 px-3 py-5 text-center text-xs text-destructive">
+                        <span>{formatApiError(hostsError, "目标列表加载失败")}</span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={trafficRefreshing}
+                          onClick={() => void refreshTraffic()}
+                        >
+                          重试
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
+                    )
                   ) : (
                     sortedHosts.map((h, index) => (
                       <label
@@ -987,7 +1090,7 @@ export default function TrafficPage() {
                     className="w-full"
                     disabled={selectedHosts.length === 0}
                     onClick={() => {
-                      setDeleteMode("selected");
+                      openDeleteDialog("selected");
                       setPickerOpen(false);
                     }}
                   >
@@ -1011,7 +1114,7 @@ export default function TrafficPage() {
               className="h-8"
               disabled={!hostQ || deleting}
               title={hostQ ? undefined : "先在左侧选择目标或输入 host"}
-              onClick={() => setDeleteMode("filter")}
+              onClick={() => openDeleteDialog("filter")}
             >
               <Trash2Icon className="size-3.5" />
               删除该目标
@@ -1024,7 +1127,7 @@ export default function TrafficPage() {
               className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
               disabled={!traffic?.count || deleting}
               title={traffic?.count ? "删除全部流量并压实存储" : "当前没有流量记录"}
-              onClick={() => setDeleteMode("all")}
+              onClick={() => openDeleteDialog("all")}
             >
               <EraserIcon className="size-3.5" />
               清空全部
@@ -1233,127 +1336,150 @@ export default function TrafficPage() {
               </Button>
             ) : null}
           </div>
+          {traffic !== null && staleBannerError ? (
+            <StaleDataBanner
+              title={trafficRefreshError ? "流量数据刷新失败" : "目标列表刷新失败"}
+              description={`${formatApiError(
+                staleBannerError,
+                trafficRefreshError ? "暂时无法获取最新流量数据" : "暂时无法获取目标列表",
+              )}（当前显示上次获取的数据）`}
+              error={staleBannerError}
+              onRetry={() => void refreshTraffic()}
+              retrying={trafficRefreshing}
+            />
+          ) : null}
+
           {/* History table */}
           <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
-            <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
-              <div className="min-h-0 flex-1 overflow-auto">
-                <Table>
-                  <TableHeader className="sticky top-0 z-10 bg-card">
-                    <TableRow>
-                      <TableHead className="w-10">
-                        <Checkbox
-                          aria-label="选择本页流量"
-                          checked={exchanges.length > 0 && exchanges.every((e) => selectedFlows.has(e.id))}
-                          onCheckedChange={(checked) => {
-                            setSelectedFlows((previous) => {
-                              const next = new Set(previous);
-                              for (const e of exchanges) {
-                                if (checked === true) next.add(e.id);
-                                else next.delete(e.id);
-                              }
-                              return next;
-                            });
-                            if (checked === true) {
-                              setSelectedExchangeCache((previous) => {
-                                const next = { ...previous };
-                                for (const e of exchanges) next[e.id] = e;
-                                return next;
-                              });
-                            }
-                          }}
-                        />
-                      </TableHead>
-                      <SortableHead
-                        field="ts"
-                        label="时间"
-                        activeField={sort.field}
-                        direction={sort.direction}
-                        onSort={toggleSort}
-                        className="w-36"
-                      />
-                      <TableHead className="w-44">host</TableHead>
-                      <TableHead className="w-20">方法</TableHead>
-                      <TableHead>URL</TableHead>
-                      <SortableHead
-                        field="status"
-                        label="状态码"
-                        activeField={sort.field}
-                        direction={sort.direction}
-                        onSort={toggleSort}
-                        className="w-20"
-                      />
-                      <TableHead className="w-36">content-type</TableHead>
-                      <SortableHead
-                        field="resp_len"
-                        label="响应长度"
-                        activeField={sort.field}
-                        direction={sort.direction}
-                        onSort={toggleSort}
-                        align="right"
-                        className="w-24 text-right"
-                      />
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {exchanges.map((e) => (
-                      <TableRow key={e.id} className={cn(selected?.id === e.id && "bg-accent hover:bg-accent")}>
-                        <TableCell className="relative z-10">
+            {traffic === null && trafficError ? (
+              <QueryErrorState
+                title="流量数据加载失败"
+                error={trafficError}
+                onRetry={() => void refreshTraffic()}
+                retrying={trafficRefreshing}
+                className="flex-1 justify-center bg-card"
+              />
+            ) : (
+              <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
+                <div className="min-h-0 flex-1 overflow-auto">
+                  <Table>
+                    <TableHeader className="sticky top-0 z-10 bg-card">
+                      <TableRow>
+                        <TableHead className="w-10">
                           <Checkbox
-                            aria-label={`选择流量 ${e.id}`}
-                            checked={selectedFlows.has(e.id)}
+                            aria-label="选择本页流量"
+                            checked={exchanges.length > 0 && exchanges.every((e) => selectedFlows.has(e.id))}
                             onCheckedChange={(checked) => {
                               setSelectedFlows((previous) => {
                                 const next = new Set(previous);
-                                if (checked === true) next.add(e.id);
-                                else next.delete(e.id);
+                                for (const e of exchanges) {
+                                  if (checked === true) next.add(e.id);
+                                  else next.delete(e.id);
+                                }
                                 return next;
                               });
                               if (checked === true) {
-                                setSelectedExchangeCache((previous) => ({ ...previous, [e.id]: e }));
+                                setSelectedExchangeCache((previous) => {
+                                  const next = { ...previous };
+                                  for (const e of exchanges) next[e.id] = e;
+                                  return next;
+                                });
                               }
                             }}
                           />
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground tabular-nums">
-                          {formatTimestamp(e.ts, { style: "zh-short-sec" })}
-                        </TableCell>
-                        <TableCell className="font-mono text-xs">{e.host}</TableCell>
-                        <TableCell>
-                          <MethodBadge method={e.method} />
-                        </TableCell>
-                        <TableCell className="max-w-0">
-                          <TableRowTrigger
-                            onClick={() => setSelected(e)}
-                            aria-label={`查看流量 ${e.method} ${e.url} 详情`}
-                            className="block w-full truncate font-mono text-xs"
-                          >
-                            {e.url}
-                          </TableRowTrigger>
-                        </TableCell>
-                        <TableCell>
-                          <span
-                            className={cn("font-mono text-xs font-semibold tabular-nums", httpStatusTone(e.status))}
-                          >
-                            {e.status}
-                          </span>
-                        </TableCell>
-                        <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
-                        <TableCell className="text-right text-xs tabular-nums">
-                          {formatBytes(e.resp_len, { maxUnit: "GB", zeroFallback: "0 B" })}
-                        </TableCell>
+                        </TableHead>
+                        <SortableHead
+                          field="ts"
+                          label="时间"
+                          activeField={sort.field}
+                          direction={sort.direction}
+                          onSort={toggleSort}
+                          className="w-36"
+                        />
+                        <TableHead className="w-44">host</TableHead>
+                        <TableHead className="w-20">方法</TableHead>
+                        <TableHead>URL</TableHead>
+                        <SortableHead
+                          field="status"
+                          label="状态码"
+                          activeField={sort.field}
+                          direction={sort.direction}
+                          onSort={toggleSort}
+                          className="w-20"
+                        />
+                        <TableHead className="w-36">content-type</TableHead>
+                        <SortableHead
+                          field="resp_len"
+                          label="响应长度"
+                          activeField={sort.field}
+                          direction={sort.direction}
+                          onSort={toggleSort}
+                          align="right"
+                          className="w-24 text-right"
+                        />
                       </TableRow>
-                    ))}
-                    {exchanges.length === 0 && (
-                      <TableRow>
-                        <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
-                          {traffic === null ? "加载中…" : "没有匹配的流量。"}
-                        </TableCell>
-                      </TableRow>
-                    )}
-                  </TableBody>
-                </Table>
-              </div>
-            </Card>
+                    </TableHeader>
+                    <TableBody>
+                      {exchanges.map((e) => (
+                        <TableRow key={e.id} className={cn(selected?.id === e.id && "bg-accent hover:bg-accent")}>
+                          <TableCell className="relative z-10">
+                            <Checkbox
+                              aria-label={`选择流量 ${e.id}`}
+                              checked={selectedFlows.has(e.id)}
+                              onCheckedChange={(checked) => {
+                                setSelectedFlows((previous) => {
+                                  const next = new Set(previous);
+                                  if (checked === true) next.add(e.id);
+                                  else next.delete(e.id);
+                                  return next;
+                                });
+                                if (checked === true) {
+                                  setSelectedExchangeCache((previous) => ({ ...previous, [e.id]: e }));
+                                }
+                              }}
+                            />
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground tabular-nums">
+                            {formatTimestamp(e.ts, { style: "zh-short-sec" })}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs">{e.host}</TableCell>
+                          <TableCell>
+                            <MethodBadge method={e.method} />
+                          </TableCell>
+                          <TableCell className="max-w-0">
+                            <TableRowTrigger
+                              onClick={() => setSelected(e)}
+                              aria-label={`查看流量 ${e.method} ${e.url} 详情`}
+                              className="block w-full truncate font-mono text-xs"
+                            >
+                              {e.url}
+                            </TableRowTrigger>
+                          </TableCell>
+                          <TableCell>
+                            <span
+                              className={cn("font-mono text-xs font-semibold tabular-nums", httpStatusTone(e.status))}
+                            >
+                              {e.status}
+                            </span>
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{e.content_type}</TableCell>
+                          <TableCell className="text-right text-xs tabular-nums">
+                            {formatBytes(e.resp_len, { maxUnit: "GB", zeroFallback: "0 B" })}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                      {exchanges.length === 0 && (
+                        <TableRow>
+                          <TableCell colSpan={8} className="py-12 text-center text-sm text-muted-foreground">
+                            {traffic === null ? "加载中…" : "没有匹配的流量。"}
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </TableBody>
+                  </Table>
+                </div>
+              </Card>
+            )}
           </div>
         </>
       )}
@@ -1425,38 +1551,50 @@ export default function TrafficPage() {
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
-              <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
-                  <TabsTrigger value="request">请求 Request</TabsTrigger>
-                  <TabsTrigger value="response">响应 Response</TabsTrigger>
-                </TabsList>
-                <TabsContent value="request" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载报文…
-                    </div>
-                  ) : (
-                    <HttpCodeBlock
-                      raw={requestWithHost(detail?.req ?? "", selected)}
-                      kind="request"
-                      requestUrl={selected.url}
-                      host={selected.host}
-                      fetchBlob={api.trafficBlob}
-                    />
-                  )}
-                </TabsContent>
-                <TabsContent value="response" className="min-h-0 overflow-auto">
-                  {detailLoading ? (
-                    <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
-                      <Loader2Icon className="size-3.5 animate-spin" />
-                      加载报文…
-                    </div>
-                  ) : (
-                    <HttpCodeBlock raw={detail?.resp ?? ""} kind="response" />
-                  )}
-                </TabsContent>
-              </Tabs>
+              {detailError ? (
+                <div className="flex min-h-0 flex-1 items-center justify-center p-5">
+                  <QueryErrorState
+                    title="报文加载失败"
+                    error={detailError}
+                    onRetry={() => fetchExchangeDetail(selected.id, true)}
+                    retrying={detailLoading}
+                    className="w-full"
+                  />
+                </div>
+              ) : (
+                <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
+                  <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
+                    <TabsTrigger value="request">请求 Request</TabsTrigger>
+                    <TabsTrigger value="response">响应 Response</TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="request" className="min-h-0 overflow-auto">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载报文…
+                      </div>
+                    ) : (
+                      <HttpCodeBlock
+                        raw={requestWithHost(detail?.req ?? "", selected)}
+                        kind="request"
+                        requestUrl={selected.url}
+                        host={selected.host}
+                        fetchBlob={api.trafficBlob}
+                      />
+                    )}
+                  </TabsContent>
+                  <TabsContent value="response" className="min-h-0 overflow-auto">
+                    {detailLoading ? (
+                      <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">
+                        <Loader2Icon className="size-3.5 animate-spin" />
+                        加载报文…
+                      </div>
+                    ) : (
+                      <HttpCodeBlock raw={detail?.resp ?? ""} kind="response" />
+                    )}
+                  </TabsContent>
+                </Tabs>
+              )}
             </>
           )}
         </SheetContent>
@@ -1465,7 +1603,7 @@ export default function TrafficPage() {
       <AlertDialog
         open={deleteMode !== null}
         onOpenChange={(o) => {
-          if (!o) setDeleteMode(null);
+          if (!o) closeDeleteDialog();
         }}
       >
         <AlertDialogContent>
@@ -1500,6 +1638,13 @@ export default function TrafficPage() {
               )}
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {deleteError ? (
+            <Alert variant="destructive" className="border-destructive/30 bg-destructive/5">
+              <AlertCircleIcon />
+              <AlertTitle>{deleteVerb}失败</AlertTitle>
+              <AlertDescription>{deleteError}</AlertDescription>
+            </Alert>
+          ) : null}
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
             <AlertDialogAction
