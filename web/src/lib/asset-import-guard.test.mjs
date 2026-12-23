@@ -1,8 +1,13 @@
 import {
+  applyAssetImportFailure,
+  applyAssetImportSuccess,
+  beginAssetImportRequest,
   canCommitAssetImport,
   computeAssetImportFingerprint,
   getChangedImportFields,
+  INITIAL_ASSET_IMPORT_PREVIEW_STATE,
   isAssetImportPreviewStale,
+  resetAssetImportPreview,
   toAssetImportFileIdentity,
 } from "./asset-import-guard.ts";
 import assert from "node:assert/strict";
@@ -200,4 +205,144 @@ test("getChangedImportFields pinpoints diverged fields for amber highlighting", 
     companyId: false,
     format: false,
   });
+});
+
+test("distinct File objects with identical name, size, and lastModified produce distinct fingerprints", () => {
+  const fileA = new File(["aaaa"], "spec.yaml", { lastModified: 1700000000000 });
+  const fileB = new File(["bbbb"], "spec.yaml", { lastModified: 1700000000000 });
+
+  assert.equal(fileA.name, fileB.name);
+  assert.equal(fileA.size, fileB.size);
+  assert.equal(fileA.lastModified, fileB.lastModified);
+
+  const inputA1 = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileA) });
+  const inputA2 = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileA) });
+  const inputB = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileB) });
+
+  // Same File instance is deterministic; distinct File instance with identical metadata diverges
+  assert.equal(computeAssetImportFingerprint(inputA1), computeAssetImportFingerprint(inputA2));
+  assert.notEqual(computeAssetImportFingerprint(inputA1), computeAssetImportFingerprint(inputB));
+  assert.equal(getChangedImportFields(inputA1, inputB).file, true);
+
+  // Explicit selection generation also distinguishes selections even for identical metadata
+  const gen1 = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileA, 1) });
+  const gen2 = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileB, 2) });
+  assert.notEqual(computeAssetImportFingerprint(gen1), computeAssetImportFingerprint(gen2));
+  assert.equal(getChangedImportFields(gen1, gen2).file, true);
+});
+
+test("failed file replacement invalidates A's preview before parse and keeps commit disabled", () => {
+  const fileA = new File(["aaaa"], "spec.yaml", { lastModified: 1700000000000 });
+  const fileB = new File(["bbbb"], "spec.yaml", { lastModified: 1700000000000 });
+
+  const inputA = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileA, 1) });
+  const fpA = computeAssetImportFingerprint(inputA);
+  const previewA = makePreview({ dry_run: true, total_assets: 3 });
+
+  // 1. Preview A succeeds
+  let state = INITIAL_ASSET_IMPORT_PREVIEW_STATE;
+  const reqA = beginAssetImportRequest(state, true);
+  state = reqA.state;
+  const appliedA = applyAssetImportSuccess(state, reqA.requestId, previewA, fpA, inputA);
+  assert.equal(appliedA.applied, true);
+  state = appliedA.state;
+  assert.equal(canCommitAssetImport(state.preview, state.previewFingerprint, fpA, false), true);
+
+  // 2. Replace with B (same name, size, lastModified, different contents); dry-run starts and invalidates A
+  const inputB = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileB, 2) });
+  const fpB = computeAssetImportFingerprint(inputB);
+  assert.notEqual(fpA, fpB);
+
+  const reqB = beginAssetImportRequest(state, true);
+  state = reqB.state;
+  assert.equal(state.preview, null);
+  assert.equal(state.previewFingerprint, null);
+  assert.equal(state.previewSnapshot, null);
+  assert.equal(canCommitAssetImport(state.preview, state.previewFingerprint, fpB, true), false);
+
+  // 3. B's automatic dry run rejects -> preview remains cleared and commit stays disabled
+  const failedB = applyAssetImportFailure(state, reqB.requestId);
+  assert.equal(failedB.applied, true);
+  state = failedB.state;
+  assert.equal(state.preview, null);
+  assert.equal(isAssetImportPreviewStale(state.preview, state.previewFingerprint, fpB), false);
+  assert.equal(canCommitAssetImport(state.preview, state.previewFingerprint, fpB, false), false);
+});
+
+test("late dry-run response from A is ignored after B replaces it (whether B fails or succeeds)", () => {
+  const fileA = new File(["aaaa"], "spec.yaml", { lastModified: 1700000000000 });
+  const fileB = new File(["bbbb"], "spec.yaml", { lastModified: 1700000000000 });
+
+  const inputA = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileA, 1) });
+  const fpA = computeAssetImportFingerprint(inputA);
+  const previewA = makePreview({ dry_run: true, total_assets: 3 });
+
+  const inputB = makeInput({ sourceMode: "file", file: toAssetImportFileIdentity(fileB, 2) });
+  const fpB = computeAssetImportFingerprint(inputB);
+  const previewB = makePreview({ dry_run: true, total_assets: 7 });
+
+  // Case 1: A starts -> B starts -> B fails -> A's late response arrives -> commit stays disabled
+  let state = INITIAL_ASSET_IMPORT_PREVIEW_STATE;
+  const reqA = beginAssetImportRequest(state, true);
+  state = reqA.state;
+  const reqB = beginAssetImportRequest(state, true);
+  state = reqB.state;
+
+  const failedB = applyAssetImportFailure(state, reqB.requestId);
+  assert.equal(failedB.applied, true);
+  state = failedB.state;
+
+  const lateA = applyAssetImportSuccess(state, reqA.requestId, previewA, fpA, inputA);
+  assert.equal(lateA.applied, false);
+  state = lateA.state;
+  assert.equal(state.preview, null);
+  assert.equal(canCommitAssetImport(state.preview, state.previewFingerprint, fpB, false), false);
+
+  // Case 2: A starts -> B starts -> B succeeds -> A's late response arrives -> B's preview stays intact
+  let state2 = INITIAL_ASSET_IMPORT_PREVIEW_STATE;
+  const reqA2 = beginAssetImportRequest(state2, true);
+  state2 = reqA2.state;
+  const reqB2 = beginAssetImportRequest(state2, true);
+  state2 = reqB2.state;
+
+  const appliedB2 = applyAssetImportSuccess(state2, reqB2.requestId, previewB, fpB, inputB);
+  assert.equal(appliedB2.applied, true);
+  state2 = appliedB2.state;
+
+  const lateA2 = applyAssetImportSuccess(state2, reqA2.requestId, previewA, fpA, inputA);
+  assert.equal(lateA2.applied, false);
+  state2 = lateA2.state;
+  assert.equal(state2.preview, previewB);
+  assert.equal(state2.previewFingerprint, fpB);
+  assert.equal(canCommitAssetImport(state2.preview, state2.previewFingerprint, fpB, false), true);
+
+  // Case 3: Clearing file invalidates in-flight request so late response cannot restore preview
+  let state3 = INITIAL_ASSET_IMPORT_PREVIEW_STATE;
+  const reqA3 = beginAssetImportRequest(state3, true);
+  state3 = reqA3.state;
+  state3 = resetAssetImportPreview(state3);
+  const lateA3 = applyAssetImportSuccess(state3, reqA3.requestId, previewA, fpA, inputA);
+  assert.equal(lateA3.applied, false);
+  assert.equal(lateA3.state.preview, null);
+});
+
+test("failed commit preserves existing dry-run preview for retry", () => {
+  const input = makeInput({ sourceMode: "paste", pasteText: "https://api.acme.com/v1/orders" });
+  const fp = computeAssetImportFingerprint(input);
+  const dryRunPreview = makePreview({ dry_run: true, total_assets: 2 });
+
+  let state = INITIAL_ASSET_IMPORT_PREVIEW_STATE;
+  const parseReq = beginAssetImportRequest(state, true);
+  state = applyAssetImportSuccess(parseReq.state, parseReq.requestId, dryRunPreview, fp, input).state;
+
+  const commitReq = beginAssetImportRequest(state, false);
+  state = commitReq.state;
+  assert.equal(state.preview, dryRunPreview);
+
+  const failedCommit = applyAssetImportFailure(state, commitReq.requestId);
+  assert.equal(failedCommit.applied, true);
+  assert.equal(
+    canCommitAssetImport(failedCommit.state.preview, failedCommit.state.previewFingerprint, fp, false),
+    true,
+  );
 });

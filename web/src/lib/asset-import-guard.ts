@@ -6,6 +6,7 @@ export interface AssetImportFileIdentity {
   name: string;
   size: number;
   lastModified: number;
+  selectionId?: number;
 }
 
 export interface AssetImportInputSnapshot {
@@ -28,8 +29,36 @@ export interface ChangedImportFields {
   format: boolean;
 }
 
+export interface AssetImportPreviewState {
+  preview: AssetImportResponse | null;
+  previewFingerprint: string | null;
+  previewSnapshot: AssetImportInputSnapshot | null;
+  requestSeq: number;
+}
+
+export const INITIAL_ASSET_IMPORT_PREVIEW_STATE: AssetImportPreviewState = {
+  preview: null,
+  previewFingerprint: null,
+  previewSnapshot: null,
+  requestSeq: 0,
+};
+
+const fileObjectIds = new WeakMap<object, number>();
+let nextFileObjectId = 1;
+
+function getFileObjectId(file: object): number {
+  const existing = fileObjectIds.get(file);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const assigned = nextFileObjectId++;
+  fileObjectIds.set(file, assigned);
+  return assigned;
+}
+
 export function toAssetImportFileIdentity(
   file: Pick<File, "name" | "size" | "lastModified"> | null | undefined,
+  selectionId?: number,
 ): AssetImportFileIdentity | null {
   if (!file) {
     return null;
@@ -38,21 +67,32 @@ export function toAssetImportFileIdentity(
     name: file.name,
     size: file.size,
     lastModified: file.lastModified,
+    selectionId: selectionId ?? getFileObjectId(file),
   };
 }
 
 /**
  * Computes a deterministic fingerprint across sourceMode, the active source payload
- * (file identity, raw pasteText, or trimmed remoteUrl), trimmed baseUrl, companyId, and format.
+ * (file identity including selection generation, raw pasteText, or trimmed remoteUrl),
+ * trimmed baseUrl, companyId, and format.
  */
 export function computeAssetImportFingerprint(input: AssetImportInputSnapshot): string {
-  let activePayload: AssetImportFileIdentity | string | null;
+  let activePayload:
+    | {
+        name: string;
+        size: number;
+        lastModified: number;
+        selectionId: number | null;
+      }
+    | string
+    | null;
   if (input.sourceMode === "file") {
     activePayload = input.file
       ? {
           name: input.file.name,
           size: input.file.size,
           lastModified: input.file.lastModified,
+          selectionId: input.file.selectionId ?? null,
         }
       : null;
   } else if (input.sourceMode === "paste") {
@@ -102,7 +142,92 @@ function isSameFileIdentity(a: AssetImportFileIdentity | null, b: AssetImportFil
   if (!a || !b) {
     return false;
   }
-  return a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+  return (
+    a.name === b.name &&
+    a.size === b.size &&
+    a.lastModified === b.lastModified &&
+    (a.selectionId ?? null) === (b.selectionId ?? null)
+  );
+}
+
+/**
+ * Advances the monotonic request sequence before a parse or commit request.
+ * For dry-run parses, immediately invalidates any prior preview so a failed replacement
+ * cannot leave an earlier file's preview committable.
+ */
+export function beginAssetImportRequest(
+  state: AssetImportPreviewState,
+  dryRun: boolean,
+): { state: AssetImportPreviewState; requestId: number } {
+  const requestId = state.requestSeq + 1;
+  if (dryRun) {
+    return {
+      requestId,
+      state: {
+        preview: null,
+        previewFingerprint: null,
+        previewSnapshot: null,
+        requestSeq: requestId,
+      },
+    };
+  }
+  return {
+    requestId,
+    state: {
+      ...state,
+      requestSeq: requestId,
+    },
+  };
+}
+
+/**
+ * Applies a completed import response only if it belongs to the latest request.
+ */
+export function applyAssetImportSuccess(
+  state: AssetImportPreviewState,
+  requestId: number,
+  preview: AssetImportResponse,
+  previewFingerprint: string,
+  previewSnapshot: AssetImportInputSnapshot,
+): { state: AssetImportPreviewState; applied: boolean } {
+  if (requestId !== state.requestSeq) {
+    return { state, applied: false };
+  }
+  return {
+    applied: true,
+    state: {
+      ...state,
+      preview,
+      previewFingerprint,
+      previewSnapshot,
+    },
+  };
+}
+
+/**
+ * Evaluates a failed import request; ignores failures from superseded requests while
+ * preserving the invalidated preview state from beginAssetImportRequest.
+ */
+export function applyAssetImportFailure(
+  state: AssetImportPreviewState,
+  requestId: number,
+): { state: AssetImportPreviewState; applied: boolean } {
+  if (requestId !== state.requestSeq) {
+    return { state, applied: false };
+  }
+  return { state, applied: true };
+}
+
+/**
+ * Clears the current preview and invalidates any in-flight request.
+ */
+export function resetAssetImportPreview(state: AssetImportPreviewState): AssetImportPreviewState {
+  return {
+    preview: null,
+    previewFingerprint: null,
+    previewSnapshot: null,
+    requestSeq: state.requestSeq + 1,
+  };
 }
 
 /**

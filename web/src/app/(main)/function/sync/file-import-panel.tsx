@@ -26,15 +26,21 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import {
   type AssetImportInputSnapshot,
+  type AssetImportPreviewState,
   type AssetImportSourceMode,
+  applyAssetImportFailure,
+  applyAssetImportSuccess,
+  beginAssetImportRequest,
   canCommitAssetImport,
   computeAssetImportFingerprint,
   getChangedImportFields,
+  INITIAL_ASSET_IMPORT_PREVIEW_STATE,
   isAssetImportPreviewStale,
+  resetAssetImportPreview,
   toAssetImportFileIdentity,
 } from "@/lib/asset-import-guard";
 import { summarizeAssetImportCommit } from "@/lib/asset-import-result";
-import type { AssetImportFormat, AssetImportResponse, Company } from "@/lib/types";
+import type { AssetImportFormat, Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const STALE_FIELD_CLASS =
@@ -70,6 +76,7 @@ function formatFileSize(bytes: number): string {
 export function FileImportPanel() {
   const [sourceMode, setSourceMode] = React.useState<AssetImportSourceMode>("file");
   const [file, setFile] = React.useState<File | null>(null);
+  const [fileSelectionId, setFileSelectionId] = React.useState(0);
   const [pasteText, setPasteText] = React.useState("");
   const [remoteUrl, setRemoteUrl] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
@@ -80,13 +87,19 @@ export function FileImportPanel() {
   const [dragActive, setDragActive] = React.useState(false);
   const [parsing, setParsing] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
-  const [preview, setPreview] = React.useState<AssetImportResponse | null>(null);
-  const [previewFingerprint, setPreviewFingerprint] = React.useState<string | null>(null);
-  const [previewSnapshot, setPreviewSnapshot] = React.useState<AssetImportInputSnapshot | null>(null);
+  const [previewState, setPreviewState] = React.useState<AssetImportPreviewState>(INITIAL_ASSET_IMPORT_PREVIEW_STATE);
   const [visibleLimit, setVisibleLimit] = React.useState(PREVIEW_PAGE_SIZE);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
-  const requestSeqRef = React.useRef(0);
+  const fileSelectionSeqRef = React.useRef(0);
+  const previewStateRef = React.useRef<AssetImportPreviewState>(INITIAL_ASSET_IMPORT_PREVIEW_STATE);
+
+  const updatePreviewState = React.useCallback((next: AssetImportPreviewState) => {
+    previewStateRef.current = next;
+    setPreviewState(next);
+  }, []);
+
+  const { preview, previewFingerprint, previewSnapshot } = previewState;
 
   React.useEffect(() => {
     api
@@ -109,11 +122,14 @@ export function FileImportPanel() {
       dryRun: boolean,
       override?: {
         file?: File | null;
+        fileSelectionId?: number;
         mode?: AssetImportSourceMode;
       },
     ) => {
       const mode = override?.mode ?? sourceMode;
       const activeFile = override?.file !== undefined ? override.file : file;
+      const activeFileSelectionId =
+        override?.fileSelectionId !== undefined ? override.fileSelectionId : fileSelectionId;
 
       if (mode === "file" && !activeFile) {
         toast.error("请先选择或拖拽要导入的文件");
@@ -130,7 +146,7 @@ export function FileImportPanel() {
 
       const requestSnapshot: AssetImportInputSnapshot = {
         sourceMode: mode,
-        file: mode === "file" ? toAssetImportFileIdentity(activeFile) : null,
+        file: mode === "file" ? toAssetImportFileIdentity(activeFile, activeFileSelectionId) : null,
         pasteText: mode === "paste" ? pasteText : "",
         remoteUrl: mode === "url" ? remoteUrl.trim() : "",
         baseUrl: baseUrl.trim(),
@@ -139,11 +155,20 @@ export function FileImportPanel() {
       };
       const requestFingerprint = computeAssetImportFingerprint(requestSnapshot);
 
-      if (!dryRun && !canCommitAssetImport(preview, previewFingerprint, requestFingerprint, false)) {
+      if (
+        !dryRun &&
+        !canCommitAssetImport(
+          previewStateRef.current.preview,
+          previewStateRef.current.previewFingerprint,
+          requestFingerprint,
+          false,
+        )
+      ) {
         return;
       }
 
-      const requestId = ++requestSeqRef.current;
+      const { state: startedState, requestId } = beginAssetImportRequest(previewStateRef.current, dryRun);
+      updatePreviewState(startedState);
       if (dryRun) {
         setParsing(true);
         setCommitting(false);
@@ -162,12 +187,17 @@ export function FileImportPanel() {
           companyId: selectedCompanyId,
           dryRun,
         });
-        if (requestId !== requestSeqRef.current) {
+        const { state: nextState, applied } = applyAssetImportSuccess(
+          previewStateRef.current,
+          requestId,
+          res,
+          requestFingerprint,
+          requestSnapshot,
+        );
+        if (!applied) {
           return;
         }
-        setPreview(res);
-        setPreviewFingerprint(requestFingerprint);
-        setPreviewSnapshot(requestSnapshot);
+        updatePreviewState(nextState);
         setVisibleLimit(PREVIEW_PAGE_SIZE);
         if (dryRun) {
           if (res.total_assets === 0 && res.error_count > 0) {
@@ -186,12 +216,13 @@ export function FileImportPanel() {
           }
         }
       } catch (e) {
-        if (requestId !== requestSeqRef.current) {
+        const { applied } = applyAssetImportFailure(previewStateRef.current, requestId);
+        if (!applied) {
           return;
         }
         toast.error(`${dryRun ? "解析" : "入库"}失败：${(e as Error).message}`);
       } finally {
-        if (requestId === requestSeqRef.current) {
+        if (requestId === previewStateRef.current.requestSeq) {
           setParsing(false);
           setCommitting(false);
         }
@@ -200,14 +231,14 @@ export function FileImportPanel() {
     [
       sourceMode,
       file,
+      fileSelectionId,
       pasteText,
       remoteUrl,
       format,
       baseUrl,
       companyId,
       selectedCompanyId,
-      preview,
-      previewFingerprint,
+      updatePreviewState,
     ],
   );
 
@@ -217,17 +248,18 @@ export function FileImportPanel() {
       toast.error("文件超过 10 MB 大小限制");
       return;
     }
+    const nextSelectionId = ++fileSelectionSeqRef.current;
     setFile(nextFile);
+    setFileSelectionId(nextSelectionId);
     setSourceMode("file");
-    void runImport(true, { file: nextFile, mode: "file" });
+    void runImport(true, { file: nextFile, fileSelectionId: nextSelectionId, mode: "file" });
   };
 
   const handleClearFile = () => {
-    requestSeqRef.current += 1;
+    updatePreviewState(resetAssetImportPreview(previewStateRef.current));
+    fileSelectionSeqRef.current += 1;
     setFile(null);
-    setPreview(null);
-    setPreviewFingerprint(null);
-    setPreviewSnapshot(null);
+    setFileSelectionId(0);
     setParsing(false);
     setCommitting(false);
     if (fileInputRef.current) {
@@ -246,7 +278,7 @@ export function FileImportPanel() {
 
   const currentInput: AssetImportInputSnapshot = {
     sourceMode,
-    file: toAssetImportFileIdentity(file),
+    file: toAssetImportFileIdentity(file, fileSelectionId),
     pasteText,
     remoteUrl,
     baseUrl,
@@ -319,7 +351,10 @@ export function FileImportPanel() {
                 type="file"
                 accept=".yaml,.yml,.json,.txt,.csv"
                 className="hidden"
-                onChange={(e) => handleSelectFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => {
+                  handleSelectFile(e.target.files?.[0] ?? null);
+                  e.target.value = "";
+                }}
               />
               {file ? (
                 <section
