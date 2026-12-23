@@ -649,7 +649,7 @@ export default function SystemSettingsPage() {
                 <div className="flex flex-col gap-2">
                   <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
                     Brave Search API Key
-                    {braveKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
+                    {braveKeySet && <span className="ml-2 text-xs text-status-success-foreground">已配置</span>}
                   </Label>
                   <div className="flex items-center gap-2">
                     <Input
@@ -670,7 +670,7 @@ export default function SystemSettingsPage() {
                     </Button>
                   </div>
                   {braveNeedsKey && (
-                    <p className="text-xs text-amber-500">
+                    <p className="text-xs text-status-warning-foreground">
                       已选择 Brave 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
                     </p>
                   )}
@@ -684,7 +684,7 @@ export default function SystemSettingsPage() {
                 <div className="flex flex-col gap-2">
                   <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
                     Tavily Search API Key
-                    {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
+                    {tavilyKeySet && <span className="ml-2 text-xs text-status-success-foreground">已配置</span>}
                   </Label>
                   <div className="flex items-center gap-2">
                     <Input
@@ -705,7 +705,7 @@ export default function SystemSettingsPage() {
                     </Button>
                   </div>
                   {webSearch && backend === "tavily" && !tavilyKeySet && (
-                    <p className="text-xs text-amber-500">
+                    <p className="text-xs text-status-warning-foreground">
                       已选择 Tavily 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
                     </p>
                   )}

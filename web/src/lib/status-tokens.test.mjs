@@ -1,3 +1,4 @@
+import { httpStatusTone, statusTextClasses, statusTextTone } from "./status.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -6,9 +7,85 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, "../..");
+const SRC_DIR = path.join(WEB_ROOT, "src");
 const GLOBALS_CSS = path.join(WEB_ROOT, "src/app/globals.css");
 const PRESETS_DIR = path.join(WEB_ROOT, "src/styles/presets");
 const BADGE_TSX = path.join(WEB_ROOT, "src/components/ui/badge.tsx");
+
+const BANNED_LOW_CONTRAST_TEXT_RE =
+  /(?<![:\w-])(?:text-(?:amber-500|emerald-500|emerald-600|blue-500|red-500|neutral-400)|dark:text-neutral-500)(?![/\w-])/g;
+
+const DECORATIVE_ICON_TAG_RE = /<(?:[A-Z][A-Za-z0-9]*Icon|svg|path|circle|rect|line|polyline|polygon|Background)\b/g;
+
+function stripCommentsPreserveLines(source) {
+  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (match) => match.replace(/[^\n]/g, " "));
+}
+
+function findDecorativeIconTagRanges(source) {
+  const ranges = [];
+  for (const match of source.matchAll(DECORATIVE_ICON_TAG_RE)) {
+    const start = match.index ?? 0;
+    let i = start + match[0].length;
+    let braceDepth = 0;
+    let quote = null;
+    while (i < source.length) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+      } else if (ch === "{") {
+        braceDepth += 1;
+      } else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+      } else if (ch === ">" && braceDepth === 0) {
+        ranges.push([start, i + 1]);
+        break;
+      }
+      i += 1;
+    }
+  }
+  return ranges;
+}
+
+function findLowContrastTextViolations(source, relPath) {
+  const cleaned = stripCommentsPreserveLines(source);
+  const iconRanges = findDecorativeIconTagRanges(cleaned);
+  const lines = source.split("\n");
+  const violations = [];
+
+  for (const match of cleaned.matchAll(BANNED_LOW_CONTRAST_TEXT_RE)) {
+    const idx = match.index ?? 0;
+    if (iconRanges.some(([start, end]) => idx >= start && idx < end)) {
+      continue;
+    }
+    const lineNum = cleaned.slice(0, idx).split("\n").length;
+    violations.push({
+      file: relPath,
+      line: lineNum,
+      token: match[0],
+      snippet: (lines[lineNum - 1] ?? "").trim(),
+    });
+  }
+  return violations;
+}
+
+function collectSourceFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectSourceFiles(fullPath));
+    } else if (entry.isFile() && /\.(?:ts|tsx)$/.test(entry.name) && !entry.name.includes(".test.")) {
+      out.push(fullPath);
+    }
+  }
+  return out;
+}
 
 function parseOklch(raw) {
   const match = raw.match(/oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\)/);
@@ -144,4 +221,78 @@ test("badge.tsx exposes destructive, success, warning, and info semantic variant
       `Expected "${variant}" variant to use text-status-${variant}-foreground`,
     );
   }
+});
+
+test("status.ts exports semantic status text helpers backed by WCAG-compliant tokens", () => {
+  assert.deepEqual(statusTextClasses, {
+    destructive: "text-status-destructive-foreground",
+    success: "text-status-success-foreground",
+    warning: "text-status-warning-foreground",
+    info: "text-status-info-foreground",
+    muted: "text-muted-foreground",
+  });
+
+  assert.equal(statusTextTone("destructive"), "text-status-destructive-foreground");
+  assert.equal(statusTextTone("success"), "text-status-success-foreground");
+  assert.equal(statusTextTone("warning"), "text-status-warning-foreground");
+  assert.equal(statusTextTone("info"), "text-status-info-foreground");
+  assert.equal(statusTextTone("muted"), "text-muted-foreground");
+
+  assert.equal(httpStatusTone(503), "text-status-destructive-foreground");
+  assert.equal(httpStatusTone(500), "text-status-destructive-foreground");
+  assert.equal(httpStatusTone(404), "text-status-warning-foreground");
+  assert.equal(httpStatusTone(400), "text-status-warning-foreground");
+  assert.equal(httpStatusTone(302), "text-status-info-foreground");
+  assert.equal(httpStatusTone(300), "text-status-info-foreground");
+  assert.equal(httpStatusTone(204), "text-status-success-foreground");
+  assert.equal(httpStatusTone(200), "text-status-success-foreground");
+  assert.equal(httpStatusTone(101), "text-muted-foreground");
+  assert.equal(httpStatusTone(0), "text-muted-foreground");
+});
+
+test("static contrast guardrail flags raw low-contrast text utilities and ignores decorative icons", () => {
+  const failingFixture = [
+    '<span className="text-xs text-amber-500">Missing key</span>',
+    '<p className="text-red-500">Validation failed</p>',
+    '<span className="text-[10px] text-neutral-400 dark:text-neutral-500">#42</span>',
+    'const tone = "text-emerald-600";',
+    'const helper = () => "text-blue-500";',
+  ].join("\n");
+  const failing = findLowContrastTextViolations(failingFixture, "fixture.tsx");
+  assert.deepEqual(
+    failing.map((v) => v.token),
+    [
+      "text-amber-500",
+      "text-red-500",
+      "text-neutral-400",
+      "dark:text-neutral-500",
+      "text-emerald-600",
+      "text-blue-500",
+    ],
+  );
+
+  const allowedFixture = [
+    '<AlertTriangleIcon className="size-4 text-amber-500" />',
+    '<ShieldCheckIcon\n  aria-hidden="true"\n  className="size-4 text-emerald-500"\n/>',
+    '<Background className="text-neutral-400/50 dark:text-neutral-700/60" />',
+    '<div className="text-neutral-500 dark:text-neutral-400">Readable</div>',
+    "// text-red-500 in a comment is ignored",
+  ].join("\n");
+  assert.deepEqual(findLowContrastTextViolations(allowedFixture, "allowed.tsx"), []);
+});
+
+test("web/src/ contains no banned low-contrast Tailwind text utilities on text elements", () => {
+  const violations = [];
+  for (const filePath of collectSourceFiles(SRC_DIR)) {
+    const source = fs.readFileSync(filePath, "utf8");
+    const relPath = path.relative(WEB_ROOT, filePath);
+    violations.push(...findLowContrastTextViolations(source, relPath));
+  }
+  assert.equal(
+    violations.length,
+    0,
+    `Found banned low-contrast Tailwind text utilities:\n${violations
+      .map((v) => `  ${v.file}:${v.line} (${v.token}): ${v.snippet}`)
+      .join("\n")}`,
+  );
 });

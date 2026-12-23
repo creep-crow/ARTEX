@@ -42,6 +42,7 @@ import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visib
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { formatBytes } from "@/lib/format";
+import { httpStatusTone } from "@/lib/status";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -104,14 +105,6 @@ function MethodBadge({ method }: { method: string }) {
       {normalized || "—"}
     </span>
   );
-}
-
-function statusTone(code: number) {
-  if (code >= 500) return "text-red-500";
-  if (code >= 400) return "text-amber-500";
-  if (code >= 300) return "text-blue-500";
-  if (code >= 200) return "text-emerald-500";
-  return "text-muted-foreground";
 }
 
 function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
@@ -615,7 +608,10 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                   <TableCell>
                     {asset.status_code != null ? (
                       <span
-                        className={cn("font-mono font-semibold text-xs tabular-nums", statusTone(asset.status_code))}
+                        className={cn(
+                          "font-mono font-semibold text-xs tabular-nums",
+                          httpStatusTone(asset.status_code),
+                        )}
                       >
                         {asset.status_code}
                       </span>

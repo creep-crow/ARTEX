@@ -26,6 +26,30 @@ export const toneDot: Record<Tone, string> = {
   slate: "bg-slate-500",
 };
 
+export type StatusTextTone = "destructive" | "success" | "warning" | "info" | "muted";
+
+// WCAG 2.2 SC 1.4.3 (>= 4.5:1) semantic foreground tokens defined in globals.css
+// and verified across all theme presets in status-tokens.test.mjs.
+export const statusTextClasses: Record<StatusTextTone, string> = {
+  destructive: "text-status-destructive-foreground",
+  success: "text-status-success-foreground",
+  warning: "text-status-warning-foreground",
+  info: "text-status-info-foreground",
+  muted: "text-muted-foreground",
+};
+
+export function statusTextTone(tone: StatusTextTone): string {
+  return statusTextClasses[tone];
+}
+
+export function httpStatusTone(code: number): string {
+  if (code >= 500) return statusTextClasses.destructive;
+  if (code >= 400) return statusTextClasses.warning;
+  if (code >= 300) return statusTextClasses.info;
+  if (code >= 200) return statusTextClasses.success;
+  return statusTextClasses.muted;
+}
+
 interface StatusMeta {
   label: string;
   tone: Tone;

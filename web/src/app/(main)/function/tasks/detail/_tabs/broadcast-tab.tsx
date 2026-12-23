@@ -61,7 +61,7 @@ const KIND_META: Record<string, KindMeta> = {
     label: "目标",
     icon: TargetIcon,
     dot: "bg-emerald-500",
-    chip: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+    chip: "bg-status-success text-status-success-foreground",
   },
   intent: {
     label: "意图",
