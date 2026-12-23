@@ -396,39 +396,32 @@ export default function MCPPage() {
         {servers.map((s) => (
           <Card
             key={s.id}
-            onClick={() => openEdit(s)}
-            className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+            className="relative gap-3 transition focus-within:border-primary/60 hover:border-primary/60 hover:shadow-sm"
           >
-            <CardHeader>
+            <CardHeader className="[container-type:normal]">
               <div className="flex min-w-0 items-center gap-2">
                 <ServerIcon className="text-muted-foreground size-4 shrink-0" />
-                <CardTitle className="min-w-0 truncate text-base">{s.name}</CardTitle>
+                <CardTitle className="min-w-0 text-base">
+                  <button
+                    type="button"
+                    onClick={() => openEdit(s)}
+                    className="block max-w-full cursor-pointer truncate rounded-sm text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                  >
+                    {s.name}
+                  </button>
+                </CardTitle>
                 <Badge variant="outline" className="shrink-0 uppercase">
                   {s.transport}
                 </Badge>
-                <fieldset
-                  className="ml-auto flex shrink-0 items-center gap-1 border-0 p-0"
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => e.stopPropagation()}
-                >
+                <fieldset className="relative z-10 ml-auto flex shrink-0 items-center gap-1 border-0 p-0">
                   <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label="启用" />
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        aria-label={`更多操作：${s.name}`}
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => e.stopPropagation()}
-                      >
+                      <Button size="icon-sm" variant="ghost" aria-label={`更多操作：${s.name}`}>
                         <MoreVerticalIcon className="size-4" />
                       </Button>
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent
-                      align="end"
-                      onClick={(e) => e.stopPropagation()}
-                      onKeyDown={(e) => e.stopPropagation()}
-                    >
+                    <DropdownMenuContent align="end">
                       <DropdownMenuItem
                         onSelect={() => {
                           openEdit(s);
@@ -455,11 +448,7 @@ export default function MCPPage() {
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
               </p>
-              <fieldset
-                className="grid gap-2 border-0 p-0"
-                onClick={(e) => e.stopPropagation()}
-                onKeyDown={(e) => e.stopPropagation()}
-              >
+              <fieldset className="relative z-10 grid gap-2 border-0 p-0">
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
                   {agents.map((a) => {

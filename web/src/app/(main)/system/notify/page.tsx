@@ -376,42 +376,29 @@ export default function NotifyPage() {
             {channels.map((ch) => (
               <Card
                 key={ch.id}
-                onClick={() => openEdit(ch)}
-                className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
+                className="relative gap-3 transition focus-within:border-primary/60 hover:border-primary/60 hover:shadow-sm"
               >
-                <CardHeader>
+                <CardHeader className="[container-type:normal]">
                   <div className="flex min-w-0 items-center gap-2">
                     <BellIcon className="text-muted-foreground size-4 shrink-0" />
-                    <CardTitle className="min-w-0 truncate text-base">{ch.name}</CardTitle>
-                    {/* 卡片整体可点（进入编辑），所以这两个控件必须各自吞掉冒泡，
-                        否则开关/删除会顺带触发编辑。把 stopPropagation 挂在控件自己
-                        身上，而不是套一层 div：套 div 会造出一个「看起来可交互但没有
-                        角色」的静态元素，既触发 a11y 告警，语义上也说不通。 */}
-                    <div className="ml-auto flex shrink-0 items-center gap-1">
-                      <Switch
-                        checked={ch.enabled}
-                        onCheckedChange={() => toggleEnabled(ch)}
-                        onClick={(e) => e.stopPropagation()}
-                        onKeyDown={(e) => e.stopPropagation()}
-                        aria-label="启用"
-                      />
+                    <CardTitle className="min-w-0 text-base">
+                      <button
+                        type="button"
+                        onClick={() => openEdit(ch)}
+                        className="block max-w-full cursor-pointer truncate rounded-sm text-left after:absolute after:inset-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                      >
+                        {ch.name}
+                      </button>
+                    </CardTitle>
+                    <div className="relative z-10 ml-auto flex shrink-0 items-center gap-1">
+                      <Switch checked={ch.enabled} onCheckedChange={() => toggleEnabled(ch)} aria-label="启用" />
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={`更多操作：${ch.name}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onKeyDown={(e) => e.stopPropagation()}
-                          >
+                          <Button size="icon-sm" variant="ghost" aria-label={`更多操作：${ch.name}`}>
                             <MoreVerticalIcon className="size-4" />
                           </Button>
                         </DropdownMenuTrigger>
-                        <DropdownMenuContent
-                          align="end"
-                          onClick={(e) => e.stopPropagation()}
-                          onKeyDown={(e) => e.stopPropagation()}
-                        >
+                        <DropdownMenuContent align="end">
                           <DropdownMenuItem
                             onSelect={() => {
                               openEdit(ch);
