@@ -210,7 +210,7 @@ function AssetCard({
               onPage(0);
             }}
           >
-            <SelectTrigger size="sm" className="w-24">
+            <SelectTrigger size="sm" aria-label="每页显示条数" className="w-24">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

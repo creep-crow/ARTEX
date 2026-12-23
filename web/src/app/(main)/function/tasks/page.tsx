@@ -102,6 +102,7 @@ import {
   FieldLabel,
   FieldLegend,
   FieldSet,
+  FieldTitle,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
@@ -1814,6 +1815,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
           <div className="relative w-full sm:max-w-xs">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              aria-label="搜索归档任务名称、描述或 ID"
               value={query}
               onChange={(event) => {
                 setQuery(event.target.value);
@@ -1830,7 +1832,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
               setPage(1);
             }}
           >
-            <SelectTrigger className="w-36">
+            <SelectTrigger aria-label="按归档处理状态筛选" className="w-36">
               <SelectValue placeholder="处理状态" />
             </SelectTrigger>
             <SelectContent>
@@ -2996,7 +2998,7 @@ function CategoryManagementSheet({
                     <Field>
                       <div className="flex flex-wrap items-end justify-between gap-2">
                         <div className="flex min-w-0 flex-col gap-1">
-                          <FieldLabel>{selectedCategory ? "分类任务" : "未分类任务"}</FieldLabel>
+                          <FieldTitle>{selectedCategory ? "分类任务" : "未分类任务"}</FieldTitle>
                           <FieldDescription>
                             {selectedCategory
                               ? `该分类包含 ${visibleTasks.length} 个任务。`
@@ -3406,6 +3408,7 @@ function CreateTaskSheet({
                   ref={fileInputRef}
                   type="file"
                   multiple
+                  aria-label="上传任务附件"
                   className="hidden"
                   onChange={(e) => void pickFiles(e.target.files)}
                 />
@@ -3498,23 +3501,25 @@ function CreateTaskSheet({
                       个任务。以只读方式继承所选任务的已有分析记录、资产范围及相关流量，当前任务的结果独立保存。
                     </FieldDescription>
                   </Field>
-                  <Field>
-                    <FieldLabel htmlFor="task-intercept-rules">任务级资产拦截 / 允许规则（可选）</FieldLabel>
+                  <FieldSet className="gap-2">
+                    <FieldLegend variant="label" className="mb-0">
+                      任务级资产拦截 / 允许规则（可选）
+                    </FieldLegend>
                     <AssetInterceptRulesEditor value={interceptRules} onChange={setInterceptRules} />
                     <FieldDescription>
                       仅对本任务生效，不写入全局规则。判定顺序：先按「拦截」规则（含全局）匹配，命中即禁止测试；未命中且本任务配置了「允许」规则时，须命中某条允许规则才放行，否则同样不允许测试；未配置任何允许规则则不启用白名单。
                     </FieldDescription>
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="task-rewrite-rules">
+                  </FieldSet>
+                  <FieldSet className="gap-2">
+                    <FieldLegend variant="label" className="mb-0">
                       任务级代理替换规则（Match &amp; Replace，可选）
-                    </FieldLabel>
+                    </FieldLegend>
                     <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
                     <FieldDescription>
                       仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie
                       或改写请求，所有测试请求流量均透明受益。
                     </FieldDescription>
-                  </Field>
+                  </FieldSet>
                 </CollapsibleContent>
               </Collapsible>
 

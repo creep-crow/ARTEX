@@ -396,28 +396,45 @@ export function FindingsTable({
                       {!readOnly && !f.inherited && f.finding_id && edit && (
                         <div className="flex flex-wrap items-end gap-3 rounded-md border bg-background px-3 py-2.5">
                           <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
-                            <Label className="text-xs text-muted-foreground">漏洞名称</Label>
+                            <Label
+                              htmlFor={`finding-edit-name-${f.finding_id}`}
+                              className="text-xs text-muted-foreground"
+                            >
+                              漏洞名称
+                            </Label>
                             <Input
+                              id={`finding-edit-name-${f.finding_id}`}
                               value={edit.name}
                               onChange={(e) => onEditChange((s) => (s ? { ...s, name: e.target.value } : s))}
                               placeholder="可读标题，留空回退类别"
                             />
                           </div>
                           <div className="flex min-w-[10rem] flex-col gap-1">
-                            <Label className="text-xs text-muted-foreground">类别</Label>
+                            <Label
+                              htmlFor={`finding-edit-vulnclass-${f.finding_id}`}
+                              className="text-xs text-muted-foreground"
+                            >
+                              类别
+                            </Label>
                             <Input
+                              id={`finding-edit-vulnclass-${f.finding_id}`}
                               value={edit.vulnclass}
                               onChange={(e) => onEditChange((s) => (s ? { ...s, vulnclass: e.target.value } : s))}
                               placeholder="如 SQL Injection"
                             />
                           </div>
                           <div className="flex flex-col gap-1">
-                            <Label className="text-xs text-muted-foreground">严重等级</Label>
+                            <Label
+                              htmlFor={`finding-edit-severity-${f.finding_id}`}
+                              className="text-xs text-muted-foreground"
+                            >
+                              严重等级
+                            </Label>
                             <Select
                               value={edit.severity}
                               onValueChange={(v) => onEditChange((s) => (s ? { ...s, severity: v as Severity } : s))}
                             >
-                              <SelectTrigger size="sm" className="w-28">
+                              <SelectTrigger id={`finding-edit-severity-${f.finding_id}`} size="sm" className="w-28">
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>

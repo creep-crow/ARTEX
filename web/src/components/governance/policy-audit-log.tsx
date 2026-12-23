@@ -221,7 +221,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
             setPage(1);
           }}
         >
-          <SelectTrigger className="h-8 text-xs">
+          <SelectTrigger aria-label="按资源类型筛选" className="h-8 text-xs">
             <SelectValue placeholder="资源类型" />
           </SelectTrigger>
           <SelectContent>
@@ -241,7 +241,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
             setPage(1);
           }}
         >
-          <SelectTrigger className="h-8 text-xs">
+          <SelectTrigger aria-label="按操作动作筛选" className="h-8 text-xs">
             <SelectValue placeholder="操作动作" />
           </SelectTrigger>
           <SelectContent>
@@ -257,6 +257,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
           <Input
+            aria-label="按操作者筛选"
             className="h-8 pl-8 text-xs"
             placeholder="操作者（actor）"
             value={actor}
@@ -268,6 +269,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
         </div>
 
         <Input
+          aria-label="按资源 ID 筛选"
           className="h-8 text-xs"
           placeholder="资源 ID"
           value={resourceId}

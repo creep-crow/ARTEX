@@ -3,25 +3,40 @@
 import * as React from "react"
 import { Switch as SwitchPrimitive } from "radix-ui"
 
+import { markFieldControl, useFieldControl } from "@/components/ui/field"
 import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 
 function Switch({
   className,
   size = "default",
+  id,
+  "aria-describedby": ariaDescribedBy,
   ...props
 }: React.ComponentProps<typeof SwitchPrimitive.Root> & {
   size?: "sm" | "default"
 }) {
-  if (process.env.NODE_ENV !== "production" && !hasAccessibleNameProps(props)) {
+  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+    id,
+    "aria-describedby": ariaDescribedBy,
+    "aria-label": props["aria-label"],
+    "aria-labelledby": props["aria-labelledby"],
+  })
+
+  if (
+    process.env.NODE_ENV !== "production" &&
+    !hasAccessibleNameProps({ ...props, id: resolvedId })
+  ) {
     warnMissingAccessibleName(
       "Switch",
-      'Provide "aria-label", "aria-labelledby", or an "id" paired with <Label htmlFor>.'
+      'Provide "aria-label", "aria-labelledby", an "id" paired with <Label htmlFor>, or wrap in <Field>.'
     )
   }
 
   return (
     <SwitchPrimitive.Root
+      id={resolvedId}
+      aria-describedby={resolvedDescribedBy}
       data-slot="switch"
       data-size={size}
       className={cn(
@@ -42,5 +57,7 @@ function Switch({
     </SwitchPrimitive.Root>
   )
 }
+
+markFieldControl(Switch)
 
 export { Switch }

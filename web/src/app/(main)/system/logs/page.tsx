@@ -212,6 +212,7 @@ export default function LogsPage() {
       <div className="flex flex-1 flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Input
+            aria-label="过滤系统日志（文本或 tag）"
             placeholder="过滤(文本 / tag)…"
             value={q}
             onChange={(e) => setQ(e.target.value)}

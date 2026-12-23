@@ -25,7 +25,7 @@ import {
   ComboboxItem,
   ComboboxList,
 } from "@/components/ui/combobox";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldDescription, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -290,8 +290,10 @@ function TaskTemplateManager({
                   </NativeSelect>
                   <FieldDescription>应用模板时预填此分类（可再改）。</FieldDescription>
                 </Field>
-                <Field>
-                  <FieldLabel>任务级拦截 / 允许规则</FieldLabel>
+                <FieldSet className="gap-2">
+                  <FieldLegend variant="label" className="mb-0">
+                    任务级拦截 / 允许规则
+                  </FieldLegend>
                   <AssetInterceptRulesEditor
                     value={draft.interceptRules}
                     onChange={(rules) => patchDraft({ interceptRules: rules })}
@@ -299,7 +301,7 @@ function TaskTemplateManager({
                   <FieldDescription>
                     应用模板时预填这些任务级规则（拦截/允许，仅对新任务生效，不进全局）。
                   </FieldDescription>
-                </Field>
+                </FieldSet>
               </FieldGroup>
             </ScrollArea>
           </div>

@@ -435,7 +435,11 @@ export default function AssetsPage() {
             {slice(tabData("root_domain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <Checkbox
+                    aria-label={`选择根域名 ${a.domain || a.id}`}
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => toggleSelect(a.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="text-xs">{a.icp || "—"}</TableCell>
@@ -476,7 +480,11 @@ export default function AssetsPage() {
             {slice(tabData("ip")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <Checkbox
+                    aria-label={`选择 IP ${a.ip || a.id}`}
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => toggleSelect(a.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.ip}</TableCell>
                 <TableCell className="font-mono text-xs">{a.c_segment || "—"}</TableCell>
@@ -523,7 +531,11 @@ export default function AssetsPage() {
             {slice(tabData("subdomain")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <Checkbox
+                    aria-label={`选择子域名 ${a.domain || a.id}`}
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => toggleSelect(a.id)}
+                  />
                 </TableCell>
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="font-mono text-xs">{a.root_domain || "—"}</TableCell>
@@ -565,7 +577,11 @@ export default function AssetsPage() {
             {slice(tabData("app")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <Checkbox
+                    aria-label={`选择应用 ${a.app_name || a.id}`}
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => toggleSelect(a.id)}
+                  />
                 </TableCell>
                 <TableCell className="text-xs font-medium">{a.app_name || "—"}</TableCell>
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
@@ -623,7 +639,11 @@ export default function AssetsPage() {
               return (
                 <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                   <TableCell className="w-8 pr-0">
-                    <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                    <Checkbox
+                      aria-label={`选择服务 ${a.domain || a.url || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
                   </TableCell>
                   <TableCell className="text-xs">
                     <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
@@ -703,7 +723,11 @@ export default function AssetsPage() {
             {slice(tabData("endpoint")).map((a) => (
               <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
                 <TableCell className="w-8 pr-0">
-                  <Checkbox checked={selected.has(a.id)} onCheckedChange={() => toggleSelect(a.id)} />
+                  <Checkbox
+                    aria-label={`选择接口 ${a.url || a.id}`}
+                    checked={selected.has(a.id)}
+                    onCheckedChange={() => toggleSelect(a.id)}
+                  />
                 </TableCell>
                 <TableCell className="w-16">
                   <MethodBadge method={a.method || ""} />
@@ -857,6 +881,7 @@ function AssetCard({
                 c === "" && i === 0 && onToggleAll ? (
                   <TableHead key={i} className="w-8 pr-0">
                     <Checkbox
+                      aria-label="全选当前页资产"
                       checked={allSelected ? true : someSelected ? "indeterminate" : false}
                       onCheckedChange={() => onToggleAll(pageIds)}
                     />
@@ -883,7 +908,7 @@ function AssetCard({
       {total > 0 && (
         <div className="flex shrink-0 items-center gap-2 border-t px-3 py-1.5 text-xs text-muted-foreground">
           <Select value={String(size)} onValueChange={(v) => onSize(Number(v))}>
-            <SelectTrigger size="sm" className="h-7 w-24">
+            <SelectTrigger size="sm" aria-label="每页显示条数" className="h-7 w-24">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

@@ -52,6 +52,7 @@ export function AssetInterceptRulesEditor({
           <div key={i} className="flex items-center gap-2">
             <NativeSelect
               size="sm"
+              aria-label={`第 ${i + 1} 条规则动作`}
               className="w-[84px] shrink-0"
               value={r.action}
               onChange={(e) => update(i, { action: e.target.value as "block" | "allow" })}
@@ -61,6 +62,7 @@ export function AssetInterceptRulesEditor({
             </NativeSelect>
             <NativeSelect
               size="sm"
+              aria-label={`第 ${i + 1} 条规则匹配类型`}
               className="w-[120px] shrink-0"
               value={r.kind}
               onChange={(e) => update(i, { kind: e.target.value as AssetInterceptKind })}
@@ -72,12 +74,14 @@ export function AssetInterceptRulesEditor({
               ))}
             </NativeSelect>
             <Input
+              aria-label={`第 ${i + 1} 条规则匹配内容`}
               className="flex-1"
               placeholder={ph}
               value={r.pattern}
               onChange={(e) => update(i, { pattern: e.target.value })}
             />
             <Input
+              aria-label={`第 ${i + 1} 条规则备注`}
               className="w-[120px] shrink-0"
               placeholder="备注(可选)"
               value={r.note}
@@ -87,6 +91,7 @@ export function AssetInterceptRulesEditor({
               type="button"
               size="icon"
               variant="ghost"
+              aria-label={`删除第 ${i + 1} 条规则`}
               className="text-destructive hover:text-destructive size-8 shrink-0"
               onClick={() => remove(i)}
             >

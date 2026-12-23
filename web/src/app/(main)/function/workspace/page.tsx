@@ -176,7 +176,14 @@ export default function WorkspacePage() {
           <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title="刷新">
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
-          <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
+          <input
+            ref={uploadRef}
+            type="file"
+            multiple
+            aria-label="上传工作区文件"
+            className="hidden"
+            onChange={(e) => doUpload(e.target.files)}
+          />
         </div>
       </div>
 
@@ -284,6 +291,7 @@ export default function WorkspacePage() {
                 <>
                   <div className="min-h-0 flex-1 p-3">
                     <Textarea
+                      aria-label={`编辑文件 ${edit.file.path}`}
                       value={edit.content}
                       onChange={(ev) => setEdit({ ...edit, content: ev.target.value, dirty: true })}
                       spellCheck={false}
@@ -316,6 +324,7 @@ export default function WorkspacePage() {
           </DialogHeader>
           <Input
             autoFocus
+            aria-label="新文件夹名称"
             value={mkdirName}
             onChange={(e) => setMkdirName(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && doMkdir()}

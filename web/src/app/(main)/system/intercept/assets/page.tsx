@@ -10,6 +10,7 @@ import { ChangeReasonDialog } from "@/components/governance/reason-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -46,28 +47,7 @@ function KindBadge({ kind }: { kind: AssetInterceptKind }) {
   return <Badge variant={cidr ? "info" : fuzzy ? "warning" : "success"}>{KIND_LABEL[kind]}</Badge>;
 }
 
-function Field({
-  label,
-  hint,
-  required,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  required?: boolean;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1.5">
-      <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-        {label}
-        {required && <span className="ml-1 text-destructive">*</span>}
-      </Label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
-    </div>
-  );
-}
+const ASSET_INTERCEPT_LABEL_CLASS = "text-xs font-medium text-muted-foreground uppercase tracking-wide";
 
 // ---- form state ----
 
@@ -359,7 +339,8 @@ export default function AssetInterceptPage() {
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field label="匹配类型">
+            <Field className="gap-1.5">
+              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
               <Select value={form.kind} onValueChange={(v) => set({ kind: v as AssetInterceptKind })}>
                 <SelectTrigger>
                   <SelectValue />
@@ -381,25 +362,29 @@ export default function AssetInterceptPage() {
               </Select>
             </Field>
 
-            <Field
-              label="匹配内容"
-              required
-              hint={
-                form.kind === "cidr"
-                  ? "CIDR 网段，形如 192.168.0.0/16"
-                  : form.kind.startsWith("fuzzy_")
-                    ? "模糊匹配：目标包含此内容即命中"
-                    : "全等匹配：目标需与此内容完全一致"
-              }
-            >
+            <Field className="gap-1.5">
+              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
+                匹配内容
+                <span className="ml-1 text-destructive" aria-hidden="true">
+                  *
+                </span>
+              </FieldLabel>
               <Input
                 placeholder={placeholder}
                 value={form.pattern}
                 onChange={(e) => set({ pattern: e.target.value })}
               />
+              <FieldDescription className="text-[11px]">
+                {form.kind === "cidr"
+                  ? "CIDR 网段，形如 192.168.0.0/16"
+                  : form.kind.startsWith("fuzzy_")
+                    ? "模糊匹配：目标包含此内容即命中"
+                    : "全等匹配：目标需与此内容完全一致"}
+              </FieldDescription>
             </Field>
 
-            <Field label="备注（可选）">
+            <Field className="gap-1.5">
+              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>备注（可选）</FieldLabel>
               <Textarea
                 placeholder="说明这条规则的用途"
                 value={form.note}
@@ -418,7 +403,13 @@ export default function AssetInterceptPage() {
               </Label>
             </div>
 
-            <Field label="变更原因" required hint="必填：将与操作者和变更前后快照一同写入只读策略审计日志">
+            <Field className="gap-1.5">
+              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
+                变更原因
+                <span className="ml-1 text-destructive" aria-hidden="true">
+                  *
+                </span>
+              </FieldLabel>
               <Textarea
                 placeholder={editing ? "例如：更新网段范围以匹配新边界策略" : "例如：新增生产核心域名保护黑名单"}
                 value={form.reason}
@@ -426,6 +417,9 @@ export default function AssetInterceptPage() {
                 rows={2}
                 className="resize-none"
               />
+              <FieldDescription className="text-[11px]">
+                必填：将与操作者和变更前后快照一同写入只读策略审计日志
+              </FieldDescription>
             </Field>
           </div>
 

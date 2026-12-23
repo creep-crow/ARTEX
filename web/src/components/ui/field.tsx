@@ -1,5 +1,6 @@
 "use client"
 
+import * as React from "react"
 import { useMemo } from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 
@@ -7,16 +8,189 @@ import { cn } from "@/lib/utils"
 import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
 
+const FIELD_CONTROL_MARKER = Symbol.for("artex.fieldControl")
+
+type FieldControlComponent<T = unknown> = T & {
+  [FIELD_CONTROL_MARKER]?: boolean
+}
+
+function markFieldControl<T extends object>(component: T): T {
+  ;(component as FieldControlComponent<T>)[FIELD_CONTROL_MARKER] = true
+  return component
+}
+
+function hasNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0
+}
+
+function isFieldControlElement(element: React.ReactElement): boolean {
+  if (typeof element.type === "string") {
+    if (element.type === "input") {
+      const props = element.props as { type?: string }
+      return props.type !== "hidden"
+    }
+    return element.type === "textarea" || element.type === "select"
+  }
+  return Boolean(
+    element.type &&
+      (element.type as FieldControlComponent)[FIELD_CONTROL_MARKER]
+  )
+}
+
+interface FieldContextValue {
+  controlId?: string
+  descriptionId: string
+  errorId: string
+  describedBy?: string
+  isMultiControl: boolean
+  claimControlId: (ownerId: string) => string | undefined
+  registerExplicitControlId: (id: string) => () => void
+  registerDescription: (id: string) => () => void
+  registerError: (id: string) => () => void
+}
+
+const FieldContext = React.createContext<FieldContextValue | null>(null)
+
+function useFieldContext(): FieldContextValue | null {
+  return React.useContext(FieldContext)
+}
+
+function useFieldControl(options: {
+  id?: string
+  "aria-describedby"?: string
+  "aria-label"?: string
+  "aria-labelledby"?: string
+}): {
+  id: string | undefined
+  "aria-describedby": string | undefined
+} {
+  const field = useFieldContext()
+  const instanceId = React.useId()
+  const explicitId = hasNonEmptyString(options.id) ? options.id : undefined
+  const registerExplicitControlId = field?.registerExplicitControlId
+
+  React.useEffect(() => {
+    if (!registerExplicitControlId || !explicitId) {
+      return
+    }
+    return registerExplicitControlId(explicitId)
+  }, [registerExplicitControlId, explicitId])
+
+  const hasOwnAriaName =
+    hasNonEmptyString(options["aria-label"]) ||
+    hasNonEmptyString(options["aria-labelledby"])
+
+  let resolvedId: string | undefined
+  if (explicitId) {
+    resolvedId = explicitId
+  } else if (field && !field.isMultiControl && !hasOwnAriaName) {
+    resolvedId = field.claimControlId(instanceId)
+  }
+
+  const resolvedDescribedBy =
+    options["aria-describedby"] ??
+    (field && !field.isMultiControl && !hasOwnAriaName
+      ? field.describedBy
+      : undefined)
+
+  return {
+    id: resolvedId,
+    "aria-describedby": resolvedDescribedBy,
+  }
+}
+
+function hasFieldErrorContent(
+  children: React.ReactNode,
+  errors?: Array<{ message?: string } | undefined>
+): boolean {
+  if (children) {
+    return true
+  }
+  return Boolean(errors?.some((error) => Boolean(error?.message)))
+}
+
+interface DetectedFieldSlots {
+  descriptionIds: string[]
+  errorIds: string[]
+  controlCount: number
+  explicitControlIds: string[]
+  singleControlHasAriaName: boolean
+}
+
+function detectFieldSlots(
+  node: React.ReactNode,
+  defaultDescriptionId: string,
+  defaultErrorId: string,
+  result: DetectedFieldSlots = {
+    descriptionIds: [],
+    errorIds: [],
+    controlCount: 0,
+    explicitControlIds: [],
+    singleControlHasAriaName: false,
+  }
+): DetectedFieldSlots {
+  React.Children.forEach(node, (child) => {
+    if (!React.isValidElement(child)) {
+      return
+    }
+    if (child.type === Field || child.type === FieldSet) {
+      return
+    }
+    const props = child.props as {
+      id?: string
+      "aria-label"?: string
+      "aria-labelledby"?: string
+      children?: React.ReactNode
+      errors?: Array<{ message?: string } | undefined>
+    }
+    if (child.type === FieldDescription) {
+      result.descriptionIds.push(props.id ?? defaultDescriptionId)
+      return
+    }
+    if (child.type === FieldError) {
+      if (hasFieldErrorContent(props.children, props.errors)) {
+        result.errorIds.push(props.id ?? defaultErrorId)
+      }
+      return
+    }
+    if (isFieldControlElement(child)) {
+      result.controlCount += 1
+      if (hasNonEmptyString(props.id)) {
+        result.explicitControlIds.push(props.id)
+      }
+      if (result.controlCount === 1) {
+        result.singleControlHasAriaName =
+          hasNonEmptyString(props["aria-label"]) ||
+          hasNonEmptyString(props["aria-labelledby"])
+      } else {
+        result.singleControlHasAriaName = false
+      }
+      return
+    }
+    if (props.children) {
+      detectFieldSlots(
+        props.children,
+        defaultDescriptionId,
+        defaultErrorId,
+        result
+      )
+    }
+  })
+  return result
+}
+
 function FieldSet({ className, ...props }: React.ComponentProps<"fieldset">) {
   return (
-    <fieldset
-      data-slot="field-set"
-      className={cn(
-        "flex flex-col gap-4 has-[>[data-slot=checkbox-group]]:gap-3 has-[>[data-slot=radio-group]]:gap-3",
-        className
-      )}
-      {...props}
-    />
+    <FieldContext.Provider value={null}>
+      <fieldset
+        data-slot="field-set"
+        className={cn(
+          "flex flex-col gap-4 has-[>[data-slot=checkbox-group]]:gap-3 has-[>[data-slot=radio-group]]:gap-3",
+          className
+        )}
+        {...props}
+      />
+    </FieldContext.Provider>
   )
 }
 
@@ -72,16 +246,146 @@ const fieldVariants = cva(
 function Field({
   className,
   orientation = "vertical",
+  children,
   ...props
 }: React.ComponentProps<"div"> & VariantProps<typeof fieldVariants>) {
+  const generatedId = React.useId()
+  const defaultControlId = `${generatedId}-control`
+  const descriptionId = `${generatedId}-description`
+  const errorId = `${generatedId}-error`
+
+  const [mountedDescriptionIds, setMountedDescriptionIds] = React.useState<
+    string[]
+  >([])
+  const [mountedErrorIds, setMountedErrorIds] = React.useState<string[]>([])
+  const [mountedExplicitControlIds, setMountedExplicitControlIds] =
+    React.useState<string[]>([])
+
+  const registerDescription = React.useCallback((id: string) => {
+    setMountedDescriptionIds((prev) =>
+      prev.includes(id) ? prev : [...prev, id]
+    )
+    return () => {
+      setMountedDescriptionIds((prev) => prev.filter((item) => item !== id))
+    }
+  }, [])
+
+  const registerError = React.useCallback((id: string) => {
+    setMountedErrorIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
+    return () => {
+      setMountedErrorIds((prev) => prev.filter((item) => item !== id))
+    }
+  }, [])
+
+  const registerExplicitControlId = React.useCallback((id: string) => {
+    setMountedExplicitControlIds((prev) =>
+      prev.includes(id) ? prev : [...prev, id]
+    )
+    return () => {
+      setMountedExplicitControlIds((prev) => prev.filter((item) => item !== id))
+    }
+  }, [])
+
+  const staticSlots = useMemo(
+    () => detectFieldSlots(children, descriptionId, errorId),
+    [children, descriptionId, errorId]
+  )
+
+  const isMultiControl =
+    staticSlots.controlCount > 1 || mountedExplicitControlIds.length > 1
+
+  let explicitControlId: string | undefined
+  if (!isMultiControl) {
+    if (
+      staticSlots.controlCount === 1 &&
+      staticSlots.explicitControlIds.length === 1
+    ) {
+      explicitControlId = staticSlots.explicitControlIds[0]
+    } else if (mountedExplicitControlIds.length === 1) {
+      explicitControlId = mountedExplicitControlIds[0]
+    }
+  }
+
+  let controlId: string | undefined
+  if (!isMultiControl) {
+    if (explicitControlId) {
+      controlId = explicitControlId
+    } else if (
+      !(
+        staticSlots.controlCount === 1 &&
+        staticSlots.singleControlHasAriaName
+      )
+    ) {
+      controlId = defaultControlId
+    }
+  }
+
+  const claimSlot = useMemo(
+    () => ({ owner: null as string | null }),
+    [children]
+  )
+
+  const claimControlId = React.useCallback(
+    (ownerId: string): string | undefined => {
+      if (isMultiControl || !controlId) {
+        return undefined
+      }
+      if (claimSlot.owner === null || claimSlot.owner === ownerId) {
+        claimSlot.owner = ownerId
+        return controlId
+      }
+      return undefined
+    },
+    [claimSlot, controlId, isMultiControl]
+  )
+
+  const activeDescriptionIds =
+    mountedDescriptionIds.length > 0
+      ? mountedDescriptionIds
+      : staticSlots.descriptionIds
+  const activeErrorIds =
+    mountedErrorIds.length > 0 ? mountedErrorIds : staticSlots.errorIds
+  const describedByIds = [...activeDescriptionIds, ...activeErrorIds]
+  const describedBy =
+    describedByIds.length > 0 ? describedByIds.join(" ") : undefined
+
+  const contextValue = useMemo<FieldContextValue>(
+    () => ({
+      controlId,
+      descriptionId,
+      errorId,
+      describedBy,
+      isMultiControl,
+      claimControlId,
+      registerExplicitControlId,
+      registerDescription,
+      registerError,
+    }),
+    [
+      controlId,
+      descriptionId,
+      errorId,
+      describedBy,
+      isMultiControl,
+      claimControlId,
+      registerExplicitControlId,
+      registerDescription,
+      registerError,
+    ]
+  )
+
   return (
-    <div
-      role="group"
-      data-slot="field"
-      data-orientation={orientation}
-      className={cn(fieldVariants({ orientation }), className)}
-      {...props}
-    />
+    <FieldContext.Provider value={contextValue}>
+      <div
+        role="group"
+        data-slot="field"
+        data-orientation={orientation}
+        className={cn(fieldVariants({ orientation }), className)}
+        {...props}
+      >
+        {children}
+      </div>
+    </FieldContext.Provider>
   )
 }
 
@@ -100,11 +404,15 @@ function FieldContent({ className, ...props }: React.ComponentProps<"div">) {
 
 function FieldLabel({
   className,
+  htmlFor,
   ...props
 }: React.ComponentProps<typeof Label>) {
+  const field = useFieldContext()
+
   return (
     <Label
       data-slot="field-label"
+      htmlFor={htmlFor ?? field?.controlId}
       className={cn(
         "group/field-label peer/field-label flex w-fit gap-2 leading-snug group-data-[disabled=true]/field:opacity-50 has-data-checked:border-primary/30 has-data-checked:bg-primary/5 has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border *:data-[slot=field]:p-2.5 dark:has-data-checked:border-primary/20 dark:has-data-checked:bg-primary/10",
         "has-[>[data-slot=field]]:w-full has-[>[data-slot=field]]:flex-col",
@@ -128,9 +436,25 @@ function FieldTitle({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function FieldDescription({ className, ...props }: React.ComponentProps<"p">) {
+function FieldDescription({
+  className,
+  id,
+  ...props
+}: React.ComponentProps<"p">) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.descriptionId
+  const registerDescription = field?.registerDescription
+
+  React.useEffect(() => {
+    if (!registerDescription || !resolvedId) {
+      return
+    }
+    return registerDescription(resolvedId)
+  }, [registerDescription, resolvedId])
+
   return (
     <p
+      id={resolvedId}
       data-slot="field-description"
       className={cn(
         "text-left text-sm leading-normal font-normal text-muted-foreground group-has-data-horizontal/field:text-balance [[data-variant=legend]+&]:-mt-1.5",
@@ -177,10 +501,15 @@ function FieldError({
   className,
   children,
   errors,
+  id,
   ...props
 }: React.ComponentProps<"div"> & {
   errors?: Array<{ message?: string } | undefined>
 }) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.errorId
+  const registerError = field?.registerError
+
   const content = useMemo(() => {
     if (children) {
       return children
@@ -208,12 +537,20 @@ function FieldError({
     )
   }, [children, errors])
 
+  React.useEffect(() => {
+    if (!registerError || !resolvedId || !content) {
+      return
+    }
+    return registerError(resolvedId)
+  }, [registerError, resolvedId, content])
+
   if (!content) {
     return null
   }
 
   return (
     <div
+      id={resolvedId}
       role="alert"
       data-slot="field-error"
       className={cn("text-sm font-normal text-destructive", className)}
@@ -235,4 +572,7 @@ export {
   FieldSet,
   FieldContent,
   FieldTitle,
+  markFieldControl,
+  useFieldContext,
+  useFieldControl,
 }

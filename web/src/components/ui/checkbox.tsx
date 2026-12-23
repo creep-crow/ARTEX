@@ -3,15 +3,38 @@
 import * as React from "react"
 import { Checkbox as CheckboxPrimitive } from "radix-ui"
 
+import { markFieldControl, useFieldControl } from "@/components/ui/field"
+import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 import { CheckIcon, MinusIcon } from "lucide-react"
 
 function Checkbox({
   className,
+  id,
+  "aria-describedby": ariaDescribedBy,
   ...props
 }: React.ComponentProps<typeof CheckboxPrimitive.Root>) {
+  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+    id,
+    "aria-describedby": ariaDescribedBy,
+    "aria-label": props["aria-label"],
+    "aria-labelledby": props["aria-labelledby"],
+  })
+
+  if (
+    process.env.NODE_ENV !== "production" &&
+    !hasAccessibleNameProps({ ...props, id: resolvedId })
+  ) {
+    warnMissingAccessibleName(
+      "Checkbox",
+      'Provide "aria-label", "aria-labelledby", an "id" paired with <Label htmlFor>, or wrap in <Field>.'
+    )
+  }
+
   return (
     <CheckboxPrimitive.Root
+      id={resolvedId}
+      aria-describedby={resolvedDescribedBy}
       data-slot="checkbox"
       className={cn(
         "peer group/checkbox relative inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-[4px] outline-none group-has-disabled/field:opacity-50 disabled:cursor-not-allowed disabled:opacity-50",
@@ -34,5 +57,7 @@ function Checkbox({
     </CheckboxPrimitive.Root>
   )
 }
+
+markFieldControl(Checkbox)
 
 export { Checkbox }

@@ -997,7 +997,13 @@ export default function TrafficPage() {
               </PopoverContent>
             </Popover>
             <div className="relative w-48">
-              <Input placeholder="host…" value={host} onChange={(e) => setHost(e.target.value)} className="h-8" />
+              <Input
+                aria-label="按 Host 筛选"
+                placeholder="host…"
+                value={host}
+                onChange={(e) => setHost(e.target.value)}
+                className="h-8"
+              />
             </div>
             <Button
               variant="destructive"
@@ -1026,6 +1032,7 @@ export default function TrafficPage() {
             <div className="relative max-w-sm flex-1">
               <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
+                aria-label="搜索全部流量（URL / 方法 / 类型 / 状态码）"
                 placeholder="搜索全部（URL / 方法 / 类型 / 状态码…）"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -1087,6 +1094,7 @@ export default function TrafficPage() {
               <span className="shrink-0 pl-0.5 text-xs font-medium text-muted-foreground">高级筛选</span>
               <div className="relative min-w-[200px] flex-1">
                 <Input
+                  aria-label="按响应内容关键词筛选"
                   placeholder="响应内容（正文关键词，≥3字）"
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
@@ -1095,6 +1103,7 @@ export default function TrafficPage() {
               </div>
               <div className="relative w-52">
                 <Input
+                  aria-label="按请求路径筛选"
                   placeholder="路径（如 /api/user/…）"
                   value={path}
                   onChange={(e) => setPath(e.target.value)}
@@ -1119,6 +1128,7 @@ export default function TrafficPage() {
                 <Input
                   type="number"
                   min={0}
+                  aria-label="响应最小字节数"
                   placeholder="最小(B)"
                   value={respMin}
                   onChange={(e) => setRespMin(e.target.value)}
@@ -1128,6 +1138,7 @@ export default function TrafficPage() {
                 <Input
                   type="number"
                   min={0}
+                  aria-label="响应最大字节数"
                   placeholder="最大(B)"
                   value={respMax}
                   onChange={(e) => setRespMax(e.target.value)}

@@ -224,8 +224,11 @@ function ToolEditor({
 
         {/* description */}
         <div className="grid gap-1.5">
-          <Label className="text-muted-foreground text-xs">工具描述（发送给模型）</Label>
+          <Label htmlFor="sys-tool-desc" className="text-muted-foreground text-xs">
+            工具描述（发送给模型）
+          </Label>
           <Textarea
+            id="sys-tool-desc"
             className="font-mono text-xs"
             rows={6}
             value={description}
@@ -237,48 +240,57 @@ function ToolEditor({
         <div className="grid gap-2">
           <Label className="text-muted-foreground text-xs">参数（名称 / 类型 / 必填只读；描述与默认值可改）</Label>
           {rows.length === 0 && <span className="text-muted-foreground text-xs">（无参数）</span>}
-          {rows.map((r, i) => (
-            <div
-              key={(r.parentKey ?? "") + "." + r.name}
-              className={
-                r.parentKey ? "border-l-2 border-muted ml-3 pl-3 grid gap-2 py-2" : "grid gap-2 rounded-md border p-3"
-              }
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                {r.parentKey && <span className="text-muted-foreground font-mono text-[10px]">↳</span>}
-                <span className="font-mono text-sm">{r.name}</span>
-                <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                  {r.type || "?"}
-                </Badge>
-                {r.required && (
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                    必填
+          {rows.map((r, i) => {
+            const paramKey = `${r.parentKey ?? "root"}-${r.name}-${i}`;
+            return (
+              <div
+                key={(r.parentKey ?? "") + "." + r.name}
+                className={
+                  r.parentKey ? "border-l-2 border-muted ml-3 pl-3 grid gap-2 py-2" : "grid gap-2 rounded-md border p-3"
+                }
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {r.parentKey && <span className="text-muted-foreground font-mono text-[10px]">↳</span>}
+                  <span className="font-mono text-sm">{r.name}</span>
+                  <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                    {r.type || "?"}
                   </Badge>
-                )}
-                {r.parentKey && <span className="text-muted-foreground text-[10px]">items 子字段</span>}
-              </div>
-              <div className="grid gap-2">
-                <div className="grid gap-1">
-                  <Label className="text-muted-foreground text-[11px]">描述</Label>
-                  <Input
-                    className="text-xs"
-                    value={r.description}
-                    onChange={(e) => setRow(i, { description: e.target.value })}
-                  />
+                  {r.required && (
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      必填
+                    </Badge>
+                  )}
+                  {r.parentKey && <span className="text-muted-foreground text-[10px]">items 子字段</span>}
                 </div>
-                <div className="grid gap-1">
-                  <Label className="text-muted-foreground text-[11px]">默认值</Label>
-                  <Input
-                    className="text-xs"
-                    placeholder={r.scalar ? "（空=无默认）" : "仅标量支持"}
-                    disabled={!r.scalar}
-                    value={r.defaultStr}
-                    onChange={(e) => setRow(i, { defaultStr: e.target.value })}
-                  />
+                <div className="grid gap-2">
+                  <div className="grid gap-1">
+                    <Label htmlFor={`param-desc-${paramKey}`} className="text-muted-foreground text-[11px]">
+                      描述
+                    </Label>
+                    <Input
+                      id={`param-desc-${paramKey}`}
+                      className="text-xs"
+                      value={r.description}
+                      onChange={(e) => setRow(i, { description: e.target.value })}
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label htmlFor={`param-default-${paramKey}`} className="text-muted-foreground text-[11px]">
+                      默认值
+                    </Label>
+                    <Input
+                      id={`param-default-${paramKey}`}
+                      className="text-xs"
+                      placeholder={r.scalar ? "（空=无默认）" : "仅标量支持"}
+                      disabled={!r.scalar}
+                      value={r.defaultStr}
+                      onChange={(e) => setRow(i, { defaultStr: e.target.value })}
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -402,6 +414,7 @@ export default function ToolsPage() {
         <div className="relative w-64">
           <SearchIcon className="text-muted-foreground absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2" />
           <Input
+            aria-label="搜索工具名、描述或 Agent"
             className="h-8 pl-8 text-sm"
             placeholder="搜索工具名、描述、Agent…"
             value={query}
@@ -751,8 +764,11 @@ function CustomToolDialog({
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
           <div className="grid gap-1.5">
-            <Label className="text-xs">Key</Label>
+            <Label htmlFor="tool-form-key" className="text-xs">
+              Key
+            </Label>
             <Input
+              id="tool-form-key"
               className="font-mono"
               placeholder="如 nmap_scan"
               value={key}
@@ -761,14 +777,23 @@ function CustomToolDialog({
             />
           </div>
           <div className="grid gap-1.5">
-            <Label className="text-xs">描述(发给模型)</Label>
-            <Textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+            <Label htmlFor="tool-form-desc" className="text-xs">
+              描述(发给模型)
+            </Label>
+            <Textarea
+              id="tool-form-desc"
+              rows={2}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
           </div>
 
           <div className="grid gap-1.5">
-            <Label className="text-xs">类型</Label>
+            <Label htmlFor="tool-form-kind" className="text-xs">
+              类型
+            </Label>
             <Select value={kind} onValueChange={(v) => setKind(v as "shell" | "command" | "script" | "http")}>
-              <SelectTrigger className="w-56">
+              <SelectTrigger id="tool-form-kind" className="w-56">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -788,10 +813,11 @@ function CustomToolDialog({
 
           {kind === "command" && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">
+              <Label htmlFor="tool-form-command" className="text-xs">
                 命令模板（占位符 {"{param}"}，如 nmap -p {"{ports}"} {"{target}"}）
               </Label>
               <Textarea
+                id="tool-form-command"
                 className="font-mono text-xs"
                 rows={2}
                 value={ex.command}
@@ -801,8 +827,11 @@ function CustomToolDialog({
           )}
           {kind === "script" && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">Python 正文（参数走 stdin JSON / os.environ["TOOL_X"]）</Label>
+              <Label htmlFor="tool-form-code" className="text-xs">
+                Python 正文（参数走 stdin JSON / os.environ["TOOL_X"]）
+              </Label>
               <Textarea
+                id="tool-form-code"
                 className="font-mono text-xs"
                 rows={10}
                 value={ex.code}
@@ -815,16 +844,22 @@ function CustomToolDialog({
             <div className="grid gap-2">
               <div className="flex gap-2">
                 <div className="grid gap-1.5">
-                  <Label className="text-xs">Method</Label>
+                  <Label htmlFor="tool-form-http-method" className="text-xs">
+                    Method
+                  </Label>
                   <Input
+                    id="tool-form-http-method"
                     className="w-24"
                     value={ex.method}
                     onChange={(e) => setEx({ ...ex, method: e.target.value })}
                   />
                 </div>
                 <div className="grid flex-1 gap-1.5">
-                  <Label className="text-xs">URL（可含 {"{param}"}）</Label>
+                  <Label htmlFor="tool-form-http-url" className="text-xs">
+                    URL（可含 {"{param}"}）
+                  </Label>
                   <Input
+                    id="tool-form-http-url"
                     className="font-mono text-xs"
                     value={ex.url}
                     onChange={(e) => setEx({ ...ex, url: e.target.value })}
@@ -832,8 +867,11 @@ function CustomToolDialog({
                 </div>
               </div>
               <div className="grid gap-1.5">
-                <Label className="text-xs">Headers（JSON，可含 {"{param}"}）</Label>
+                <Label htmlFor="tool-form-http-headers" className="text-xs">
+                  Headers（JSON，可含 {"{param}"}）
+                </Label>
                 <Textarea
+                  id="tool-form-http-headers"
                   className="font-mono text-xs"
                   rows={2}
                   value={ex.headers}
@@ -842,8 +880,11 @@ function CustomToolDialog({
                 />
               </div>
               <div className="grid gap-1.5">
-                <Label className="text-xs">Body（可含 {"{param}"}）</Label>
+                <Label htmlFor="tool-form-http-body" className="text-xs">
+                  Body（可含 {"{param}"}）
+                </Label>
                 <Textarea
+                  id="tool-form-http-body"
                   className="font-mono text-xs"
                   rows={2}
                   value={ex.body}
@@ -852,8 +893,11 @@ function CustomToolDialog({
               </div>
               <div className="flex items-center gap-4">
                 <div className="grid gap-1.5">
-                  <Label className="text-xs">代理 URL（空=直连）</Label>
+                  <Label htmlFor="tool-form-http-proxy" className="text-xs">
+                    代理 URL（空=直连）
+                  </Label>
                   <Input
+                    id="tool-form-http-proxy"
                     className="font-mono text-xs w-56"
                     value={ex.proxy}
                     onChange={(e) => setEx({ ...ex, proxy: e.target.value })}
@@ -874,8 +918,11 @@ function CustomToolDialog({
           {kind !== "shell" && (
             <div className="flex items-center gap-3">
               <div className="grid gap-1.5">
-                <Label className="text-xs">超时(ms，空=默认)</Label>
+                <Label htmlFor="tool-form-timeout-ms" className="text-xs">
+                  超时(ms，空=默认)
+                </Label>
                 <Input
+                  id="tool-form-timeout-ms"
                   type="number"
                   className="w-32"
                   value={ex.timeout_ms}
@@ -887,11 +934,12 @@ function CustomToolDialog({
 
           {kind !== "shell" && (
             <div className="grid gap-1.5">
-              <Label className="text-xs">
+              <Label htmlFor="tool-form-schema" className="text-xs">
                 参数 JSON Schema
                 {kind === "http" ? "（http 工具必填，需含 properties）" : "（留空 = 自动给 {args} 薄壳）"}
               </Label>
               <Textarea
+                id="tool-form-schema"
                 className="font-mono text-xs"
                 rows={4}
                 value={schemaText}
@@ -934,8 +982,11 @@ function CustomToolDialog({
 
           {kind !== "shell" && (
             <div className="grid gap-1.5 rounded-md border p-3">
-              <Label className="text-xs font-medium">测试运行（用当前表单，不会保存）</Label>
+              <Label htmlFor="tool-form-test-params" className="text-xs font-medium">
+                测试运行（用当前表单，不会保存）
+              </Label>
               <Textarea
+                id="tool-form-test-params"
                 className="font-mono text-xs"
                 rows={2}
                 value={paramsText}
