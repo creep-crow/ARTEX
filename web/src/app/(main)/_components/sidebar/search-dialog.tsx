@@ -17,6 +17,7 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import type { NavMainItem } from "@/navigation/sidebar/sidebar-items";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 
@@ -67,8 +68,6 @@ function getAvailableItems(items: SearchItem[]) {
   return items.filter((item) => !item.disabled && !item.url.includes("coming-soon"));
 }
 
-const recommendations = getAvailableItems(searchItems);
-
 function groupBy(items: SearchItem[]) {
   const groups = [...new Set(items.map((item) => item.group))];
   return groups.map((group) => ({
@@ -78,9 +77,17 @@ function groupBy(items: SearchItem[]) {
 }
 
 export function SearchDialog() {
+  const { can } = useCurrentUser();
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const router = useRouter();
+
+  const canManageUsers = can("users.manage");
+  const visibleSearchItems = React.useMemo(
+    () => searchItems.filter((item) => item.id !== "users" || canManageUsers),
+    [canManageUsers],
+  );
+  const recommendations = React.useMemo(() => getAvailableItems(visibleSearchItems), [visibleSearchItems]);
 
   React.useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -148,7 +155,7 @@ export function SearchDialog() {
           <CommandInput placeholder="搜索功能页面或系统配置…" value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>未找到匹配页面</CommandEmpty>
-            {query ? renderGroups(searchItems) : renderGroups(recommendations)}
+            {query ? renderGroups(visibleSearchItems) : renderGroups(recommendations)}
           </CommandList>
         </Command>
       </CommandDialog>

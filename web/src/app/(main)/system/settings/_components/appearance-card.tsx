@@ -32,7 +32,7 @@ const THEME_PRESET_LABELS: Record<ThemePreset, string> = {
   tangerine: "Tangerine",
 };
 
-export function AppearanceCard() {
+export function AppearanceCard({ className }: { className?: string } = {}) {
   const baseId = useId();
   const themePresetId = `${baseId}-theme-preset`;
   const fontId = `${baseId}-font`;
@@ -117,7 +117,7 @@ export function AppearanceCard() {
   };
 
   return (
-    <Card className="mb-4 break-inside-avoid md:mb-6">
+    <Card className={className ?? "mb-4 break-inside-avoid md:mb-6"}>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <PaletteIcon className="size-4" aria-hidden="true" />

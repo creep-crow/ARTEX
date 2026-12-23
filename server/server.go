@@ -133,6 +133,9 @@ type Server struct {
 	// Export/archive redaction opt-out policy (disabled by default) and audit log mutex.
 	allowUnredactedExports bool
 	auditMu                sync.Mutex
+
+	apiRouterMu sync.RWMutex
+	apiRouter   *rbacRouter
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -1002,8 +1005,28 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	return rr
 }
 
+func (s *Server) capabilitiesForRole(role string) map[string]bool {
+	s.apiRouterMu.RLock()
+	rr := s.apiRouter
+	s.apiRouterMu.RUnlock()
+	if rr == nil {
+		rr = s.buildAPIRouter()
+		s.apiRouterMu.Lock()
+		if s.apiRouter == nil {
+			s.apiRouter = rr
+		} else {
+			rr = s.apiRouter
+		}
+		s.apiRouterMu.Unlock()
+	}
+	return rr.Capabilities(role)
+}
+
 func (s *Server) Handler() http.Handler {
 	rr := s.buildAPIRouter()
+	s.apiRouterMu.Lock()
+	s.apiRouter = rr
+	s.apiRouterMu.Unlock()
 	// /api/* goes through CORS + JWT + deny-by-default RBAC; everything else is
 	// served by the embedded frontend (public — auth is enforced on the API).
 	api := cors(s.requireAuth(rr))

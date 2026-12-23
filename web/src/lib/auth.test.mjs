@@ -1,4 +1,4 @@
-import { auth, clearLegacyStoredToken } from "./auth.ts";
+import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -320,4 +320,109 @@ test("upgrade load and logout succeed cleanly when browser disables localStorage
     if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;
     auth.clearCachedUser();
   }
+});
+
+test("fetchCurrentUser stores capability manifest and hasCapability denies by default", async () => {
+  const origFetch = globalThis.fetch;
+  const origMock = process.env.NEXT_PUBLIC_MOCK;
+  delete process.env.NEXT_PUBLIC_MOCK;
+  auth.clearCachedUser();
+
+  let meCalls = 0;
+  globalThis.fetch = async (input) => {
+    meCalls += 1;
+    assert.equal(input, "/api/auth/me");
+    return new Response(
+      JSON.stringify({
+        authenticated: true,
+        user: {
+          id: "usr-op-1",
+          username: "op.one",
+          display_name: "Operator One",
+          email: "op@example.invalid",
+          role: "operator",
+        },
+        capabilities: {
+          "settings.write": false,
+          "updates.read": false,
+          "users.manage": false,
+          "traffic.rewrite_rules.write": false,
+          "governance.audit.read": false,
+          "tasks.write": true,
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  try {
+    // Deny by default before hydration / when loading or missing capabilities
+    assert.equal(hasCapability(null, "settings.write"), false);
+    assert.equal(hasCapability({ id: "", capabilities: { "settings.write": true } }, "settings.write"), false);
+    assert.equal(hasCapability(SAMPLE_USER, "settings.write"), false);
+
+    // setCachedUser without capabilities should still trigger /api/auth/me on fetchCurrentUser()
+    auth.setCachedUser(SAMPLE_USER);
+    const hydrated = await auth.fetchCurrentUser();
+    assert.equal(meCalls, 1);
+    assert.equal(hydrated?.role, "operator");
+    assert.equal(hasCapability(hydrated, "tasks.write"), true);
+    assert.equal(hasCapability(hydrated, "settings.write"), false);
+    assert.equal(hasCapability(hydrated, "updates.read"), false);
+    assert.equal(hasCapability(hydrated, "governance.audit.read"), false);
+
+    // Subsequent fetchCurrentUser() uses cached user with capabilities without refetching
+    const cachedAgain = await auth.fetchCurrentUser();
+    assert.equal(meCalls, 1);
+    assert.equal(cachedAgain?.id, "usr-op-1");
+
+    assert.equal(formatRoleLabel("admin"), "管理员 (admin)");
+    assert.equal(formatRoleLabel("operator"), "运维 (operator)");
+    assert.equal(formatRoleLabel("reviewer"), "审阅者 (reviewer)");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;
+    auth.clearCachedUser();
+  }
+});
+
+test("navigation, update checks, settings, rewrite rules, and policy audit log enforce capability guards", () => {
+  const sidebarSource = readFileSync(
+    new URL("../app/(main)/_components/sidebar/app-sidebar.tsx", import.meta.url),
+    "utf8",
+  );
+  const searchSource = readFileSync(
+    new URL("../app/(main)/_components/sidebar/search-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  const updateBadgeSource = readFileSync(
+    new URL("../app/(main)/_components/update-badge.tsx", import.meta.url),
+    "utf8",
+  );
+  const updateCardSource = readFileSync(
+    new URL("../app/(main)/system/settings/_components/update-card.tsx", import.meta.url),
+    "utf8",
+  );
+  const settingsSource = readFileSync(new URL("../app/(main)/system/settings/page.tsx", import.meta.url), "utf8");
+  const rulesPanelSource = readFileSync(
+    new URL("../components/match-replace-rules-panel.tsx", import.meta.url),
+    "utf8",
+  );
+  const auditPanelSource = readFileSync(
+    new URL("../components/governance/policy-audit-log.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(sidebarSource, /can\("users\.manage"\)/);
+  assert.match(searchSource, /can\("users\.manage"\)/);
+  assert.match(updateBadgeSource, /can\("updates\.read"\)/);
+  assert.match(updateCardSource, /can\("updates\.read"\)/);
+  assert.match(updateCardSource, /can\("updates\.write"\)/);
+  assert.match(settingsSource, /can\("settings\.write"\)/);
+  assert.match(settingsSource, /PermissionNotice/);
+  assert.match(rulesPanelSource, /PermissionNotice/);
+  assert.match(rulesPanelSource, /canManage = false/);
+  assert.match(auditPanelSource, /RequirePermission/);
+  assert.match(auditPanelSource, /capability="governance\.audit\.read"/);
+  assert.match(auditPanelSource, /PermissionNotice/);
 });
