@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PermissionNotice, RequirePermission } from "@/components/permissions/permission-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -20,7 +21,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { createLatestRequestRunner, localDateRangeToUtcBounds } from "@/lib/policy-audit-log";
 import type { GovernanceAuditEvent, GovernanceAuditFilter } from "@/lib/types";
 
@@ -98,6 +101,30 @@ function computeChangedKeys(before: unknown, after: unknown): string[] {
 }
 
 export function PolicyAuditLogPanel({ defaultResourceType = "" }: { defaultResourceType?: string }) {
+  const { role } = useCurrentUser();
+
+  return (
+    <RequirePermission
+      capability="governance.audit.read"
+      loadingFallback={
+        <Card>
+          <CardContent className="p-6 text-muted-foreground text-sm">正在校验权限…</CardContent>
+        </Card>
+      }
+      fallback={
+        <PermissionNotice
+          variant="empty"
+          title="策略审计日志权限受限"
+          description={`查看治理策略审计日志需要审阅者 (reviewer) 或管理员 (admin) 权限，当前角色为${formatRoleLabel(role)}。`}
+        />
+      }
+    >
+      <PolicyAuditLogContent defaultResourceType={defaultResourceType} />
+    </RequirePermission>
+  );
+}
+
+function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceType?: string }) {
   const [events, setEvents] = React.useState<GovernanceAuditEvent[]>([]);
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);

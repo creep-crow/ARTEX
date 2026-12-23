@@ -756,3 +756,165 @@ func TestAuthMigratePreservesDBReadError(t *testing.T) {
 		t.Fatalf("POST /api/auth/migrate masked read error as ErrMigrationNotNeeded: body=%s", rec.Body.String())
 	}
 }
+
+func TestCapabilitySpecsReferenceRegisteredRoutes(t *testing.T) {
+	s := &Server{}
+	rr := s.buildAPIRouter()
+	policies := rr.RoutePolicies()
+
+	for capName, patterns := range CapabilityPatterns() {
+		if len(patterns) == 0 {
+			t.Fatalf("capability %q has no backing route patterns", capName)
+		}
+		for _, pattern := range patterns {
+			if _, ok := policies[pattern]; !ok {
+				t.Fatalf("capability %q references unregistered route pattern %q", capName, pattern)
+			}
+		}
+	}
+}
+
+func TestCapabilityManifestDerivedFromRBACRouter(t *testing.T) {
+	s := &Server{}
+	rr := s.buildAPIRouter()
+
+	wantByRole := map[string]map[string]bool{
+		db.RoleAdmin: {
+			"settings.write":              true,
+			"updates.read":                true,
+			"updates.write":               true,
+			"users.manage":                true,
+			"traffic.rewrite_rules.write": true,
+			"governance.audit.read":       true,
+			"governance.approvals.decide": true,
+			"governance.rules.write":      true,
+			"tasks.write":                 true,
+			"tasks.rewrite_rules.write":   true,
+			"assets.write":                true,
+			"findings.write":              true,
+			"traffic.presets.write":       true,
+			"traffic.delete":              true,
+			"traffic.delete_all":          true,
+		},
+		db.RoleOperator: {
+			"settings.write":              false,
+			"updates.read":                false,
+			"updates.write":               false,
+			"users.manage":                false,
+			"traffic.rewrite_rules.write": false,
+			"governance.audit.read":       false,
+			"governance.approvals.decide": false,
+			"governance.rules.write":      false,
+			"tasks.write":                 true,
+			"tasks.rewrite_rules.write":   true,
+			"assets.write":                true,
+			"findings.write":              true,
+			"traffic.presets.write":       true,
+			"traffic.delete":              true,
+			"traffic.delete_all":          false,
+		},
+		db.RoleReviewer: {
+			"settings.write":              false,
+			"updates.read":                false,
+			"updates.write":               false,
+			"users.manage":                false,
+			"traffic.rewrite_rules.write": false,
+			"governance.audit.read":       true,
+			"governance.approvals.decide": true,
+			"governance.rules.write":      false,
+			"tasks.write":                 false,
+			"tasks.rewrite_rules.write":   false,
+			"assets.write":                false,
+			"findings.write":              false,
+			"traffic.presets.write":       false,
+			"traffic.delete":              false,
+			"traffic.delete_all":          false,
+		},
+	}
+
+	for role, want := range wantByRole {
+		got := rr.Capabilities(role)
+		if len(got) != len(want) {
+			t.Fatalf("role %q capabilities len = %d, want %d (got=%v)", role, len(got), len(want), got)
+		}
+		for capName, wantVal := range want {
+			if got[capName] != wantVal {
+				t.Errorf("role %q capability %q = %v, want %v", role, capName, got[capName], wantVal)
+			}
+		}
+	}
+
+	// Mutating a route policy on rbacRouter must automatically update Capabilities(role).
+	rr.routePolicies["GET /api/update/check"][db.RoleOperator] = true
+	if !rr.Capabilities(db.RoleOperator)["updates.read"] {
+		t.Fatalf("expected updates.read to become true for operator after policy update")
+	}
+
+	// Unknown roles must deny all capabilities.
+	for capName, allowed := range rr.Capabilities("unknown") {
+		if allowed {
+			t.Fatalf("unknown role unexpectedly granted capability %q", capName)
+		}
+	}
+}
+
+func TestAuthMeReturnsCapabilitiesForAllRoles(t *testing.T) {
+	s := &Server{}
+	rr := s.buildAPIRouter()
+	s.apiRouter = rr
+
+	cases := []struct {
+		role     string
+		expected map[string]bool
+	}{
+		{role: db.RoleAdmin, expected: rr.Capabilities(db.RoleAdmin)},
+		{role: db.RoleOperator, expected: rr.Capabilities(db.RoleOperator)},
+		{role: db.RoleReviewer, expected: rr.Capabilities(db.RoleReviewer)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.role, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "/api/auth/me", nil)
+			req = req.WithContext(withActor(req.Context(), Actor{
+				ID:          "usr-" + tc.role,
+				Username:    tc.role + "_user",
+				Email:       tc.role + "@example.invalid",
+				DisplayName: tc.role,
+				Role:        tc.role,
+				SessionID:   "ses-" + tc.role,
+			}))
+			rec := httptest.NewRecorder()
+			s.authMe(rec, req)
+			if rec.Code != 200 {
+				t.Fatalf("GET /api/auth/me (%s) = %d, want 200; body=%s", tc.role, rec.Code, rec.Body.String())
+			}
+
+			var body struct {
+				Authenticated bool            `json:"authenticated"`
+				SessionID     string          `json:"session_id"`
+				User          map[string]any  `json:"user"`
+				Capabilities  map[string]bool `json:"capabilities"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal /api/auth/me response: %v", err)
+			}
+			if !body.Authenticated {
+				t.Fatalf("authenticated = false, want true")
+			}
+			if body.SessionID != "ses-"+tc.role {
+				t.Fatalf("session_id = %q, want %q", body.SessionID, "ses-"+tc.role)
+			}
+			if body.User["role"] != tc.role {
+				t.Fatalf("user.role = %v, want %q", body.User["role"], tc.role)
+			}
+			if len(body.Capabilities) != len(tc.expected) {
+				t.Fatalf("capabilities len = %d, want %d", len(body.Capabilities), len(tc.expected))
+			}
+			for capName, wantVal := range tc.expected {
+				if body.Capabilities[capName] != wantVal {
+					t.Errorf("role %q capability %q = %v, want %v", tc.role, capName, body.Capabilities[capName], wantVal)
+				}
+			}
+		})
+	}
+}

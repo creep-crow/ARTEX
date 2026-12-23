@@ -17,15 +17,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api, sseUrl } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import type { UpdateCheck, UpdateProgress } from "@/lib/types";
 import { createUpdateLifecycle, type UpdateStreamLike } from "@/lib/update-lifecycle";
 
 export function UpdateCard() {
+  const { can, loading: userLoading } = useCurrentUser();
+  const canReadUpdates = !userLoading && can("updates.read");
+  const canWriteUpdates = !userLoading && can("updates.write");
   const confirm = useConfirm();
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
-  const [checking, setChecking] = React.useState(true);
+  const [checking, setChecking] = React.useState(false);
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
   // 与 progress 分开：暂存完成后进程就没了，SSE 会断，此时要切到轮询 /api/health。
   const [restarting, setRestarting] = React.useState(false);
@@ -69,6 +73,7 @@ export function UpdateCard() {
   // 用户手动点「检查更新」则强制回源，否则刚发布的版本要等缓存过期才看得到。
   const check = React.useCallback(
     (quiet = false) => {
+      if (!canReadUpdates) return;
       setChecking(true);
       api
         .checkUpdate(!quiet)
@@ -92,12 +97,16 @@ export function UpdateCard() {
           if (mountedRef.current) setChecking(false);
         });
     },
-    [lifecycle],
+    [canReadUpdates, lifecycle],
   );
 
   React.useEffect(() => {
+    if (!canReadUpdates) {
+      setChecking(false);
+      return;
+    }
     check(true);
-  }, [check]);
+  }, [canReadUpdates, check]);
 
   const doUpdate = async () => {
     if (!info) return;
@@ -139,6 +148,10 @@ export function UpdateCard() {
   // 时长不可知的阶段，进度条填满并加个脉冲动画表示"在忙但说不准还要多久"。
   const downloading = !restarting && phase === "downloading";
   const pct = downloading ? Math.max(progress?.percent ?? 0, 0) : 100;
+
+  if (!canReadUpdates) {
+    return null;
+  }
 
   return (
     // 设置页是多列瀑布流布局，卡片自己负责行间距并禁止跨列断开（见 page.tsx 的注释）。
@@ -253,13 +266,18 @@ export function UpdateCard() {
           <Button
             size="sm"
             onClick={() => void doUpdate()}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            disabled={!canWriteUpdates || busy || restarting || !info?.has_update || info?.asset_available === false}
           >
             <DownloadIcon className="size-4" />
             {info?.has_update ? `更新到 ${info.latest}` : "立即更新"}
           </Button>
           {info?.has_backup && (
-            <Button variant="ghost" size="sm" onClick={() => void doRollback()} disabled={busy || restarting}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void doRollback()}
+              disabled={!canWriteUpdates || busy || restarting}
+            >
               <RotateCcwIcon className="size-4" />
               回滚到上一版本
             </Button>
