@@ -7,6 +7,7 @@ import { toast } from "sonner";
 
 import { PolicyAuditLogPanel } from "@/components/governance/policy-audit-log";
 import { ChangeReasonDialog } from "@/components/governance/reason-dialog";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -20,7 +21,10 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import type { AssetInterceptKind, AssetInterceptRule } from "@/lib/types";
 
 // ---- kind 元信息 ----
@@ -78,6 +82,8 @@ type PendingAction =
 // ---- page ----
 
 export default function AssetInterceptPage() {
+  const { role } = useCurrentUser();
+  const { canManageGlobalRules, canViewGovernanceAudit, loaded: capabilitiesLoaded } = useGovernanceCapabilities();
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
@@ -106,19 +112,21 @@ export default function AssetInterceptPage() {
   }
 
   function openNew() {
+    if (!canManageGlobalRules) return;
     setEditing(null);
     setForm(defaultForm());
     setOpen(true);
   }
 
   function openEdit(rule: AssetInterceptRule) {
-    if (rule.status === "revoked") return;
+    if (!canManageGlobalRules || rule.status === "revoked") return;
     setEditing(rule);
     setForm({ enabled: rule.enabled, kind: rule.kind, pattern: rule.pattern, note: rule.note, reason: "" });
     setOpen(true);
   }
 
   async function handleSave() {
+    if (!canManageGlobalRules) return;
     const err = frontValidate(form);
     if (err) {
       toast.error(err);
@@ -150,7 +158,7 @@ export default function AssetInterceptPage() {
   }
 
   async function handleConfirmPendingAction(reason: string) {
-    if (!pendingAction) return;
+    if (!canManageGlobalRules || !pendingAction) return;
     setActionSubmitting(true);
     try {
       if (pendingAction.type === "revoke") {
@@ -184,13 +192,22 @@ export default function AssetInterceptPage() {
         </div>
       </div>
 
+      {capabilitiesLoaded && !canManageGlobalRules ? (
+        <PermissionNotice
+          title="全局资产拦截策略只读"
+          description={`创建、编辑、启停或撤销全局资产拦截规则仅限管理员 (admin)，当前角色为${formatRoleLabel(role)}。`}
+        />
+      ) : null}
+
       <Tabs defaultValue="rules" className="flex-1">
         <TabsList>
           <TabsTrigger value="rules">资产拦截规则</TabsTrigger>
-          <TabsTrigger value="audit" className="gap-1.5">
-            <HistoryIcon className="h-3.5 w-3.5" />
-            策略审计日志
-          </TabsTrigger>
+          {canViewGovernanceAudit ? (
+            <TabsTrigger value="audit" className="gap-1.5">
+              <HistoryIcon className="h-3.5 w-3.5" />
+              策略审计日志
+            </TabsTrigger>
+          ) : null}
         </TabsList>
 
         <TabsContent value="rules" className="mt-4 flex flex-col gap-4">
@@ -199,10 +216,12 @@ export default function AssetInterceptPage() {
               支持全等与模糊匹配的域名 / IP / URL，以及 CIDR 网段；默认内置保护政府（.gov / .gov.cn）与教育（.edu /
               .edu.cn）域名，内置规则不可物理删除，停用或撤销须提供显式原因
             </p>
-            <Button onClick={openNew} size="sm" className="shrink-0">
-              <PlusIcon className="h-4 w-4" />
-              新建规则
-            </Button>
+            {canManageGlobalRules ? (
+              <Button onClick={openNew} size="sm" className="shrink-0">
+                <PlusIcon className="h-4 w-4" />
+                新建规则
+              </Button>
+            ) : null}
           </div>
 
           <Card>
@@ -213,10 +232,12 @@ export default function AssetInterceptPage() {
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
                   <BanIcon className="h-8 w-8 text-muted-foreground/40" />
                   <p className="text-sm text-muted-foreground">暂无资产拦截规则</p>
-                  <Button size="sm" variant="outline" onClick={openNew}>
-                    <PlusIcon className="h-4 w-4" />
-                    新建第一条规则
-                  </Button>
+                  {canManageGlobalRules ? (
+                    <Button size="sm" variant="outline" onClick={openNew}>
+                      <PlusIcon className="h-4 w-4" />
+                      新建第一条规则
+                    </Button>
+                  ) : null}
                 </div>
               ) : (
                 <Table>
@@ -227,7 +248,7 @@ export default function AssetInterceptPage() {
                       <TableHead>备注 / 状态</TableHead>
                       <TableHead className="w-[84px] text-center">生命周期</TableHead>
                       <TableHead className="w-[64px] text-center">启用</TableHead>
-                      <TableHead className="w-[88px]" />
+                      {canManageGlobalRules ? <TableHead className="w-[88px]" /> : null}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -282,37 +303,47 @@ export default function AssetInterceptPage() {
                             )}
                           </TableCell>
                           <TableCell className="text-center">
-                            <Switch
-                              aria-label={`启用资产规则：${rule.pattern}`}
-                              checked={rule.enabled && !isRevoked}
-                              disabled={isRevoked}
-                              onCheckedChange={(next) => setPendingAction({ type: "toggle", rule, nextEnabled: next })}
-                            />
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex items-center justify-end gap-0.5">
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                className="h-7 w-7"
+                            {canManageGlobalRules ? (
+                              <Switch
+                                aria-label={`启用资产规则：${rule.pattern}`}
+                                checked={rule.enabled && !isRevoked}
                                 disabled={isRevoked}
-                                title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
-                                onClick={() => openEdit(rule)}
-                              >
-                                <PencilIcon className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                className="h-7 w-7 text-destructive hover:text-destructive"
-                                disabled={isRevoked}
-                                title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
-                                onClick={() => setPendingAction({ type: "revoke", rule })}
-                              >
-                                <ArchiveXIcon className="h-3.5 w-3.5" />
-                              </Button>
-                            </div>
+                                onCheckedChange={(next) =>
+                                  setPendingAction({ type: "toggle", rule, nextEnabled: next })
+                                }
+                              />
+                            ) : (
+                              <Badge variant="outline" className="text-[10px]">
+                                {rule.enabled && !isRevoked ? "已启用" : "已停用"}
+                              </Badge>
+                            )}
                           </TableCell>
+                          {canManageGlobalRules ? (
+                            <TableCell>
+                              <div className="flex items-center justify-end gap-0.5">
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7"
+                                  disabled={isRevoked}
+                                  title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
+                                  onClick={() => openEdit(rule)}
+                                >
+                                  <PencilIcon className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7 text-destructive hover:text-destructive"
+                                  disabled={isRevoked}
+                                  title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
+                                  onClick={() => setPendingAction({ type: "revoke", rule })}
+                                >
+                                  <ArchiveXIcon className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          ) : null}
                         </TableRow>
                       );
                     })}
@@ -323,145 +354,151 @@ export default function AssetInterceptPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="audit" className="mt-4">
-          <PolicyAuditLogPanel defaultResourceType="asset_intercept_rule" />
-        </TabsContent>
+        {canViewGovernanceAudit ? (
+          <TabsContent value="audit" className="mt-4">
+            <PolicyAuditLogPanel defaultResourceType="asset_intercept_rule" />
+          </TabsContent>
+        ) : null}
       </Tabs>
 
       {/* editor sheet */}
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
-          <SheetHeader className="border-b px-6 py-4">
-            <SheetTitle>{editing ? "编辑资产拦截规则" : "新建资产拦截规则"}</SheetTitle>
-            <SheetDescription className="text-xs">
-              命中此规则的目标资产会被全局拦截，变更将写入策略审计日志
-            </SheetDescription>
-          </SheetHeader>
+      {canManageGlobalRules ? (
+        <Sheet open={open} onOpenChange={setOpen}>
+          <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
+            <SheetHeader className="border-b px-6 py-4">
+              <SheetTitle>{editing ? "编辑资产拦截规则" : "新建资产拦截规则"}</SheetTitle>
+              <SheetDescription className="text-xs">
+                命中此规则的目标资产会被全局拦截，变更将写入策略审计日志
+              </SheetDescription>
+            </SheetHeader>
 
-          <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field className="gap-1.5">
-              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
-              <Select value={form.kind} onValueChange={(v) => set({ kind: v as AssetInterceptKind })}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {KIND_GROUPS.map((g) => (
-                    <React.Fragment key={g}>
-                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                        {g}
-                      </div>
-                      {KIND_OPTIONS.filter((o) => o.group === g).map((o) => (
-                        <SelectItem key={o.value} value={o.value}>
-                          {o.label}
-                        </SelectItem>
-                      ))}
-                    </React.Fragment>
-                  ))}
-                </SelectContent>
-              </Select>
-            </Field>
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
+              <Field className="gap-1.5">
+                <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
+                <Select value={form.kind} onValueChange={(v) => set({ kind: v as AssetInterceptKind })}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {KIND_GROUPS.map((g) => (
+                      <React.Fragment key={g}>
+                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                          {g}
+                        </div>
+                        {KIND_OPTIONS.filter((o) => o.group === g).map((o) => (
+                          <SelectItem key={o.value} value={o.value}>
+                            {o.label}
+                          </SelectItem>
+                        ))}
+                      </React.Fragment>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
 
-            <Field className="gap-1.5">
-              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
-                匹配内容
-                <span className="ml-1 text-destructive" aria-hidden="true">
-                  *
-                </span>
-              </FieldLabel>
-              <Input
-                placeholder={placeholder}
-                value={form.pattern}
-                onChange={(e) => set({ pattern: e.target.value })}
-              />
-              <FieldDescription className="text-[11px]">
-                {form.kind === "cidr"
-                  ? "CIDR 网段，形如 192.168.0.0/16"
-                  : form.kind.startsWith("fuzzy_")
-                    ? "模糊匹配：目标包含此内容即命中"
-                    : "全等匹配：目标需与此内容完全一致"}
-              </FieldDescription>
-            </Field>
+              <Field className="gap-1.5">
+                <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
+                  匹配内容
+                  <span className="ml-1 text-destructive" aria-hidden="true">
+                    *
+                  </span>
+                </FieldLabel>
+                <Input
+                  placeholder={placeholder}
+                  value={form.pattern}
+                  onChange={(e) => set({ pattern: e.target.value })}
+                />
+                <FieldDescription className="text-[11px]">
+                  {form.kind === "cidr"
+                    ? "CIDR 网段，形如 192.168.0.0/16"
+                    : form.kind.startsWith("fuzzy_")
+                      ? "模糊匹配：目标包含此内容即命中"
+                      : "全等匹配：目标需与此内容完全一致"}
+                </FieldDescription>
+              </Field>
 
-            <Field className="gap-1.5">
-              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>备注（可选）</FieldLabel>
-              <Textarea
-                placeholder="说明这条规则的用途"
-                value={form.note}
-                onChange={(e) => set({ note: e.target.value })}
-                rows={2}
-                className="resize-none"
-              />
-            </Field>
+              <Field className="gap-1.5">
+                <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>备注（可选）</FieldLabel>
+                <Textarea
+                  placeholder="说明这条规则的用途"
+                  value={form.note}
+                  onChange={(e) => set({ note: e.target.value })}
+                  rows={2}
+                  className="resize-none"
+                />
+              </Field>
 
-            <Separator />
+              <Separator />
 
-            <div className="flex items-center gap-3">
-              <Switch id="asset-rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
-              <Label htmlFor="asset-rule-enabled" className="cursor-pointer">
-                启用此规则
-              </Label>
+              <div className="flex items-center gap-3">
+                <Switch id="asset-rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
+                <Label htmlFor="asset-rule-enabled" className="cursor-pointer">
+                  启用此规则
+                </Label>
+              </div>
+
+              <Field className="gap-1.5">
+                <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
+                  变更原因
+                  <span className="ml-1 text-destructive" aria-hidden="true">
+                    *
+                  </span>
+                </FieldLabel>
+                <Textarea
+                  placeholder={editing ? "例如：更新网段范围以匹配新边界策略" : "例如：新增生产核心域名保护黑名单"}
+                  value={form.reason}
+                  onChange={(e) => set({ reason: e.target.value })}
+                  rows={2}
+                  className="resize-none"
+                />
+                <FieldDescription className="text-[11px]">
+                  必填：将与操作者和变更前后快照一同写入只读策略审计日志
+                </FieldDescription>
+              </Field>
             </div>
 
-            <Field className="gap-1.5">
-              <FieldLabel className={ASSET_INTERCEPT_LABEL_CLASS}>
-                变更原因
-                <span className="ml-1 text-destructive" aria-hidden="true">
-                  *
-                </span>
-              </FieldLabel>
-              <Textarea
-                placeholder={editing ? "例如：更新网段范围以匹配新边界策略" : "例如：新增生产核心域名保护黑名单"}
-                value={form.reason}
-                onChange={(e) => set({ reason: e.target.value })}
-                rows={2}
-                className="resize-none"
-              />
-              <FieldDescription className="text-[11px]">
-                必填：将与操作者和变更前后快照一同写入只读策略审计日志
-              </FieldDescription>
-            </Field>
-          </div>
-
-          <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={handleSave} disabled={saving || !form.reason.trim()}>
-              {saving ? "保存中…" : "保存"}
-            </Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
+            <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
+              <Button variant="outline" onClick={() => setOpen(false)}>
+                取消
+              </Button>
+              <Button onClick={handleSave} disabled={saving || !form.reason.trim()}>
+                {saving ? "保存中…" : "保存"}
+              </Button>
+            </SheetFooter>
+          </SheetContent>
+        </Sheet>
+      ) : null}
 
       {/* revoke / toggle reason dialog */}
-      <ChangeReasonDialog
-        open={!!pendingAction}
-        onOpenChange={(o) => !o && setPendingAction(null)}
-        title={
-          pendingAction?.type === "revoke"
-            ? `撤销资产拦截规则「${pendingAction.rule.pattern}」`
-            : pendingAction
-              ? `${pendingAction.nextEnabled ? "启用" : "停用"}资产拦截规则「${pendingAction.rule.pattern}」`
-              : ""
-        }
-        description={
-          pendingAction?.type === "revoke"
-            ? "撤销操作采用软删除（status=revoked），规则记录与审计链路将永久保留以供追溯，撤销后不再参与资产匹配且不可恢复。"
-            : "变更规则启停状态需要填写明确的变更原因，系统会将此次操作原子写入不可变策略审计日志。"
-        }
-        warning={
-          pendingAction?.rule.builtin && (pendingAction.type === "revoke" || !pendingAction.nextEnabled)
-            ? "注意：这是一条内置高危保护规则（如 .gov / .edu）。该规则不可物理删除，停用或撤销可能扩大测试目标范围，请务必写明授权工单或审批依据。"
-            : undefined
-        }
-        confirmLabel={
-          pendingAction?.type === "revoke" ? "确认撤销规则" : pendingAction?.nextEnabled ? "确认启用" : "确认停用"
-        }
-        destructive={pendingAction?.type === "revoke"}
-        submitting={actionSubmitting}
-        onConfirm={handleConfirmPendingAction}
-      />
+      {canManageGlobalRules ? (
+        <ChangeReasonDialog
+          open={!!pendingAction}
+          onOpenChange={(o) => !o && setPendingAction(null)}
+          title={
+            pendingAction?.type === "revoke"
+              ? `撤销资产拦截规则「${pendingAction.rule.pattern}」`
+              : pendingAction
+                ? `${pendingAction.nextEnabled ? "启用" : "停用"}资产拦截规则「${pendingAction.rule.pattern}」`
+                : ""
+          }
+          description={
+            pendingAction?.type === "revoke"
+              ? "撤销操作采用软删除（status=revoked），规则记录与审计链路将永久保留以供追溯，撤销后不再参与资产匹配且不可恢复。"
+              : "变更规则启停状态需要填写明确的变更原因，系统会将此次操作原子写入不可变策略审计日志。"
+          }
+          warning={
+            pendingAction?.rule.builtin && (pendingAction.type === "revoke" || !pendingAction.nextEnabled)
+              ? "注意：这是一条内置高危保护规则（如 .gov / .edu）。该规则不可物理删除，停用或撤销可能扩大测试目标范围，请务必写明授权工单或审批依据。"
+              : undefined
+          }
+          confirmLabel={
+            pendingAction?.type === "revoke" ? "确认撤销规则" : pendingAction?.nextEnabled ? "确认启用" : "确认停用"
+          }
+          destructive={pendingAction?.type === "revoke"}
+          submitting={actionSubmitting}
+          onConfirm={handleConfirmPendingAction}
+        />
+      ) : null}
     </div>
   );
 }

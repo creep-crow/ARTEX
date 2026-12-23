@@ -24,6 +24,7 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import { statusTextClasses } from "@/lib/status";
@@ -193,6 +194,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     return m ? m[1] : step.summary;
   }, [step.summary]);
 
+  const { canDecideApprovals } = useGovernanceCapabilities();
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
   const [deciding, setDeciding] = React.useState(false);
@@ -245,7 +247,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
   const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
 
   async function decide(decision: "allowed" | "denied", rationale: string) {
-    if (step.inherited || !pendingId || deciding) return;
+    if (step.inherited || !canDecideApprovals || !pendingId || deciding) return;
     setDeciding(true);
     try {
       await api.interceptDecide(pendingId, decision, rationale);
@@ -308,7 +310,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           >
             {decided === "allowed" ? "已允许" : decided === "timeout" ? "已超时" : "已拒绝"}
           </span>
-        ) : (
+        ) : canDecideApprovals ? (
           <div className="flex shrink-0 gap-1.5">
             <Button
               size="sm"
@@ -330,9 +332,11 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               拒绝
             </Button>
           </div>
+        ) : (
+          <Badge variant="outline">待审批 · 只读</Badge>
         )}
       </div>
-      {pendingId && confirmDecision ? (
+      {canDecideApprovals && pendingId && confirmDecision ? (
         <ApprovalDecisionDialog
           open
           onOpenChange={(open) => {
@@ -367,7 +371,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
                 busy={deciding}
                 decide={(_id, decision, rationale) => decide(decision, rationale)}
                 revision={retry}
-                readOnly={Boolean(step.inherited)}
+                readOnly={Boolean(step.inherited) || !canDecideApprovals}
                 defaultExpanded
                 onResolved={setDecided}
               />
