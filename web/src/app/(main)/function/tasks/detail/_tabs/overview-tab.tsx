@@ -477,6 +477,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           {/* 新增表单 */}
           <div className="flex flex-wrap items-center gap-2">
             <Input
+              aria-label="新增测试目标"
               className="h-7 min-w-56 flex-1 text-sm"
               placeholder="新增目标，如『拿到管理员账号的越权访问』"
               value={goalText}
@@ -487,6 +488,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={goalBusy}
             />
             <Input
+              aria-label="新增目标漏洞类型（可选）"
               className="h-7 w-32 text-sm"
               placeholder="漏洞类(可选)"
               value={goalVuln}
@@ -508,6 +510,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 editingGoalId === g.id ? (
                   <div key={g.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
                     <Input
+                      aria-label="编辑测试目标"
                       className="h-7 min-w-56 flex-1 text-sm"
                       value={editText}
                       onChange={(e) => setEditText(e.target.value)}
@@ -519,6 +522,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       autoFocus
                     />
                     <Input
+                      aria-label="编辑目标漏洞类型（可选）"
                       className="h-7 w-32 text-sm"
                       placeholder="漏洞类(可选)"
                       value={editVuln}
@@ -601,6 +605,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               size="sm"
+              aria-label="新增操作约束类型"
               value={conKind}
               onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
             >
@@ -608,6 +613,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <NativeSelectOption value="allow">允许</NativeSelectOption>
             </NativeSelect>
             <Input
+              aria-label="新增操作约束内容"
               className="h-7 min-w-56 flex-1 text-sm"
               placeholder="一条操作约束，如『仅测当前端口，不扫其他端口』"
               value={conText}
@@ -635,6 +641,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
                     <NativeSelect
                       size="sm"
+                      aria-label="编辑操作约束类型"
                       value={editConKind}
                       onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
                     >
@@ -642,6 +649,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <NativeSelectOption value="allow">允许</NativeSelectOption>
                     </NativeSelect>
                     <Input
+                      aria-label="编辑操作约束内容"
                       className="h-7 min-w-56 flex-1 text-sm"
                       value={editConText}
                       onChange={(e) => setEditConText(e.target.value)}
@@ -833,6 +841,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               size="sm"
+              aria-label="新增测试范围类型"
               value={scopeKind}
               onChange={(e) => setScopeKind(e.target.value as TaskScopeRow["kind"])}
             >
@@ -845,6 +854,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <NativeSelectOption value="company">公司</NativeSelectOption>
             </NativeSelect>
             <Input
+              aria-label="新增测试范围值"
               className="h-7 w-56 text-sm"
               placeholder={
                 scopeKind === "company"
@@ -1209,11 +1219,21 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
       <CardContent className="flex flex-col gap-3">
         {/* 新增表单 */}
         <div className="flex flex-wrap items-center gap-2">
-          <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
+          <NativeSelect
+            size="sm"
+            aria-label="新增资产规则动作"
+            value={newAction}
+            onChange={(e) => setNewAction(e.target.value as "block" | "allow")}
+          >
             <NativeSelectOption value="block">拦截</NativeSelectOption>
             <NativeSelectOption value="allow">允许</NativeSelectOption>
           </NativeSelect>
-          <NativeSelect size="sm" value={newKind} onChange={(e) => setNewKind(e.target.value as AssetInterceptKind)}>
+          <NativeSelect
+            size="sm"
+            aria-label="新增资产规则匹配类型"
+            value={newKind}
+            onChange={(e) => setNewKind(e.target.value as AssetInterceptKind)}
+          >
             {TASK_RULE_KIND_OPTIONS.map((o) => (
               <NativeSelectOption key={o.value} value={o.value}>
                 {o.label}
@@ -1221,6 +1241,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             ))}
           </NativeSelect>
           <Input
+            aria-label="新增资产规则匹配内容"
             className="h-7 min-w-56 flex-1 text-sm"
             placeholder={placeholder}
             value={newPattern}
@@ -1231,6 +1252,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             disabled={busy}
           />
           <Input
+            aria-label="新增资产规则备注（可选）"
             className="h-7 w-36 text-sm"
             placeholder="备注(可选)"
             value={newNote}
@@ -1250,6 +1272,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                 <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5">
                   <NativeSelect
                     size="sm"
+                    aria-label="编辑资产规则动作"
                     value={editAction}
                     onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
                   >
@@ -1258,6 +1281,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   </NativeSelect>
                   <NativeSelect
                     size="sm"
+                    aria-label="编辑资产规则匹配类型"
                     value={editKind}
                     onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
                   >
@@ -1268,6 +1292,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     ))}
                   </NativeSelect>
                   <Input
+                    aria-label="编辑资产规则匹配内容"
                     className="h-7 min-w-56 flex-1 text-sm"
                     value={editPattern}
                     onChange={(e) => setEditPattern(e.target.value)}
@@ -1279,6 +1304,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     autoFocus
                   />
                   <Input
+                    aria-label="编辑资产规则备注（可选）"
                     className="h-7 w-36 text-sm"
                     placeholder="备注(可选)"
                     value={editNote}
@@ -1320,7 +1346,11 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   {r.note && (
                     <span className="text-muted-foreground max-w-[120px] shrink-0 truncate text-xs">{r.note}</span>
                   )}
-                  <Switch checked={r.enabled} onCheckedChange={() => void toggle(r)} />
+                  <Switch
+                    aria-label={`启用规则：${r.pattern}`}
+                    checked={r.enabled}
+                    onCheckedChange={() => void toggle(r)}
+                  />
                   <Button
                     size="sm"
                     variant="ghost"

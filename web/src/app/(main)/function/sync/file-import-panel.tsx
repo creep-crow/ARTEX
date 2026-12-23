@@ -350,6 +350,7 @@ export function FileImportPanel() {
                 ref={fileInputRef}
                 type="file"
                 accept=".yaml,.yml,.json,.txt,.csv"
+                aria-label="选择要导入的资产文件"
                 className="hidden"
                 onChange={(e) => {
                   handleSelectFile(e.target.files?.[0] ?? null);

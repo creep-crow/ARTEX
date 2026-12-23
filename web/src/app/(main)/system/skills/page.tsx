@@ -866,6 +866,7 @@ export default function SkillsPage() {
               ref={uploadRef}
               type="file"
               accept=".zip,application/zip"
+              aria-label="上传 Skill 压缩包"
               className="hidden"
               onChange={onUploadPick}
             />
@@ -1162,6 +1163,7 @@ export default function SkillsPage() {
                 <p className="text-xs text-muted-foreground">加载中…</p>
               ) : (
                 <Textarea
+                  aria-label={`编辑 ${selected.skill}/${selected.path}`}
                   className="flex-1 resize-none font-mono text-xs"
                   value={fileContent}
                   onChange={(e) => {
@@ -1271,16 +1273,22 @@ export default function SkillsPage() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="grid gap-1.5">
-                  <Label className="text-muted-foreground text-xs">license</Label>
+                  <Label htmlFor="sk-license" className="text-muted-foreground text-xs">
+                    license
+                  </Label>
                   <Input
+                    id="sk-license"
                     placeholder="MIT / Proprietary"
                     value={newLicense}
                     onChange={(e) => setNewLicense(e.target.value)}
                   />
                 </div>
                 <div className="grid gap-1.5">
-                  <Label className="text-muted-foreground text-xs">compatibility</Label>
+                  <Label htmlFor="sk-compat" className="text-muted-foreground text-xs">
+                    compatibility
+                  </Label>
                   <Input
+                    id="sk-compat"
                     placeholder="需要 sqlmap、python3"
                     value={newCompat}
                     onChange={(e) => setNewCompat(e.target.value)}

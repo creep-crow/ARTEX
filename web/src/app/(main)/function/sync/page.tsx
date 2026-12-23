@@ -182,12 +182,18 @@ function DataSourceCard({
             )}
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>MCP 地址</Label>
-                <Input placeholder="http://<主机>:8082/mcp" value={url} onChange={(e) => setUrl(e.target.value)} />
+                <Label htmlFor="ss-mcp-url">MCP 地址</Label>
+                <Input
+                  id="ss-mcp-url"
+                  placeholder="http://<主机>:8082/mcp"
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                />
               </div>
               <div className="space-y-1.5">
-                <Label>API Key（X-API-Key，留空保留原值）</Label>
+                <Label htmlFor="ss-api-key">API Key（X-API-Key，留空保留原值）</Label>
                 <Input
+                  id="ss-api-key"
                   type="password"
                   placeholder="ssk_..."
                   value={apiKey}
@@ -425,6 +431,7 @@ function SyncWorkbench() {
           <div className="relative max-w-xs flex-1">
             <SearchIcon className="absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
+              aria-label={dimension === "project" ? "搜索项目名" : "搜索任务名"}
               className="pl-8"
               placeholder={dimension === "project" ? "搜索项目名" : "搜索任务名"}
               value={search}
@@ -453,7 +460,11 @@ function SyncWorkbench() {
             <TableHeader>
               <TableRow>
                 <TableHead className="w-10">
-                  <Checkbox checked={rows.length > 0 && selected.size === rows.length} onCheckedChange={toggleAll} />
+                  <Checkbox
+                    aria-label={dimension === "project" ? "全选当前页项目" : "全选当前页任务"}
+                    checked={rows.length > 0 && selected.size === rows.length}
+                    onCheckedChange={toggleAll}
+                  />
                 </TableHead>
                 <TableHead>{dimension === "project" ? "项目名" : "任务名"}</TableHead>
                 {dimension === "project" ? (

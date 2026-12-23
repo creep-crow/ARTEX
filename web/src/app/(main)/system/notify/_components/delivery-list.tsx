@@ -62,7 +62,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             setChannelID(v === "all" ? undefined : Number(v));
           }}
         >
-          <SelectTrigger size="sm" className="w-44">
+          <SelectTrigger size="sm" aria-label="按通知渠道筛选" className="w-44">
             <SelectValue placeholder="全部渠道" />
           </SelectTrigger>
           <SelectContent>
@@ -81,7 +81,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             setState(v === "all" ? undefined : v);
           }}
         >
-          <SelectTrigger size="sm" className="w-32">
+          <SelectTrigger size="sm" aria-label="按投递状态筛选" className="w-32">
             <SelectValue placeholder="全部状态" />
           </SelectTrigger>
           <SelectContent>

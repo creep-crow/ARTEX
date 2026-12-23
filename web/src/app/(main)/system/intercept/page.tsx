@@ -19,6 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -155,14 +156,7 @@ function ActionBadge({ action }: { action: InterceptAction }) {
   return <Badge variant="warning">申请</Badge>;
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="space-y-1.5">
-      <Label className="text-xs font-medium text-muted-foreground uppercase tracking-wide">{label}</Label>
-      {children}
-    </div>
-  );
-}
+const INTERCEPT_LABEL_CLASS = "text-xs font-medium text-muted-foreground uppercase tracking-wide";
 
 // ---- LLM fallback judge card ----
 
@@ -254,7 +248,9 @@ function JudgeCard() {
         <div className="flex items-center gap-2.5">
           <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
           <div>
-            <p className="text-sm font-semibold leading-tight">模型兜底审批</p>
+            <Label htmlFor="judge-enabled" className="cursor-pointer text-sm font-semibold leading-tight">
+              模型兜底审批
+            </Label>
             <p className="text-xs text-muted-foreground mt-0.5">
               在<span className="font-medium text-foreground">拦截范围</span>内、且
               <span className="font-medium text-foreground">没有任何拦截规则命中</span>的命令，才由模型做语义判断（放行
@@ -264,7 +260,12 @@ function JudgeCard() {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="text-xs text-muted-foreground">{cfg.enabled ? "已启用" : "未启用"}</span>
-          <Switch checked={cfg.enabled} disabled={loading} onCheckedChange={(v) => patch({ enabled: v })} />
+          <Switch
+            id="judge-enabled"
+            checked={cfg.enabled}
+            disabled={loading}
+            onCheckedChange={(v) => patch({ enabled: v })}
+          />
         </div>
       </div>
 
@@ -309,7 +310,9 @@ function JudgeCard() {
             <CardContent className="flex h-full flex-col gap-2 p-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-sm font-medium">审批提示词</p>
+                  <Label htmlFor="judge-prompt" className="text-sm font-medium">
+                    审批提示词
+                  </Label>
                   <p className="text-xs text-muted-foreground">模型据此判定 ALLOW / ASK / DENY，可直接编辑</p>
                 </div>
                 <Button
@@ -323,6 +326,7 @@ function JudgeCard() {
                 </Button>
               </div>
               <Textarea
+                id="judge-prompt"
                 className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
                 value={cfg.prompt}
                 onChange={(e) => patch({ prompt: e.target.value })}
@@ -340,7 +344,8 @@ function JudgeCard() {
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   判定模型与策略
                 </p>
-                <Field label="审批模型">
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>审批模型</FieldLabel>
                   <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                     <SelectTrigger>
                       <SelectValue />
@@ -355,7 +360,8 @@ function JudgeCard() {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label="模型判定超时（秒）">
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>模型判定超时（秒）</FieldLabel>
                   <Input
                     type="number"
                     min={1}
@@ -366,7 +372,8 @@ function JudgeCard() {
                     }}
                   />
                 </Field>
-                <Field label="模型失败时（出错 / 超时 / 无法解析）">
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>模型失败时（出错 / 超时 / 无法解析）</FieldLabel>
                   <Select
                     value={cfg.fail_action}
                     onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}
@@ -389,7 +396,8 @@ function JudgeCard() {
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   人工审批（模型判为「转人工」时）
                 </p>
-                <Field label="审批等待超时（秒）">
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>审批等待超时（秒）</FieldLabel>
                   <Input
                     type="number"
                     min={5}
@@ -400,7 +408,8 @@ function JudgeCard() {
                     }}
                   />
                 </Field>
-                <Field label="超时后默认动作">
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时后默认动作</FieldLabel>
                   <Select
                     value={cfg.ask_timeout_action}
                     onValueChange={(v) => patch({ ask_timeout_action: v as JudgeConfig["ask_timeout_action"] })}
@@ -859,11 +868,13 @@ export default function InterceptPage() {
           </SheetHeader>
 
           <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field label="名称">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>名称</FieldLabel>
               <Input placeholder="给规则起个名字" value={form.name} onChange={(e) => set({ name: e.target.value })} />
             </Field>
 
-            <Field label="优先级（数字越大越先匹配）">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>优先级（数字越大越先匹配）</FieldLabel>
               <Input
                 type="number"
                 value={form.priority}
@@ -873,7 +884,8 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label="匹配目标">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配目标</FieldLabel>
               <Select
                 value={form.match_target}
                 onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
@@ -888,7 +900,8 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label="匹配类型">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
               <Select value={form.match_type} onValueChange={(v) => set({ match_type: v as RuleForm["match_type"] })}>
                 <SelectTrigger>
                   <SelectValue />
@@ -900,24 +913,28 @@ export default function InterceptPage() {
               </Select>
             </Field>
 
-            <Field label="模式">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>模式</FieldLabel>
               <Input
                 placeholder={form.match_type === "regex" ? "^Bash$" : "rm -rf"}
                 value={form.pattern}
                 onChange={(e) => set({ pattern: e.target.value })}
                 className={regexErr ? "border-destructive focus-visible:ring-destructive" : ""}
               />
-              {regexErr && <p className="text-xs text-status-destructive-foreground mt-1">{regexErr}</p>}
+              {regexErr && (
+                <FieldError className="mt-1 text-xs text-status-destructive-foreground">{regexErr}</FieldError>
+              )}
               {regexWarn && (
-                <p className="text-xs text-status-warning-foreground mt-1">
+                <FieldDescription className="mt-1 text-xs text-status-warning-foreground">
                   包含 Go RE2 扩展语法（如 <code className="font-mono">(?i)</code>），浏览器无法预览，提交后由服务端验证
-                </p>
+                </FieldDescription>
               )}
             </Field>
 
             <Separator />
 
-            <Field label="拦截策略">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>拦截策略</FieldLabel>
               <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
                 <SelectTrigger>
                   <SelectValue />
@@ -931,7 +948,10 @@ export default function InterceptPage() {
             </Field>
 
             {form.action !== "allow" && (
-              <Field label={form.action === "deny" ? "拒绝消息（返回给模型）" : "审批说明（可选）"}>
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>
+                  {form.action === "deny" ? "拒绝消息（返回给模型）" : "审批说明（可选）"}
+                </FieldLabel>
                 <Textarea
                   placeholder={form.action === "deny" ? "操作被安全策略阻止" : ""}
                   value={form.message}
@@ -947,14 +967,21 @@ export default function InterceptPage() {
                 <Separator />
                 <div className="flex items-center justify-between">
                   <div>
-                    <p className="text-sm font-medium">启用审批超时</p>
+                    <Label htmlFor="rule-timeout-enabled" className="cursor-pointer text-sm font-medium">
+                      启用审批超时
+                    </Label>
                     <p className="text-xs text-muted-foreground">超时后自动处置，不再等待</p>
                   </div>
-                  <Switch checked={form.timeout_enabled} onCheckedChange={(v) => set({ timeout_enabled: v })} />
+                  <Switch
+                    id="rule-timeout-enabled"
+                    checked={form.timeout_enabled}
+                    onCheckedChange={(v) => set({ timeout_enabled: v })}
+                  />
                 </div>
                 {form.timeout_enabled && (
                   <div className="flex items-end gap-3">
-                    <Field label="超时时间（秒）">
+                    <Field className="gap-1.5">
+                      <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时时间（秒）</FieldLabel>
                       <Input
                         type="number"
                         min={5}
@@ -966,7 +993,8 @@ export default function InterceptPage() {
                         }}
                       />
                     </Field>
-                    <Field label="超时动作">
+                    <Field className="gap-1.5">
+                      <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时动作</FieldLabel>
                       <Select
                         value={form.timeout_action}
                         onValueChange={(v) => set({ timeout_action: v as "deny" | "allow" })}
@@ -994,7 +1022,8 @@ export default function InterceptPage() {
               </Label>
             </div>
 
-            <Field label="变更原因（必填）">
+            <Field className="gap-1.5">
+              <FieldLabel className={INTERCEPT_LABEL_CLASS}>变更原因（必填）</FieldLabel>
               <Textarea
                 placeholder={editing ? "例如：调整规则优先级以优先拦截高危删除命令" : "例如：新增高危命令拦截规则"}
                 value={form.reason}
@@ -1002,9 +1031,9 @@ export default function InterceptPage() {
                 rows={2}
                 className="resize-none"
               />
-              <p className="text-[11px] text-muted-foreground">
+              <FieldDescription className="text-[11px]">
                 将与操作者和变更前后快照一同原子写入不可变策略审计日志
-              </p>
+              </FieldDescription>
             </Field>
           </div>
 

@@ -1978,6 +1978,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   ref={fileInputRef}
                   type="file"
                   multiple
+                  aria-label="上传会话附件"
                   className="hidden"
                   onChange={(e) => void pickFiles(e.target.files)}
                 />

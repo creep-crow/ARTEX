@@ -784,6 +784,7 @@ export function TrafficFilterStrip({
             </DialogHeader>
             <div className="py-4">
               <Input
+                aria-label="新筛选预设名称"
                 value={renameValue}
                 onChange={(e) => setRenameValue(e.target.value)}
                 placeholder="输入新预设名称"

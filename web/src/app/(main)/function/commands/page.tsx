@@ -131,6 +131,7 @@ export default function CommandsPage() {
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            aria-label="搜索工具或参数"
             placeholder="搜索工具 / 参数..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -138,6 +139,7 @@ export default function CommandsPage() {
           />
         </div>
         <Input
+          aria-label="按任务 ID 筛选"
           placeholder="任务 ID"
           className="h-8 w-28"
           value={taskFilter}

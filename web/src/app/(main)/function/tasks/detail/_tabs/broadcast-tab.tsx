@@ -705,7 +705,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
             setPage(1);
           }}
         >
-          <SelectTrigger size="sm" className="h-7 w-24">
+          <SelectTrigger size="sm" aria-label="每页显示条数" className="h-7 w-24">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

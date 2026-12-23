@@ -1,11 +1,80 @@
 "use client"
 
+import * as React from "react"
 import { useMemo } from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { cn } from "@/lib/utils"
 import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
+
+interface FieldContextValue {
+  controlId: string
+  descriptionId: string
+  errorId: string
+  describedBy?: string
+  registerDescription: (id: string) => () => void
+  registerError: (id: string) => () => void
+}
+
+const FieldContext = React.createContext<FieldContextValue | null>(null)
+
+function useFieldContext(): FieldContextValue | null {
+  return React.useContext(FieldContext)
+}
+
+function hasFieldErrorContent(
+  children: React.ReactNode,
+  errors?: Array<{ message?: string } | undefined>
+): boolean {
+  if (children) {
+    return true
+  }
+  return Boolean(errors?.some((error) => Boolean(error?.message)))
+}
+
+function detectFieldSlots(
+  node: React.ReactNode,
+  defaultDescriptionId: string,
+  defaultErrorId: string,
+  result: { descriptionIds: string[]; errorIds: string[] } = {
+    descriptionIds: [],
+    errorIds: [],
+  }
+): { descriptionIds: string[]; errorIds: string[] } {
+  React.Children.forEach(node, (child) => {
+    if (!React.isValidElement(child)) {
+      return
+    }
+    if (child.type === Field) {
+      return
+    }
+    const props = child.props as {
+      id?: string
+      children?: React.ReactNode
+      errors?: Array<{ message?: string } | undefined>
+    }
+    if (child.type === FieldDescription) {
+      result.descriptionIds.push(props.id ?? defaultDescriptionId)
+      return
+    }
+    if (child.type === FieldError) {
+      if (hasFieldErrorContent(props.children, props.errors)) {
+        result.errorIds.push(props.id ?? defaultErrorId)
+      }
+      return
+    }
+    if (props.children) {
+      detectFieldSlots(
+        props.children,
+        defaultDescriptionId,
+        defaultErrorId,
+        result
+      )
+    }
+  })
+  return result
+}
 
 function FieldSet({ className, ...props }: React.ComponentProps<"fieldset">) {
   return (
@@ -72,16 +141,81 @@ const fieldVariants = cva(
 function Field({
   className,
   orientation = "vertical",
+  children,
   ...props
 }: React.ComponentProps<"div"> & VariantProps<typeof fieldVariants>) {
+  const generatedId = React.useId()
+  const controlId = `${generatedId}-control`
+  const descriptionId = `${generatedId}-description`
+  const errorId = `${generatedId}-error`
+
+  const [mountedDescriptionIds, setMountedDescriptionIds] = React.useState<
+    string[]
+  >([])
+  const [mountedErrorIds, setMountedErrorIds] = React.useState<string[]>([])
+
+  const registerDescription = React.useCallback((id: string) => {
+    setMountedDescriptionIds((prev) =>
+      prev.includes(id) ? prev : [...prev, id]
+    )
+    return () => {
+      setMountedDescriptionIds((prev) => prev.filter((item) => item !== id))
+    }
+  }, [])
+
+  const registerError = React.useCallback((id: string) => {
+    setMountedErrorIds((prev) => (prev.includes(id) ? prev : [...prev, id]))
+    return () => {
+      setMountedErrorIds((prev) => prev.filter((item) => item !== id))
+    }
+  }, [])
+
+  const staticSlots = useMemo(
+    () => detectFieldSlots(children, descriptionId, errorId),
+    [children, descriptionId, errorId]
+  )
+
+  const activeDescriptionIds =
+    mountedDescriptionIds.length > 0
+      ? mountedDescriptionIds
+      : staticSlots.descriptionIds
+  const activeErrorIds =
+    mountedErrorIds.length > 0 ? mountedErrorIds : staticSlots.errorIds
+  const describedByIds = [...activeDescriptionIds, ...activeErrorIds]
+  const describedBy =
+    describedByIds.length > 0 ? describedByIds.join(" ") : undefined
+
+  const contextValue = useMemo<FieldContextValue>(
+    () => ({
+      controlId,
+      descriptionId,
+      errorId,
+      describedBy,
+      registerDescription,
+      registerError,
+    }),
+    [
+      controlId,
+      descriptionId,
+      errorId,
+      describedBy,
+      registerDescription,
+      registerError,
+    ]
+  )
+
   return (
-    <div
-      role="group"
-      data-slot="field"
-      data-orientation={orientation}
-      className={cn(fieldVariants({ orientation }), className)}
-      {...props}
-    />
+    <FieldContext.Provider value={contextValue}>
+      <div
+        role="group"
+        data-slot="field"
+        data-orientation={orientation}
+        className={cn(fieldVariants({ orientation }), className)}
+        {...props}
+      >
+        {children}
+      </div>
+    </FieldContext.Provider>
   )
 }
 
@@ -100,11 +234,15 @@ function FieldContent({ className, ...props }: React.ComponentProps<"div">) {
 
 function FieldLabel({
   className,
+  htmlFor,
   ...props
 }: React.ComponentProps<typeof Label>) {
+  const field = useFieldContext()
+
   return (
     <Label
       data-slot="field-label"
+      htmlFor={htmlFor ?? field?.controlId}
       className={cn(
         "group/field-label peer/field-label flex w-fit gap-2 leading-snug group-data-[disabled=true]/field:opacity-50 has-data-checked:border-primary/30 has-data-checked:bg-primary/5 has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border *:data-[slot=field]:p-2.5 dark:has-data-checked:border-primary/20 dark:has-data-checked:bg-primary/10",
         "has-[>[data-slot=field]]:w-full has-[>[data-slot=field]]:flex-col",
@@ -128,9 +266,25 @@ function FieldTitle({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function FieldDescription({ className, ...props }: React.ComponentProps<"p">) {
+function FieldDescription({
+  className,
+  id,
+  ...props
+}: React.ComponentProps<"p">) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.descriptionId
+  const registerDescription = field?.registerDescription
+
+  React.useEffect(() => {
+    if (!registerDescription || !resolvedId) {
+      return
+    }
+    return registerDescription(resolvedId)
+  }, [registerDescription, resolvedId])
+
   return (
     <p
+      id={resolvedId}
       data-slot="field-description"
       className={cn(
         "text-left text-sm leading-normal font-normal text-muted-foreground group-has-data-horizontal/field:text-balance [[data-variant=legend]+&]:-mt-1.5",
@@ -177,10 +331,15 @@ function FieldError({
   className,
   children,
   errors,
+  id,
   ...props
 }: React.ComponentProps<"div"> & {
   errors?: Array<{ message?: string } | undefined>
 }) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.errorId
+  const registerError = field?.registerError
+
   const content = useMemo(() => {
     if (children) {
       return children
@@ -208,12 +367,20 @@ function FieldError({
     )
   }, [children, errors])
 
+  React.useEffect(() => {
+    if (!registerError || !resolvedId || !content) {
+      return
+    }
+    return registerError(resolvedId)
+  }, [registerError, resolvedId, content])
+
   if (!content) {
     return null
   }
 
   return (
     <div
+      id={resolvedId}
       role="alert"
       data-slot="field-error"
       className={cn("text-sm font-normal text-destructive", className)}
@@ -235,4 +402,5 @@ export {
   FieldSet,
   FieldContent,
   FieldTitle,
+  useFieldContext,
 }

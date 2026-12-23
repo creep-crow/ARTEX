@@ -201,6 +201,7 @@ function Composer({
               ref={fileInputRef}
               type="file"
               multiple
+              aria-label="上传聊天附件"
               className="hidden"
               onChange={(e) => {
                 // FileList 与 input 元素活绑定:必须先快照成数组,再清空 value,
@@ -933,6 +934,7 @@ const ConversationItem = React.memo(function ConversationItem({
       {renaming ? (
         <input
           ref={renameInputRef}
+          aria-label="重命名对话标题"
           value={renameText}
           onChange={(e) => onRenameText(e.target.value)}
           onBlur={() => {

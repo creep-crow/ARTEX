@@ -500,9 +500,9 @@ function ProfileSheet({
               />
             </div>
             <div className="grid gap-2">
-              <Label>格式</Label>
+              <Label htmlFor="p-format">格式</Label>
               <Select value={format} onValueChange={(v) => setFormat(v as "anthropic" | "openai" | "openai-responses")}>
-                <SelectTrigger>
+                <SelectTrigger id="p-format">
                   <SelectValue placeholder="选择格式" />
                 </SelectTrigger>
                 <SelectContent>
@@ -706,7 +706,9 @@ function ProfileSheet({
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">上限字段名</Label>
+                <Label htmlFor="p-max-tokens-field" className="text-sm">
+                  上限字段名
+                </Label>
                 <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
               </div>
               <Select
@@ -714,7 +716,7 @@ function ProfileSheet({
                 onValueChange={setMaxTokensField}
                 disabled={format !== "openai"}
               >
-                <SelectTrigger className="w-56 shrink-0">
+                <SelectTrigger id="p-max-tokens-field" className="w-56 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -731,14 +733,16 @@ function ProfileSheet({
           <div className="grid gap-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-4">
               <div className="grid gap-0.5">
-                <Label className="text-sm">思考开关 · thinking.type</Label>
+                <Label htmlFor="p-thinking-type" className="text-sm">
+                  思考开关 · thinking.type
+                </Label>
                 <p className="text-muted-foreground text-xs">
                   控制是否发送 thinking 字段。不发送=不带该字段（兼容 MiniMax 等不支持 的模型）；关闭=发
                   disabled；开启=发 enabled。与下面的强度互相独立。
                 </p>
               </div>
               <Select value={thinkingType} onValueChange={setThinkingType}>
-                <SelectTrigger className="w-32 shrink-0">
+                <SelectTrigger id="p-thinking-type" className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -752,14 +756,16 @@ function ProfileSheet({
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">思考强度 · reasoning_effort</Label>
+                <Label htmlFor="p-reasoning-effort" className="text-sm">
+                  思考强度 · reasoning_effort
+                </Label>
                 <p className="text-muted-foreground text-xs">
                   独立的强度档位（OpenAI reasoning_effort / Anthropic output_config.effort）。 有些接口没有 thinking
                   字段、只靠强度即可激活思考，故可单独设置、不发送思考开关。
                 </p>
               </div>
               <Select value={effort} onValueChange={setEffort}>
-                <SelectTrigger className="w-32 shrink-0">
+                <SelectTrigger id="p-reasoning-effort" className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

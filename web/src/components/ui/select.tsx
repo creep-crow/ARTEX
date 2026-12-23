@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Select as SelectPrimitive } from "radix-ui"
 
+import { useFieldContext } from "@/components/ui/field"
 import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
@@ -35,20 +36,31 @@ function SelectValue({
 function SelectTrigger({
   className,
   size = "default",
+  id,
+  "aria-describedby": ariaDescribedBy,
   children,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Trigger> & {
   size?: "sm" | "default"
 }) {
-  if (process.env.NODE_ENV !== "production" && !hasAccessibleNameProps(props)) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.controlId
+  const resolvedDescribedBy = ariaDescribedBy ?? field?.describedBy
+
+  if (
+    process.env.NODE_ENV !== "production" &&
+    !hasAccessibleNameProps({ ...props, id: resolvedId })
+  ) {
     warnMissingAccessibleName(
       "SelectTrigger",
-      'Provide "aria-label", "aria-labelledby", or an "id" paired with <Label htmlFor>.'
+      'Provide "aria-label", "aria-labelledby", an "id" paired with <Label htmlFor>, or wrap in <Field>.'
     )
   }
 
   return (
     <SelectPrimitive.Trigger
+      id={resolvedId}
+      aria-describedby={resolvedDescribedBy}
       data-slot="select-trigger"
       data-size={size}
       className={cn(

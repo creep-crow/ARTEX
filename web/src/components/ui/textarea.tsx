@@ -1,10 +1,35 @@
+"use client"
+
 import * as React from "react"
 
+import { useFieldContext } from "@/components/ui/field"
+import { hasAccessibleNameProps, warnMissingAccessibleName } from "@/lib/accessible-name"
 import { cn } from "@/lib/utils"
 
-function Textarea({ className, ...props }: React.ComponentProps<"textarea">) {
+function Textarea({
+  className,
+  id,
+  "aria-describedby": ariaDescribedBy,
+  ...props
+}: React.ComponentProps<"textarea">) {
+  const field = useFieldContext()
+  const resolvedId = id ?? field?.controlId
+  const resolvedDescribedBy = ariaDescribedBy ?? field?.describedBy
+
+  if (
+    process.env.NODE_ENV !== "production" &&
+    !hasAccessibleNameProps({ ...props, id: resolvedId })
+  ) {
+    warnMissingAccessibleName(
+      "Textarea",
+      'Provide "aria-label", "aria-labelledby", an "id" paired with <Label htmlFor>, or wrap in <Field>.'
+    )
+  }
+
   return (
     <textarea
+      id={resolvedId}
+      aria-describedby={resolvedDescribedBy}
       data-slot="textarea"
       className={cn(
         // field-sizing-content auto-grows the textarea to its content; cap the

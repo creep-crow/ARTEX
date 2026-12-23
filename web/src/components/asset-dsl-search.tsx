@@ -341,6 +341,7 @@ export function AssetDslSearch({
         <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
           ref={inputRef}
+          aria-label="资产 DSL 搜索"
           placeholder="DSL 搜索：domain=example AND status_code>=400"
           value={query}
           onChange={handleChange}

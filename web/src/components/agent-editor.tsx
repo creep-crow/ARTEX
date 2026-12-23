@@ -447,6 +447,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
           </div>
 
           <Textarea
+            aria-label="Agent 系统提示词"
             className="font-mono text-xs"
             rows={16}
             value={prompt}
@@ -628,7 +629,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
             先把已识别但未落库的内容写回，再输出一句总结（避免烂尾）。留空则使用内置默认。
           </p>
           <div className="flex items-center gap-2">
-            <Label className="text-xs">收尾提示词正文</Label>
+            <Label htmlFor="agent-wrapup-prompt" className="text-xs">
+              收尾提示词正文
+            </Label>
             {wrapup.trim() ? (
               <Badge variant="secondary" className="px-1.5 py-0">
                 自定义
@@ -640,6 +643,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
             )}
           </div>
           <Textarea
+            id="agent-wrapup-prompt"
             className="font-mono text-xs"
             rows={10}
             value={wrapup}
@@ -688,7 +692,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 说“别停继续规划”，任务超时说“到点停止、做最后判定”）。留空则用内置默认。
               </p>
               <div className="flex items-center gap-2">
-                <Label className="text-xs">任务超时收尾提示词正文</Label>
+                <Label htmlFor="agent-tt-wrapup-prompt" className="text-xs">
+                  任务超时收尾提示词正文
+                </Label>
                 {ttWrapup.trim() ? (
                   <Badge variant="secondary" className="px-1.5 py-0">
                     自定义
@@ -700,6 +706,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 )}
               </div>
               <Textarea
+                id="agent-tt-wrapup-prompt"
                 className="font-mono text-xs"
                 rows={10}
                 value={ttWrapup}
@@ -1101,7 +1108,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
         <Label className="text-muted-foreground text-xs">触发后处理策略（决定触发如何排队/合并运行）</Label>
         <div className="flex flex-wrap items-center gap-4">
           <div className="grid gap-1">
-            <Label className="text-xs">运行模式</Label>
+            <Label htmlFor="tr-run-mode" className="text-xs">
+              运行模式
+            </Label>
             <Select
               value={runMode}
               onValueChange={(v) => {
@@ -1110,7 +1119,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 void saveBehavior({ trigger_run_mode: rm });
               }}
             >
-              <SelectTrigger size="sm" className="h-8 w-40">
+              <SelectTrigger id="tr-run-mode" size="sm" className="h-8 w-40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent position="popper">
@@ -1121,7 +1130,9 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
           </div>
 
           <div className="grid gap-1">
-            <Label className="text-xs">合并模式</Label>
+            <Label htmlFor="tr-merge-mode" className="text-xs">
+              合并模式
+            </Label>
             <Select
               value={mergeMode}
               disabled={runMode === "parallel"}
@@ -1131,7 +1142,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 void saveBehavior({ trigger_merge_mode: mm });
               }}
             >
-              <SelectTrigger size="sm" className="h-8 w-44">
+              <SelectTrigger id="tr-merge-mode" size="sm" className="h-8 w-44">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent position="popper">
@@ -1205,6 +1216,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 <span className="text-muted-foreground text-xs">秒</span>
               </div>
               <Textarea
+                aria-label="定时触发时发送的消息"
                 className="text-xs"
                 rows={2}
                 value={intervalMsg}
@@ -1223,6 +1235,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
           </div>
           {onFinding && (
             <Textarea
+              aria-label="发现 finding 时发送的消息"
               className="text-xs"
               rows={2}
               value={findingMsg}
@@ -1240,6 +1253,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
           </div>
           {onGoalMet && (
             <Textarea
+              aria-label="目标达成时发送的消息"
               className="text-xs"
               rows={2}
               value={goalMsg}
@@ -1257,6 +1271,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
           </div>
           {onTaskTimeout && (
             <Textarea
+              aria-label="任务超时时发送的消息"
               className="text-xs"
               rows={2}
               value={taskTimeoutMsg}
@@ -1303,6 +1318,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
                 </div>
               </div>
               <Textarea
+                aria-label="工具调用时发送的消息"
                 className="text-xs"
                 rows={2}
                 value={toolCallMsg}
@@ -1321,6 +1337,7 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
           </div>
           {onTaskCreate && (
             <Textarea
+              aria-label="任务创建时发送的消息"
               className="text-xs"
               rows={2}
               value={taskCreateMsg}
@@ -1354,7 +1371,12 @@ function AgentTriggersTab({ agentKey, agent }: { agentKey: string; agent?: Agent
               editingId === t.id && "border-primary bg-primary/5",
             )}
           >
-            <Switch checked={t.enabled} onCheckedChange={() => toggleEnabled(t)} className="mt-0.5" />
+            <Switch
+              aria-label={`启用触发器：${condLabel(t)}`}
+              checked={t.enabled}
+              onCheckedChange={() => toggleEnabled(t)}
+              className="mt-0.5"
+            />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="font-medium">{condLabel(t)}</span>

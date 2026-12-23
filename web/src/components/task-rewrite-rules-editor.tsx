@@ -88,6 +88,7 @@ export function TaskRewriteRulesEditor({
           <div key={rowKey} className="grid gap-2 rounded-md border bg-muted/20 p-2.5">
             <div className="flex flex-wrap items-center gap-2">
               <Input
+                aria-label={`第 ${i + 1} 条替换规则作用范围 Host`}
                 className="min-w-36 flex-1 font-mono text-xs"
                 placeholder="作用范围 Host (如 staging.acme.com / *.acme.com)"
                 value={r.scope_pattern}
@@ -98,6 +99,7 @@ export function TaskRewriteRulesEditor({
               />
               <NativeSelect
                 size="sm"
+                aria-label={`第 ${i + 1} 条替换规则作用位置`}
                 className="w-24 shrink-0"
                 value={r.section}
                 onChange={(e) => update(i, { section: e.target.value as ProxyRewriteSection })}
@@ -110,6 +112,7 @@ export function TaskRewriteRulesEditor({
               </NativeSelect>
               <NativeSelect
                 size="sm"
+                aria-label={`第 ${i + 1} 条替换规则操作`}
                 className="w-28 shrink-0"
                 value={r.action}
                 onChange={(e) => update(i, { action: e.target.value as ProxyRewriteAction })}
@@ -134,6 +137,11 @@ export function TaskRewriteRulesEditor({
             <div className="flex flex-wrap items-center gap-2">
               {!isBody ? (
                 <Input
+                  aria-label={
+                    r.section === "request_query"
+                      ? `第 ${i + 1} 条替换规则参数名`
+                      : `第 ${i + 1} 条替换规则 Header 名称`
+                  }
                   className="w-40 shrink-0 font-mono text-xs"
                   placeholder={r.section === "request_query" ? "参数名" : "Header 名称"}
                   value={r.match_key}
@@ -141,6 +149,7 @@ export function TaskRewriteRulesEditor({
                 />
               ) : (
                 <Input
+                  aria-label={`第 ${i + 1} 条替换规则匹配内容`}
                   className="w-40 shrink-0 font-mono text-xs"
                   placeholder="匹配内容"
                   value={r.match_pattern}
@@ -150,6 +159,7 @@ export function TaskRewriteRulesEditor({
               {r.action !== "remove" ? (
                 <div className="relative min-w-44 flex-1">
                   <Input
+                    aria-label={`第 ${i + 1} 条替换规则替换值`}
                     type={isSecret && !isRevealed ? "password" : "text"}
                     autoComplete="off"
                     className="pr-8 font-mono text-xs"
