@@ -61,7 +61,7 @@ export default function SystemSettingsPage() {
   const [noaCompaction, setNoaCompaction] = React.useState(false);
   // 漏洞修复 SLA 策略（天）。
   const currentUser = useCurrentUser();
-  const isAdmin = currentUser.role === "admin";
+  const canWriteSettings = currentUser.role === "admin";
   const [slaPolicy, setSlaPolicy] = React.useState<{
     critical: string;
     high: string;
@@ -109,6 +109,7 @@ export default function SystemSettingsPage() {
   );
 
   const saveSLAPolicy = () => {
+    if (!canWriteSettings) return;
     const next: FindingSLAPolicy = {
       critical: Number(slaPolicy.critical),
       high: Number(slaPolicy.high),
@@ -771,7 +772,7 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               按严重等级配置默认修复期限（天）。新发现入库或严重等级变更时自动按此策略计算截止时间；单条漏洞可在详情页手动覆盖。
-              {!isAdmin && " 当前角色仅可查看，修改需管理员权限。"}
+              {!canWriteSettings && " 当前角色仅可查看，修改需管理员权限。"}
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -795,15 +796,19 @@ export default function SystemSettingsPage() {
                     max={3650}
                     className="font-mono text-sm"
                     value={slaPolicy[key]}
-                    disabled={!loaded || !isAdmin || savingSLAPolicy}
+                    disabled={!loaded || !canWriteSettings || savingSLAPolicy}
                     onChange={(e) => setSlaPolicy((cur) => ({ ...cur, [key]: e.target.value }))}
                   />
                 </div>
               ))}
             </div>
-            {isAdmin && (
+            {canWriteSettings && (
               <div className="flex justify-end">
-                <Button type="button" onClick={saveSLAPolicy} disabled={!loaded || savingSLAPolicy}>
+                <Button
+                  type="button"
+                  onClick={saveSLAPolicy}
+                  disabled={!loaded || !canWriteSettings || savingSLAPolicy}
+                >
                   {savingSLAPolicy ? "保存中…" : "保存 SLA 策略"}
                 </Button>
               </div>

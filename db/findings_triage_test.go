@@ -1,7 +1,9 @@
 package db
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -260,4 +262,359 @@ func TestFindingTriageNotesAssigneesAndFilters(t *testing.T) {
 	if stats.Overdue != 1 {
 		t.Fatalf("stats.Overdue = %d, want 1", stats.Overdue)
 	}
+}
+
+func TestFindingSLAClearSurvivesReinitAndCustomPolicy(t *testing.T) {
+	d, _, _ := openIsolatedAuthTestDB(t)
+	ctx := t.Context()
+	actor := TriageActor{Name: "Alice", Role: RoleOperator}
+
+	// 1. Configure a custom SLA policy distinct from defaults (7/30/90/120).
+	if _, err := d.SetFindingSLAPolicyAudited(ctx, FindingSLAPolicy{
+		Critical: 3,
+		High:     14,
+		Medium:   45,
+		Low:      60,
+	}, GovernanceAuditInput{Actor: "admin", ActorRole: RoleAdmin, Reason: "custom SLA policy"}); err != nil {
+		t.Fatalf("SetFindingSLAPolicyAudited: %v", err)
+	}
+
+	// 2. Create two open findings under the custom policy.
+	fCleared, err := d.AddFinding(0, 0, "sqli", "Cleared Open Finding", SeverityCritical, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatalf("AddFinding critical: %v", err)
+	}
+	fKept, err := d.AddFinding(0, 0, "xss", "Kept Open Finding", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatalf("AddFinding high: %v", err)
+	}
+	keptBefore, err := d.GetFinding(fKept)
+	if err != nil || keptBefore == nil || keptBefore.SLADueAt == nil || keptBefore.SLAStartedAt == nil {
+		t.Fatalf("GetFinding keptBefore: f=%+v err=%v", keptBefore, err)
+	}
+	if gotDays := int(keptBefore.SLADueAt.Sub(*keptBefore.SLAStartedAt).Hours() / 24); gotDays != 14 {
+		t.Fatalf("custom high SLA window = %d days, want 14", gotDays)
+	}
+
+	// 3. Explicitly clear sla_due_at on the open critical finding.
+	if _, err := d.PatchFindingTriage(ctx, fCleared, FindingTriagePatch{
+		SetSLADueAt: true,
+		SLADueAt:    nil,
+	}, actor); err != nil {
+		t.Fatalf("PatchFindingTriage clear SLA: %v", err)
+	}
+	clearedBefore, err := d.GetFinding(fCleared)
+	if err != nil || clearedBefore == nil {
+		t.Fatalf("GetFinding clearedBefore: %v", err)
+	}
+	if clearedBefore.SLADueAt != nil {
+		t.Fatalf("expected nil SLADueAt immediately after clear, got %v", *clearedBefore.SLADueAt)
+	}
+
+	// 4. Re-run schemaSQL initialization twice (simulating server restarts).
+	for i := 1; i <= 2; i++ {
+		if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
+			t.Fatalf("re-run schemaSQL #%d: %v", i, err)
+		}
+	}
+
+	clearedAfter, err := d.GetFinding(fCleared)
+	if err != nil || clearedAfter == nil {
+		t.Fatalf("GetFinding clearedAfter: %v", err)
+	}
+	if clearedAfter.SLADueAt != nil {
+		t.Fatalf("cleared SLADueAt did not survive restart: got %v, want nil", *clearedAfter.SLADueAt)
+	}
+	if st := ComputeFindingSLAState(clearedAfter.Status, clearedAfter.SLADueAt, time.Now().UTC()); st != FindingSLANone {
+		t.Fatalf("SLA state after clear + restart = %q, want %q", st, FindingSLANone)
+	}
+	keptAfter, err := d.GetFinding(fKept)
+	if err != nil || keptAfter == nil || keptAfter.SLADueAt == nil {
+		t.Fatalf("GetFinding keptAfter: f=%+v err=%v", keptAfter, err)
+	}
+	if !keptAfter.SLADueAt.Equal(*keptBefore.SLADueAt) {
+		t.Fatalf("kept SLADueAt mutated across restart: got %v, want %v", *keptAfter.SLADueAt, *keptBefore.SLADueAt)
+	}
+
+	// 5. Simulate a legacy database upgrade where sla_due_at does not exist yet
+	// while a custom SLA policy is already stored in settings.
+	fClosed, err := d.AddFinding(0, 0, "info", "Closed Legacy Finding", SeverityCritical, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatalf("AddFinding closed: %v", err)
+	}
+	if _, err := d.SetFindingStatus(fClosed, FindingFixed); err != nil {
+		t.Fatalf("SetFindingStatus closed: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `ALTER TABLE findings DROP COLUMN sla_due_at`); err != nil {
+		t.Fatalf("drop sla_due_at to simulate legacy schema: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE findings SET sla_started_at = NULL`); err != nil {
+		t.Fatalf("clear sla_started_at to simulate legacy schema: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
+		t.Fatalf("run legacy upgrade schemaSQL: %v", err)
+	}
+
+	// Legacy open rows must be backfilled using the custom policy (3d critical, 14d high),
+	// while legacy closed rows remain NULL.
+	upgradedCrit, err := d.GetFinding(fCleared)
+	if err != nil || upgradedCrit == nil || upgradedCrit.SLADueAt == nil || upgradedCrit.SLAStartedAt == nil {
+		t.Fatalf("GetFinding upgradedCrit: f=%+v err=%v", upgradedCrit, err)
+	}
+	if gotDays := int(upgradedCrit.SLADueAt.Sub(*upgradedCrit.SLAStartedAt).Hours() / 24); gotDays != 3 {
+		t.Fatalf("legacy backfill critical window = %d days, want custom policy 3", gotDays)
+	}
+	upgradedHigh, err := d.GetFinding(fKept)
+	if err != nil || upgradedHigh == nil || upgradedHigh.SLADueAt == nil || upgradedHigh.SLAStartedAt == nil {
+		t.Fatalf("GetFinding upgradedHigh: f=%+v err=%v", upgradedHigh, err)
+	}
+	if gotDays := int(upgradedHigh.SLADueAt.Sub(*upgradedHigh.SLAStartedAt).Hours() / 24); gotDays != 14 {
+		t.Fatalf("legacy backfill high window = %d days, want custom policy 14", gotDays)
+	}
+	upgradedClosed, err := d.GetFinding(fClosed)
+	if err != nil || upgradedClosed == nil {
+		t.Fatalf("GetFinding upgradedClosed: %v", err)
+	}
+	if upgradedClosed.SLADueAt != nil {
+		t.Fatalf("legacy closed finding should remain nil SLADueAt, got %v", *upgradedClosed.SLADueAt)
+	}
+
+	// Clearing again after the one-time backfill must survive subsequent restarts.
+	if _, err := d.PatchFindingTriage(ctx, fCleared, FindingTriagePatch{
+		SetSLADueAt: true,
+		SLADueAt:    nil,
+	}, actor); err != nil {
+		t.Fatalf("PatchFindingTriage clear after upgrade: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, schemaSQL); err != nil {
+		t.Fatalf("re-run schemaSQL after upgrade clear: %v", err)
+	}
+	finalCleared, err := d.GetFinding(fCleared)
+	if err != nil || finalCleared == nil {
+		t.Fatalf("GetFinding finalCleared: %v", err)
+	}
+	if finalCleared.SLADueAt != nil {
+		t.Fatalf("cleared SLADueAt after upgrade did not survive restart: got %v, want nil", *finalCleared.SLADueAt)
+	}
+}
+
+func TestFindingDuplicateGraphLockDoesNotReuseReservedKeys(t *testing.T) {
+	reserved := map[string]int64{
+		"schema migration":         schemaMigrationLockKey,
+		"cross-package test suite": 7337741002,
+		"company scope":            companyScopeMutationLock,
+		"finding evidence":         findingEvidenceLockKey,
+	}
+	for name, key := range reserved {
+		if findingDuplicateGraphLockKey == key {
+			t.Fatalf("findingDuplicateGraphLockKey reuses the %s advisory lock key %d", name, key)
+		}
+	}
+}
+
+func assertNoDuplicateCycle(t *testing.T, d *DB, ids []int64) {
+	t.Helper()
+	for _, start := range ids {
+		visited := map[int64]bool{}
+		cur := start
+		for {
+			if visited[cur] {
+				t.Fatalf("duplicate_of cycle detected starting from finding %d (revisited %d)", start, cur)
+			}
+			visited[cur] = true
+			f, err := d.GetFinding(cur)
+			if err != nil {
+				t.Fatalf("GetFinding(%d): %v", cur, err)
+			}
+			if f == nil || f.DuplicateOf == nil {
+				break
+			}
+			cur = *f.DuplicateOf
+		}
+	}
+}
+
+func TestFindingDuplicateConcurrentCyclePrevention(t *testing.T) {
+	d, _, _ := openIsolatedAuthTestDB(t)
+	ctx := t.Context()
+	actor := TriageActor{Name: "Alice", Role: RoleOperator}
+
+	a, err := d.AddFinding(0, 0, "sqli", "Finding A", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d.AddFinding(0, 0, "sqli", "Finding B", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := d.AddFinding(0, 0, "sqli", "Finding C", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fD, err := d.AddFinding(0, 0, "sqli", "Finding D", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-link B -> C and D -> A.
+	if _, err := d.PatchFindingTriage(ctx, b, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &c}, actor); err != nil {
+		t.Fatalf("link B->C: %v", err)
+	}
+	if _, err := d.PatchFindingTriage(ctx, fD, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &a}, actor); err != nil {
+		t.Fatalf("link D->A: %v", err)
+	}
+
+	// Part 1: Deterministic 2-transaction test directly on BeginTx + validateDuplicateTargetTx
+	// (bypassing WithEvidenceTx) to prove validateDuplicateTargetTx itself serializes graph writes.
+	tx1, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx tx1: %v", err)
+	}
+	defer tx1.Rollback()
+	if _, err := validateDuplicateTargetTx(ctx, tx1, a, b); err != nil {
+		t.Fatalf("tx1 validateDuplicateTargetTx(A->B): %v", err)
+	}
+	if _, err := tx1.ExecContext(ctx, `UPDATE findings SET duplicate_of = $2 WHERE id = $1`, a, b); err != nil {
+		t.Fatalf("tx1 update A->B: %v", err)
+	}
+
+	tx2Started := make(chan struct{})
+	tx2Result := make(chan error, 1)
+	go func() {
+		tx2, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			tx2Result <- err
+			return
+		}
+		defer tx2.Rollback()
+		close(tx2Started)
+		if _, err := validateDuplicateTargetTx(ctx, tx2, c, fD); err != nil {
+			tx2Result <- err
+			return
+		}
+		if _, err := tx2.ExecContext(ctx, `UPDATE findings SET duplicate_of = $2 WHERE id = $1`, c, fD); err != nil {
+			tx2Result <- err
+			return
+		}
+		tx2Result <- tx2.Commit()
+	}()
+
+	<-tx2Started
+	// Give tx2 a moment to enter validateDuplicateTargetTx and block on the advisory lock;
+	// if it were NOT blocked, it would validate against the uncommitted snapshot and commit a cycle.
+	select {
+	case earlyErr := <-tx2Result:
+		t.Fatalf("tx2 completed before tx1 committed (not serialized): err=%v", earlyErr)
+	case <-time.After(75 * time.Millisecond):
+	}
+
+	if err := tx1.Commit(); err != nil {
+		t.Fatalf("tx1 commit: %v", err)
+	}
+
+	select {
+	case err := <-tx2Result:
+		if !errors.Is(err, ErrDuplicateCycle) {
+			t.Fatalf("tx2 error = %v, want ErrDuplicateCycle", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tx2 to unblock after tx1 commit")
+	}
+	assertNoDuplicateCycle(t, d, []int64{a, b, c, fD})
+
+	// Part 2: Concurrent PatchFindingTriage stress rounds linking A->B and C->D simultaneously.
+	for round := 0; round < 10; round++ {
+		if _, err := d.PatchFindingTriage(ctx, a, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: nil}, actor); err != nil {
+			t.Fatalf("round %d reset A: %v", round, err)
+		}
+		if _, err := d.PatchFindingTriage(ctx, c, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: nil}, actor); err != nil {
+			t.Fatalf("round %d reset C: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var errAB, errCD error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errAB = d.PatchFindingTriage(ctx, a, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &b}, actor)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errCD = d.PatchFindingTriage(ctx, c, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &fD}, actor)
+		}()
+		close(start)
+		wg.Wait()
+
+		okAB := errAB == nil
+		okCD := errCD == nil
+		if okAB == okCD {
+			t.Fatalf("round %d: expected exactly one link to succeed and one to fail with ErrDuplicateCycle; errAB=%v errCD=%v", round, errAB, errCD)
+		}
+		if !okAB && !errors.Is(errAB, ErrDuplicateCycle) {
+			t.Fatalf("round %d: unexpected errAB=%v, want ErrDuplicateCycle", round, errAB)
+		}
+		if !okCD && !errors.Is(errCD, ErrDuplicateCycle) {
+			t.Fatalf("round %d: unexpected errCD=%v, want ErrDuplicateCycle", round, errCD)
+		}
+		assertNoDuplicateCycle(t, d, []int64{a, b, c, fD})
+	}
+
+	// Part 3: Concurrent linking vs deletion serialization (link E->F while deleting F where F->A).
+	fParent, err := d.AddFinding(0, 0, "sqli", "Mid Parent", SeverityMedium, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fChild, err := d.AddFinding(0, 0, "sqli", "Concurrent Child", SeverityMedium, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PatchFindingTriage(ctx, fParent, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &a}, actor); err != nil {
+		t.Fatalf("link fParent->a: %v", err)
+	}
+
+	delCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var linkErr, delErr error
+	var deletedN int64
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, linkErr = d.PatchFindingTriage(delCtx, fChild, FindingTriagePatch{SetDuplicateOf: true, DuplicateOf: &fParent}, actor)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		deletedN, delErr = d.DeleteFinding(fParent)
+	}()
+	close(start)
+	wg.Wait()
+
+	if delErr != nil || deletedN != 1 {
+		t.Fatalf("concurrent DeleteFinding(fParent): n=%d err=%v", deletedN, delErr)
+	}
+	gotChild, err := d.GetFinding(fChild)
+	if err != nil || gotChild == nil {
+		t.Fatalf("GetFinding(fChild): %v", err)
+	}
+	switch {
+	case linkErr == nil:
+		// Link committed before delete -> delete must have repointed fChild to fParent's parent (a).
+		if gotChild.DuplicateOf == nil || *gotChild.DuplicateOf != a {
+			t.Fatalf("fChild.DuplicateOf after link-then-delete = %v, want %d", gotChild.DuplicateOf, a)
+		}
+	case errors.Is(linkErr, ErrDuplicateTargetMissing):
+		// Delete committed before link -> fChild remains unlinked.
+		if gotChild.DuplicateOf != nil {
+			t.Fatalf("fChild.DuplicateOf after delete-then-link = %v, want nil", *gotChild.DuplicateOf)
+		}
+	default:
+		t.Fatalf("unexpected concurrent link error: %v", linkErr)
+	}
+	assertNoDuplicateCycle(t, d, []int64{a, b, c, fD, fChild})
 }

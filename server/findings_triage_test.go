@@ -68,13 +68,19 @@ func TestFindingTriageRBACNotesDuplicatesAndSLAPolicy(t *testing.T) {
 		}
 	}
 
-	// 2. Only admin can update SLA policy.
+	// 2. Only admin can update SLA policy (both dedicated endpoint and /api/settings).
 	slaPayload := map[string]any{"critical": 5, "high": 21, "medium": 60, "low": 90}
 	if rec := doAuthJSON(t, h, revTok, "PUT", "/api/exploration/findings/sla-policy", slaPayload); rec.Code != 403 {
 		t.Fatalf("reviewer PUT sla-policy = %d, want 403", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, opTok, "PUT", "/api/exploration/findings/sla-policy", slaPayload); rec.Code != 403 {
 		t.Fatalf("operator PUT sla-policy = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, opTok, "PUT", "/api/settings", map[string]any{"finding_sla_days": slaPayload}); rec.Code != 403 {
+		t.Fatalf("operator PUT /api/settings finding_sla_days = %d, want 403", rec.Code)
+	}
+	if rec := doAuthJSON(t, h, revTok, "PUT", "/api/settings", map[string]any{"finding_sla_days": slaPayload}); rec.Code != 403 {
+		t.Fatalf("reviewer PUT /api/settings finding_sla_days = %d, want 403", rec.Code)
 	}
 	if rec := doAuthJSON(t, h, adminTok, "PUT", "/api/exploration/findings/sla-policy", slaPayload); rec.Code != 200 {
 		t.Fatalf("admin PUT sla-policy = %d, want 200; body=%s", rec.Code, rec.Body.String())

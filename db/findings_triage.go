@@ -29,6 +29,14 @@ const (
 	SLADueSoonWindow    = 3 * 24 * time.Hour
 
 	FindingUnassignedAssignee = "__unassigned__"
+
+	// findingDuplicateGraphLockKey serializes duplicate_of parent-chain validation,
+	// linking, and finding deletion/repointing across concurrent transactions so
+	// simultaneous edge insertions (e.g. A->B and C->D when B->C and D->A exist)
+	// cannot both validate before either commits and form a cycle.
+	// Reserved keys: 7337741001 schema, 7337741002 test suite, 7337741003 company
+	// scope, 7337741004 finding evidence.
+	findingDuplicateGraphLockKey int64 = 7337741005
 )
 
 // Finding SLA states for filtering and display.
@@ -482,14 +490,30 @@ type PatchFindingResult struct {
 	Notified   bool
 }
 
+// lockDuplicateGraphTx acquires the transaction-scoped advisory lock that
+// serializes all duplicate_of graph mutations (linking and finding deletion).
+// Callers that also lock finding rows FOR UPDATE must acquire this lock first
+// to preserve a consistent lock order and avoid deadlocks.
+func lockDuplicateGraphTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingDuplicateGraphLockKey); err != nil {
+		return fmt.Errorf("lock duplicate graph: %w", err)
+	}
+	return nil
+}
+
 // validateDuplicateTargetTx checks that targetID exists, is not findingID, and
-// does not form a cycle through existing duplicate_of links.
+// does not form a cycle through existing duplicate_of links. It acquires the
+// duplicate-graph advisory lock before reading the parent chain so concurrent
+// transactions cannot interleave validation and commit a cycle.
 func validateDuplicateTargetTx(ctx context.Context, tx *sql.Tx, findingID, targetID int64) (string, error) {
 	if targetID <= 0 {
 		return "", ErrDuplicateTargetMissing
 	}
 	if targetID == findingID {
 		return "", ErrDuplicateSelfReference
+	}
+	if err := lockDuplicateGraphTx(ctx, tx); err != nil {
+		return "", err
 	}
 	var targetTitle string
 	var next sql.NullInt64
@@ -586,6 +610,11 @@ func (d *DB) PatchFindingTriage(ctx context.Context, id int64, patch FindingTria
 }
 
 func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch FindingTriagePatch, actor TriageActor, res *PatchFindingResult) error {
+	if patch.SetDuplicateOf {
+		if err := lockDuplicateGraphTx(ctx, tx); err != nil {
+			return err
+		}
+	}
 	var (
 		curNodeID       sql.NullInt64
 		curStatus       string
@@ -905,6 +934,11 @@ func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input Bat
 	actor = actor.normalized()
 
 	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if input.SetDuplicateOf {
+			if err := lockDuplicateGraphTx(ctx, tx); err != nil {
+				return err
+			}
+		}
 		status := input.Status
 		patch := FindingTriagePatch{
 			Status:               &status,
@@ -950,6 +984,9 @@ func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input Bat
 // to a parent finding not in deletedSet, children are re-pointed to that parent;
 // otherwise their duplicate_of is cleared to NULL.
 func repointDuplicateChildrenTx(ctx context.Context, tx *sql.Tx, deletedID int64, deletedSet map[int64]bool) error {
+	if err := lockDuplicateGraphTx(ctx, tx); err != nil {
+		return err
+	}
 	var parent sql.NullInt64
 	err := tx.QueryRowContext(ctx, `SELECT duplicate_of FROM findings WHERE id = $1`, deletedID).Scan(&parent)
 	if err == sql.ErrNoRows {
