@@ -702,11 +702,11 @@ export default function SkillsPage() {
         const isCreatingHere = creating?.skill === skill && creating.inDir === node.path;
         return (
           <li key={node.path}>
-            <div className="group relative flex items-center rounded hover:bg-muted">
+            <div className="group flex items-center rounded hover:bg-muted">
               <button
                 type="button"
                 aria-expanded={open}
-                className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-h-6 min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 style={{ paddingLeft: baseIndent }}
                 onClick={() => toggleExpanded(key)}
               >
@@ -723,13 +723,12 @@ export default function SkillsPage() {
                   {node.name}
                 </span>
               </button>
-              {/* Absolute so a long name can never push the actions out of view */}
-              <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-focus-within:flex group-hover:flex">
+              {/* shrink-0 so a long name truncates instead of pushing the actions out of view */}
+              <span className="hidden shrink-0 items-center gap-1 pr-1 group-focus-within:flex group-hover:flex">
                 <Button
                   type="button"
-                  size="icon"
+                  size="icon-xs"
                   variant="ghost"
-                  className="size-5"
                   title="新建文件"
                   aria-label={`在文件夹 ${node.name} 中新建文件`}
                   onClick={() => startCreate(skill, node.path, "file")}
@@ -738,9 +737,8 @@ export default function SkillsPage() {
                 </Button>
                 <Button
                   type="button"
-                  size="icon"
+                  size="icon-xs"
                   variant="ghost"
-                  className="size-5"
                   title="新建文件夹"
                   aria-label={`在文件夹 ${node.name} 中新建文件夹`}
                   onClick={() => startCreate(skill, node.path, "dir")}
@@ -749,9 +747,8 @@ export default function SkillsPage() {
                 </Button>
                 <Button
                   type="button"
-                  size="icon"
+                  size="icon-xs"
                   variant="ghost"
-                  className="size-5"
                   title="删除文件夹"
                   aria-label={`删除文件夹 ${node.name}`}
                   onClick={() => setPendingDelete({ kind: "dir", skill, path: node.path })}
@@ -776,14 +773,14 @@ export default function SkillsPage() {
         <li
           key={node.path}
           className={cn(
-            "group relative flex items-center rounded",
+            "group flex items-center rounded",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
         >
           <button
             type="button"
             aria-current={isSelected ? "true" : undefined}
-            className="flex min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-h-6 min-w-0 flex-1 cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             style={{ paddingLeft: baseIndent + 16 }}
             onClick={() => setSelected({ skill, path: node.path })}
           >
@@ -792,17 +789,11 @@ export default function SkillsPage() {
               {node.name}
             </span>
           </button>
-          <span
-            className={cn(
-              "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-focus-within:flex group-hover:flex",
-              isSelected ? "bg-accent" : "bg-muted",
-            )}
-          >
+          <span className="hidden shrink-0 items-center gap-1 pr-1 group-focus-within:flex group-hover:flex">
             <Button
               type="button"
-              size="icon"
+              size="icon-xs"
               variant="ghost"
-              className="size-5"
               title="删除文件"
               aria-label={`删除文件 ${node.name}`}
               onClick={() => setPendingDelete({ kind: "file", skill, path: node.path })}
@@ -899,7 +890,7 @@ export default function SkillsPage() {
                       {/* skill 根节点 */}
                       <div
                         className={cn(
-                          "group relative flex items-center rounded",
+                          "group flex items-center rounded",
                           isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                         )}
                       >
@@ -934,17 +925,11 @@ export default function SkillsPage() {
                             </span>
                           )}
                         </button>
-                        <span
-                          className={cn(
-                            "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-focus-within:flex group-hover:flex",
-                            isSkillSelected ? "bg-accent" : "bg-muted",
-                          )}
-                        >
+                        <span className="hidden shrink-0 items-center gap-1 pr-1 group-focus-within:flex group-hover:flex">
                           <Button
                             type="button"
-                            size="icon"
+                            size="icon-xs"
                             variant="ghost"
-                            className="size-5"
                             title="新建文件"
                             aria-label={`在 Skill ${s.name} 中新建文件`}
                             onClick={() => startCreate(s.name, "", "file")}
@@ -953,9 +938,8 @@ export default function SkillsPage() {
                           </Button>
                           <Button
                             type="button"
-                            size="icon"
+                            size="icon-xs"
                             variant="ghost"
-                            className="size-5"
                             title="新建文件夹"
                             aria-label={`在 Skill ${s.name} 中新建文件夹`}
                             onClick={() => startCreate(s.name, "", "dir")}
@@ -964,9 +948,8 @@ export default function SkillsPage() {
                           </Button>
                           <Button
                             type="button"
-                            size="icon"
+                            size="icon-xs"
                             variant="ghost"
-                            className="size-5"
                             title="删除 Skill"
                             aria-label={`删除 Skill ${s.name}`}
                             onClick={() => setPendingDelete({ kind: "skill", skill: s.name })}
