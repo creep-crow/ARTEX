@@ -134,6 +134,22 @@ test("redactRawHttpPacket redacts Authorization, Cookie, Set-Cookie, signed URLs
   assert.ok(redactedResp.includes('{"ok":true,"token":"[REDACTED]"}'));
 });
 
+test("redactRawHttpPacket preserves large integers and duplicate JSON keys while redacting all secret occurrences", () => {
+  const raw = [
+    "HTTP/1.1 200 OK",
+    "Content-Type: application/json",
+    "",
+    '{"id":9007199254740993,"role":"user","role":"admin","token":"fake_dup_tok_1","token":"fake_dup_tok_2"}',
+  ].join("\n");
+
+  const redacted = redactRawHttpPacket(raw);
+  assert.ok(!redacted.includes("fake_dup_tok_1"));
+  assert.ok(!redacted.includes("fake_dup_tok_2"));
+  assert.ok(
+    redacted.includes('{"id":9007199254740993,"role":"user","role":"admin","token":"[REDACTED]","token":"[REDACTED]"}'),
+  );
+});
+
 test("isRequestPacket and isLikelyBinary classify inputs accurately", () => {
   assert.equal(isRequestPacket("GET / HTTP/1.1\nHost: a.com"), true);
   assert.equal(isRequestPacket("HTTP/1.1 200 OK\nContent-Type: text/plain"), false);

@@ -228,6 +228,97 @@ test("selectDefaultFindingBindings prefers baseline vs proof, then verification,
   );
 });
 
+test("computeHttpDiff preserves large 64-bit integer IDs and duplicate keys when formatJson is enabled", () => {
+  const largeIdA = ["HTTP/1.1 200 OK", "Content-Type: application/json", "", '{"id":9007199254740992,"ok":true}'].join(
+    "\n",
+  );
+
+  const largeIdB = ["HTTP/1.1 200 OK", "Content-Type: application/json", "", '{"id":9007199254740993,"ok":true}'].join(
+    "\n",
+  );
+
+  const largeIdDiff = computeHttpDiff(largeIdA, largeIdB, { formatJson: true });
+  assert.equal(largeIdDiff.jsonFormattedA, true);
+  assert.equal(largeIdDiff.jsonFormattedB, true);
+  assert.equal(largeIdDiff.stats.modified, 1);
+  const idModRow = largeIdDiff.rows.find((r) => r.kind === "mod");
+  assert.ok(idModRow);
+  assert.ok(idModRow.leftText?.includes("9007199254740992"));
+  assert.ok(idModRow.rightText?.includes("9007199254740993"));
+
+  const dupKeyA = ["HTTP/1.1 200 OK", "Content-Type: application/json", "", '{"role":"user","role":"admin"}'].join(
+    "\n",
+  );
+
+  const dupKeyB = ["HTTP/1.1 200 OK", "Content-Type: application/json", "", '{"role":"guest","role":"admin"}'].join(
+    "\n",
+  );
+
+  const dupKeyDiff = computeHttpDiff(dupKeyA, dupKeyB, { formatJson: true });
+  assert.equal(dupKeyDiff.jsonFormattedA, true);
+  assert.equal(dupKeyDiff.jsonFormattedB, true);
+  assert.equal(dupKeyDiff.stats.modified, 1);
+  const dupBodyRows = dupKeyDiff.rows.filter((r) => r.section === "body");
+  assert.equal(dupBodyRows.length, 4);
+  const dupModRow = dupBodyRows.find((r) => r.kind === "mod");
+  assert.ok(dupModRow?.leftText?.includes('"role": "user"'));
+  assert.ok(dupModRow?.rightText?.includes('"role": "guest"'));
+  assert.ok(dupBodyRows.some((r) => r.kind === "same" && r.leftText?.includes('"role": "admin"')));
+
+  // Invalid JSON falls back to raw text without formatting.
+  const invalidDiff = computeHttpDiff(
+    'HTTP/1.1 200 OK\nContent-Type: application/json\n\n{"id":01,}',
+    'HTTP/1.1 200 OK\nContent-Type: application/json\n\n{"id":02,}',
+    { formatJson: true },
+  );
+  assert.equal(invalidDiff.jsonFormattedA, false);
+  assert.equal(invalidDiff.jsonFormattedB, false);
+  assert.equal(invalidDiff.stats.modified, 1);
+});
+
+test("buildRedactedUnifiedDiff preserves large IDs and duplicate keys while redacting secrets", () => {
+  const respA = [
+    "HTTP/1.1 200 OK",
+    "Content-Type: application/json",
+    "Set-Cookie: sid=secret_cookie_lossless_a",
+    "",
+    '{"id":9007199254740992,"role":"user","role":"admin","token":"secret_tok_a1","token":"secret_tok_a2"}',
+  ].join("\n");
+
+  const respB = [
+    "HTTP/1.1 200 OK",
+    "Content-Type: application/json",
+    "Set-Cookie: sid=secret_cookie_lossless_b",
+    "",
+    '{"id":9007199254740993,"role":"guest","role":"admin","token":"secret_tok_b1","token":"secret_tok_b2"}',
+  ].join("\n");
+
+  const unified = buildRedactedUnifiedDiff(respA, respB, redactRawHttpPacket, {
+    formatJson: true,
+    labelA: "A",
+    labelB: "B",
+  });
+
+  assert.ok(unified.includes('-"id": 9007199254740992,') || unified.includes('-  "id": 9007199254740992,'));
+  assert.ok(unified.includes('+"id": 9007199254740993,') || unified.includes('+  "id": 9007199254740993,'));
+  assert.ok(unified.includes('-  "role": "user",'));
+  assert.ok(unified.includes('+  "role": "guest",'));
+  assert.ok(unified.includes('   "role": "admin",'));
+  assert.ok(unified.includes('   "token": "[REDACTED]",'));
+  assert.ok(unified.includes('   "token": "[REDACTED]"'));
+
+  for (const secret of [
+    "secret_cookie_lossless_a",
+    "secret_cookie_lossless_b",
+    "secret_tok_a1",
+    "secret_tok_a2",
+    "secret_tok_b1",
+    "secret_tok_b2",
+  ]) {
+    assert.ok(!unified.includes(secret), `Redacted unified diff leaked secret: ${secret}`);
+  }
+});
+
 test("computeWordDiff and formatSignedByteDelta handle edge cases cleanly", () => {
   const wd = computeWordDiff("HTTP/1.1 403 Forbidden", "HTTP/1.1 200 OK");
   assert.equal(wd.left.map((t) => t.text).join(""), "HTTP/1.1 403 Forbidden");
