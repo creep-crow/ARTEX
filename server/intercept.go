@@ -581,6 +581,11 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			if row.TaskID != nil {
 				task = *row.TaskID
 			}
+			var decidedAt *time.Time
+			if row.DecidedAt != nil {
+				decidedUTC := row.DecidedAt.UTC().Truncate(time.Second)
+				decidedAt = &decidedUTC
+			}
 			records = append(records, interceptExportRecord{
 				ApprovalID:     row.ID,
 				TaskID:         task,
@@ -594,8 +599,8 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 				DecidedByID:    row.DecidedByID,
 				DecidedByEmail: row.DecidedByEmail,
 				DecidedByRole:  row.DecidedByRole,
-				DecidedAt:      row.DecidedAt,
-				CreatedAt:      row.CreatedAt,
+				DecidedAt:      decidedAt,
+				CreatedAt:      row.CreatedAt.UTC().Truncate(time.Second),
 				Reason:         row.Reason,
 				Rationale:      row.Rationale,
 				RuleName:       row.RuleName,

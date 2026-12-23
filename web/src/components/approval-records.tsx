@@ -116,6 +116,8 @@ function ResolutionBadge({ type }: { type?: string }) {
   );
 }
 
+const EMPTY_APPROVAL_REASON = "未记录审批理由";
+
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
   const reason = row.reason?.replace(/^\[模型\]\s*/, "");
   return (
@@ -130,7 +132,7 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
-          {row.rationale ? `人工理由：${row.rationale}` : reason || "未记录理由"}
+          {row.rationale ? `人工理由：${row.rationale}` : reason || EMPTY_APPROVAL_REASON}
         </p>
       ) : null}
     </div>
@@ -400,7 +402,7 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
-            {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
+            {current.reason?.replace(/^\[模型\]\s*/, "") || EMPTY_APPROVAL_REASON}
           </p>
           {current.rationale || audit?.rationale ? (
             <div className="rounded-lg border bg-background/60 p-3 text-xs">
@@ -431,9 +433,13 @@ export function ApprovalDetail({
               </>
             ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
-            <dd>{formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
+            <dd className="tabular-nums">
+              {formatTimestamp(row.created_at, { style: "audit-tz", emptyFallback: "—" })}
+            </dd>
             <dt className="text-muted-foreground">决定时间</dt>
-            <dd>{formatTimestamp(current.decided_at, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
+            <dd className="tabular-nums">
+              {formatTimestamp(current.decided_at, { style: "audit-tz", emptyFallback: "—" })}
+            </dd>
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">规则快照</dt>
@@ -511,7 +517,7 @@ export function ApprovalDetail({
                       <section className="flex min-w-0 flex-col gap-3">
                         <h3 className="font-medium text-muted-foreground text-xs">可见会话上下文</h3>
                         <p className="text-muted-foreground text-xs">
-                          保存于 {formatTimestamp(audit.captured_at, { style: "zh-short-sec", emptyFallback: "—" })}{" "}
+                          保存于 {formatTimestamp(audit.captured_at, { style: "audit-tz", emptyFallback: "—" })}{" "}
                           的会话记录片段。模型实际使用的内容以“模型审查输入”为准。
                         </p>
                         {audit.context_truncated ? (
@@ -560,7 +566,7 @@ export function ApprovalDetail({
                 {audit.execution_ended_at ? (
                   <div>
                     结果记录时间：
-                    {formatTimestamp(audit.execution_ended_at, { style: "zh-short-sec", emptyFallback: "—" })}
+                    {formatTimestamp(audit.execution_ended_at, { style: "audit-tz", emptyFallback: "—" })}
                   </div>
                 ) : null}
               </dl>
@@ -627,8 +633,8 @@ function ApprovalTable({
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
           <TableHead className="w-36">状态 / 裁决</TableHead>
-          <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
-          <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
+          <TableHead className="hidden w-52 lg:table-cell">申请时间</TableHead>
+          <TableHead className="hidden w-52 xl:table-cell">决定时间</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -688,11 +694,11 @@ function ApprovalTable({
                     ) : null}
                   </div>
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
-                  {formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums lg:table-cell">
+                  {formatTimestamp(row.created_at, { style: "audit-tz", emptyFallback: "—" })}
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs xl:table-cell">
-                  {formatTimestamp(row.decided_at, { style: "zh-short-sec", emptyFallback: "—" })}
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums xl:table-cell">
+                  {formatTimestamp(row.decided_at, { style: "audit-tz", emptyFallback: "—" })}
                 </TableCell>
               </TableRow>
               {open ? (
