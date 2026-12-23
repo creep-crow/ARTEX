@@ -1,6 +1,56 @@
-import type { InterceptApprovalFilter } from "./types";
+import type { InterceptApprovalFilter, InterceptApprovalRow, InterceptAudit } from "./types";
 
 export const MAX_RATIONALE_LENGTH = 1000;
+
+export const EFFECTIVE_ACTION_LABELS: Record<string, string> = {
+  allow: "允许",
+  ask: "转人工审批",
+  deny: "拒绝",
+};
+
+export function effectiveActionLabel(action?: string | null): string {
+  if (!action) return "";
+  return EFFECTIVE_ACTION_LABELS[action] ?? action;
+}
+
+export function resolveApprovalAttribution(
+  row: Pick<InterceptApprovalRow, "decided_by" | "decided_by_role" | "decided_by_id">,
+  audit?: Pick<InterceptAudit, "decided_by" | "decided_by_role" | "decided_by_id"> | null,
+): { decidedBy: string; decidedByRole: string; decidedById: string } {
+  return {
+    decidedBy: (row.decided_by || audit?.decided_by || "").trim(),
+    decidedByRole: (row.decided_by_role || audit?.decided_by_role || "").trim(),
+    decidedById: (row.decided_by_id || audit?.decided_by_id || "").trim(),
+  };
+}
+
+export function resolveEffectiveAction(
+  row: Pick<InterceptApprovalRow, "effective_action">,
+  audit?: Pick<InterceptAudit, "effective_action"> | null,
+): string {
+  return (row.effective_action || audit?.effective_action || "").trim();
+}
+
+export function resolveTimeoutEffectiveAction(
+  row: Pick<InterceptApprovalRow, "status" | "effective_action">,
+  audit?: Pick<InterceptAudit, "effective_action"> | null,
+): string {
+  if (row.status !== "timeout") return "";
+  return resolveEffectiveAction(row, audit);
+}
+
+export function resolveRuleRevocationInfo(
+  row: Pick<InterceptApprovalRow, "rule_status" | "rule_revoked_at" | "rule_revoked_by" | "rule_revocation_reason">,
+): { revoked: boolean; status: string; revokedAt: string; revokedBy: string; reason: string } {
+  const status = (row.rule_status || "").trim();
+  return {
+    revoked: status === "revoked",
+    status,
+    revokedAt: row.rule_revoked_at || "",
+    revokedBy: (row.rule_revoked_by || "").trim(),
+    reason: (row.rule_revocation_reason || "").trim(),
+  };
+}
 
 export const RESOLUTION_TYPE_LABELS: Record<string, string> = {
   human_approved: "人工允许",

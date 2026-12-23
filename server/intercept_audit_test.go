@@ -477,3 +477,195 @@ func TestSanitizeCSVCell(t *testing.T) {
 		}
 	}
 }
+
+func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	adminToken, adminUser := testAuthToken(t, s, db.RoleAdmin)
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
+
+	scope := "synth-approval-export-policy-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	// Backing rule SYNTH-RULE-7001.
+	rule, err := d.CreateInterceptRuleAudited(
+		t.Context(), "SYNTH-RULE-7001", "tool_name", "string", "Bash", "ask", "SYNTH-RULE-7001 ask",
+		10, true, true, 30, "deny",
+		db.GovernanceAuditInput{Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "seed SYNTH-RULE-7001"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	// SYNTH-APR-9002: approved by reviewer, then backing rule revoked.
+	apr9002, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9002"}`), "SYNTH-APR-9002", &db.InterceptAudit{
+		RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := d.ResolveInterceptWithActorContext(t.Context(), apr9002, "allowed", "allow", "SYNTH-APR-9002 approved", db.InterceptDecisionActor{
+		ID: reviewerUser.ID, Email: reviewerUser.Email, Role: db.RoleReviewer,
+		DecidedBy: reviewerUser.Email, ResolutionType: db.ResolutionHumanApproved, Rationale: "SYNTH-APR-9002 approved",
+	})
+	if err != nil || !ok {
+		t.Fatalf("resolve SYNTH-APR-9002: ok=%v err=%v", ok, err)
+	}
+
+	if _, err := d.RevokeInterceptRuleAudited(t.Context(), rule.ID, db.GovernanceAuditInput{
+		Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "Revoke SYNTH-RULE-7001",
+	}); err != nil {
+		t.Fatalf("revoke SYNTH-RULE-7001: %v", err)
+	}
+
+	// SYNTH-APR-9004: timeout resolving to effective_action=deny.
+	apr9004, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9004"}`), "SYNTH-APR-9004", &db.InterceptAudit{
+		RunID: "run-9004", ToolUseID: "call-9004", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.ResolveInterceptContext(t.Context(), apr9004, "timeout", "deny", "Timeout expired"); err != nil || !ok {
+		t.Fatalf("resolve SYNTH-APR-9004: ok=%v err=%v", ok, err)
+	}
+
+	doReq := func(method, path string, body any, token string) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. JSON export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by.
+	jsonRec := doReq(http.MethodGet, "/api/intercept/history/export?format=json&task_id="+scope, nil, reviewerToken)
+	if jsonRec.Code != 200 {
+		t.Fatalf("json export: got %d (%s)", jsonRec.Code, jsonRec.Body.String())
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("decode json export: %v", err)
+	}
+	byID := map[int64]map[string]any{}
+	for _, item := range exported {
+		byID[int64(item["approval_id"].(float64))] = item
+	}
+	item9002 := byID[apr9002]
+	if item9002["status"] != "allowed" || item9002["effective_action"] != "allow" ||
+		item9002["decided_by_role"] != db.RoleReviewer || item9002["decided_by_id"] != reviewerUser.ID ||
+		item9002["rule_status"] != "revoked" || item9002["rule_revoked_by"] != adminUser.Email ||
+		item9002["rule_revoked_at"] == nil || item9002["rule_revoked_at"] == "" {
+		t.Fatalf("JSON export SYNTH-APR-9002 mismatch: %+v", item9002)
+	}
+	item9004 := byID[apr9004]
+	if item9004["status"] != "timeout" || item9004["effective_action"] != "deny" {
+		t.Fatalf("JSON export SYNTH-APR-9004 mismatch: %+v", item9004)
+	}
+
+	// 2. CSV export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by columns.
+	csvRec := doReq(http.MethodGet, "/api/intercept/history/export?format=csv&task_id="+scope, nil, reviewerToken)
+	if csvRec.Code != 200 {
+		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
+	}
+	rows, err := csv.NewReader(bytes.NewReader(csvRec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	idx := map[string]int{}
+	for i, col := range rows[0] {
+		idx[col] = i
+	}
+	for _, col := range []string{"effective_action", "rule_status", "rule_revoked_at", "rule_revoked_by"} {
+		if _, ok := idx[col]; !ok {
+			t.Fatalf("CSV header missing %q: %v", col, rows[0])
+		}
+	}
+	var found9002, found9004 bool
+	for _, row := range rows[1:] {
+		if row[idx["approval_id"]] == fmt.Sprint(apr9002) {
+			found9002 = true
+			if row[idx["status"]] != "allowed" || row[idx["effective_action"]] != "allow" ||
+				row[idx["rule_status"]] != "revoked" || row[idx["rule_revoked_at"]] == "" ||
+				row[idx["rule_revoked_by"]] != adminUser.Email {
+				t.Fatalf("CSV row SYNTH-APR-9002 mismatch: %v", row)
+			}
+		}
+		if row[idx["approval_id"]] == fmt.Sprint(apr9004) {
+			found9004 = true
+			if row[idx["status"]] != "timeout" || row[idx["effective_action"]] != "deny" {
+				t.Fatalf("CSV row SYNTH-APR-9004 mismatch: %v", row)
+			}
+		}
+	}
+	if !found9002 || !found9004 {
+		t.Fatalf("expected both SYNTH-APR-9002 and SYNTH-APR-9004 in CSV, got found9002=%v found9004=%v", found9002, found9004)
+	}
+
+	// 3. PQ-4: attempting to re-decide/revoke SYNTH-APR-9002 (SYNTH-APR-9005 scenario) returns 409,
+	// and PUT /api/settings rejects unsupported approval_decision_revocation_mode with 400.
+	if rec := doReq(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", apr9002), map[string]any{
+		"decision": "denied", "rationale": "SYNTH-APR-9005 revoke attempt",
+	}, adminToken); rec.Code != 409 {
+		t.Fatalf("re-deciding resolved approval: got %d want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPut, "/api/settings", map[string]any{
+		"approval_decision_revocation_mode": "revokable",
+	}, adminToken); rec.Code != 400 {
+		t.Fatalf("unsupported PQ-4 revocation mode: got %d want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Governance status endpoints surface PQ-4 and PQ-2 policy states.
+	polRec := doReq(http.MethodGet, "/api/governance/policy-status", nil, reviewerToken)
+	if polRec.Code != 200 {
+		t.Fatalf("GET /api/governance/policy-status: got %d (%s)", polRec.Code, polRec.Body.String())
+	}
+	var pol db.GovernancePolicyStatus
+	if err := json.Unmarshal(polRec.Body.Bytes(), &pol); err != nil {
+		t.Fatalf("decode policy-status: %v", err)
+	}
+	if pol.ApprovalDecisionRevocation.PolicyID != "PQ-4" || pol.ApprovalDecisionRevocation.Mode != "immutable" || pol.ApprovalDecisionRevocation.Enabled {
+		t.Fatalf("unexpected PQ-4 status: %+v", pol.ApprovalDecisionRevocation)
+	}
+	if pol.AuditRetention.PolicyID != "PQ-2" || pol.AuditRetention.ApprovalAutoDeleteEnabled || !pol.AuditRetention.GovernanceAuditAppendOnly {
+		t.Fatalf("unexpected PQ-2 status: %+v", pol.AuditRetention)
+	}
+
+	auditRec := doReq(http.MethodGet, "/api/governance/audit-events", nil, reviewerToken)
+	if auditRec.Code != 200 {
+		t.Fatalf("GET /api/governance/audit-events: got %d (%s)", auditRec.Code, auditRec.Body.String())
+	}
+	var auditResp struct {
+		PolicyStatus *db.GovernancePolicyStatus `json:"policy_status"`
+	}
+	if err := json.Unmarshal(auditRec.Body.Bytes(), &auditResp); err != nil {
+		t.Fatalf("decode audit-events: %v", err)
+	}
+	if auditResp.PolicyStatus == nil || auditResp.PolicyStatus.ApprovalDecisionRevocation.PolicyID != "PQ-4" || auditResp.PolicyStatus.AuditRetention.PolicyID != "PQ-2" {
+		t.Fatalf("audit-events missing policy_status: %+v", auditResp.PolicyStatus)
+	}
+}

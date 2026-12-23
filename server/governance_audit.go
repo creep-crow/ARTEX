@@ -86,6 +86,21 @@ func parseAuditTimeParam(raw string) (*time.Time, error) {
 	return nil, errors.New("时间参数需为 RFC3339 或 YYYY-MM-DD 格式")
 }
 
+func (s *Server) governancePolicyStatus() db.GovernancePolicyStatus {
+	var mode string
+	var ret db.RetentionPolicy
+	if s != nil && s.m != nil {
+		mode = s.m.ApprovalDecisionRevocationMode()
+		ret = s.m.RetentionPolicy()
+	}
+	return db.BuildGovernancePolicyStatus(mode, ret)
+}
+
+// governanceGetPolicyStatus serves GET /api/governance/policy-status (read-only).
+func (s *Server) governanceGetPolicyStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, s.governancePolicyStatus())
+}
+
 // governanceListAuditEvents serves GET /api/governance/audit-events (read-only).
 func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -149,9 +164,10 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 		events = []db.GovernanceAuditEvent{}
 	}
 	writeJSON(w, 200, map[string]any{
-		"events":    events,
-		"total":     total,
-		"page":      page,
-		"page_size": size,
+		"events":        events,
+		"total":         total,
+		"page":          page,
+		"page_size":     size,
+		"policy_status": s.governancePolicyStatus(),
 	})
 }

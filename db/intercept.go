@@ -300,12 +300,31 @@ func (d *DB) GetInterceptPending(id int64) (*InterceptPending, error) {
 	return &p, err
 }
 
+// ApprovalDecisionRevocationModeImmutable is the default PQ-4 policy mode:
+// resolved approval decisions remain immutable and cannot be revoked.
+const ApprovalDecisionRevocationModeImmutable = "immutable"
+
+// ValidateApprovalDecisionRevocationMode validates the PQ-4 decision revocation
+// configuration flag. Individual decision revocation is policy-gated and disabled
+// by default, so only "immutable" is currently permitted.
+func ValidateApprovalDecisionRevocationMode(mode string) error {
+	if strings.TrimSpace(mode) != ApprovalDecisionRevocationModeImmutable {
+		return fmt.Errorf("approval_decision_revocation_mode %q is not permitted; only %q is enabled under current policy (PQ-4)", mode, ApprovalDecisionRevocationModeImmutable)
+	}
+	return nil
+}
+
 // InterceptApprovalRow is intercept_pending enriched with conversation and rule info.
 type InterceptApprovalRow struct {
 	InterceptPending
-	ConvTitle    string `json:"conv_title"`
-	ConvAgentKey string `json:"conv_agent_key"`
-	RuleName     string `json:"rule_name"`
+	EffectiveAction      string     `json:"effective_action,omitempty"`
+	ConvTitle            string     `json:"conv_title"`
+	ConvAgentKey         string     `json:"conv_agent_key"`
+	RuleName             string     `json:"rule_name"`
+	RuleStatus           string     `json:"rule_status,omitempty"`
+	RuleRevokedAt        *time.Time `json:"rule_revoked_at,omitempty"`
+	RuleRevokedBy        string     `json:"rule_revoked_by,omitempty"`
+	RuleRevocationReason string     `json:"rule_revocation_reason,omitempty"`
 }
 
 func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
@@ -314,7 +333,9 @@ func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *Intercept
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
 		&r.DecisionSource, &r.DecidedByID, &r.DecidedByEmail, &r.DecidedByRole, &r.DecisionJustification,
 		&r.DecidedBy, &r.ResolutionType, &r.Rationale,
+		&r.EffectiveAction,
 		&r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
+		&r.RuleStatus, &r.RuleRevokedAt, &r.RuleRevokedBy, &r.RuleRevocationReason,
 	)
 }
 
@@ -327,9 +348,14 @@ const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, i
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(ip.decided_by_id,''), COALESCE(ip.decided_by_email,''), COALESCE(ip.decided_by_role,''), COALESCE(ip.decision_justification,''),
        COALESCE(ip.decided_by,''), COALESCE(ip.resolution_type,''), COALESCE(ip.rationale,''),
+       COALESCE(NULLIF(ip.audit->>'effective_action',''), '') AS effective_action,
        COALESCE(NULLIF(c.title,''), NULLIF(ip.audit->>'conv_title',''), '') AS conv_title,
        COALESCE(NULLIF(c.agent_key,''), NULLIF(ip.audit->>'conv_agent_key',''), '') AS conv_agent_key,
-       COALESCE(NULLIF(ir.name,''), NULLIF(ip.audit->>'rule_name',''), '') AS rule_name`
+       COALESCE(NULLIF(ir.name,''), NULLIF(ip.audit->>'rule_name',''), '') AS rule_name,
+       COALESCE(ir.status,'') AS rule_status,
+       ir.revoked_at AS rule_revoked_at,
+       COALESCE(ir.revoked_by,'') AS rule_revoked_by,
+       COALESCE(ir.revocation_reason,'') AS rule_revocation_reason`
 
 const approvalRowJoins = `
 FROM intercept_pending ip

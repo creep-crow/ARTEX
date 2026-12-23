@@ -268,13 +268,15 @@ const (
 	settingWorkers     = "workers"
 	settingLLMRecord   = "llm_record"
 	// LLM 审计脱敏、抓包上限、归档导出与留存 TTL 配置。
-	settingLLMRecordRedactPatterns  = "llm_record_redact_patterns"
-	settingLLMRecordMaxCaptureBytes = "llm_record_max_capture_bytes"
-	settingArchiveIncludeLLMRecords = "archive_include_llm_records"
-	settingLLMRecordsRetentionDays  = "llm_records_retention_days"
-	settingLLMUsageRetentionDays    = "llm_usage_retention_days"
-	settingServerLogsRetentionDays  = "server_logs_retention_days"
-	settingRetentionPruneInterval   = "retention_prune_interval_minutes"
+	settingLLMRecordRedactPatterns         = "llm_record_redact_patterns"
+	settingLLMRecordMaxCaptureBytes        = "llm_record_max_capture_bytes"
+	settingArchiveIncludeLLMRecords        = "archive_include_llm_records"
+	settingLLMRecordsRetentionDays         = "llm_records_retention_days"
+	settingLLMUsageRetentionDays           = "llm_usage_retention_days"
+	settingServerLogsRetentionDays         = "server_logs_retention_days"
+	settingApprovalArchivalEligibilityDays = "approval_archival_eligibility_days"
+	settingApprovalDecisionRevocationMode  = "approval_decision_revocation_mode"
+	settingRetentionPruneInterval          = "retention_prune_interval_minutes"
 	// defaultRetentionPruneIntervalMinutes is the default background pruning cadence.
 	defaultRetentionPruneIntervalMinutes = 60
 	// minLLMRecordMaxCaptureBytes prevents absurdly small capture limits.
@@ -624,10 +626,28 @@ func (m *Manager) SetArchiveIncludeLLMRecords(on bool) error {
 	return m.pg.SetBool(settingArchiveIncludeLLMRecords, on)
 }
 
+// ApprovalDecisionRevocationMode returns the active PQ-4 policy gate mode.
+// It defaults to "immutable" (individual decision revocation disabled).
+func (m *Manager) ApprovalDecisionRevocationMode() string {
+	if m == nil || m.pg == nil {
+		return pgdb.ApprovalDecisionRevocationModeImmutable
+	}
+	v, ok, _ := m.pg.GetSetting(settingApprovalDecisionRevocationMode)
+	if !ok {
+		return pgdb.ApprovalDecisionRevocationModeImmutable
+	}
+	trimmed := strings.TrimSpace(v)
+	if pgdb.ValidateApprovalDecisionRevocationMode(trimmed) != nil {
+		return pgdb.ApprovalDecisionRevocationModeImmutable
+	}
+	return trimmed
+}
+
 // RetentionPolicy returns the configured TTL windows (in days; 0 = disabled)
-// for llm_records, llm_usage, and server_logs. Out-of-range values fall back to 0.
+// for llm_records, llm_usage, and server_logs, plus optional default-disabled (0)
+// archival-eligibility metadata for intercept_pending. Out-of-range values fall back to 0.
 func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
-	if m.pg == nil {
+	if m == nil || m.pg == nil {
 		return pgdb.RetentionPolicy{}
 	}
 	readDays := func(key string) int {
@@ -642,10 +662,11 @@ func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
 		return n
 	}
 	return pgdb.RetentionPolicy{
-		LLMRecordsTTLDays: readDays(settingLLMRecordsRetentionDays),
-		LLMUsageTTLDays:   readDays(settingLLMUsageRetentionDays),
-		ServerLogsTTLDays: readDays(settingServerLogsRetentionDays),
-		BatchSize:         pgdb.DefaultRetentionBatchSize,
+		LLMRecordsTTLDays:               readDays(settingLLMRecordsRetentionDays),
+		LLMUsageTTLDays:                 readDays(settingLLMUsageRetentionDays),
+		ServerLogsTTLDays:               readDays(settingServerLogsRetentionDays),
+		ApprovalArchivalEligibilityDays: readDays(settingApprovalArchivalEligibilityDays),
+		BatchSize:                       pgdb.DefaultRetentionBatchSize,
 	}
 }
 
@@ -653,7 +674,7 @@ func (m *Manager) RetentionPolicy() pgdb.RetentionPolicy {
 // settings, returning an error if any persisted value is non-numeric or outside
 // [0, pgdb.MaxRetentionDays]. Callers should halt pruning when this returns an error.
 func (m *Manager) RetentionPolicyValidated() (pgdb.RetentionPolicy, error) {
-	if m.pg == nil {
+	if m == nil || m.pg == nil {
 		return pgdb.RetentionPolicy{}, nil
 	}
 	readDays := func(key string) (int, error) {
@@ -685,11 +706,16 @@ func (m *Manager) RetentionPolicyValidated() (pgdb.RetentionPolicy, error) {
 	if err != nil {
 		return pgdb.RetentionPolicy{}, err
 	}
+	approvalArchival, err := readDays(settingApprovalArchivalEligibilityDays)
+	if err != nil {
+		return pgdb.RetentionPolicy{}, err
+	}
 	policy := pgdb.RetentionPolicy{
-		LLMRecordsTTLDays: llmRecords,
-		LLMUsageTTLDays:   llmUsage,
-		ServerLogsTTLDays: serverLogs,
-		BatchSize:         pgdb.DefaultRetentionBatchSize,
+		LLMRecordsTTLDays:               llmRecords,
+		LLMUsageTTLDays:                 llmUsage,
+		ServerLogsTTLDays:               serverLogs,
+		ApprovalArchivalEligibilityDays: approvalArchival,
+		BatchSize:                       pgdb.DefaultRetentionBatchSize,
 	}
 	if err := policy.Validate(); err != nil {
 		return pgdb.RetentionPolicy{}, err

@@ -171,3 +171,47 @@ func TestValidateRetentionDaysBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestRetentionPolicyPQ2ArchivalEligibilityAndStatus(t *testing.T) {
+	// Default policy disables automatic pruning and approval archival eligibility.
+	def := RetentionPolicy{}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("default RetentionPolicy.Validate() = %v", err)
+	}
+	if def.Enabled() {
+		t.Fatal("default RetentionPolicy.Enabled() = true, want false")
+	}
+
+	// Setting ApprovalArchivalEligibilityDays alone is metadata-only (must not enable pruning).
+	archivalOnly := RetentionPolicy{ApprovalArchivalEligibilityDays: 90}
+	if err := archivalOnly.Validate(); err != nil {
+		t.Fatalf("archival-only Validate() = %v", err)
+	}
+	if archivalOnly.Enabled() {
+		t.Fatal("archival-only Enabled() = true, want false (no automatic DELETE on intercept_pending)")
+	}
+
+	// Out-of-range ApprovalArchivalEligibilityDays must fail validation.
+	for _, bad := range []int{-1, MaxRetentionDays + 1} {
+		if err := (RetentionPolicy{ApprovalArchivalEligibilityDays: bad}).Validate(); err == nil {
+			t.Errorf("Validate(ApprovalArchivalEligibilityDays=%d) = nil, want error", bad)
+		}
+	}
+
+	// Default GovernancePolicyStatus clearly surfaces PQ-4 and PQ-2 as policy-gated and disabled.
+	status := BuildGovernancePolicyStatus("", def)
+	if status.ApprovalDecisionRevocation.PolicyID != "PQ-4" ||
+		status.ApprovalDecisionRevocation.Mode != ApprovalDecisionRevocationModeImmutable ||
+		status.ApprovalDecisionRevocation.Enabled ||
+		!status.ApprovalDecisionRevocation.PolicyGated {
+		t.Fatalf("unexpected PQ-4 policy status: %+v", status.ApprovalDecisionRevocation)
+	}
+	if status.AuditRetention.PolicyID != "PQ-2" ||
+		!status.AuditRetention.PolicyGated ||
+		status.AuditRetention.ApprovalArchivalEligibilityDays != 0 ||
+		status.AuditRetention.ApprovalArchivalEnabled ||
+		status.AuditRetention.ApprovalAutoDeleteEnabled ||
+		!status.AuditRetention.GovernanceAuditAppendOnly {
+		t.Fatalf("unexpected PQ-2 policy status: %+v", status.AuditRetention)
+	}
+}

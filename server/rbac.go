@@ -162,6 +162,7 @@ var capabilitySpecs = []capabilitySpec{
 		name: "governance.audit.read",
 		patterns: []string{
 			"GET /api/governance/audit-events",
+			"GET /api/governance/policy-status",
 			"GET /api/audit/governance",
 		},
 	},

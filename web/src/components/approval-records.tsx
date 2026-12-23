@@ -30,8 +30,17 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/format";
-import { localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
+import {
+  effectiveActionLabel,
+  localDateTimeToRfc3339,
+  resolutionTypeLabel,
+  resolveApprovalAttribution,
+  resolveEffectiveAction,
+  resolveRuleRevocationInfo,
+  resolveTimeoutEffectiveAction,
+} from "@/lib/intercept-audit";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -118,6 +127,7 @@ function ResolutionBadge({ type }: { type?: string }) {
 
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
   const reason = row.reason?.replace(/^\[模型\]\s*/, "");
+  const ruleRevocation = resolveRuleRevocationInfo(row);
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {source(row) === "model" ? (
@@ -126,7 +136,22 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
           模型判定
         </Badge>
       ) : (
-        <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>
+          {ruleRevocation.revoked ? (
+            <Badge
+              variant="outline"
+              className="shrink-0 border-destructive text-[11px] text-destructive"
+              title={
+                ruleRevocation.revokedBy
+                  ? `关联规则已由 ${ruleRevocation.revokedBy} 撤销（原审批裁决保持不变）`
+                  : "关联规则已撤销（原审批裁决保持不变）"
+              }
+            >
+              规则已撤销
+            </Badge>
+          ) : null}
+        </div>
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
@@ -358,6 +383,9 @@ export function ApprovalDetail({
   // Row updates are authoritative until the lazy detail has caught up.
   const current = detail?.status === row.status ? detail : row;
   const audit = detail?.audit;
+  const attribution = resolveApprovalAttribution(current, audit);
+  const effectiveAction = resolveEffectiveAction(current, audit);
+  const ruleRevocation = resolveRuleRevocationInfo(current);
   let execution = audit ? executionLabels[audit.execution_status] : "未记录";
   if (row.status === "pending") execution = "尚未执行";
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow") execution = "未关联执行结果";
@@ -412,7 +440,12 @@ export function ApprovalDetail({
           ) : audit?.decision_reason ? (
             <p className="text-sm">{audit.decision_reason}</p>
           ) : null}
-          {audit?.effective_action ? <p className="text-sm">最终动作：{actionLabels[audit.effective_action]}</p> : null}
+          {effectiveAction ? (
+            <p className="text-sm">
+              最终动作：{actionLabels[effectiveAction] ?? effectiveActionLabel(effectiveAction)}（
+              <span className="font-mono text-xs">{effectiveAction}</span>）
+            </p>
+          ) : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
             <dt className="text-muted-foreground">来源</dt>
             <dd className="break-words">
@@ -424,10 +457,23 @@ export function ApprovalDetail({
                 <dd>{resolutionTypeLabel(current.resolution_type || audit?.resolution_type)}</dd>
               </>
             ) : null}
-            {current.decided_by || audit?.decided_by ? (
+            {attribution.decidedBy || attribution.decidedByRole ? (
               <>
                 <dt className="text-muted-foreground">审批人</dt>
-                <dd className="font-mono">{current.decided_by || audit?.decided_by}</dd>
+                <dd className="flex flex-wrap items-center gap-1.5">
+                  {attribution.decidedBy ? <span className="font-mono">{attribution.decidedBy}</span> : null}
+                  {attribution.decidedByRole ? (
+                    <Badge variant="outline" className="text-[11px]">
+                      {formatRoleLabel(attribution.decidedByRole)}
+                    </Badge>
+                  ) : null}
+                </dd>
+              </>
+            ) : null}
+            {attribution.decidedById ? (
+              <>
+                <dt className="text-muted-foreground">审批人 ID</dt>
+                <dd className="break-all font-mono">{attribution.decidedById}</dd>
               </>
             ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
@@ -438,6 +484,27 @@ export function ApprovalDetail({
               <>
                 <dt className="text-muted-foreground">规则快照</dt>
                 <dd>{audit.rule_name}</dd>
+              </>
+            ) : null}
+            {ruleRevocation.revoked ? (
+              <>
+                <dt className="text-muted-foreground">关联规则状态</dt>
+                <dd className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="outline" className="border-destructive text-[11px] text-destructive">
+                    已撤销 (revoked)
+                  </Badge>
+                  <span className="text-muted-foreground">历史审批结果保持不变</span>
+                </dd>
+                <dt className="text-muted-foreground">规则撤销时间</dt>
+                <dd>{formatTimestamp(ruleRevocation.revokedAt, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
+                <dt className="text-muted-foreground">规则撤销人</dt>
+                <dd className="font-mono">{ruleRevocation.revokedBy || "—"}</dd>
+                {ruleRevocation.reason ? (
+                  <>
+                    <dt className="text-muted-foreground">规则撤销原因</dt>
+                    <dd className="break-words">{ruleRevocation.reason}</dd>
+                  </>
+                ) : null}
               </>
             ) : null}
             {audit?.profile_id ? (
@@ -626,7 +693,7 @@ function ApprovalTable({
           <TableHead className="hidden md:table-cell">来源</TableHead>
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
-          <TableHead className="w-36">状态 / 裁决</TableHead>
+          <TableHead className="w-48">状态 / 裁决</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
         </TableRow>
@@ -673,20 +740,44 @@ function ApprovalTable({
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
                 </TableCell>
                 <TableCell>
-                  <div className="flex flex-col items-start gap-1">
-                    <div className="flex flex-wrap items-center gap-1">
-                      <StatusBadge status={row.status} />
-                      <ResolutionBadge type={row.resolution_type} />
-                    </div>
-                    {row.decided_by ? (
-                      <span
-                        className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
-                        title={row.decided_by}
-                      >
-                        {row.decided_by}
-                      </span>
-                    ) : null}
-                  </div>
+                  {(() => {
+                    const timeoutAction = resolveTimeoutEffectiveAction(row);
+                    const rowAttribution = resolveApprovalAttribution(row);
+                    return (
+                      <div className="flex flex-col items-start gap-1">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <StatusBadge status={row.status} />
+                          <ResolutionBadge type={row.resolution_type} />
+                          {timeoutAction ? (
+                            <Badge
+                              variant={timeoutAction === "deny" ? "destructive" : "outline"}
+                              className="text-[11px]"
+                              title={`超时最终动作：${timeoutAction}`}
+                            >
+                              最终：{effectiveActionLabel(timeoutAction)}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {rowAttribution.decidedBy || rowAttribution.decidedByRole ? (
+                          <div className="flex max-w-full flex-wrap items-center gap-1">
+                            {rowAttribution.decidedBy ? (
+                              <span
+                                className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
+                                title={rowAttribution.decidedBy}
+                              >
+                                {rowAttribution.decidedBy}
+                              </span>
+                            ) : null}
+                            {rowAttribution.decidedByRole ? (
+                              <Badge variant="outline" className="text-[10px]">
+                                {formatRoleLabel(rowAttribution.decidedByRole)}
+                              </Badge>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })()}
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
                   {formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}

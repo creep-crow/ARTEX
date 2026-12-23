@@ -305,5 +305,8 @@ func (s *Server) getGovernanceAuditLogs(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"entries": entries})
+	writeJSON(w, 200, map[string]any{
+		"entries":       entries,
+		"policy_status": s.governancePolicyStatus(),
+	})
 }
