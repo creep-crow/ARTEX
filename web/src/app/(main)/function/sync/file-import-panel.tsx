@@ -4,7 +4,15 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { AlertCircleIcon, CheckCircle2Icon, FileTextIcon, Loader2Icon, UploadIcon, XIcon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  FileTextIcon,
+  Loader2Icon,
+  UploadIcon,
+  XIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -16,11 +24,27 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import {
+  type AssetImportInputSnapshot,
+  type AssetImportPreviewState,
+  type AssetImportSourceMode,
+  applyAssetImportFailure,
+  applyAssetImportSuccess,
+  beginAssetImportRequest,
+  canCommitAssetImport,
+  computeAssetImportFingerprint,
+  getChangedImportFields,
+  INITIAL_ASSET_IMPORT_PREVIEW_STATE,
+  isAssetImportPreviewStale,
+  resetAssetImportPreview,
+  toAssetImportFileIdentity,
+} from "@/lib/asset-import-guard";
 import { summarizeAssetImportCommit } from "@/lib/asset-import-result";
-import type { AssetImportFormat, AssetImportResponse, Company } from "@/lib/types";
+import type { AssetImportFormat, Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type SourceMode = "file" | "paste" | "url";
+const STALE_FIELD_CLASS =
+  "border-amber-400 ring-2 ring-amber-100 focus-visible:border-amber-500 focus-visible:ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60";
 
 const FORMAT_OPTIONS: { value: AssetImportFormat; label: string }[] = [
   { value: "auto", label: "自动识别" },
@@ -50,8 +74,9 @@ function formatFileSize(bytes: number): string {
 }
 
 export function FileImportPanel() {
-  const [sourceMode, setSourceMode] = React.useState<SourceMode>("file");
+  const [sourceMode, setSourceMode] = React.useState<AssetImportSourceMode>("file");
   const [file, setFile] = React.useState<File | null>(null);
+  const [fileSelectionId, setFileSelectionId] = React.useState(0);
   const [pasteText, setPasteText] = React.useState("");
   const [remoteUrl, setRemoteUrl] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
@@ -62,10 +87,19 @@ export function FileImportPanel() {
   const [dragActive, setDragActive] = React.useState(false);
   const [parsing, setParsing] = React.useState(false);
   const [committing, setCommitting] = React.useState(false);
-  const [preview, setPreview] = React.useState<AssetImportResponse | null>(null);
+  const [previewState, setPreviewState] = React.useState<AssetImportPreviewState>(INITIAL_ASSET_IMPORT_PREVIEW_STATE);
   const [visibleLimit, setVisibleLimit] = React.useState(PREVIEW_PAGE_SIZE);
 
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const fileSelectionSeqRef = React.useRef(0);
+  const previewStateRef = React.useRef<AssetImportPreviewState>(INITIAL_ASSET_IMPORT_PREVIEW_STATE);
+
+  const updatePreviewState = React.useCallback((next: AssetImportPreviewState) => {
+    previewStateRef.current = next;
+    setPreviewState(next);
+  }, []);
+
+  const { preview, previewFingerprint, previewSnapshot } = previewState;
 
   React.useEffect(() => {
     api
@@ -88,11 +122,14 @@ export function FileImportPanel() {
       dryRun: boolean,
       override?: {
         file?: File | null;
-        mode?: SourceMode;
+        fileSelectionId?: number;
+        mode?: AssetImportSourceMode;
       },
     ) => {
       const mode = override?.mode ?? sourceMode;
       const activeFile = override?.file !== undefined ? override.file : file;
+      const activeFileSelectionId =
+        override?.fileSelectionId !== undefined ? override.fileSelectionId : fileSelectionId;
 
       if (mode === "file" && !activeFile) {
         toast.error("请先选择或拖拽要导入的文件");
@@ -107,10 +144,37 @@ export function FileImportPanel() {
         return;
       }
 
+      const requestSnapshot: AssetImportInputSnapshot = {
+        sourceMode: mode,
+        file: mode === "file" ? toAssetImportFileIdentity(activeFile, activeFileSelectionId) : null,
+        pasteText: mode === "paste" ? pasteText : "",
+        remoteUrl: mode === "url" ? remoteUrl.trim() : "",
+        baseUrl: baseUrl.trim(),
+        companyId,
+        format,
+      };
+      const requestFingerprint = computeAssetImportFingerprint(requestSnapshot);
+
+      if (
+        !dryRun &&
+        !canCommitAssetImport(
+          previewStateRef.current.preview,
+          previewStateRef.current.previewFingerprint,
+          requestFingerprint,
+          false,
+        )
+      ) {
+        return;
+      }
+
+      const { state: startedState, requestId } = beginAssetImportRequest(previewStateRef.current, dryRun);
+      updatePreviewState(startedState);
       if (dryRun) {
         setParsing(true);
+        setCommitting(false);
       } else {
         setCommitting(true);
+        setParsing(false);
       }
 
       try {
@@ -123,7 +187,17 @@ export function FileImportPanel() {
           companyId: selectedCompanyId,
           dryRun,
         });
-        setPreview(res);
+        const { state: nextState, applied } = applyAssetImportSuccess(
+          previewStateRef.current,
+          requestId,
+          res,
+          requestFingerprint,
+          requestSnapshot,
+        );
+        if (!applied) {
+          return;
+        }
+        updatePreviewState(nextState);
         setVisibleLimit(PREVIEW_PAGE_SIZE);
         if (dryRun) {
           if (res.total_assets === 0 && res.error_count > 0) {
@@ -142,13 +216,30 @@ export function FileImportPanel() {
           }
         }
       } catch (e) {
+        const { applied } = applyAssetImportFailure(previewStateRef.current, requestId);
+        if (!applied) {
+          return;
+        }
         toast.error(`${dryRun ? "解析" : "入库"}失败：${(e as Error).message}`);
       } finally {
-        setParsing(false);
-        setCommitting(false);
+        if (requestId === previewStateRef.current.requestSeq) {
+          setParsing(false);
+          setCommitting(false);
+        }
       }
     },
-    [sourceMode, file, pasteText, remoteUrl, format, baseUrl, selectedCompanyId],
+    [
+      sourceMode,
+      file,
+      fileSelectionId,
+      pasteText,
+      remoteUrl,
+      format,
+      baseUrl,
+      companyId,
+      selectedCompanyId,
+      updatePreviewState,
+    ],
   );
 
   const handleSelectFile = (nextFile: File | null) => {
@@ -157,14 +248,20 @@ export function FileImportPanel() {
       toast.error("文件超过 10 MB 大小限制");
       return;
     }
+    const nextSelectionId = ++fileSelectionSeqRef.current;
     setFile(nextFile);
+    setFileSelectionId(nextSelectionId);
     setSourceMode("file");
-    void runImport(true, { file: nextFile, mode: "file" });
+    void runImport(true, { file: nextFile, fileSelectionId: nextSelectionId, mode: "file" });
   };
 
   const handleClearFile = () => {
+    updatePreviewState(resetAssetImportPreview(previewStateRef.current));
+    fileSelectionSeqRef.current += 1;
     setFile(null);
-    setPreview(null);
+    setFileSelectionId(0);
+    setParsing(false);
+    setCommitting(false);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -179,10 +276,33 @@ export function FileImportPanel() {
     }
   };
 
+  const currentInput: AssetImportInputSnapshot = {
+    sourceMode,
+    file: toAssetImportFileIdentity(file, fileSelectionId),
+    pasteText,
+    remoteUrl,
+    baseUrl,
+    companyId,
+    format,
+  };
+  const currentFingerprint = computeAssetImportFingerprint(currentInput);
   const busy = parsing || committing;
+  const isPreviewStale = isAssetImportPreviewStale(preview, previewFingerprint, currentFingerprint);
+  const canCommit = canCommitAssetImport(preview, previewFingerprint, currentFingerprint, busy);
+  const isCommitted = Boolean(preview && !preview.dry_run);
+  const hasInputChangedAfterCommit = isCommitted && previewFingerprint !== currentFingerprint;
+  const changedFields = isPreviewStale ? getChangedImportFields(previewSnapshot, currentInput) : null;
   const visibleItems = preview ? preview.items.slice(0, visibleLimit) : [];
   const hasMoreItems = preview ? preview.items.length > visibleLimit : false;
   const commitSummary = preview && !preview.dry_run ? summarizeAssetImportCommit(preview) : null;
+  const showCommittedButtonState = isCommitted && !hasInputChangedAfterCommit;
+
+  let commitButtonLabel = "确认入库";
+  if (showCommittedButtonState) {
+    commitButtonLabel = commitSummary?.status === "failed" ? "入库失败" : "已入库";
+  } else if (preview?.dry_run && !isPreviewStale) {
+    commitButtonLabel = `确认入库 (${preview.total_assets})`;
+  }
 
   return (
     <div className="max-w-5xl space-y-5">
@@ -192,7 +312,11 @@ export function FileImportPanel() {
           <CardTitle className="text-base">导入 API 规范或 URL 列表</CardTitle>
           <fieldset
             aria-label="导入方式"
-            className="inline-flex items-center rounded-lg border border-border/80 bg-muted/70 p-0.5 text-xs"
+            className={cn(
+              "inline-flex items-center rounded-lg border border-border/80 bg-muted/70 p-0.5 text-xs transition-colors",
+              changedFields?.sourceMode &&
+                "border-amber-400 ring-2 ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60",
+            )}
           >
             {(
               [
@@ -227,7 +351,10 @@ export function FileImportPanel() {
                 type="file"
                 accept=".yaml,.yml,.json,.txt,.csv"
                 className="hidden"
-                onChange={(e) => handleSelectFile(e.target.files?.[0] ?? null)}
+                onChange={(e) => {
+                  handleSelectFile(e.target.files?.[0] ?? null);
+                  e.target.value = "";
+                }}
               />
               {file ? (
                 <section
@@ -321,7 +448,7 @@ export function FileImportPanel() {
               <Textarea
                 id="import-paste-content"
                 rows={7}
-                className="font-mono text-xs"
+                className={cn("font-mono text-xs", changedFields?.pasteText && STALE_FIELD_CLASS)}
                 placeholder={`粘贴 OpenAPI YAML/JSON、Swagger 2.0、Postman Collection JSON，或每行一个 URL：\nhttps://api.acme.com/v1/orders\nPOST https://api.acme.com/v1/orders`}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
@@ -335,7 +462,7 @@ export function FileImportPanel() {
               <Label htmlFor="import-remote-url">远程规范 URL</Label>
               <Input
                 id="import-remote-url"
-                className="font-mono text-sm"
+                className={cn("font-mono text-sm", changedFields?.remoteUrl && STALE_FIELD_CLASS)}
                 placeholder="https://api.example.com/openapi.json"
                 value={remoteUrl}
                 onChange={(e) => setRemoteUrl(e.target.value)}
@@ -352,7 +479,7 @@ export function FileImportPanel() {
               <Label htmlFor="base-url-override">基础 URL 覆盖（可选）</Label>
               <Input
                 id="base-url-override"
-                className="font-mono text-sm"
+                className={cn("font-mono text-sm", changedFields?.baseUrl && STALE_FIELD_CLASS)}
                 placeholder="https://api.acme.com"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
@@ -361,7 +488,10 @@ export function FileImportPanel() {
             <div className="space-y-1.5">
               <Label htmlFor="related-company">关联企业（可选）</Label>
               <Select value={companyId} onValueChange={setCompanyId}>
-                <SelectTrigger id="related-company" className="w-full">
+                <SelectTrigger
+                  id="related-company"
+                  className={cn("w-full", changedFields?.companyId && STALE_FIELD_CLASS)}
+                >
                   <SelectValue placeholder="不关联企业" />
                 </SelectTrigger>
                 <SelectContent>
@@ -377,7 +507,10 @@ export function FileImportPanel() {
             <div className="space-y-1.5">
               <Label htmlFor="import-format-select">格式识别</Label>
               <Select value={format} onValueChange={(v) => setFormat(v as AssetImportFormat)}>
-                <SelectTrigger id="import-format-select" className="w-full">
+                <SelectTrigger
+                  id="import-format-select"
+                  className={cn("w-full", changedFields?.format && STALE_FIELD_CLASS)}
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -394,7 +527,7 @@ export function FileImportPanel() {
           {/* Right-Aligned Action Buttons */}
           <div className="flex items-center justify-end gap-2.5 pt-1">
             <Button
-              variant="outline"
+              variant={isPreviewStale || hasInputChangedAfterCommit ? "default" : "outline"}
               type="button"
               onClick={() => void runImport(true)}
               disabled={busy || !hasSourceInput}
@@ -403,12 +536,16 @@ export function FileImportPanel() {
               {preview ? "重新解析" : "解析预览"}
             </Button>
             <Button
+              variant={isPreviewStale || isCommitted ? "outline" : "default"}
               type="button"
               onClick={() => void runImport(false)}
-              disabled={busy || !preview || preview.total_assets === 0}
+              disabled={!canCommit}
             >
               {committing && <Loader2Icon className="size-4 animate-spin" />}
-              确认入库{preview ? ` (${preview.total_assets})` : ""}
+              {!committing && showCommittedButtonState && commitSummary?.status !== "failed" && (
+                <CheckCircle2Icon className="size-4" />
+              )}
+              {commitButtonLabel}
             </Button>
           </div>
         </CardContent>
@@ -423,6 +560,14 @@ export function FileImportPanel() {
               {preview.detected_label && (
                 <Badge variant="outline" className="font-normal text-xs">
                   {preview.detected_label}
+                </Badge>
+              )}
+              {isPreviewStale && (
+                <Badge
+                  variant="outline"
+                  className="border-amber-300 bg-amber-50 font-medium text-amber-700 text-xs dark:border-amber-700/80 dark:bg-amber-950/50 dark:text-amber-300"
+                >
+                  预览已过期
                 </Badge>
               )}
             </div>
@@ -453,6 +598,29 @@ export function FileImportPanel() {
           </CardHeader>
 
           <CardContent className="p-0">
+            {isPreviewStale && (
+              <div
+                role="alert"
+                className="mx-5 mt-4 mb-2 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-800 text-xs dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangleIcon className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>导入配置已变更，当前预览与输入不一致，请重新解析后再确认入库。</span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  onClick={() => void runImport(true)}
+                  disabled={busy || !hasSourceInput}
+                  className="h-7 shrink-0 border-amber-300 bg-background text-amber-800 hover:bg-amber-100/60 hover:text-amber-900 dark:border-amber-700/80 dark:text-amber-200 dark:hover:bg-amber-900/40"
+                >
+                  {parsing && <Loader2Icon className="size-3.5 animate-spin" />}
+                  重新解析
+                </Button>
+              </div>
+            )}
+
             {commitSummary && (
               <div
                 className={cn(
@@ -520,7 +688,7 @@ export function FileImportPanel() {
                     <TableHead className="w-32 pr-5 text-right">去重状态</TableHead>
                   </TableRow>
                 </TableHeader>
-                <TableBody>
+                <TableBody className={cn(isPreviewStale && "opacity-55 transition-opacity")}>
                   {visibleItems.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
