@@ -298,6 +298,79 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 	return
 }
 
+// RawEvidenceExchange carries a self-contained HTTP exchange (e.g. from the
+// Repeater) to be persisted into the immutable finding evidence store.
+type RawEvidenceExchange struct {
+	SourceTrafficID string
+	CapturedAt      int64
+	URL             string
+	Method          string
+	Status          int
+	ContentType     string
+	ReqHead         string
+	ReqBody         []byte
+	RespHead        string
+	RespBody        []byte
+}
+
+// BindRaw persists a raw HTTP exchange directly into the finding's evidence
+// bindings without requiring the exchange to reside in the disposable Traffic DB.
+func (s *Store) BindRaw(ctx context.Context, findingID int64, role, note string, in RawEvidenceExchange) (out *db.FindingTraffic, err error) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = "verification"
+	}
+	if !db.ValidTrafficRole(role) {
+		return nil, fmt.Errorf("无效的流量用途 %q", role)
+	}
+	if in.CapturedAt <= 0 {
+		in.CapturedAt = time.Now().Unix()
+	}
+	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
+			return err
+		}
+		rh, err := s.writeBody(strings.NewReader(string(in.ReqBody)), int64(len(in.ReqBody)), "")
+		if err != nil {
+			return err
+		}
+		ph, err := s.writeBody(strings.NewReader(string(in.RespBody)), int64(len(in.RespBody)), "")
+		if err != nil {
+			return err
+		}
+		v := db.TrafficEvidenceSnapshot{
+			SourceTrafficID: in.SourceTrafficID,
+			CapturedAt:      in.CapturedAt,
+			URL:             in.URL,
+			Method:          in.Method,
+			Status:          in.Status,
+			ContentType:     in.ContentType,
+			ReqHead:         in.ReqHead,
+			RespHead:        in.RespHead,
+			ReqHash:         rh,
+			RespHash:        ph,
+			ReqLen:          int64(len(in.ReqBody)),
+			RespLen:         int64(len(in.RespBody)),
+		}
+		v = v.Normalize()
+		v.ID = db.TrafficSnapshotID(v)
+		prepared := []db.PreparedTrafficEvidence{{
+			Ref: db.TrafficRef{
+				TrafficID: in.SourceTrafficID,
+				Role:      role,
+				Note:      strings.TrimSpace(note),
+			},
+			Snapshot: v,
+		}}
+		if err = db.AddFindingTrafficTx(tx, findingID, prepared); err != nil {
+			return err
+		}
+		out, err = db.FindingTrafficTx(tx, findingID)
+		return err
+	})
+	return
+}
+
 func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef) (out *db.FindingTraffic, err error) {
 	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {

@@ -3101,6 +3101,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       ),
     };
   }
+  if (path.startsWith("/traffic/repeater")) {
+    return handleMockRepeater(m, path, b);
+  }
   if (path === "/traffic/presets" && m === "POST") {
     const name = String(b.name ?? "").trim();
     if (!name) throw new Error("name is required");
@@ -3848,4 +3851,335 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   )
     ? []
     : {};
+}
+
+interface MockRepeaterTab {
+  id: number;
+  owner: string;
+  name: string;
+  method: string;
+  scheme: "http" | "https";
+  host: string;
+  port: number;
+  raw_request: string;
+  tls_verify: boolean;
+  follow_redirects: boolean;
+  auto_content_length: boolean;
+  record_traffic: boolean;
+  last_status: number;
+  last_latency_ms: number;
+  last_resp_bytes: number;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface MockRepeaterHistory {
+  id: number;
+  tab_id: number;
+  seq: number;
+  scheme: "http" | "https";
+  host: string;
+  port: number;
+  method: string;
+  url: string;
+  raw_request: string;
+  raw_response: string;
+  status: number;
+  status_text: string;
+  latency_ms: number;
+  req_bytes: number;
+  resp_bytes: number;
+  recorded_traffic_id?: string;
+  error?: string;
+  created_at: string;
+}
+
+let nextMockRepeaterTabId = 4;
+let nextMockRepeaterHistoryId = 10;
+
+const mockRepeaterTabs: MockRepeaterTab[] = [
+  {
+    id: 1,
+    owner: "usr-mock-admin",
+    name: "/api/v1/orders",
+    method: "POST",
+    scheme: "https",
+    host: "app.target.internal",
+    port: 443,
+    raw_request:
+      'POST /api/v1/orders HTTP/1.1\r\nHost: app.target.internal:443\r\nContent-Type: application/json\r\nContent-Length: 31\r\n\r\n{"order_id": 1001, "qty": -1}',
+    tls_verify: false,
+    follow_redirects: false,
+    auto_content_length: true,
+    record_traffic: true,
+    last_status: 403,
+    last_latency_ms: 98,
+    last_resp_bytes: 412,
+    position: 0,
+    created_at: "2024-05-16T14:25:00Z",
+    updated_at: "2024-05-16T14:28:00Z",
+  },
+  {
+    id: 2,
+    owner: "usr-mock-admin",
+    name: "/api/v1/users/role",
+    method: "POST",
+    scheme: "https",
+    host: "app.target.internal",
+    port: 443,
+    raw_request:
+      'POST /api/v1/users/role HTTP/1.1\r\nHost: app.target.internal:443\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMDQ2Iiwicm9sZSI6InVzZXIifQ.8xK2mP\r\nContent-Type: application/json\r\nX-Request-ID: 9f82b1c4-7a3e-4d1a-9c2b-1102a8f4e210\r\nContent-Length: 38\r\n\r\n{\n  "user_id": 42,\n  "role": "admin"\n}',
+    tls_verify: false,
+    follow_redirects: false,
+    auto_content_length: true,
+    record_traffic: true,
+    last_status: 200,
+    last_latency_ms: 142,
+    last_resp_bytes: 1843,
+    position: 1,
+    created_at: "2024-05-16T14:29:00Z",
+    updated_at: "2024-05-16T14:32:08Z",
+  },
+  {
+    id: 3,
+    owner: "usr-mock-admin",
+    name: "/api/v1/export",
+    method: "GET",
+    scheme: "https",
+    host: "app.target.internal",
+    port: 443,
+    raw_request: "GET /api/v1/export?format=csv HTTP/1.1\r\nHost: app.target.internal:443\r\nAccept: text/csv\r\n\r\n",
+    tls_verify: false,
+    follow_redirects: false,
+    auto_content_length: true,
+    record_traffic: true,
+    last_status: 200,
+    last_latency_ms: 64,
+    last_resp_bytes: 920,
+    position: 2,
+    created_at: "2024-05-16T14:20:00Z",
+    updated_at: "2024-05-16T14:22:10Z",
+  },
+];
+
+const mockRepeaterHistory: Record<number, MockRepeaterHistory[]> = {
+  2: [
+    {
+      id: 3,
+      tab_id: 2,
+      seq: 3,
+      scheme: "https",
+      host: "app.target.internal",
+      port: 443,
+      method: "POST",
+      url: "https://app.target.internal:443/api/v1/users/role",
+      raw_request: mockRepeaterTabs[1].raw_request,
+      raw_response:
+        'HTTP/1.1 200 OK\r\nDate: Thu, 16 May 2024 14:32:08 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 214\r\nX-Request-ID: 9f82b1c4-7a3e-4d1a-9c2b-1102a8f4e210\r\nCache-Control: no-store\r\n\r\n{\n  "status": "success",\n  "message": "User role updated",\n  "data": {\n    "user_id": 42,\n    "previous_role": "viewer",\n    "current_role": "admin",\n    "updated_at": "2024-05-16T14:32:08Z"\n  }\n}',
+      status: 200,
+      status_text: "200 OK",
+      latency_ms: 142,
+      req_bytes: 286,
+      resp_bytes: 1843,
+      recorded_traffic_id: "mock-rep-3",
+      created_at: "2024-05-16T14:32:08Z",
+    },
+    {
+      id: 2,
+      tab_id: 2,
+      seq: 2,
+      scheme: "https",
+      host: "app.target.internal",
+      port: 443,
+      method: "POST",
+      url: "https://app.target.internal:443/api/v1/users/role",
+      raw_request:
+        'POST /api/v1/users/role HTTP/1.1\r\nHost: app.target.internal:443\r\nContent-Type: application/json\r\nContent-Length: 38\r\n\r\n{\n  "user_id": 42,\n  "role": "admin"\n}',
+      raw_response:
+        'HTTP/1.1 403 Forbidden\r\nDate: Thu, 16 May 2024 14:31:45 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 62\r\n\r\n{\n  "status": "error",\n  "message": "Insufficient privileges"\n}',
+      status: 403,
+      status_text: "403 Forbidden",
+      latency_ms: 98,
+      req_bytes: 174,
+      resp_bytes: 412,
+      recorded_traffic_id: "mock-rep-2",
+      created_at: "2024-05-16T14:31:45Z",
+    },
+    {
+      id: 1,
+      tab_id: 2,
+      seq: 1,
+      scheme: "https",
+      host: "app.target.internal",
+      port: 443,
+      method: "POST",
+      url: "https://app.target.internal:443/api/v1/users/role",
+      raw_request:
+        'POST /api/v1/users/role HTTP/1.1\r\nHost: app.target.internal:443\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\n  "user_id": 42,\n  "role": "editor"\n}',
+      raw_response:
+        'HTTP/1.1 403 Forbidden\r\nDate: Thu, 16 May 2024 14:30:12 GMT\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 62\r\n\r\n{\n  "status": "error",\n  "message": "Insufficient privileges"\n}',
+      status: 403,
+      status_text: "403 Forbidden",
+      latency_ms: 105,
+      req_bytes: 175,
+      resp_bytes: 412,
+      recorded_traffic_id: "mock-rep-1",
+      created_at: "2024-05-16T14:30:12Z",
+    },
+  ],
+};
+
+function handleMockRepeater(m: string, path: string, b: Record<string, unknown>): unknown {
+  if (path === "/traffic/repeater/tabs" && m === "GET") {
+    return { tabs: structuredClone(mockRepeaterTabs) };
+  }
+  if (path === "/traffic/repeater/tabs" && m === "POST") {
+    const now = new Date().toISOString();
+    const tab: MockRepeaterTab = {
+      id: nextMockRepeaterTabId++,
+      owner: "usr-mock-admin",
+      name: String(b.name ?? "新建重放").trim() || "新建重放",
+      method: String(b.method ?? "GET").toUpperCase(),
+      scheme: b.scheme === "http" ? "http" : "https",
+      host: String(b.host ?? "app.target.internal"),
+      port: Number(b.port ?? 443) || 443,
+      raw_request: String(b.raw_request ?? "GET / HTTP/1.1\r\nHost: app.target.internal:443\r\nAccept: */*\r\n\r\n"),
+      tls_verify: Boolean(b.tls_verify ?? false),
+      follow_redirects: Boolean(b.follow_redirects ?? false),
+      auto_content_length: b.auto_content_length !== false,
+      record_traffic: b.record_traffic !== false,
+      last_status: 0,
+      last_latency_ms: 0,
+      last_resp_bytes: 0,
+      position: mockRepeaterTabs.length,
+      created_at: now,
+      updated_at: now,
+    };
+    mockRepeaterTabs.push(tab);
+    return structuredClone(tab);
+  }
+  if (path === "/traffic/repeater/from-traffic" && m === "POST") {
+    const now = new Date().toISOString();
+    const tab: MockRepeaterTab = {
+      id: nextMockRepeaterTabId++,
+      owner: "usr-mock-admin",
+      name: String(b.name ?? "/api/v1/captured"),
+      method: "POST",
+      scheme: "https",
+      host: "app.target.internal",
+      port: 443,
+      raw_request:
+        'POST /api/v1/captured HTTP/1.1\r\nHost: app.target.internal:443\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{"from":"traffic"}',
+      tls_verify: false,
+      follow_redirects: false,
+      auto_content_length: true,
+      record_traffic: true,
+      last_status: 0,
+      last_latency_ms: 0,
+      last_resp_bytes: 0,
+      position: mockRepeaterTabs.length,
+      created_at: now,
+      updated_at: now,
+    };
+    mockRepeaterTabs.push(tab);
+    return { tab: structuredClone(tab), truncated: false };
+  }
+  if (path === "/traffic/repeater/from-evidence" && m === "POST") {
+    const now = new Date().toISOString();
+    const tab: MockRepeaterTab = {
+      id: nextMockRepeaterTabId++,
+      owner: "usr-mock-admin",
+      name: String(b.name ?? `/api/v1/evidence/${String(b.binding_id ?? "1")}`),
+      method: "POST",
+      scheme: "https",
+      host: "app.target.internal",
+      port: 443,
+      raw_request:
+        'POST /api/v1/users/role HTTP/1.1\r\nHost: app.target.internal:443\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{"user_id":42,"role":"admin"}',
+      tls_verify: false,
+      follow_redirects: false,
+      auto_content_length: true,
+      record_traffic: true,
+      last_status: 0,
+      last_latency_ms: 0,
+      last_resp_bytes: 0,
+      position: mockRepeaterTabs.length,
+      created_at: now,
+      updated_at: now,
+    };
+    mockRepeaterTabs.push(tab);
+    return { tab: structuredClone(tab), truncated: false };
+  }
+  const tabMatch = path.match(/^\/traffic\/repeater\/tabs\/(\d+)(?:\/(duplicate|history|send))?/);
+  if (tabMatch) {
+    const id = Number(tabMatch[1]);
+    const sub = tabMatch[2];
+    const idx = mockRepeaterTabs.findIndex((t) => t.id === id);
+    if (idx < 0) throw new Error("重放会话不存在");
+    const tab = mockRepeaterTabs[idx];
+    if (!sub && m === "PATCH") {
+      Object.assign(tab, b, { updated_at: new Date().toISOString() });
+      return structuredClone(tab);
+    }
+    if (!sub && m === "DELETE") {
+      mockRepeaterTabs.splice(idx, 1);
+      delete mockRepeaterHistory[id];
+      return { deleted: 1 };
+    }
+    if (sub === "duplicate" && m === "POST") {
+      const copy: MockRepeaterTab = {
+        ...structuredClone(tab),
+        id: nextMockRepeaterTabId++,
+        name: `${tab.name} (副本)`,
+        last_status: 0,
+        last_latency_ms: 0,
+        last_resp_bytes: 0,
+        position: mockRepeaterTabs.length,
+        updated_at: new Date().toISOString(),
+      };
+      mockRepeaterTabs.push(copy);
+      return structuredClone(copy);
+    }
+    if (sub === "history" && m === "GET") {
+      return { history: structuredClone(mockRepeaterHistory[id] ?? []) };
+    }
+    if (sub === "send" && m === "POST") {
+      const rawReq = String(b.raw_request ?? tab.raw_request);
+      const list = mockRepeaterHistory[id] ?? [];
+      const nextSeq = (list[0]?.seq ?? 0) + 1;
+      const latency = 118 + ((nextSeq * 17) % 45);
+      const rawResp = `HTTP/1.1 200 OK\r\nDate: ${new Date().toUTCString()}\r\nContent-Type: application/json; charset=utf-8\r\nX-Repeater-Seq: ${nextSeq}\r\n\r\n{\n  "status": "success",\n  "seq": ${nextSeq},\n  "message": "Replay executed"\n}`;
+      const entry: MockRepeaterHistory = {
+        id: nextMockRepeaterHistoryId++,
+        tab_id: id,
+        seq: nextSeq,
+        scheme: b.scheme === "http" ? "http" : tab.scheme,
+        host: String(b.host ?? tab.host),
+        port: Number(b.port ?? tab.port) || tab.port,
+        method: rawReq.split(/\s+/, 1)[0]?.toUpperCase() || tab.method,
+        url: `${tab.scheme}://${tab.host}:${tab.port}${tab.name.startsWith("/") ? tab.name : "/"}`,
+        raw_request: rawReq,
+        raw_response: rawResp,
+        status: 200,
+        status_text: "200 OK",
+        latency_ms: latency,
+        req_bytes: rawReq.length,
+        resp_bytes: rawResp.length,
+        recorded_traffic_id: `mock-rep-${nextSeq}`,
+        created_at: new Date().toISOString(),
+      };
+      mockRepeaterHistory[id] = [entry, ...list];
+      tab.raw_request = rawReq;
+      tab.last_status = 200;
+      tab.last_latency_ms = latency;
+      tab.last_resp_bytes = rawResp.length;
+      tab.updated_at = entry.created_at;
+      return { entry: structuredClone(entry), tab: structuredClone(tab), truncated: false };
+    }
+  }
+  if (/^\/traffic\/repeater\/history\/\d+\/bind-finding$/.test(path) && m === "POST") {
+    return { finding_id: String(b.finding_id ?? "1"), version: 1, report_version: 1, bindings: [] };
+  }
+  return {};
 }

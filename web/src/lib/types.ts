@@ -2032,3 +2032,89 @@ export interface AssetImportResponse {
   items: AssetImportItem[];
   errors: AssetImportError[];
 }
+
+export interface RepeaterTab {
+  id: number;
+  owner?: string;
+  name: string;
+  method: string;
+  scheme: "http" | "https";
+  host: string;
+  port: number;
+  raw_request: string;
+  tls_verify: boolean;
+  follow_redirects: boolean;
+  auto_content_length: boolean;
+  record_traffic: boolean;
+  source_traffic_id?: string;
+  source_finding_id?: number;
+  source_binding_id?: number;
+  last_status: number;
+  last_latency_ms: number;
+  last_resp_bytes: number;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RepeaterTabInput {
+  name?: string;
+  method?: string;
+  scheme?: "http" | "https";
+  host?: string;
+  port?: number;
+  raw_request?: string;
+  tls_verify?: boolean;
+  follow_redirects?: boolean;
+  auto_content_length?: boolean;
+  record_traffic?: boolean;
+}
+
+export type RepeaterTabPatch = RepeaterTabInput & {
+  position?: number;
+};
+
+export interface RepeaterHistoryEntry {
+  id: number;
+  tab_id: number;
+  seq: number;
+  scheme: "http" | "https";
+  host: string;
+  port: number;
+  method: string;
+  url: string;
+  raw_request: string;
+  raw_response: string;
+  status: number;
+  status_text: string;
+  latency_ms: number;
+  req_bytes: number;
+  resp_bytes: number;
+  recorded_traffic_id?: string;
+  error?: string;
+  created_at: string;
+}
+
+export interface RepeaterSendInput {
+  scheme?: "http" | "https";
+  host?: string;
+  port?: number;
+  raw_request?: string;
+  tls_verify?: boolean;
+  follow_redirects?: boolean;
+  auto_content_length?: boolean;
+  record_traffic?: boolean;
+  confirm_private_target?: boolean;
+  reason?: string;
+}
+
+export interface RepeaterSendResp {
+  entry: RepeaterHistoryEntry;
+  tab: RepeaterTab;
+  truncated?: boolean;
+}
+
+export interface RepeaterFromSourceResp {
+  tab: RepeaterTab;
+  truncated?: boolean;
+}

@@ -223,6 +223,19 @@ var capabilitySpecs = []capabilitySpec{
 		},
 	},
 	{
+		name: "traffic.repeater.write",
+		patterns: []string{
+			"POST /api/traffic/repeater/tabs",
+			"PATCH /api/traffic/repeater/tabs/{id}",
+			"DELETE /api/traffic/repeater/tabs/{id}",
+			"POST /api/traffic/repeater/tabs/{id}/duplicate",
+			"POST /api/traffic/repeater/tabs/{id}/send",
+			"POST /api/traffic/repeater/from-traffic",
+			"POST /api/traffic/repeater/from-evidence",
+			"POST /api/traffic/repeater/history/{id}/bind-finding",
+		},
+	},
+	{
 		name: "traffic.delete",
 		patterns: []string{
 			"DELETE /api/traffic",

@@ -105,6 +105,13 @@ import type {
   ProxyRewriteRuleRevealResp,
   ProxyRewriteRulesResp,
   ProxyRewriteRuleUpdateInput,
+  RepeaterFromSourceResp,
+  RepeaterHistoryEntry,
+  RepeaterSendInput,
+  RepeaterSendResp,
+  RepeaterTab,
+  RepeaterTabInput,
+  RepeaterTabPatch,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -1044,6 +1051,98 @@ export const api = {
     },
   ) => patch<TrafficFilterPreset>(`/traffic/presets/${id}`, body),
   deleteTrafficPreset: (id: number) => del<{ deleted: number }>(`/traffic/presets/${id}`),
+  // ---- 流量重放器（Repeater）----
+  trafficRepeaterTabs: () =>
+    get<{ tabs: RepeaterTab[] }>(`/traffic/repeater/tabs`).then((r) => ({ tabs: arr(r.tabs) })),
+  createTrafficRepeaterTab: (body: RepeaterTabInput = {}) => post<RepeaterTab>(`/traffic/repeater/tabs`, body),
+  updateTrafficRepeaterTab: (id: number, body: RepeaterTabPatch) =>
+    patch<RepeaterTab>(`/traffic/repeater/tabs/${id}`, body),
+  duplicateTrafficRepeaterTab: (id: number) => post<RepeaterTab>(`/traffic/repeater/tabs/${id}/duplicate`, {}),
+  deleteTrafficRepeaterTab: (id: number) => del<{ deleted: number }>(`/traffic/repeater/tabs/${id}`),
+  trafficRepeaterHistory: (tabId: number, limit = 100) =>
+    get<{ history: RepeaterHistoryEntry[] }>(`/traffic/repeater/tabs/${tabId}/history?limit=${limit}`).then((r) => ({
+      history: arr(r.history),
+    })),
+  sendTrafficRepeaterTab: async (
+    tabId: number,
+    body: RepeaterSendInput = {},
+  ): Promise<
+    | { ok: true; data: RepeaterSendResp }
+    | { ok: false; requiresConfirmation: true; warning: string }
+    | { ok: false; requiresConfirmation: false; error: string; history?: RepeaterHistoryEntry | null }
+  > => {
+    if (MOCK) {
+      const data = await mockHandle<RepeaterSendResp>(
+        "POST",
+        `/traffic/repeater/tabs/${tabId}/send`,
+        JSON.stringify(body),
+      );
+      return { ok: true, data };
+    }
+    let response: Response;
+    try {
+      response = await fetch(`/api/traffic/repeater/tabs/${tabId}/send`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      return { ok: false, requiresConfirmation: false, error: "无法连接到服务，请检查网络或后端状态后重试" };
+    }
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON response fallback
+    }
+    if (response.ok) {
+      return { ok: true, data: payload as unknown as RepeaterSendResp };
+    }
+    if (response.status === 409 && payload.requires_confirmation === true) {
+      return {
+        ok: false,
+        requiresConfirmation: true,
+        warning:
+          typeof payload.warning === "string" && payload.warning.trim()
+            ? payload.warning.trim()
+            : typeof payload.error === "string"
+              ? payload.error
+              : "目标属于受保护的内网或本地地址，请确认后继续",
+      };
+    }
+    const errMsg =
+      typeof payload.error === "string" && payload.error.trim()
+        ? payload.error.trim()
+        : response.status === 403
+          ? "当前角色无权执行重放请求"
+          : `请求失败 (${response.status})`;
+    return {
+      ok: false,
+      requiresConfirmation: false,
+      error: errMsg,
+      history: (payload.history as RepeaterHistoryEntry | null | undefined) ?? null,
+    };
+  },
+  createTrafficRepeaterFromTraffic: (trafficId: string, name?: string) =>
+    post<RepeaterFromSourceResp>(`/traffic/repeater/from-traffic`, { traffic_id: trafficId, name }),
+  createTrafficRepeaterFromEvidence: (findingId: string, bindingId: string, name?: string) =>
+    post<RepeaterFromSourceResp>(`/traffic/repeater/from-evidence`, {
+      finding_id: findingId,
+      binding_id: bindingId,
+      name,
+    }),
+  bindRepeaterHistoryToFinding: (
+    historyId: number,
+    findingId: string,
+    role: TrafficEvidenceRole = "verification",
+    note = "",
+  ) =>
+    post<FindingTraffic>(`/traffic/repeater/history/${historyId}/bind-finding`, {
+      finding_id: findingId,
+      role,
+      note,
+    }),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),

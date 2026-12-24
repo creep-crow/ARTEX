@@ -14,6 +14,7 @@ export type Capability =
   | "assets.write"
   | "findings.write"
   | "traffic.presets.write"
+  | "traffic.repeater.write"
   | "traffic.delete"
   | "traffic.delete_all";
 
@@ -33,6 +34,7 @@ export const ALL_CAPABILITIES: readonly Capability[] = [
   "assets.write",
   "findings.write",
   "traffic.presets.write",
+  "traffic.repeater.write",
   "traffic.delete",
   "traffic.delete_all",
 ] as const;
