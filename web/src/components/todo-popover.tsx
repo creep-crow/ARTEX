@@ -4,6 +4,7 @@ import * as React from "react";
 
 import { ListTodo } from "lucide-react";
 
+import { LiveStatus } from "@/components/ui/live-status";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 
@@ -63,9 +64,14 @@ export function TodoPopover({
       </PopoverTrigger>
       <PopoverContent align="end" className="max-h-80 w-80 overflow-auto p-2">
         <p className="text-muted-foreground px-1 pb-1 text-[11px] font-medium">
-          最近 Todo{loading ? " · 加载中…" : ""}
+          最近 Todo
+          <LiveStatus as="span" tone="polite">
+            {loading ? " · 加载中…" : ""}
+          </LiveStatus>
         </p>
-        {err && <p className="text-destructive px-1 text-xs">{err}</p>}
+        <LiveStatus as="p" tone="assertive" className="text-destructive px-1 text-xs">
+          {err}
+        </LiveStatus>
         {todos && todos.length === 0 && !loading && <p className="text-muted-foreground px-1 text-xs">（空）</p>}
         <ul className="space-y-0.5">
           {(todos ?? []).map((t, i) => (
