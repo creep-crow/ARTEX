@@ -41,8 +41,12 @@ import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
-import { formatTimestamp } from "@/lib/format";
-import { applyInterceptDecisionResponse, localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
+import {
+  applyInterceptDecisionResponse,
+  EMPTY_APPROVAL_REASON,
+  localDateTimeToRfc3339,
+  resolutionTypeLabel,
+} from "@/lib/intercept-audit";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -365,7 +369,7 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
-            {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
+            {current.reason?.replace(/^\[模型\]\s*/, "") || EMPTY_APPROVAL_REASON}
           </p>
           {current.rationale || audit?.rationale ? (
             <div className="rounded-lg border bg-background/60 p-3 text-xs">
@@ -403,9 +407,9 @@ export function ApprovalDetail({
               </>
             ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
-            <dd>{formatApprovalTimestamp(row.created_at)}</dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(row.created_at)}</dd>
             <dt className="text-muted-foreground">决定时间</dt>
-            <dd>{formatApprovalTimestamp(current.decided_at)}</dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(current.decided_at)}</dd>
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">规则快照</dt>
@@ -483,7 +487,7 @@ export function ApprovalDetail({
                       <section className="flex min-w-0 flex-col gap-3">
                         <h3 className="font-medium text-muted-foreground text-xs">可见会话上下文</h3>
                         <p className="text-muted-foreground text-xs">
-                          保存于 {formatTimestamp(audit.captured_at, { style: "zh-short-sec", emptyFallback: "—" })}{" "}
+                          保存于 {formatApprovalTimestamp(audit.captured_at)}{" "}
                           的会话记录片段。模型实际使用的内容以“模型审查输入”为准。
                         </p>
                         {audit.context_truncated ? (
@@ -530,10 +534,7 @@ export function ApprovalDetail({
                 <div>审查配置指纹 SHA-256：{audit.config_digest || "未记录"}</div>
                 {audit.model_input_digest ? <div>模型审查输入 SHA-256：{audit.model_input_digest}</div> : null}
                 {audit.execution_ended_at ? (
-                  <div>
-                    结果记录时间：
-                    {formatTimestamp(audit.execution_ended_at, { style: "zh-short-sec", emptyFallback: "—" })}
-                  </div>
+                  <div>结果记录时间：{formatApprovalTimestamp(audit.execution_ended_at)}</div>
                 ) : null}
               </dl>
             </div>
@@ -601,8 +602,8 @@ function ApprovalTable({
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
           <TableHead className="w-36">状态 / 裁决</TableHead>
-          <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
-          <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
+          <TableHead className="hidden w-52 lg:table-cell">申请时间</TableHead>
+          <TableHead className="hidden w-52 xl:table-cell">决定时间</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -655,10 +656,10 @@ function ApprovalTable({
                     <ApprovalReviewerAttribution decidedBy={row.decided_by} />
                   </div>
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums lg:table-cell">
                   {formatApprovalTimestamp(row.created_at)}
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs xl:table-cell">
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums xl:table-cell">
                   {formatApprovalTimestamp(row.decided_at)}
                 </TableCell>
               </TableRow>

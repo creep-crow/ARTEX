@@ -25,6 +25,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
+import { formatTimestamp } from "@/lib/format";
 import { createLatestRequestRunner, localDateRangeToUtcBounds } from "@/lib/policy-audit-log";
 import type { GovernanceAuditEvent, GovernanceAuditFilter } from "@/lib/types";
 
@@ -62,21 +63,6 @@ function ActionTag({ action }: { action: string }) {
       {meta ? meta.label : action}
     </Badge>
   );
-}
-
-function formatTime(iso?: string): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString("zh-CN", {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
 }
 
 function formatSnapshot(snap: unknown): string {
@@ -335,7 +321,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead className="w-[165px]">时间</TableHead>
+                  <TableHead className="w-[220px]">时间</TableHead>
                   <TableHead className="w-[100px]">动作</TableHead>
                   <TableHead className="w-[165px]">资源对象</TableHead>
                   <TableHead className="w-[180px]">操作者</TableHead>
@@ -347,7 +333,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
                 {events.map((ev) => (
                   <TableRow key={ev.id}>
                     <TableCell className="font-mono text-xs text-muted-foreground whitespace-nowrap">
-                      {formatTime(ev.decided_at)}
+                      {formatTimestamp(ev.decided_at, { style: "audit-tz", invalidFallback: "raw" })}
                     </TableCell>
                     <TableCell>
                       <ActionTag action={ev.action} />
@@ -434,7 +420,8 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
             </DialogTitle>
             {selected && (
               <DialogDescription className="text-xs font-mono">
-                Event ID: {selected.event_id} · {formatTime(selected.decided_at)}
+                Event ID: {selected.event_id} ·{" "}
+                {formatTimestamp(selected.decided_at, { style: "audit-tz", invalidFallback: "raw" })}
               </DialogDescription>
             )}
           </DialogHeader>

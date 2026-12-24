@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/notify"
 )
 
@@ -84,6 +85,7 @@ func TestMaskAndResolveProxyURL(t *testing.T) {
 }
 
 func TestLLMProxyMaskingAndTestEndpoint(t *testing.T) {
+	t.Setenv(agent.AllowLocalTargetsEnv, "1")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("database unavailable (%v) — skipping", err)
@@ -209,6 +211,7 @@ func TestLLMProxyMaskingAndTestEndpoint(t *testing.T) {
 }
 
 func TestSettingsProxyMaskingAndWebSearchTest(t *testing.T) {
+	t.Setenv(agent.AllowLocalTargetsEnv, "1")
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("database unavailable (%v) — skipping", err)
@@ -222,8 +225,8 @@ func TestSettingsProxyMaskingAndWebSearchTest(t *testing.T) {
 	origGlobal := m.GlobalProxy()
 	origOn, origBackend, origBrave, origTavily, origWSProxy := m.WebSearch()
 	t.Cleanup(func() {
-		_ = m.SetGlobalProxy(origGlobal)
-		_ = m.SetWebSearch(origOn, origBackend, &origBrave, &origTavily, &origWSProxy)
+		_ = testSetGlobalProxy(m, origGlobal)
+		_ = testSetWebSearch(m, origOn, origBackend, &origBrave, &origTavily, &origWSProxy)
 	})
 
 	var (

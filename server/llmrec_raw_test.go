@@ -57,6 +57,7 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		_, _ = io.WriteString(w, sse)
 	}))
 	defer srv.Close()
+	t.Setenv(agent.AllowLocalTargetsEnv, "1")
 
 	cfg := agent.Config{Format: llm.FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "claude-raw-test"}
 	inner, err := cfg.NewProvider()

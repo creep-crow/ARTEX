@@ -98,7 +98,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 	}
 	origInclude := m.ArchiveIncludeLLMRecords()
 	t.Cleanup(func() {
-		_ = m.SetArchiveIncludeLLMRecords(origInclude)
+		_ = testSetArchiveIncludeLLMRecords(m, origInclude)
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -161,7 +161,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 	}
 
 	t.Run("exclude_queued_then_global_enabled_preserves_online_llm_records", func(t *testing.T) {
-		if err := m.SetArchiveIncludeLLMRecords(false); err != nil {
+		if err := testSetArchiveIncludeLLMRecords(m, false); err != nil {
 			t.Fatal(err)
 		}
 		taskID, taskIDStr := newPausedTaskWithLLMRecord(t, "exclude-to-include", "sk-ant-api03-keep-online-secret-111111")
@@ -215,7 +215,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 	})
 
 	t.Run("include_queued_then_global_disabled_redacts_and_compacts_online_llm_records", func(t *testing.T) {
-		if err := m.SetArchiveIncludeLLMRecords(true); err != nil {
+		if err := testSetArchiveIncludeLLMRecords(m, true); err != nil {
 			t.Fatal(err)
 		}
 		const secret = "sk-ant-api03-redact-and-compact-222222"
@@ -286,7 +286,7 @@ func TestTaskArchivePolicyBoundAtEnqueueAcrossQueuedSettingChanges(t *testing.T)
 
 	t.Run("batch_confirmed_exclude_overrides_concurrent_global_enable", func(t *testing.T) {
 		// Global setting is already true (simulating another operator flipping it between dialog open and confirm).
-		if err := m.SetArchiveIncludeLLMRecords(true); err != nil {
+		if err := testSetArchiveIncludeLLMRecords(m, true); err != nil {
 			t.Fatal(err)
 		}
 		_, taskIDStr := newPausedTaskWithLLMRecord(t, "batch-exclude", "sk-ant-api03-batch-keep-333333")
