@@ -261,6 +261,20 @@ func redactInterceptApprovalRow(red *redact.Redactor, r *db.InterceptApprovalRow
 	redactInterceptPending(red, &r.InterceptPending)
 	r.RuleName = red.Redact(r.RuleName)
 	r.ConvTitle = red.Redact(r.ConvTitle)
+	r.ConvAgentKey = red.Redact(r.ConvAgentKey)
+}
+
+// redactInterceptRecord redacts either a *db.InterceptPending or an enriched
+// *db.InterceptApprovalRow (including added display fields such as rule_name,
+// conv_title, and conv_agent_key). Supporting both concrete types keeps
+// interceptGetOne compatible with enriched GetInterceptPending rows.
+func redactInterceptRecord(red *redact.Redactor, rec any) {
+	switch v := rec.(type) {
+	case *db.InterceptApprovalRow:
+		redactInterceptApprovalRow(red, v)
+	case *db.InterceptPending:
+		redactInterceptPending(red, v)
+	}
 }
 
 func redactInterceptAudit(red *redact.Redactor, a *db.InterceptAudit) {
@@ -331,7 +345,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	redactInterceptPending(s.redactor(), p)
+	redactInterceptRecord(s.redactor(), p)
 	writeJSON(w, 200, p)
 }
 

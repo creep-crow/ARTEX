@@ -515,7 +515,7 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
 
-	toolInput := []byte(`{"command":"curl -H 'Authorization: Bearer PRIVATE_SAMPLE_TOKEN_0001' https://example.invalid","api_key":"SYNTHETIC_PRIVATE_PLACEHOLDER"}`)
+	toolInput := []byte(`{"command":"curl -H 'Authorization: Bearer PRIVATE_SAMPLE_TOKEN_0001' https://example.invalid","api_key":"SYNTHETIC_PRIVATE_PLACEHOLDER","headers":{"Cookie":["synthetic_session=REVIEW_SYNTH_1"],"X-Api-Key":["REVIEW_SYNTH_2"],"Accept":["application/json"]},"password":["REVIEW_SYNTH_3"],"input_tokens":123}`)
 	modelInput := json.RawMessage(`{"version":4,"tool_name":"Bash","arguments":{"command":"echo password=SYNTHETIC_PRIVATE_PLACEHOLDER"},"background":{"source":"user_message","text":"use Bearer PRIVATE_SAMPLE_TOKEN_0001"}}`)
 	audit := &db.InterceptAudit{
 		RunID:           "run-redact",
@@ -573,7 +573,7 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 
 	assertNoSecrets := func(label, body string) {
 		t.Helper()
-		for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER", "REVIEW_SYNTH_1", "REVIEW_SYNTH_2", "REVIEW_SYNTH_3"} {
 			if strings.Contains(body, secret) {
 				t.Errorf("%s leaked secret %q", label, secret)
 			}
@@ -653,5 +653,66 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 	}
 	if len(csvRows) != 3 {
 		t.Fatalf("csv export rows=%d want 3", len(csvRows))
+	}
+}
+
+func TestRedactInterceptRecordSupportsPendingAndApprovalRow(t *testing.T) {
+	hdrJSON := json.RawMessage(`{"headers":{"Cookie":["synthetic_session=REVIEW_SYNTH_1"],"X-Api-Key":["REVIEW_SYNTH_2"],"Accept":["application/json"]},"password":["REVIEW_SYNTH_3"],"input_tokens":42}`)
+
+	pending := &db.InterceptPending{
+		AgentName:             "worker Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		ToolInput:             hdrJSON,
+		Reason:                "reason api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		Rationale:             "rationale Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		DecisionJustification: "just api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+	}
+	redactInterceptRecord(nil, pending)
+	for _, secret := range []string{"REVIEW_SYNTH_1", "REVIEW_SYNTH_2", "REVIEW_SYNTH_3", "PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(string(pending.ToolInput), secret) ||
+			strings.Contains(pending.AgentName, secret) ||
+			strings.Contains(pending.Reason, secret) ||
+			strings.Contains(pending.Rationale, secret) ||
+			strings.Contains(pending.DecisionJustification, secret) {
+			t.Errorf("pending record leaked %q", secret)
+		}
+	}
+	if !strings.Contains(string(pending.ToolInput), `"input_tokens":42`) || !strings.Contains(string(pending.ToolInput), `"Accept":["application/json"]`) {
+		t.Errorf("pending tool_input lost non-secret fields: %s", string(pending.ToolInput))
+	}
+
+	row := &db.InterceptApprovalRow{
+		InterceptPending: db.InterceptPending{
+			AgentName:             "worker Bearer PRIVATE_SAMPLE_TOKEN_0001",
+			ToolInput:             hdrJSON,
+			Reason:                "reason api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+			Rationale:             "rationale Bearer PRIVATE_SAMPLE_TOKEN_0001",
+			DecisionJustification: "just api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		},
+		RuleName:     "Rule Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		ConvTitle:    "Conv api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		ConvAgentKey: "agent Bearer PRIVATE_SAMPLE_TOKEN_0001",
+	}
+	redactInterceptRecord(nil, row)
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"tool_input", string(row.ToolInput)},
+		{"agent_name", row.AgentName},
+		{"reason", row.Reason},
+		{"rationale", row.Rationale},
+		{"decision_justification", row.DecisionJustification},
+		{"rule_name", row.RuleName},
+		{"conv_title", row.ConvTitle},
+		{"conv_agent_key", row.ConvAgentKey},
+	} {
+		for _, secret := range []string{"REVIEW_SYNTH_1", "REVIEW_SYNTH_2", "REVIEW_SYNTH_3", "PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+			if strings.Contains(field.val, secret) {
+				t.Errorf("approval row %s leaked %q in %q", field.name, secret, field.val)
+			}
+		}
+		if !strings.Contains(field.val, "[REDACTED]") {
+			t.Errorf("approval row %s expected [REDACTED], got %q", field.name, field.val)
+		}
 	}
 }

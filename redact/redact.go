@@ -235,6 +235,32 @@ func New(patterns []string) (*Redactor, error) {
 	return &Redactor{custom: compiled}, nil
 }
 
+var (
+	reSensitiveJSONArray = regexp.MustCompile(`(?i)("(x-api-key|api-key|x-auth-token|x-access-token|x-secret-key|cookie|set-cookie|(?:proxy-)?authorization|api_?key|access_token|refresh_token|id_token|auth_token|session_token|bearer_token|client_secret|secret_key|private_key|password|passwd|token|secret|credential)"\s*:\s*\[)(\s*(?:(?:"(?:[^"\\]|\\.)*"|[^,\[\]"\s]+)(?:\s*,\s*(?:"(?:[^"\\]|\\.)*"|[^,\[\]"\s]+))*)?\s*)(\])`)
+	reJSONStringLiteral  = regexp.MustCompile(`"(?:[^"\\]|\\.)+"`)
+	reAuthSchemePrefix   = regexp.MustCompile(`(?i)^"((?:Bearer|Basic|Token|Digest|ApiKey)\s+)(.+)"$`)
+)
+
+func redactSensitiveJSONArrays(s string) string {
+	return reSensitiveJSONArray.ReplaceAllStringFunc(s, func(match string) string {
+		parts := reSensitiveJSONArray.FindStringSubmatch(match)
+		if len(parts) != 5 {
+			return match
+		}
+		prefix, key, body, suffix := parts[1], strings.ToLower(parts[2]), parts[3], parts[4]
+		isAuth := key == "authorization" || key == "proxy-authorization"
+		redactedBody := reJSONStringLiteral.ReplaceAllStringFunc(body, func(lit string) string {
+			if isAuth {
+				if m := reAuthSchemePrefix.FindStringSubmatch(lit); len(m) == 3 {
+					return `"` + m[1] + Placeholder + `"`
+				}
+			}
+			return `"` + Placeholder + `"`
+		})
+		return prefix + redactedBody + suffix
+	})
+}
+
 // Redact applies all built-in and custom redaction rules to s in a deterministic
 // order. A nil Redactor falls back to Default().
 func (r *Redactor) Redact(s string) string {
@@ -245,6 +271,7 @@ func (r *Redactor) Redact(s string) string {
 		r = Default()
 	}
 	out := rePEMPrivateKey.ReplaceAllString(s, Placeholder)
+	out = redactSensitiveJSONArrays(out)
 	for _, rl := range builtinStructuredRules {
 		out = rl.re.ReplaceAllString(out, rl.repl)
 	}
@@ -356,6 +383,47 @@ func (r *Redactor) RedactJSON(raw []byte) ([]byte, error) {
 	return json.Marshal(redacted)
 }
 
+func (r *Redactor) redactSensitiveString(key, s string) (string, bool) {
+	if s == "" {
+		return s, false
+	}
+	var next string
+	if key == "authorization" || key == "proxy-authorization" {
+		if red := r.Redact(s); red != s {
+			next = red
+		} else if s == Placeholder || strings.HasSuffix(s, " "+Placeholder) {
+			next = s
+		} else {
+			next = Placeholder
+		}
+	} else {
+		next = Placeholder
+	}
+	return next, next != s
+}
+
+func (r *Redactor) redactSensitiveJSONValue(key string, v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		return r.redactSensitiveString(key, typed)
+	case []any:
+		changed := false
+		for i, item := range typed {
+			next, c := r.redactSensitiveJSONValue(key, item)
+			if c {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		return r.redactJSONValue(typed)
+	default:
+		// Preserve numbers (including numeric token counters), booleans, and null.
+		return v, false
+	}
+}
+
 func (r *Redactor) redactJSONValue(v any) (any, bool) {
 	switch typed := v.(type) {
 	case string:
@@ -375,24 +443,13 @@ func (r *Redactor) redactJSONValue(v any) (any, bool) {
 		changed := false
 		for k, item := range typed {
 			if isSensitiveJSONKey(k) {
-				if s, ok := item.(string); ok && s != "" {
-					var next string
-					lk := strings.ToLower(strings.TrimSpace(k))
-					if lk == "authorization" || lk == "proxy-authorization" {
-						if red := r.Redact(s); red != s {
-							next = red
-						} else {
-							next = Placeholder
-						}
-					} else {
-						next = Placeholder
-					}
-					if next != s {
-						typed[k] = next
-						changed = true
-					}
-					continue
+				lk := strings.ToLower(strings.TrimSpace(k))
+				next, c := r.redactSensitiveJSONValue(lk, item)
+				if c {
+					typed[k] = next
+					changed = true
 				}
+				continue
 			}
 			next, c := r.redactJSONValue(item)
 			if c {
