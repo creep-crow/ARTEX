@@ -237,15 +237,6 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 
 // --- pending (ask) ---
 
-func (s *Server) redactor() *redact.Redactor {
-	if s != nil && s.m != nil {
-		if r := s.m.LLMRedactor(); r != nil {
-			return r
-		}
-	}
-	return redact.Default()
-}
-
 func redactInterceptPending(red *redact.Redactor, p *db.InterceptPending) {
 	if p == nil {
 		return
@@ -253,6 +244,7 @@ func redactInterceptPending(red *redact.Redactor, p *db.InterceptPending) {
 	if red == nil {
 		red = redact.Default()
 	}
+	p.ToolInput = redactRawJSON(red, p.ToolInput)
 	p.Reason = red.Redact(p.Reason)
 	p.Rationale = red.Redact(p.Rationale)
 	p.DecisionJustification = red.Redact(p.DecisionJustification)
@@ -269,7 +261,41 @@ func redactInterceptApprovalRow(red *redact.Redactor, r *db.InterceptApprovalRow
 	redactInterceptPending(red, &r.InterceptPending)
 	r.RuleName = red.Redact(r.RuleName)
 	r.ConvTitle = red.Redact(r.ConvTitle)
+	r.ConvAgentKey = red.Redact(r.ConvAgentKey)
 	r.RuleRevocationReason = red.Redact(r.RuleRevocationReason)
+}
+
+// redactInterceptRecord redacts either a *db.InterceptPending or an enriched
+// *db.InterceptApprovalRow (including added display fields such as rule_name,
+// conv_title, conv_agent_key, and rule_revocation_reason).
+func redactInterceptRecord(red *redact.Redactor, rec any) {
+	switch v := rec.(type) {
+	case *db.InterceptApprovalRow:
+		redactInterceptApprovalRow(red, v)
+	case *db.InterceptPending:
+		redactInterceptPending(red, v)
+	}
+}
+
+func redactInterceptAudit(red *redact.Redactor, a *db.InterceptAudit) {
+	if a == nil {
+		return
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	a.UserMessage = red.Redact(a.UserMessage)
+	for i := range a.Context {
+		a.Context[i].Text = red.Redact(a.Context[i].Text)
+	}
+	a.ModelInput = redactRawJSON(red, a.ModelInput)
+	a.InitialReason = red.Redact(a.InitialReason)
+	a.DecisionReason = red.Redact(a.DecisionReason)
+	a.DecisionJustification = red.Redact(a.DecisionJustification)
+	a.Rationale = red.Redact(a.Rationale)
+	a.Output = red.Redact(a.Output)
+	a.RuleName = red.Redact(a.RuleName)
+	a.ConvTitle = red.Redact(a.ConvTitle)
 }
 
 func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
@@ -277,6 +303,7 @@ func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
 		return
 	}
 	redactInterceptApprovalRow(red, &d.InterceptApprovalRow)
+	redactInterceptAudit(red, d.Audit)
 }
 
 func utcSecondPtr(t *time.Time) *time.Time {
@@ -326,7 +353,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	redactInterceptApprovalRow(s.redactor(), p)
+	redactInterceptRecord(s.redactor(), p)
 	writeJSON(w, 200, p)
 }
 
@@ -553,11 +580,6 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.recordAudit(r, "approval."+req.Decision, "intercept_pending", strconv.FormatInt(id, 10), map[string]any{
-		"decision":      req.Decision,
-		"rationale":     rationale,
-		"justification": rationale,
-	})
 	writeJSON(w, 200, map[string]any{
 		"ok":                     true,
 		"decision":               req.Decision,

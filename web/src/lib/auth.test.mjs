@@ -1,7 +1,9 @@
-import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
+import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability, toCurrentUser } from "./auth.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 test("web auth client does not read or write tokens in localStorage, document.cookie, or URLs", () => {
   const authSource = readFileSync(new URL("./auth.ts", import.meta.url), "utf8");
@@ -379,6 +381,14 @@ test("fetchCurrentUser stores capability manifest and hasCapability denies by de
     assert.equal(formatRoleLabel("admin"), "管理员 (admin)");
     assert.equal(formatRoleLabel("operator"), "运维 (operator)");
     assert.equal(formatRoleLabel("reviewer"), "审阅者 (reviewer)");
+
+    // Unknown role normalized through toCurrentUser must mark roleVerified=false and fail closed in hasCapability
+    const unverifiedRoleUser = toCurrentUser(
+      /** @type {any} */ ({ id: "usr-future-1", name: "Stub", username: "stub", role: "future-role" }),
+      { "governance.approvals.decide": true },
+    );
+    assert.equal(unverifiedRoleUser.roleVerified, false);
+    assert.equal(hasCapability(unverifiedRoleUser, "governance.approvals.decide"), false);
   } finally {
     globalThis.fetch = origFetch;
     if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;
@@ -425,4 +435,37 @@ test("navigation, update checks, settings, rewrite rules, and policy audit log e
   assert.match(auditPanelSource, /RequirePermission/);
   assert.match(auditPanelSource, /capability="governance\.audit\.read"/);
   assert.match(auditPanelSource, /PermissionNotice/);
+});
+
+function walkSourceFiles(dir, predicate) {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkSourceFiles(full, predicate));
+    } else if (entry.isFile() && predicate(full)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+test("page components do not hardcode user role string checks for permissions", () => {
+  const appRoot = fileURLToPath(new URL("../app", import.meta.url));
+  const pageFiles = walkSourceFiles(appRoot, (file) => /\/page\.tsx$/.test(file));
+  const hardcodedRolePattern = /\b(?:currentUser|user)\.role\s*[!=]==?\s*["'](?:admin|operator|reviewer)["']/;
+  const offending = [];
+
+  for (const file of pageFiles) {
+    const source = readFileSync(file, "utf8");
+    if (hardcodedRolePattern.test(source)) {
+      offending.push(file);
+    }
+  }
+
+  assert.deepEqual(
+    offending,
+    [],
+    `Page components must check capabilities via currentUser.can(...) or workflow permission resolvers instead of hardcoding role strings: ${offending.join(", ")}`,
+  );
 });

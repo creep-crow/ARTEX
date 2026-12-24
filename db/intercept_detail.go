@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"time"
 )
 
@@ -152,8 +153,12 @@ func defaultResolveResolutionType(status string) string {
 
 // ResolveInterceptWithActorContext atomically settles a pending request using ctx
 // and persists the verified actor identifier, email, role, timestamp, resolution_type,
-// decided_by, rationale, and justification.
+// decided_by, rationale, and justification together with the corresponding
+// governance_audit_logs row inside one SQL transaction (fail-closed).
 func (d *DB) ResolveInterceptWithActorContext(ctx context.Context, id int64, status, action, reason string, actor InterceptDecisionActor) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
@@ -210,7 +215,13 @@ func (d *DB) ResolveInterceptWithActorContext(ctx context.Context, id int64, sta
 	if err != nil {
 		return false, err
 	}
-	r, err := d.ExecContext(ctx, `UPDATE intercept_pending
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	r, err := tx.ExecContext(ctx, `UPDATE intercept_pending
 		SET status=$2,
 		    decided_at=$5,
 		    decided_by_id=$6,
@@ -229,7 +240,40 @@ func (d *DB) ResolveInterceptWithActorContext(ctx context.Context, id int64, sta
 		return false, err
 	}
 	n, err := r.RowsAffected()
-	return n == 1, err
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, nil
+	}
+
+	if actor.ID != "" || actor.Email != "" || actor.Role != "" ||
+		resolutionType == ResolutionHumanApproved || resolutionType == ResolutionHumanDenied {
+		actorID := actor.ID
+		if actorID == "" {
+			actorID = decidedBy
+		}
+		if err := d.recordGovernanceAuditTxContext(ctx, tx, GovernanceAuditLogInput{
+			ActorID:      actorID,
+			ActorEmail:   actor.Email,
+			ActorRole:    actor.Role,
+			Action:       "approval." + status,
+			ResourceType: "intercept_pending",
+			ResourceID:   strconv.FormatInt(id, 10),
+			Detail: map[string]any{
+				"decision":      status,
+				"rationale":     rationale,
+				"justification": justification,
+			},
+		}); err != nil {
+			return false, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // CompleteIntercept only updates the exact recorded call after it was allowed.

@@ -185,8 +185,45 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != reviewerUser.Email || item["decided_by_id"] != reviewerUser.ID || item["decided_by_role"] != db.RoleReviewer || item["rationale"] != wantRationale {
 		t.Fatalf("json export record mismatch: %+v", item)
 	}
+	jsonCreatedAt, ok := item["created_at"].(string)
+	if !ok || !strings.HasSuffix(jsonCreatedAt, "Z") {
+		t.Fatalf("json export created_at must be UTC RFC3339 string ending in Z, got %#v", item["created_at"])
+	}
+	if _, err := time.Parse(time.RFC3339, jsonCreatedAt); err != nil {
+		t.Fatalf("json export created_at not RFC3339: %q (%v)", jsonCreatedAt, err)
+	}
+	jsonDecidedAt, ok := item["decided_at"].(string)
+	if !ok || !strings.HasSuffix(jsonDecidedAt, "Z") {
+		t.Fatalf("json export decided_at must be UTC RFC3339 string ending in Z, got %#v", item["decided_at"])
+	}
+	if _, err := time.Parse(time.RFC3339, jsonDecidedAt); err != nil {
+		t.Fatalf("json export decided_at not RFC3339: %q (%v)", jsonDecidedAt, err)
+	}
 
-	// CSV export (all rows in scope to also verify formula injection neutralization).
+	// Add an undecided pending row to verify JSON serializes "decided_at": null while CSV emits "".
+	openPendingID, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Read", []byte(`{"path":"/tmp/synth"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	openJSONRec := get("/api/intercept/history/export?format=json&status=pending&task_id="+scope, reviewerToken)
+	if openJSONRec.Code != 200 {
+		t.Fatalf("pending json export: got %d (%s)", openJSONRec.Code, openJSONRec.Body.String())
+	}
+	var pendingExportedJSON []map[string]any
+	if err := json.Unmarshal(openJSONRec.Body.Bytes(), &pendingExportedJSON); err != nil {
+		t.Fatalf("decode pending json export: %v", err)
+	}
+	if len(pendingExportedJSON) != 1 || int64(pendingExportedJSON[0]["approval_id"].(float64)) != openPendingID {
+		t.Fatalf("pending json export mismatch: %+v", pendingExportedJSON)
+	}
+	if decidedVal, exists := pendingExportedJSON[0]["decided_at"]; !exists || decidedVal != nil {
+		t.Fatalf("pending json export decided_at = %#v (exists=%v), want nil", decidedVal, exists)
+	}
+	if pendingCreatedAt, ok := pendingExportedJSON[0]["created_at"].(string); !ok || !strings.HasSuffix(pendingCreatedAt, "Z") {
+		t.Fatalf("pending json export created_at must be UTC RFC3339 ending in Z, got %#v", pendingExportedJSON[0]["created_at"])
+	}
+
+	// CSV export (all rows in scope to also verify formula injection neutralization and JSON/CSV timestamp parity).
 	csvRec := get("/api/intercept/history/export?format=csv&task_id="+scope, reviewerToken)
 	if csvRec.Code != 200 {
 		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
@@ -198,8 +235,8 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse csv export: %v", err)
 	}
-	if len(records) != 3 { // header + 2 rows
-		t.Fatalf("csv row count=%d want 3", len(records))
+	if len(records) != 4 { // header + 3 rows
+		t.Fatalf("csv row count=%d want 4", len(records))
 	}
 	headerIdx := map[string]int{}
 	for i, col := range records[0] {
@@ -208,12 +245,14 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if _, hasToolInput := headerIdx["tool_input"]; hasToolInput {
 		t.Fatalf("csv header unexpectedly included tool_input: %v", records[0])
 	}
-	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "rationale"} {
+	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "created_at", "rationale"} {
 		if _, ok := headerIdx[reqCol]; !ok {
 			t.Fatalf("csv header missing %q: %v", reqCol, records[0])
 		}
 	}
 	foundFormula := false
+	foundBash := false
+	foundOpenPending := false
 	for _, row := range records[1:] {
 		if row[headerIdx["tool_name"]] == "Write" {
 			foundFormula = true
@@ -221,9 +260,30 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 				t.Fatalf("csv formula rationale not neutralized: %q", row[headerIdx["rationale"]])
 			}
 		}
+		if row[headerIdx["approval_id"]] == fmt.Sprintf("%d", pendingID) {
+			foundBash = true
+			if row[headerIdx["created_at"]] != jsonCreatedAt {
+				t.Fatalf("created_at mismatch between CSV (%q) and JSON (%q)", row[headerIdx["created_at"]], jsonCreatedAt)
+			}
+			if row[headerIdx["decided_at"]] != jsonDecidedAt {
+				t.Fatalf("decided_at mismatch between CSV (%q) and JSON (%q)", row[headerIdx["decided_at"]], jsonDecidedAt)
+			}
+		}
+		if row[headerIdx["approval_id"]] == fmt.Sprintf("%d", openPendingID) {
+			foundOpenPending = true
+			if row[headerIdx["decided_at"]] != "" {
+				t.Fatalf("pending csv decided_at = %q, want empty string", row[headerIdx["decided_at"]])
+			}
+		}
 	}
 	if !foundFormula {
 		t.Fatal("formula test row missing from CSV export")
+	}
+	if !foundBash {
+		t.Fatal("decided Bash row missing from CSV export")
+	}
+	if !foundOpenPending {
+		t.Fatal("pending Read row missing from CSV export")
 	}
 }
 
@@ -513,9 +573,20 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 
 	// SYNTH-APR-9002: approved by reviewer, then backing rule revoked with a secret in revocation_reason
 	// and a fractional non-UTC revoked_at timestamp.
-	apr9002, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9002"}`), "SYNTH-APR-9002", &db.InterceptAudit{
-		RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
-	})
+	const toolInputSecret = "synth-tool-input-secret-111111"
+	const auditSecret = "synth-audit-secret-222222"
+	apr9002, err := d.CreateInterceptPending(
+		rule.ID, 0, scope, "worker", "Bash",
+		[]byte(`{"command":"curl -H 'Authorization: Bearer `+toolInputSecret+`' https://example.invalid","nested":["password=`+toolInputSecret+`"],"big_id":9007199254740993}`),
+		"SYNTH-APR-9002",
+		&db.InterceptAudit{
+			RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+			UserMessage: "run with Bearer " + auditSecret,
+			Context:     []db.InterceptContextEntry{{Kind: "tool_result", Tool: "Bash", Text: "api_key=" + auditSecret}},
+			ModelInput:  json.RawMessage(`{"arguments":{"command":"echo Bearer ` + auditSecret + `"}}`),
+			Output:      "stdout password=" + auditSecret,
+		},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,11 +716,19 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		t.Fatalf("expected both SYNTH-APR-9002 and SYNTH-APR-9004 in CSV, got found9002=%v found9004=%v", found9002, found9004)
 	}
 
-	// 2b. Default redaction must scrub free-text rule_revocation_reason across list, task-list, detail, and #97 enriched single-record endpoints.
+	// 2b. Default redaction must scrub free-text rule_revocation_reason, recursive ToolInput, and InterceptAudit
+	// across list, task-list, detail, and #97 enriched single-record endpoints.
 	assertRedactedRevocationReason := func(endpoint string, reason string) {
 		t.Helper()
 		if strings.Contains(reason, revokeSecret) || !strings.Contains(reason, "[REDACTED]") {
 			t.Fatalf("%s did not redact rule_revocation_reason: got %q", endpoint, reason)
+		}
+	}
+	assertRedactedToolInput := func(endpoint string, raw json.RawMessage) {
+		t.Helper()
+		s := string(raw)
+		if !json.Valid(raw) || strings.Contains(s, toolInputSecret) || !strings.Contains(s, "[REDACTED]") || !strings.Contains(s, "9007199254740993") {
+			t.Fatalf("%s did not recursively redact ToolInput while preserving JSON precision: got %s", endpoint, s)
 		}
 	}
 	histRec := doReq(http.MethodGet, "/api/intercept/history?page=1&size=50", nil, reviewerToken)
@@ -667,6 +746,7 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		if it.ID == apr9002 {
 			foundHist = true
 			assertRedactedRevocationReason("GET /api/intercept/history", it.RuleRevocationReason)
+			assertRedactedToolInput("GET /api/intercept/history", it.ToolInput)
 		}
 	}
 	if !foundHist {
@@ -688,6 +768,7 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		if it.ID == apr9002 {
 			foundTask = true
 			assertRedactedRevocationReason("GET /api/intercept/task/{id}", it.RuleRevocationReason)
+			assertRedactedToolInput("GET /api/intercept/task/{id}", it.ToolInput)
 		}
 	}
 	if !foundTask {
@@ -703,6 +784,17 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		t.Fatalf("decode detail: %v", err)
 	}
 	assertRedactedRevocationReason("GET /api/intercept/history/{id}", detailResp.RuleRevocationReason)
+	assertRedactedToolInput("GET /api/intercept/history/{id}", detailResp.ToolInput)
+	if detailResp.Audit == nil {
+		t.Fatalf("GET /api/intercept/history/%d missing audit payload", apr9002)
+	}
+	if strings.Contains(detailRec.Body.String(), auditSecret) ||
+		!strings.Contains(detailResp.Audit.UserMessage, "[REDACTED]") ||
+		!strings.Contains(detailResp.Audit.Output, "[REDACTED]") ||
+		!strings.Contains(string(detailResp.Audit.ModelInput), "[REDACTED]") ||
+		len(detailResp.Audit.Context) == 0 || !strings.Contains(detailResp.Audit.Context[0].Text, "[REDACTED]") {
+		t.Fatalf("GET /api/intercept/history/%d did not redact audit payload: %+v", apr9002, detailResp.Audit)
+	}
 
 	singleRec := doReq(http.MethodGet, fmt.Sprintf("/api/intercept/pending/%d", apr9002), nil, reviewerToken)
 	if singleRec.Code != 200 {
@@ -716,6 +808,7 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		t.Fatalf("GET /api/intercept/pending/%d missing enriched #97/#101 fields: %+v", apr9002, singleResp)
 	}
 	assertRedactedRevocationReason("GET /api/intercept/pending/{id}", singleResp.RuleRevocationReason)
+	assertRedactedToolInput("GET /api/intercept/pending/{id}", singleResp.ToolInput)
 
 	// 3. PQ-4: attempting to re-decide/revoke SYNTH-APR-9002 (SYNTH-APR-9005 scenario) returns 409,
 	// and PUT /api/settings rejects unsupported approval_decision_revocation_mode with 400.

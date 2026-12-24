@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,7 +10,71 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/redact"
 )
+
+func (s *Server) redactor() *redact.Redactor {
+	if s != nil && s.m != nil {
+		if r := s.m.LLMRedactor(); r != nil {
+			return r
+		}
+	}
+	return redact.Default()
+}
+
+func redactRawJSON(red *redact.Redactor, raw json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw
+	}
+	if red == nil {
+		red = redact.Default()
+	}
+	var val any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&val); err != nil {
+		return raw
+	}
+	redacted, changed := redactJSONValue(red, val)
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(redacted)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(out)
+}
+
+func redactJSONValue(red *redact.Redactor, v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		out := red.Redact(typed)
+		return out, out != typed
+	case []any:
+		changed := false
+		for i, item := range typed {
+			next, c := redactJSONValue(red, item)
+			if c {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		for k, item := range typed {
+			next, c := redactJSONValue(red, item)
+			if c {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
+}
 
 func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAuditInput {
 	var actorLabel, actorRole string

@@ -52,6 +52,7 @@ export interface TrafficFilterStripProps {
   activePreset: TrafficFilterPreset | null;
   currentUserId?: string;
   currentUserRole?: string;
+  canWritePresets?: boolean;
   tasks: Task[];
   onApplyPreset: (preset: TrafficFilterPreset) => void;
   onClearPresetSelection: () => void;
@@ -79,6 +80,7 @@ export function TrafficFilterStrip({
   activePreset,
   currentUserId,
   currentUserRole,
+  canWritePresets,
   tasks,
   onApplyPreset,
   onClearPresetSelection,
@@ -120,8 +122,8 @@ export function TrafficFilterStrip({
   const customPresets = React.useMemo(() => presets.filter((p) => !p.builtin), [presets]);
   const exclusionCount = countExclusions(filters);
   const exclusionChips = React.useMemo(() => buildExclusionChips(filters), [filters]);
-  const canCreatePreset = canCreateTrafficPreset(currentUserRole);
-  const canOverwriteActive = canEditTrafficPreset(activePreset, currentUserId, currentUserRole);
+  const canCreatePreset = canWritePresets ?? canCreateTrafficPreset(currentUserRole);
+  const canOverwriteActive = canCreatePreset && canEditTrafficPreset(activePreset, currentUserId, currentUserRole);
   const isActiveOthersShared = Boolean(activePreset && !activePreset.builtin && !canOverwriteActive);
 
   const openSaveDialog = () => {
@@ -267,7 +269,7 @@ export function TrafficFilterStrip({
                   ) : (
                     customPresets.map((preset) => {
                       const isActive = activePreset?.id === preset.id;
-                      const editable = canEditTrafficPreset(preset, currentUserId, currentUserRole);
+                      const editable = canCreatePreset && canEditTrafficPreset(preset, currentUserId, currentUserRole);
                       let visibilityLabel = "私有";
                       if (preset.visibility === "shared") {
                         visibilityLabel = editable ? "共享" : "他人共享";

@@ -15,6 +15,7 @@ import { toast } from "sonner";
 
 import { PolicyAuditLogPanel } from "@/components/governance/policy-audit-log";
 import { ChangeReasonDialog } from "@/components/governance/reason-dialog";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -29,7 +30,10 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatTokens } from "@/lib/format";
 import type {
   InterceptAction,
@@ -173,6 +177,8 @@ const defaultJudge = (): JudgeConfig => ({
 });
 
 function JudgeCard() {
+  const { loading: userLoading, role } = useCurrentUser();
+  const { canManageJudgeConfig, canViewLLMProfiles, loaded: capabilitiesLoaded } = useGovernanceCapabilities();
   const [cfg, setCfg] = React.useState<JudgeConfig>(defaultJudge());
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -192,7 +198,10 @@ function JudgeCard() {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
+      const [j, ps] = await Promise.all([
+        api.interceptGetJudgeConfig(),
+        canViewLLMProfiles ? api.llmProfiles() : Promise.resolve<LLMProfile[]>([]),
+      ]);
       setCfg(j);
       setProfiles(ps);
     } catch (e) {
@@ -200,11 +209,12 @@ function JudgeCard() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canViewLLMProfiles]);
 
   React.useEffect(() => {
+    if (userLoading) return;
     void load();
-  }, [load]);
+  }, [userLoading, load]);
 
   // 开启后(含初次加载把开关读为 true 时)拉取审批用量统计。
   React.useEffect(() => {
@@ -212,11 +222,12 @@ function JudgeCard() {
   }, [cfg.enabled, loadUsage]);
 
   function patch(p: Partial<JudgeConfig>) {
+    if (!canManageJudgeConfig) return;
     setCfg((c) => ({ ...c, ...p }));
   }
 
   async function confirmJudgeAction(reason: string) {
-    if (!pendingJudgeAction) return;
+    if (!canManageJudgeConfig || !pendingJudgeAction) return;
     setSaving(true);
     try {
       if (pendingJudgeAction === "save") {
@@ -239,6 +250,12 @@ function JudgeCard() {
 
   return (
     <div className="space-y-4">
+      {capabilitiesLoaded && !canManageJudgeConfig ? (
+        <PermissionNotice
+          title="模型兜底配置只读"
+          description={`修改或保存全局模型兜底审批配置仅限管理员 (admin)，当前角色为${formatRoleLabel(role)}。`}
+        />
+      ) : null}
       {/* 启用开关 —— 独立高亮条 */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
@@ -264,7 +281,7 @@ function JudgeCard() {
             id="judge-enabled"
             aria-describedby="judge-enabled-desc"
             checked={cfg.enabled}
-            disabled={loading}
+            disabled={loading || !canManageJudgeConfig}
             onCheckedChange={(v) => patch({ enabled: v })}
           />
         </div>
@@ -315,24 +332,29 @@ function JudgeCard() {
                     审批提示词
                   </Label>
                   <p id="judge-prompt-desc" className="text-xs text-muted-foreground">
-                    模型据此判定 ALLOW / ASK / DENY，可直接编辑
+                    {canManageJudgeConfig
+                      ? "模型据此判定 ALLOW / ASK / DENY，可直接编辑"
+                      : "模型据此判定 ALLOW / ASK / DENY（只读）"}
                   </p>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setPendingJudgeAction("restore")}
-                  disabled={saving}
-                >
-                  恢复默认模板
-                </Button>
+                {canManageJudgeConfig ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 text-xs"
+                    onClick={() => setPendingJudgeAction("restore")}
+                    disabled={saving}
+                  >
+                    恢复默认模板
+                  </Button>
+                ) : null}
               </div>
               <Textarea
                 id="judge-prompt"
                 aria-describedby="judge-prompt-desc"
                 className="min-h-[22rem] flex-1 resize-none font-mono text-xs leading-relaxed"
                 value={cfg.prompt}
+                readOnly={!canManageJudgeConfig}
                 onChange={(e) => patch({ prompt: e.target.value })}
                 placeholder="留空使用内置模板"
                 spellCheck={false}
@@ -350,7 +372,11 @@ function JudgeCard() {
                 </p>
                 <Field className="gap-1.5">
                   <FieldLabel className={INTERCEPT_LABEL_CLASS}>审批模型</FieldLabel>
-                  <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
+                  <Select
+                    value={String(cfg.profile_id || 0)}
+                    disabled={!canManageJudgeConfig}
+                    onValueChange={(v) => patch({ profile_id: Number(v) })}
+                  >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -361,6 +387,9 @@ function JudgeCard() {
                           {p.name}（{p.model}）
                         </SelectItem>
                       ))}
+                      {cfg.profile_id > 0 && !profiles.some((p) => String(p.id) === String(cfg.profile_id)) ? (
+                        <SelectItem value={String(cfg.profile_id)}>模型配置 #{cfg.profile_id}</SelectItem>
+                      ) : null}
                     </SelectContent>
                   </Select>
                 </Field>
@@ -369,6 +398,7 @@ function JudgeCard() {
                   <Input
                     type="number"
                     min={1}
+                    disabled={!canManageJudgeConfig}
                     value={cfg.timeout_seconds}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
@@ -380,6 +410,7 @@ function JudgeCard() {
                   <FieldLabel className={INTERCEPT_LABEL_CLASS}>模型失败时（出错 / 超时 / 无法解析）</FieldLabel>
                   <Select
                     value={cfg.fail_action}
+                    disabled={!canManageJudgeConfig}
                     onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}
                   >
                     <SelectTrigger>
@@ -405,6 +436,7 @@ function JudgeCard() {
                   <Input
                     type="number"
                     min={5}
+                    disabled={!canManageJudgeConfig}
                     value={cfg.ask_timeout_seconds}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
@@ -416,6 +448,7 @@ function JudgeCard() {
                   <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时后默认动作</FieldLabel>
                   <Select
                     value={cfg.ask_timeout_action}
+                    disabled={!canManageJudgeConfig}
                     onValueChange={(v) => patch({ ask_timeout_action: v as JudgeConfig["ask_timeout_action"] })}
                   >
                     <SelectTrigger>
@@ -433,21 +466,25 @@ function JudgeCard() {
         </div>
       )}
 
-      <div className="flex justify-end">
-        <Button size="sm" onClick={() => setPendingJudgeAction("save")} disabled={saving || loading}>
-          {saving ? "保存中…" : "保存配置"}
-        </Button>
-      </div>
+      {canManageJudgeConfig ? (
+        <div className="flex justify-end">
+          <Button size="sm" onClick={() => setPendingJudgeAction("save")} disabled={saving || loading}>
+            {saving ? "保存中…" : "保存配置"}
+          </Button>
+        </div>
+      ) : null}
 
-      <ChangeReasonDialog
-        open={!!pendingJudgeAction}
-        onOpenChange={(o) => !o && setPendingJudgeAction(null)}
-        title={pendingJudgeAction === "restore" ? "恢复模型兜底默认提示词模板" : "保存模型兜底审批配置"}
-        description="修改全局模型兜底审批策略会影响所有未命中显式规则的工具调用判定，必须填写变更原因并写入不可变策略审计日志。"
-        confirmLabel={pendingJudgeAction === "restore" ? "确认恢复" : "确认保存"}
-        submitting={saving}
-        onConfirm={confirmJudgeAction}
-      />
+      {canManageJudgeConfig ? (
+        <ChangeReasonDialog
+          open={!!pendingJudgeAction}
+          onOpenChange={(o) => !o && setPendingJudgeAction(null)}
+          title={pendingJudgeAction === "restore" ? "恢复模型兜底默认提示词模板" : "保存模型兜底审批配置"}
+          description="修改全局模型兜底审批策略会影响所有未命中显式规则的工具调用判定，必须填写变更原因并写入不可变策略审计日志。"
+          confirmLabel={pendingJudgeAction === "restore" ? "确认恢复" : "确认保存"}
+          submitting={saving}
+          onConfirm={confirmJudgeAction}
+        />
+      ) : null}
     </div>
   );
 }
@@ -455,6 +492,8 @@ function JudgeCard() {
 // ---- page ----
 
 export default function InterceptPage() {
+  const { role } = useCurrentUser();
+  const { canManageGlobalRules, canViewGovernanceAudit, loaded: capabilitiesLoaded } = useGovernanceCapabilities();
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
@@ -531,6 +570,7 @@ export default function InterceptPage() {
   }
 
   function openNew() {
+    if (!canManageGlobalRules) return;
     setEditing(null);
     setForm(defaultForm());
     setRegexErr("");
@@ -538,7 +578,7 @@ export default function InterceptPage() {
   }
 
   function openEdit(rule: InterceptRule) {
-    if (rule.status === "revoked") return;
+    if (!canManageGlobalRules || rule.status === "revoked") return;
     setEditing(rule);
     setForm({
       name: rule.name,
@@ -559,6 +599,7 @@ export default function InterceptPage() {
   }
 
   async function handleSave() {
+    if (!canManageGlobalRules) return;
     if (!form.name.trim()) {
       toast.error("名称不能为空");
       return;
@@ -595,7 +636,7 @@ export default function InterceptPage() {
   }
 
   async function handleConfirmRuleAction(reason: string) {
-    if (!pendingRuleAction) return;
+    if (!canManageGlobalRules || !pendingRuleAction) return;
     setRuleActionSubmitting(true);
     try {
       if (pendingRuleAction.type === "revoke") {
@@ -617,6 +658,7 @@ export default function InterceptPage() {
   // ---- scope handlers ----
 
   async function openScope() {
+    if (!canManageGlobalRules) return;
     setScopeReason("");
     setScopeOpen(true);
     setScopeLoading(true);
@@ -641,6 +683,7 @@ export default function InterceptPage() {
   }
 
   async function saveScope() {
+    if (!canManageGlobalRules) return;
     if (!scopeReason.trim()) {
       toast.error("请填写调整拦截范围的变更原因");
       return;
@@ -675,6 +718,13 @@ export default function InterceptPage() {
         </div>
       </div>
 
+      {capabilitiesLoaded && !canManageGlobalRules ? (
+        <PermissionNotice
+          title="全局拦截策略只读"
+          description={`修改全局命令拦截范围、规则与模型兜底配置仅限管理员 (admin)，当前角色为${formatRoleLabel(role)}。`}
+        />
+      ) : null}
+
       {/* ---- 拦截范围信息条（规则匹配与模型兜底共用：不在范围内的工具两者都不介入）---- */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
@@ -697,35 +747,45 @@ export default function InterceptPage() {
             </>
           )}
         </div>
-        <Button
-          variant={scopeTools.length === 0 ? "default" : "outline"}
-          size="sm"
-          className="shrink-0"
-          onClick={openScope}
-        >
-          <ListFilterIcon className="h-4 w-4" />
-          调整范围
-        </Button>
+        {canManageGlobalRules ? (
+          <Button
+            variant={scopeTools.length === 0 ? "default" : "outline"}
+            size="sm"
+            className="shrink-0"
+            onClick={openScope}
+          >
+            <ListFilterIcon className="h-4 w-4" />
+            调整范围
+          </Button>
+        ) : (
+          <Badge variant="outline" className="shrink-0">
+            只读
+          </Badge>
+        )}
       </div>
 
       <Tabs defaultValue="rules" className="flex-1">
         <TabsList>
           <TabsTrigger value="rules">拦截规则</TabsTrigger>
           <TabsTrigger value="judge">模型配置</TabsTrigger>
-          <TabsTrigger value="audit" className="gap-1.5">
-            <HistoryIcon className="h-3.5 w-3.5" />
-            策略审计日志
-          </TabsTrigger>
+          {canViewGovernanceAudit ? (
+            <TabsTrigger value="audit" className="gap-1.5">
+              <HistoryIcon className="h-3.5 w-3.5" />
+              策略审计日志
+            </TabsTrigger>
+          ) : null}
         </TabsList>
 
         {/* ---- tab: 拦截规则 ---- */}
         <TabsContent value="rules" className="mt-4 flex flex-col gap-4">
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">按优先级（数字越大越先）逐条匹配，首条命中的规则生效</p>
-            <Button onClick={openNew} size="sm" className="shrink-0">
-              <PlusIcon className="h-4 w-4" />
-              新建规则
-            </Button>
+            {canManageGlobalRules ? (
+              <Button onClick={openNew} size="sm" className="shrink-0">
+                <PlusIcon className="h-4 w-4" />
+                新建规则
+              </Button>
+            ) : null}
           </div>
 
           <Card>
@@ -736,10 +796,12 @@ export default function InterceptPage() {
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
                   <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
                   <p className="text-sm text-muted-foreground">暂无规则</p>
-                  <Button size="sm" variant="outline" onClick={openNew}>
-                    <PlusIcon className="h-4 w-4" />
-                    新建第一条规则
-                  </Button>
+                  {canManageGlobalRules ? (
+                    <Button size="sm" variant="outline" onClick={openNew}>
+                      <PlusIcon className="h-4 w-4" />
+                      新建第一条规则
+                    </Button>
+                  ) : null}
                 </div>
               ) : (
                 <Table>
@@ -753,7 +815,7 @@ export default function InterceptPage() {
                       <TableHead className="w-[72px]">策略</TableHead>
                       <TableHead className="w-[82px] text-center">状态</TableHead>
                       <TableHead className="w-[64px] text-center">启用</TableHead>
-                      <TableHead className="w-[80px]" />
+                      {canManageGlobalRules ? <TableHead className="w-[80px]" /> : null}
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -809,39 +871,47 @@ export default function InterceptPage() {
                             )}
                           </TableCell>
                           <TableCell className="text-center">
-                            <Switch
-                              aria-label={`启用规则：${rule.name || rule.pattern}`}
-                              checked={rule.enabled && !isRevoked}
-                              disabled={isRevoked}
-                              onCheckedChange={(next) =>
-                                setPendingRuleAction({ type: "toggle", rule, nextEnabled: next })
-                              }
-                            />
-                          </TableCell>
-                          <TableCell>
-                            <div className="flex items-center justify-end gap-0.5">
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                className="h-7 w-7"
+                            {canManageGlobalRules ? (
+                              <Switch
+                                aria-label={`启用规则：${rule.name || rule.pattern}`}
+                                checked={rule.enabled && !isRevoked}
                                 disabled={isRevoked}
-                                title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
-                                onClick={() => openEdit(rule)}
-                              >
-                                <PencilIcon className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                className="h-7 w-7 text-destructive hover:text-destructive"
-                                disabled={isRevoked}
-                                title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
-                                onClick={() => setPendingRuleAction({ type: "revoke", rule })}
-                              >
-                                <ArchiveXIcon className="h-3.5 w-3.5" />
-                              </Button>
-                            </div>
+                                onCheckedChange={(next) =>
+                                  setPendingRuleAction({ type: "toggle", rule, nextEnabled: next })
+                                }
+                              />
+                            ) : (
+                              <Badge variant="outline" className="text-[10px]">
+                                {rule.enabled && !isRevoked ? "已启用" : "已停用"}
+                              </Badge>
+                            )}
                           </TableCell>
+                          {canManageGlobalRules ? (
+                            <TableCell>
+                              <div className="flex items-center justify-end gap-0.5">
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7"
+                                  disabled={isRevoked}
+                                  title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
+                                  onClick={() => openEdit(rule)}
+                                >
+                                  <PencilIcon className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-7 w-7 text-destructive hover:text-destructive"
+                                  disabled={isRevoked}
+                                  title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
+                                  onClick={() => setPendingRuleAction({ type: "revoke", rule })}
+                                >
+                                  <ArchiveXIcon className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            </TableCell>
+                          ) : null}
                         </TableRow>
                       );
                     })}
@@ -858,310 +928,319 @@ export default function InterceptPage() {
         </TabsContent>
 
         {/* ---- tab: 策略审计日志（只读不可变） ---- */}
-        <TabsContent value="audit" className="mt-4">
-          <PolicyAuditLogPanel />
-        </TabsContent>
+        {canViewGovernanceAudit ? (
+          <TabsContent value="audit" className="mt-4">
+            <PolicyAuditLogPanel />
+          </TabsContent>
+        ) : null}
       </Tabs>
 
       {/* ---- editor sheet ---- */}
-      <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
-          <SheetHeader className="border-b px-6 py-4">
-            <SheetTitle>{editing ? "编辑规则" : "新建规则"}</SheetTitle>
-            <SheetDescription className="text-xs">优先级越大越先匹配；首条命中规则生效，后续跳过</SheetDescription>
-          </SheetHeader>
+      {canManageGlobalRules ? (
+        <Sheet open={open} onOpenChange={setOpen}>
+          <SheetContent side="right" className="flex flex-col gap-0 p-0 sm:max-w-md">
+            <SheetHeader className="border-b px-6 py-4">
+              <SheetTitle>{editing ? "编辑规则" : "新建规则"}</SheetTitle>
+              <SheetDescription className="text-xs">优先级越大越先匹配；首条命中规则生效，后续跳过</SheetDescription>
+            </SheetHeader>
 
-          <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>名称</FieldLabel>
-              <Input placeholder="给规则起个名字" value={form.name} onChange={(e) => set({ name: e.target.value })} />
-            </Field>
-
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>优先级（数字越大越先匹配）</FieldLabel>
-              <Input
-                type="number"
-                value={form.priority}
-                onChange={(e) => set({ priority: parseInt(e.target.value) || 0 })}
-              />
-            </Field>
-
-            <Separator />
-
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配目标</FieldLabel>
-              <Select
-                value={form.match_target}
-                onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="tool_name">工具名（tool_name）</SelectItem>
-                  <SelectItem value="tool_input">输入内容（tool_input JSON）</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
-              <Select value={form.match_type} onValueChange={(v) => set({ match_type: v as RuleForm["match_type"] })}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="string">字符串包含</SelectItem>
-                  <SelectItem value="regex">正则表达式</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>模式</FieldLabel>
-              <Input
-                placeholder={form.match_type === "regex" ? "^Bash$" : "rm -rf"}
-                value={form.pattern}
-                onChange={(e) => set({ pattern: e.target.value })}
-                className={regexErr ? "border-destructive focus-visible:ring-destructive" : ""}
-              />
-              {regexErr && (
-                <FieldError className="mt-1 text-xs text-status-destructive-foreground">{regexErr}</FieldError>
-              )}
-              {regexWarn && (
-                <FieldDescription className="mt-1 text-xs text-status-warning-foreground">
-                  包含 Go RE2 扩展语法（如 <code className="font-mono">(?i)</code>），浏览器无法预览，提交后由服务端验证
-                </FieldDescription>
-              )}
-            </Field>
-
-            <Separator />
-
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>拦截策略</FieldLabel>
-              <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="allow">允许 — 直接放行，跳过后续规则</SelectItem>
-                  <SelectItem value="deny">禁止 — 阻断，返回拒绝消息给模型</SelectItem>
-                  <SelectItem value="ask">向用户申请 — 等待审批</SelectItem>
-                </SelectContent>
-              </Select>
-            </Field>
-
-            {form.action !== "allow" && (
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-5 space-y-5">
               <Field className="gap-1.5">
-                <FieldLabel className={INTERCEPT_LABEL_CLASS}>
-                  {form.action === "deny" ? "拒绝消息（返回给模型）" : "审批说明（可选）"}
-                </FieldLabel>
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>名称</FieldLabel>
+                <Input placeholder="给规则起个名字" value={form.name} onChange={(e) => set({ name: e.target.value })} />
+              </Field>
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>优先级（数字越大越先匹配）</FieldLabel>
+                <Input
+                  type="number"
+                  value={form.priority}
+                  onChange={(e) => set({ priority: parseInt(e.target.value) || 0 })}
+                />
+              </Field>
+
+              <Separator />
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配目标</FieldLabel>
+                <Select
+                  value={form.match_target}
+                  onValueChange={(v) => set({ match_target: v as RuleForm["match_target"] })}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="tool_name">工具名（tool_name）</SelectItem>
+                    <SelectItem value="tool_input">输入内容（tool_input JSON）</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>匹配类型</FieldLabel>
+                <Select value={form.match_type} onValueChange={(v) => set({ match_type: v as RuleForm["match_type"] })}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="string">字符串包含</SelectItem>
+                    <SelectItem value="regex">正则表达式</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>模式</FieldLabel>
+                <Input
+                  placeholder={form.match_type === "regex" ? "^Bash$" : "rm -rf"}
+                  value={form.pattern}
+                  onChange={(e) => set({ pattern: e.target.value })}
+                  className={regexErr ? "border-destructive focus-visible:ring-destructive" : ""}
+                />
+                {regexErr && (
+                  <FieldError className="mt-1 text-xs text-status-destructive-foreground">{regexErr}</FieldError>
+                )}
+                {regexWarn && (
+                  <FieldDescription className="mt-1 text-xs text-status-warning-foreground">
+                    包含 Go RE2 扩展语法（如 <code className="font-mono">(?i)</code>
+                    ），浏览器无法预览，提交后由服务端验证
+                  </FieldDescription>
+                )}
+              </Field>
+
+              <Separator />
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>拦截策略</FieldLabel>
+                <Select value={form.action} onValueChange={(v) => set({ action: v as InterceptAction })}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="allow">允许 — 直接放行，跳过后续规则</SelectItem>
+                    <SelectItem value="deny">禁止 — 阻断，返回拒绝消息给模型</SelectItem>
+                    <SelectItem value="ask">向用户申请 — 等待审批</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Field>
+
+              {form.action !== "allow" && (
+                <Field className="gap-1.5">
+                  <FieldLabel className={INTERCEPT_LABEL_CLASS}>
+                    {form.action === "deny" ? "拒绝消息（返回给模型）" : "审批说明（可选）"}
+                  </FieldLabel>
+                  <Textarea
+                    placeholder={form.action === "deny" ? "操作被安全策略阻止" : ""}
+                    value={form.message}
+                    onChange={(e) => set({ message: e.target.value })}
+                    rows={2}
+                    className="resize-none"
+                  />
+                </Field>
+              )}
+
+              {form.action === "ask" && (
+                <>
+                  <Separator />
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <Label htmlFor="rule-timeout-enabled" className="cursor-pointer text-sm font-medium">
+                        启用审批超时
+                      </Label>
+                      <p id="rule-timeout-enabled-desc" className="text-xs text-muted-foreground">
+                        超时后自动处置，不再等待
+                      </p>
+                    </div>
+                    <Switch
+                      id="rule-timeout-enabled"
+                      aria-describedby="rule-timeout-enabled-desc"
+                      checked={form.timeout_enabled}
+                      onCheckedChange={(v) => set({ timeout_enabled: v })}
+                    />
+                  </div>
+                  {form.timeout_enabled && (
+                    <div className="flex items-end gap-3">
+                      <Field className="gap-1.5">
+                        <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时时间（秒）</FieldLabel>
+                        <Input
+                          type="number"
+                          min={5}
+                          className="w-28"
+                          value={form.timeout_seconds}
+                          onChange={(e) => {
+                            const n = parseInt(e.target.value, 10);
+                            if (n > 0) set({ timeout_seconds: n });
+                          }}
+                        />
+                      </Field>
+                      <Field className="gap-1.5">
+                        <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时动作</FieldLabel>
+                        <Select
+                          value={form.timeout_action}
+                          onValueChange={(v) => set({ timeout_action: v as "deny" | "allow" })}
+                        >
+                          <SelectTrigger className="w-32">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="deny">自动拒绝</SelectItem>
+                            <SelectItem value="allow">自动允许</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <Separator />
+
+              <div className="flex items-center gap-3">
+                <Switch id="rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
+                <Label htmlFor="rule-enabled" className="cursor-pointer">
+                  启用此规则
+                </Label>
+              </div>
+
+              <Field className="gap-1.5">
+                <FieldLabel className={INTERCEPT_LABEL_CLASS}>变更原因（必填）</FieldLabel>
                 <Textarea
-                  placeholder={form.action === "deny" ? "操作被安全策略阻止" : ""}
-                  value={form.message}
-                  onChange={(e) => set({ message: e.target.value })}
+                  placeholder={editing ? "例如：调整规则优先级以优先拦截高危删除命令" : "例如：新增高危命令拦截规则"}
+                  value={form.reason}
+                  onChange={(e) => set({ reason: e.target.value })}
                   rows={2}
                   className="resize-none"
                 />
+                <FieldDescription className="text-[11px]">
+                  将与操作者和变更前后快照一同原子写入不可变策略审计日志
+                </FieldDescription>
               </Field>
-            )}
-
-            {form.action === "ask" && (
-              <>
-                <Separator />
-                <div className="flex items-center justify-between">
-                  <div>
-                    <Label htmlFor="rule-timeout-enabled" className="cursor-pointer text-sm font-medium">
-                      启用审批超时
-                    </Label>
-                    <p id="rule-timeout-enabled-desc" className="text-xs text-muted-foreground">
-                      超时后自动处置，不再等待
-                    </p>
-                  </div>
-                  <Switch
-                    id="rule-timeout-enabled"
-                    aria-describedby="rule-timeout-enabled-desc"
-                    checked={form.timeout_enabled}
-                    onCheckedChange={(v) => set({ timeout_enabled: v })}
-                  />
-                </div>
-                {form.timeout_enabled && (
-                  <div className="flex items-end gap-3">
-                    <Field className="gap-1.5">
-                      <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时时间（秒）</FieldLabel>
-                      <Input
-                        type="number"
-                        min={5}
-                        className="w-28"
-                        value={form.timeout_seconds}
-                        onChange={(e) => {
-                          const n = parseInt(e.target.value, 10);
-                          if (n > 0) set({ timeout_seconds: n });
-                        }}
-                      />
-                    </Field>
-                    <Field className="gap-1.5">
-                      <FieldLabel className={INTERCEPT_LABEL_CLASS}>超时动作</FieldLabel>
-                      <Select
-                        value={form.timeout_action}
-                        onValueChange={(v) => set({ timeout_action: v as "deny" | "allow" })}
-                      >
-                        <SelectTrigger className="w-32">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="deny">自动拒绝</SelectItem>
-                          <SelectItem value="allow">自动允许</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </Field>
-                  </div>
-                )}
-              </>
-            )}
-
-            <Separator />
-
-            <div className="flex items-center gap-3">
-              <Switch id="rule-enabled" checked={form.enabled} onCheckedChange={(v) => set({ enabled: v })} />
-              <Label htmlFor="rule-enabled" className="cursor-pointer">
-                启用此规则
-              </Label>
             </div>
 
-            <Field className="gap-1.5">
-              <FieldLabel className={INTERCEPT_LABEL_CLASS}>变更原因（必填）</FieldLabel>
-              <Textarea
-                placeholder={editing ? "例如：调整规则优先级以优先拦截高危删除命令" : "例如：新增高危命令拦截规则"}
-                value={form.reason}
-                onChange={(e) => set({ reason: e.target.value })}
-                rows={2}
-                className="resize-none"
-              />
-              <FieldDescription className="text-[11px]">
-                将与操作者和变更前后快照一同原子写入不可变策略审计日志
-              </FieldDescription>
-            </Field>
-          </div>
-
-          <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              取消
-            </Button>
-            <Button onClick={handleSave} disabled={saving || !!regexErr || !form.reason.trim()}>
-              {saving ? "保存中…" : "保存"}
-            </Button>
-          </SheetFooter>
-        </SheetContent>
-      </Sheet>
-
-      {/* ---- scope dialog ---- */}
-      <Dialog open={scopeOpen} onOpenChange={setScopeOpen}>
-        <DialogContent
-          className="sm:max-w-lg flex flex-col overflow-hidden p-0 gap-0"
-          style={{ maxHeight: "min(80vh, 560px)" }}
-        >
-          <DialogHeader className="shrink-0 border-b px-6 py-4">
-            <DialogTitle className="flex items-center gap-2">
-              <ListFilterIcon className="h-4 w-4" />
-              拦截范围
-            </DialogTitle>
-            <DialogDescription className="text-xs">
-              只有启用拦截的工具才会进入规则匹配；其余工具直接放行
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-5">
-            {scopeLoading ? (
-              <p className="text-sm text-muted-foreground py-4">加载中…</p>
-            ) : (
-              toolGroups.map((group, gi) => (
-                <div key={group.label}>
-                  {gi > 0 && <Separator className="mb-5" />}
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-                    {group.label}
-                  </p>
-                  <div className="space-y-0.5">
-                    {group.tools.map((t) => (
-                      <div key={t.key} className="flex items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted/50">
-                        <Switch
-                          id={`scope-${t.key}`}
-                          checked={enabledTools.has(t.key)}
-                          onCheckedChange={(v) => toggleTool(t.key, v)}
-                        />
-                        <label htmlFor={`scope-${t.key}`} className="flex-1 min-w-0 cursor-pointer">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono text-sm">{t.key}</span>
-                            {t.kind && t.kind !== "builtin" && (
-                              <Badge variant="outline" className="px-1 py-0 text-[10px]">
-                                {t.kind}
-                              </Badge>
-                            )}
-                          </div>
-                          {t.description && (
-                            <p className="text-[11px] text-muted-foreground line-clamp-1">{t.description}</p>
-                          )}
-                        </label>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="shrink-0 border-t px-6 py-3 space-y-3">
-            <div className="space-y-1">
-              <Label htmlFor="scope-change-reason" className="text-xs font-medium">
-                变更原因 <span className="text-destructive">*</span>
-              </Label>
-              <Input
-                id="scope-change-reason"
-                className="h-8 text-xs"
-                placeholder="请说明调整全局工具拦截范围的原因"
-                value={scopeReason}
-                onChange={(e) => setScopeReason(e.target.value)}
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
+            <SheetFooter className="border-t px-6 py-4 flex-row justify-end gap-2">
+              <Button variant="outline" onClick={() => setOpen(false)}>
                 取消
               </Button>
-              <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading || !scopeReason.trim()}>
-                {scopeSaving ? "保存中…" : "保存"}
+              <Button onClick={handleSave} disabled={saving || !!regexErr || !form.reason.trim()}>
+                {saving ? "保存中…" : "保存"}
               </Button>
+            </SheetFooter>
+          </SheetContent>
+        </Sheet>
+      ) : null}
+
+      {/* ---- scope dialog ---- */}
+      {canManageGlobalRules ? (
+        <Dialog open={scopeOpen} onOpenChange={setScopeOpen}>
+          <DialogContent
+            className="sm:max-w-lg flex flex-col overflow-hidden p-0 gap-0"
+            style={{ maxHeight: "min(80vh, 560px)" }}
+          >
+            <DialogHeader className="shrink-0 border-b px-6 py-4">
+              <DialogTitle className="flex items-center gap-2">
+                <ListFilterIcon className="h-4 w-4" />
+                拦截范围
+              </DialogTitle>
+              <DialogDescription className="text-xs">
+                只有启用拦截的工具才会进入规则匹配；其余工具直接放行
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-5">
+              {scopeLoading ? (
+                <p className="text-sm text-muted-foreground py-4">加载中…</p>
+              ) : (
+                toolGroups.map((group, gi) => (
+                  <div key={group.label}>
+                    {gi > 0 && <Separator className="mb-5" />}
+                    <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+                      {group.label}
+                    </p>
+                    <div className="space-y-0.5">
+                      {group.tools.map((t) => (
+                        <div key={t.key} className="flex items-center gap-3 rounded-md px-2 py-1.5 hover:bg-muted/50">
+                          <Switch
+                            id={`scope-${t.key}`}
+                            checked={enabledTools.has(t.key)}
+                            onCheckedChange={(v) => toggleTool(t.key, v)}
+                          />
+                          <label htmlFor={`scope-${t.key}`} className="flex-1 min-w-0 cursor-pointer">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-sm">{t.key}</span>
+                              {t.kind && t.kind !== "builtin" && (
+                                <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                                  {t.kind}
+                                </Badge>
+                              )}
+                            </div>
+                            {t.description && (
+                              <p className="text-[11px] text-muted-foreground line-clamp-1">{t.description}</p>
+                            )}
+                          </label>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+
+            <div className="shrink-0 border-t px-6 py-3 space-y-3">
+              <div className="space-y-1">
+                <Label htmlFor="scope-change-reason" className="text-xs font-medium">
+                  变更原因 <span className="text-destructive">*</span>
+                </Label>
+                <Input
+                  id="scope-change-reason"
+                  className="h-8 text-xs"
+                  placeholder="请说明调整全局工具拦截范围的原因"
+                  value={scopeReason}
+                  onChange={(e) => setScopeReason(e.target.value)}
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="outline" size="sm" onClick={() => setScopeOpen(false)}>
+                  取消
+                </Button>
+                <Button size="sm" onClick={saveScope} disabled={scopeSaving || scopeLoading || !scopeReason.trim()}>
+                  {scopeSaving ? "保存中…" : "保存"}
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
       {/* ---- revoke / toggle reason dialog ---- */}
-      <ChangeReasonDialog
-        open={!!pendingRuleAction}
-        onOpenChange={(o) => !o && setPendingRuleAction(null)}
-        title={
-          pendingRuleAction?.type === "revoke"
-            ? `撤销拦截规则「${pendingRuleAction.rule.name}」`
-            : pendingRuleAction
-              ? `${pendingRuleAction.nextEnabled ? "启用" : "停用"}拦截规则「${pendingRuleAction.rule.name}」`
-              : ""
-        }
-        description={
-          pendingRuleAction?.type === "revoke"
-            ? "撤销操作采用软删除（status=revoked），历史审批记录的 rule_id 外键与规则快照将永久保留以供合规追溯，撤销后规则不再参与匹配。"
-            : "变更规则启停状态必须填写变更原因，系统会将此次操作原子写入不可变策略审计日志。"
-        }
-        confirmLabel={
-          pendingRuleAction?.type === "revoke"
-            ? "确认撤销规则"
-            : pendingRuleAction?.nextEnabled
-              ? "确认启用"
-              : "确认停用"
-        }
-        destructive={pendingRuleAction?.type === "revoke"}
-        submitting={ruleActionSubmitting}
-        onConfirm={handleConfirmRuleAction}
-      />
+      {canManageGlobalRules ? (
+        <ChangeReasonDialog
+          open={!!pendingRuleAction}
+          onOpenChange={(o) => !o && setPendingRuleAction(null)}
+          title={
+            pendingRuleAction?.type === "revoke"
+              ? `撤销拦截规则「${pendingRuleAction.rule.name}」`
+              : pendingRuleAction
+                ? `${pendingRuleAction.nextEnabled ? "启用" : "停用"}拦截规则「${pendingRuleAction.rule.name}」`
+                : ""
+          }
+          description={
+            pendingRuleAction?.type === "revoke"
+              ? "撤销操作采用软删除（status=revoked），历史审批记录的 rule_id 外键与规则快照将永久保留以供合规追溯，撤销后规则不再参与匹配。"
+              : "变更规则启停状态必须填写变更原因，系统会将此次操作原子写入不可变策略审计日志。"
+          }
+          confirmLabel={
+            pendingRuleAction?.type === "revoke"
+              ? "确认撤销规则"
+              : pendingRuleAction?.nextEnabled
+                ? "确认启用"
+                : "确认停用"
+          }
+          destructive={pendingRuleAction?.type === "revoke"}
+          submitting={ruleActionSubmitting}
+          onConfirm={handleConfirmRuleAction}
+        />
+      ) : null}
     </div>
   );
 }

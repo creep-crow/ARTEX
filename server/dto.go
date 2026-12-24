@@ -3,11 +3,13 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/traffic"
@@ -807,6 +809,102 @@ func resolveProxyURL(incoming, stored string) string {
 		return stored
 	}
 	return trimmed
+}
+
+// normalizedLLMBaseOrigin returns the canonical "scheme://host:port" origin
+// for an LLM provider base URL, resolving empty base URLs via the shared
+// agent.ResolveBaseURL helper (honoring OPENAI_BASE_URL / ANTHROPIC_BASE_URL
+// before falling back to official defaults) and tolerating trailing slashes
+// and standard endpoint suffixes.
+func normalizedLLMBaseOrigin(provider, baseURL string) (string, bool) {
+	raw := agent.ResolveBaseURL(provider, baseURL)
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return "", false
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return scheme + "://" + net.JoinHostPort(host, port), true
+}
+
+// normalizedProxyKey canonicalizes a proxy URL for equality comparison.
+func normalizedProxyKey(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", true
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if scheme == "" || host == "" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		case "socks5":
+			port = "1080"
+		default:
+			return "", false
+		}
+	}
+	user := ""
+	if u.User != nil {
+		user = u.User.String() + "@"
+	}
+	return scheme + "://" + user + net.JoinHostPort(host, port) + strings.TrimRight(u.Path, "/"), true
+}
+
+// sameProxyConfig reports whether two resolved proxy values represent the same
+// proxy configuration (both empty, or identical normalized scheme/credentials/host/port).
+func sameProxyConfig(a, b string) bool {
+	ta, tb := strings.TrimSpace(a), strings.TrimSpace(b)
+	if ta == "" && tb == "" {
+		return true
+	}
+	if ta == "" || tb == "" {
+		return false
+	}
+	ka, okA := normalizedProxyKey(ta)
+	kb, okB := normalizedProxyKey(tb)
+	if !okA || !okB {
+		return false
+	}
+	return ka == kb
+}
+
+// sameLLMOriginAndProxy reports whether a request's base_url origin and
+// resolved proxy match the stored profile or global LLM configuration.
+func sameLLMOriginAndProxy(reqProvider, reqBaseURL, reqProxy, storedProvider, storedBaseURL, storedProxy string) bool {
+	reqOrigin, okA := normalizedLLMBaseOrigin(reqProvider, reqBaseURL)
+	storedOrigin, okB := normalizedLLMBaseOrigin(storedProvider, storedBaseURL)
+	if !okA || !okB || reqOrigin != storedOrigin {
+		return false
+	}
+	return sameProxyConfig(reqProxy, storedProxy)
 }
 
 // idStrings formats a slice of int64 ids as strings (for visibility agent ids).

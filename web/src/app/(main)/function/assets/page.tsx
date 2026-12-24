@@ -22,6 +22,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -61,11 +62,14 @@ import {
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { httpStatusTone } from "@/lib/status";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveAssetsPermissions } from "@/lib/workflow-permissions";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
@@ -104,6 +108,9 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
 ];
 
 export default function AssetsPage() {
+  const currentUser = useCurrentUser();
+  const { canWriteAssets, isReadOnly } = resolveAssetsPermissions(currentUser, currentUser.loading);
+
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -185,6 +192,7 @@ export default function AssetsPage() {
   };
 
   const confirmDelete = async () => {
+    if (!canWriteAssets) return;
     setDeleting(true);
     try {
       const res = await api.deleteAssets(deleteIds);
@@ -200,7 +208,7 @@ export default function AssetsPage() {
   };
 
   const confirmDeleteCompany = async () => {
-    if (!companyDeleteTarget) return;
+    if (!canWriteAssets || !companyDeleteTarget) return;
     setCompanyDeleting(true);
     try {
       const res = await api.deleteCompany(companyDeleteTarget.id, companyDeleteAssets);
@@ -318,7 +326,7 @@ export default function AssetsPage() {
           <span className="text-sm text-muted-foreground">
             共 <span className="tabular-nums">{totalAssets}</span> 项资产
           </span>
-          {selected.size > 0 && (
+          {canWriteAssets && selected.size > 0 && (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
               <Trash2Icon className="size-3.5" /> 删除已选 ({selected.size})
             </Button>
@@ -326,14 +334,25 @@ export default function AssetsPage() {
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
           </Button>
-          <Button variant="outline" size="sm" asChild>
-            <Link href="/function/sync?tab=import">
-              <UploadIcon className="size-3.5" /> 导入资产
-            </Link>
-          </Button>
-          <CompanyDialog onSaved={refresh} />
+          {canWriteAssets ? (
+            <>
+              <Button variant="outline" size="sm" asChild>
+                <Link href="/function/sync?tab=import">
+                  <UploadIcon className="size-3.5" /> 导入资产
+                </Link>
+              </Button>
+              <CompanyDialog onSaved={refresh} />
+            </>
+          ) : null}
         </div>
       </div>
+
+      {isReadOnly ? (
+        <PermissionNotice
+          variant="banner"
+          description={`当前角色为${formatRoleLabel(currentUser.role)}，资产清单为只读，新增企业、编辑范围、导入与删除资产仅限运维或管理员操作。`}
+        />
+      ) : null}
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="overflow-x-auto overflow-y-hidden">
@@ -358,7 +377,7 @@ export default function AssetsPage() {
                     <TableHead>企业</TableHead>
                     <TableHead className="w-24 text-right">资产数</TableHead>
                     <TableHead>资产范围</TableHead>
-                    <TableHead className="w-36 text-right">操作</TableHead>
+                    {canWriteAssets ? <TableHead className="w-36 text-right">操作</TableHead> : null}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -384,30 +403,37 @@ export default function AssetsPage() {
                           <span className="text-xs text-muted-foreground">未设置范围</span>
                         )}
                       </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <EditScopeDialog company={c} onSaved={refresh} />
-                          <AppendScopeDialog company={c} onSaved={refresh} />
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-7 text-muted-foreground hover:text-destructive"
-                            onClick={() => {
-                              setCompanyDeleteTarget(c);
-                              setCompanyDeleteAssets(false);
-                            }}
-                            aria-label={`删除企业 ${c.name}`}
-                          >
-                            <Trash2Icon className="size-3.5" />
-                          </Button>
-                        </div>
-                      </TableCell>
+                      {canWriteAssets ? (
+                        <TableCell className="text-right">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <EditScopeDialog company={c} onSaved={refresh} />
+                            <AppendScopeDialog company={c} onSaved={refresh} />
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="size-7 text-muted-foreground hover:text-destructive"
+                              onClick={() => {
+                                setCompanyDeleteTarget(c);
+                                setCompanyDeleteAssets(false);
+                              }}
+                              aria-label={`删除企业 ${c.name}`}
+                            >
+                              <Trash2Icon className="size-3.5" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      ) : null}
                     </TableRow>
                   ))}
                   {companies.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
-                        还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。
+                      <TableCell
+                        colSpan={canWriteAssets ? 4 : 3}
+                        className="py-10 text-center text-sm text-muted-foreground"
+                      >
+                        {canWriteAssets
+                          ? "还没有企业。点击右上角「新增企业」并填写资产范围，系统会自动认领命中的资产。"
+                          : "还没有企业。"}
                       </TableCell>
                     </TableRow>
                   )}
@@ -421,7 +447,7 @@ export default function AssetsPage() {
         <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "域名", "ICP 备案", "归属企业", ""]}
+            cols={canWriteAssets ? ["", "域名", "ICP 备案", "归属企业", ""] : ["域名", "ICP 备案", "归属企业"]}
             loaded={loaded}
             total={total}
             page={page}
@@ -429,34 +455,38 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("root_domain")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox
-                    aria-label={`选择根域名 ${a.domain || a.id}`}
-                    checked={selected.has(a.id)}
-                    onCheckedChange={() => toggleSelect(a.id)}
-                  />
-                </TableCell>
+              <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pr-0">
+                    <Checkbox
+                      aria-label={`选择根域名 ${a.domain || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="text-xs">{a.icp || "—"}</TableCell>
                 <TableCell className="text-xs">
                   {companyName(a.company_id) || <span className="text-muted-foreground">未归属</span>}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.domain || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pl-0">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.domain || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </AssetCard>
@@ -466,7 +496,9 @@ export default function AssetsPage() {
         <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "IP", "C段", "绑定域名", "开放端口", ""]}
+            cols={
+              canWriteAssets ? ["", "IP", "C段", "绑定域名", "开放端口", ""] : ["IP", "C段", "绑定域名", "开放端口"]
+            }
             loaded={loaded}
             total={total}
             page={page}
@@ -474,18 +506,20 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("ip")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox
-                    aria-label={`选择 IP ${a.ip || a.id}`}
-                    checked={selected.has(a.id)}
-                    onCheckedChange={() => toggleSelect(a.id)}
-                  />
-                </TableCell>
+              <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pr-0">
+                    <Checkbox
+                      aria-label={`选择 IP ${a.ip || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell className="font-mono text-xs font-medium">{a.ip}</TableCell>
                 <TableCell className="font-mono text-xs">{a.c_segment || "—"}</TableCell>
                 <TableCell>
@@ -497,17 +531,19 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.ip || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pl-0">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.ip || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </AssetCard>
@@ -517,7 +553,11 @@ export default function AssetsPage() {
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "域名", "根域名", "解析类型", "解析值", ""]}
+            cols={
+              canWriteAssets
+                ? ["", "域名", "根域名", "解析类型", "解析值", ""]
+                : ["域名", "根域名", "解析类型", "解析值"]
+            }
             loaded={loaded}
             total={total}
             page={page}
@@ -525,35 +565,39 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("subdomain")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox
-                    aria-label={`选择子域名 ${a.domain || a.id}`}
-                    checked={selected.has(a.id)}
-                    onCheckedChange={() => toggleSelect(a.id)}
-                  />
-                </TableCell>
+              <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pr-0">
+                    <Checkbox
+                      aria-label={`选择子域名 ${a.domain || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="font-mono text-xs">{a.root_domain || "—"}</TableCell>
                 <TableCell className="text-xs">{a.record_type || "—"}</TableCell>
                 <TableCell className="max-w-xs truncate font-mono text-xs">
                   {(Array.isArray(a.record_value) ? a.record_value.join(", ") : a.record_value) || "—"}
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.domain || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pl-0">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.domain || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </AssetCard>
@@ -563,7 +607,11 @@ export default function AssetsPage() {
         <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]}
+            cols={
+              canWriteAssets
+                ? ["", "应用名", "Bundle ID", "分类", "ICP 备案", ""]
+                : ["应用名", "Bundle ID", "分类", "ICP 备案"]
+            }
             loaded={loaded}
             total={total}
             page={page}
@@ -571,33 +619,37 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("app")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox
-                    aria-label={`选择应用 ${a.app_name || a.id}`}
-                    checked={selected.has(a.id)}
-                    onCheckedChange={() => toggleSelect(a.id)}
-                  />
-                </TableCell>
+              <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pr-0">
+                    <Checkbox
+                      aria-label={`选择应用 ${a.app_name || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell className="text-xs font-medium">{a.app_name || "—"}</TableCell>
                 <TableCell className="font-mono text-xs">{a.bundle_id || "—"}</TableCell>
                 <TableCell className="text-xs">{a.category || "—"}</TableCell>
                 <TableCell className="text-xs">{a.app_icp || "—"}</TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.app_name || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pl-0">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.app_name || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </AssetCard>
@@ -607,7 +659,11 @@ export default function AssetsPage() {
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]}
+            cols={
+              canWriteAssets
+                ? ["", "服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证", ""]
+                : ["服务", "域名", "IP", "端口", "状态码", "标题", "指纹", "认证"]
+            }
             loaded={loaded}
             total={total}
             page={page}
@@ -615,8 +671,8 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("service")).map((a) => {
               const isHttp = a.service_type === "http";
@@ -637,14 +693,16 @@ export default function AssetsPage() {
                 domainCell = a.domain;
               }
               return (
-                <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                  <TableCell className="w-8 pr-0">
-                    <Checkbox
-                      aria-label={`选择服务 ${a.domain || a.url || a.id}`}
-                      checked={selected.has(a.id)}
-                      onCheckedChange={() => toggleSelect(a.id)}
-                    />
-                  </TableCell>
+                <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                  {canWriteAssets ? (
+                    <TableCell className="w-8 pr-0">
+                      <Checkbox
+                        aria-label={`选择服务 ${a.domain || a.url || a.id}`}
+                        checked={selected.has(a.id)}
+                        onCheckedChange={() => toggleSelect(a.id)}
+                      />
+                    </TableCell>
+                  ) : null}
                   <TableCell className="text-xs">
                     <Badge variant={isHttp ? "default" : "secondary"} className="font-mono text-[10px]">
                       {svc || "—"}
@@ -688,17 +746,19 @@ export default function AssetsPage() {
                       })
                     )}
                   </TableCell>
-                  <TableCell className="w-8 pl-0">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="size-7 text-muted-foreground hover:text-destructive"
-                      onClick={() => openDelete([a.id])}
-                      aria-label={`删除资产 ${a.url || a.id}`}
-                    >
-                      <Trash2Icon className="size-3.5" />
-                    </Button>
-                  </TableCell>
+                  {canWriteAssets ? (
+                    <TableCell className="w-8 pl-0">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-7 text-muted-foreground hover:text-destructive"
+                        onClick={() => openDelete([a.id])}
+                        aria-label={`删除资产 ${a.url || a.id}`}
+                      >
+                        <Trash2Icon className="size-3.5" />
+                      </Button>
+                    </TableCell>
+                  ) : null}
                 </TableRow>
               );
             })}
@@ -709,7 +769,7 @@ export default function AssetsPage() {
         <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "方法", "完整地址", "参数", ""]}
+            cols={canWriteAssets ? ["", "方法", "完整地址", "参数", ""] : ["方法", "完整地址", "参数"]}
             loaded={loaded}
             total={total}
             page={page}
@@ -717,18 +777,20 @@ export default function AssetsPage() {
             onSize={setSize}
             onPage={setPage}
             rows={currentRows}
-            selected={selected}
-            onToggleAll={(ids) => toggleSelectAll(ids)}
+            selected={canWriteAssets ? selected : undefined}
+            onToggleAll={canWriteAssets ? (ids) => toggleSelectAll(ids) : undefined}
           >
             {slice(tabData("endpoint")).map((a) => (
-              <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
-                <TableCell className="w-8 pr-0">
-                  <Checkbox
-                    aria-label={`选择接口 ${a.url || a.id}`}
-                    checked={selected.has(a.id)}
-                    onCheckedChange={() => toggleSelect(a.id)}
-                  />
-                </TableCell>
+              <TableRow key={a.id} className={canWriteAssets && selected.has(a.id) ? "bg-muted/40" : undefined}>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pr-0">
+                    <Checkbox
+                      aria-label={`选择接口 ${a.url || a.id}`}
+                      checked={selected.has(a.id)}
+                      onCheckedChange={() => toggleSelect(a.id)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell className="w-16">
                   <MethodBadge method={a.method || ""} />
                 </TableCell>
@@ -744,17 +806,19 @@ export default function AssetsPage() {
                     mono
                   />
                 </TableCell>
-                <TableCell className="w-8 pl-0">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-7 text-muted-foreground hover:text-destructive"
-                    onClick={() => openDelete([a.id])}
-                    aria-label={`删除资产 ${a.url || a.id}`}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                  </Button>
-                </TableCell>
+                {canWriteAssets ? (
+                  <TableCell className="w-8 pl-0">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-7 text-muted-foreground hover:text-destructive"
+                      onClick={() => openDelete([a.id])}
+                      aria-label={`删除资产 ${a.url || a.id}`}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                    </Button>
+                  </TableCell>
+                ) : null}
               </TableRow>
             ))}
           </AssetCard>

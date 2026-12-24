@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -1286,7 +1287,22 @@ func (m *Manager) SetTaskPaused(id string, paused bool) error {
 // preservePosition applies only when the row is already queued. A repeated
 // admission keeps its FIFO timestamp; a task that was explicitly paused and is
 // now re-queued receives a fresh tail position.
+func marshalControlAuditSnapshot(v any) (json.RawMessage, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(b), nil
+}
+
 func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+	return m.ApplyTaskAdmissionAudited(context.Background(), id, expectedStatus, status, queued, mode, preservePosition, nil, "", nil)
+}
+
+func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedStatus, status string, queued bool, mode string, preservePosition bool, audit *pgdb.GovernanceAuditInput, auditAction string, extraMeta map[string]any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1303,7 +1319,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 
 	var queuedAt, completedAt, firstRunAt, deadlineAt sql.NullTime
 	var committedMode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	const updateSQL = `UPDATE tasks
 	SET status=$2,
 	    completed_at=CASE
 	        WHEN $2 IN ('done','failed','timeout') THEN COALESCE(completed_at, now())
@@ -1330,13 +1346,89 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
-	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`, n, status, queued, mode, preservePosition, expectedStatus).
-		Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
-	}
-	if err != nil {
-		return err
+	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`
+
+	if audit == nil {
+		err = m.pg.QueryRowContext(ctx, updateSQL, n, status, queued, mode, preservePosition, expectedStatus).
+			Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		tx, err := m.pg.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		var beforeStatus, beforeQueueMode string
+		var beforePaused, beforeQueued bool
+		err = tx.QueryRowContext(ctx, `SELECT status, paused, queued, COALESCE(queue_mode,'')
+			FROM tasks
+			WHERE id=$1 AND deleted_at IS NULL
+			FOR UPDATE`, n).Scan(&beforeStatus, &beforePaused, &beforeQueued, &beforeQueueMode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+		}
+		if err != nil {
+			return err
+		}
+
+		err = tx.QueryRowContext(ctx, updateSQL, n, status, queued, mode, preservePosition, expectedStatus).
+			Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
+		}
+		if err != nil {
+			return err
+		}
+
+		beforeSnap, err := marshalControlAuditSnapshot(map[string]any{
+			"task_id":    id,
+			"status":     beforeStatus,
+			"paused":     beforePaused,
+			"queued":     beforeQueued,
+			"queue_mode": beforeQueueMode,
+		})
+		if err != nil {
+			return err
+		}
+		afterMap := map[string]any{
+			"task_id":    id,
+			"status":     status,
+			"paused":     false,
+			"queued":     queued,
+			"queue_mode": committedMode,
+		}
+		for k, v := range extraMeta {
+			afterMap[k] = v
+		}
+		afterSnap, err := marshalControlAuditSnapshot(afterMap)
+		if err != nil {
+			return err
+		}
+		action := auditAction
+		if action == "" {
+			action = "task.resumed"
+		}
+		if _, err := m.pg.InsertGovernanceAuditEventTx(ctx, tx, pgdb.GovernanceAuditEvent{
+			ResourceType:   "task",
+			ResourceID:     id,
+			Action:         action,
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		}); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
 
 	m.mu.Lock()
@@ -1373,6 +1465,16 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 // bootstrap task still performs goal decomposition, but the next enqueue receives
 // a new queued_at timestamp and therefore moves to the FIFO tail.
 func (m *Manager) ApplyTaskPause(id string) error {
+	return m.ApplyTaskPauseAudited(context.Background(), id, nil, nil)
+}
+
+// ApplyTaskPauseAudited pauses a task and, when audit is non-nil, inserts an
+// attributed governance_audit_events row inside the same SQL transaction
+// (fail-closed). In-memory lifecycle state is updated only after commit.
+func (m *Manager) ApplyTaskPauseAudited(ctx context.Context, id string, audit *pgdb.GovernanceAuditInput, extraMeta map[string]any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
@@ -1380,17 +1482,89 @@ func (m *Manager) ApplyTaskPause(id string) error {
 		return err
 	}
 	var mode string
-	err = m.pg.QueryRow(`UPDATE tasks
+	const pauseSQL = `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
-		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("task %s is unavailable for pause", id)
+		RETURNING COALESCE(queue_mode,'')`
+
+	if audit == nil {
+		err = m.pg.QueryRowContext(ctx, pauseSQL, n).Scan(&mode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s is unavailable for pause", id)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		tx, err := m.pg.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		var beforeStatus, beforeQueueMode string
+		var beforePaused, beforeQueued bool
+		err = tx.QueryRowContext(ctx, `SELECT status, paused, queued, COALESCE(queue_mode,'')
+			FROM tasks
+			WHERE id=$1 AND deleted_at IS NULL
+			FOR UPDATE`, n).Scan(&beforeStatus, &beforePaused, &beforeQueued, &beforeQueueMode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s is unavailable for pause", id)
+		}
+		if err != nil {
+			return err
+		}
+
+		err = tx.QueryRowContext(ctx, pauseSQL, n).Scan(&mode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("task %s is unavailable for pause", id)
+		}
+		if err != nil {
+			return err
+		}
+
+		beforeSnap, err := marshalControlAuditSnapshot(map[string]any{
+			"task_id":    id,
+			"status":     beforeStatus,
+			"paused":     beforePaused,
+			"queued":     beforeQueued,
+			"queue_mode": beforeQueueMode,
+		})
+		if err != nil {
+			return err
+		}
+		afterMap := map[string]any{
+			"task_id":    id,
+			"status":     beforeStatus,
+			"paused":     true,
+			"queued":     false,
+			"queue_mode": mode,
+		}
+		for k, v := range extraMeta {
+			afterMap[k] = v
+		}
+		afterSnap, err := marshalControlAuditSnapshot(afterMap)
+		if err != nil {
+			return err
+		}
+		if _, err := m.pg.InsertGovernanceAuditEventTx(ctx, tx, pgdb.GovernanceAuditEvent{
+			ResourceType:   "task",
+			ResourceID:     id,
+			Action:         "task.paused",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		}); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
+
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
