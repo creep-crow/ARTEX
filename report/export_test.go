@@ -1,6 +1,8 @@
 package report
 
 import (
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -641,5 +643,127 @@ func TestExportMixedNilFindings(t *testing.T) {
 	idxLow := strings.Index(htmlStr, `id="finding-301"`)
 	if idxCrit < 0 || idxLow < 0 || idxCrit >= idxLow {
 		t.Fatalf("expected critical finding #302 before low finding #301 in HTML output (crit=%d, low=%d)", idxCrit, idxLow)
+	}
+}
+
+func TestSanitizeCSVCell(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"", ""},
+		{"normal text", "normal text"},
+		{"SQL 注入", "SQL 注入"},
+		{"=1+1", "'=1+1"},
+		{"+2+2", "'+2+2"},
+		{"-3+3", "'-3+3"},
+		{"@SUM(1,2)", "'@SUM(1,2)"},
+		{"\t=1+1", "'\t=1+1"},
+		{"\r=1+1", "'\r=1+1"},
+		{" =1+1", "' =1+1"},
+		{"  =cmd|'/C calc'!A0", "'  =cmd|'/C calc'!A0"},
+		{"\n+1+1", "'\n+1+1"},
+		{"  - item", "'  - item"},
+		{"   benign", "   benign"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeCSVCell(tc.in); got != tc.want {
+			t.Errorf("sanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFindingsCSVFormulaNeutralization(t *testing.T) {
+	now := time.Date(2026, 5, 10, 12, 30, 0, 0, time.UTC)
+	findings := []*db.DBFinding{
+		{
+			ID:              1,
+			Name:            "=1+1",
+			VulnClass:       "+2+2",
+			Severity:        "=high",
+			Status:          "+confirmed",
+			TaskDescription: "-3+3",
+			Summary:         "@SUM(1,2)",
+			CreatedAt:       now,
+		},
+		{
+			ID:              2,
+			Name:            " =1+1",
+			VulnClass:       "\t=1+1",
+			Severity:        db.SeverityLow,
+			Status:          db.FindingPending,
+			TaskDescription: "scan task",
+			Summary:         "\r=1+1",
+			CreatedAt:       now.Add(-1 * time.Minute),
+		},
+		{
+			ID:              3,
+			Name:            "SQL Injection",
+			VulnClass:       "Injection",
+			Severity:        db.SeverityCritical,
+			Status:          db.FindingConfirmed,
+			TaskDescription: "主站渗透测试",
+			Summary:         "  benign summary  ",
+			CreatedAt:       now.Add(-2 * time.Minute),
+		},
+		{
+			ID:              4,
+			Name:            "",
+			VulnClass:       "\r+cmd",
+			Severity:        "",
+			Status:          "",
+			TaskDescription: "\t@calc",
+			Summary:         "  - item",
+			CreatedAt:       now.Add(-3 * time.Minute),
+		},
+	}
+
+	raw := FindingsCSVWithOptions(findings, DefaultExportOptions())
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	if !bytes.HasPrefix(raw, bom) {
+		t.Fatalf("expected UTF-8 BOM prefix")
+	}
+
+	records, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(raw, bom))).ReadAll()
+	if err != nil {
+		t.Fatalf("csv parse error: %v", err)
+	}
+	if len(records) != 5 {
+		t.Fatalf("expected 5 CSV rows (header + 4 findings), got %d", len(records))
+	}
+
+	// Findings are sorted by severityRank then CreatedAt desc:
+	// ID 3 (critical) -> ID 2 (low) -> ID 1 (unknown "=high", newer) -> ID 4 (empty "", older)
+	wantRows := []struct {
+		id, name, vulnClass, sev, status, task, summary string
+	}{
+		{"3", "SQL Injection", "Injection", "critical", "confirmed", "主站渗透测试", "benign summary"},
+		{"2", "' =1+1", "'\t=1+1", "low", "pending", "scan task", "'=1+1"},
+		{"1", "'=1+1", "'+2+2", "'=high", "'+confirmed", "'-3+3", "'@SUM(1,2)"},
+		{"4", "'\r+cmd", "'\r+cmd", "info", "pending", "'\t@calc", "'- item"},
+	}
+
+	for i, want := range wantRows {
+		row := records[i+1]
+		if row[0] != want.id {
+			t.Errorf("row %d ID = %q, want %q", i+1, row[0], want.id)
+		}
+		if row[1] != want.name {
+			t.Errorf("row %d Name = %q, want %q", i+1, row[1], want.name)
+		}
+		if row[2] != want.vulnClass {
+			t.Errorf("row %d VulnClass = %q, want %q", i+1, row[2], want.vulnClass)
+		}
+		if row[3] != want.sev {
+			t.Errorf("row %d Severity = %q, want %q", i+1, row[3], want.sev)
+		}
+		if row[4] != want.status {
+			t.Errorf("row %d Status = %q, want %q", i+1, row[4], want.status)
+		}
+		if row[5] != want.task {
+			t.Errorf("row %d TaskDescription = %q, want %q", i+1, row[5], want.task)
+		}
+		if row[7] != want.summary {
+			t.Errorf("row %d Summary = %q, want %q", i+1, row[7], want.summary)
+		}
 	}
 }

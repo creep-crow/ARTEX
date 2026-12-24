@@ -3,7 +3,6 @@
 import * as React from "react";
 
 import {
-  BotIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -17,6 +16,14 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
+import {
+  ApprovalReviewerAttribution,
+  approvalSource,
+  formatApprovalTimestamp,
+  MatchCell,
+  ResolutionBadge,
+  StatusBadge,
+} from "@/components/approval-summary";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -30,8 +37,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
-import { formatTimestamp } from "@/lib/format";
-import { localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
+import {
+  applyInterceptDecisionResponse,
+  EMPTY_APPROVAL_REASON,
+  localDateTimeToRfc3339,
+  resolutionTypeLabel,
+} from "@/lib/intercept-audit";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -42,12 +53,6 @@ import type {
   InterceptReviewInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function source(row: InterceptApprovalRow) {
-  if (row.decision_source) return row.decision_source;
-  if (row.rule_id) return "rule";
-  return row.reason?.startsWith("[模型]") ? "model" : "unknown";
-}
 
 function originLabel(row: InterceptApprovalRow) {
   if (row.task_id) return row.task_id;
@@ -92,50 +97,6 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
     </a>
   ) : (
     <span>{label}</span>
-  );
-}
-
-function StatusBadge({ status }: { status: string }) {
-  const labels: Record<string, string> = { pending: "待审批", allowed: "已允许", denied: "已拒绝", timeout: "已超时" };
-  let variant: "default" | "destructive" | "secondary" | "outline" = "outline";
-  if (status === "allowed") variant = "default";
-  if (status === "denied") variant = "destructive";
-  if (status === "pending") variant = "secondary";
-  return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
-}
-
-function ResolutionBadge({ type }: { type?: string }) {
-  const label = resolutionTypeLabel(type);
-  if (!label) return null;
-  const variant: "default" | "destructive" | "secondary" | "outline" =
-    type === "human_approved" || type === "human_denied" ? "secondary" : "outline";
-  return (
-    <Badge variant={variant} className="text-[11px]">
-      {label}
-    </Badge>
-  );
-}
-
-const EMPTY_APPROVAL_REASON = "未记录审批理由";
-
-function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
-  const reason = row.reason?.replace(/^\[模型\]\s*/, "");
-  return (
-    <div className="flex min-w-0 flex-col gap-1">
-      {source(row) === "model" ? (
-        <Badge variant="outline">
-          <BotIcon />
-          模型判定
-        </Badge>
-      ) : (
-        <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>
-      )}
-      {showReason ? (
-        <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
-          {row.rationale ? `人工理由：${row.rationale}` : reason || EMPTY_APPROVAL_REASON}
-        </p>
-      ) : null}
-    </div>
   );
 }
 
@@ -364,7 +325,7 @@ export function ApprovalDetail({
   if (row.status === "pending") execution = "尚未执行";
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow") execution = "未关联执行结果";
   const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
-  let initialLabel = source(row) === "model" ? "模型初判" : "规则初判";
+  let initialLabel = approvalSource(row) === "model" ? "模型初判" : "规则初判";
   if (audit?.model_fallback) initialLabel = "模型异常回退";
 
   return (
@@ -429,17 +390,20 @@ export function ApprovalDetail({
             {current.decided_by || audit?.decided_by ? (
               <>
                 <dt className="text-muted-foreground">审批人</dt>
-                <dd className="font-mono">{current.decided_by || audit?.decided_by}</dd>
+                <dd>
+                  <ApprovalReviewerAttribution
+                    decidedBy={current.decided_by || audit?.decided_by}
+                    decidedByRole={current.decided_by_role}
+                    showRole
+                    className="text-foreground text-xs"
+                  />
+                </dd>
               </>
             ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
-            <dd className="tabular-nums">
-              {formatTimestamp(row.created_at, { style: "audit-tz", emptyFallback: "—" })}
-            </dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(row.created_at)}</dd>
             <dt className="text-muted-foreground">决定时间</dt>
-            <dd className="tabular-nums">
-              {formatTimestamp(current.decided_at, { style: "audit-tz", emptyFallback: "—" })}
-            </dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(current.decided_at)}</dd>
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">规则快照</dt>
@@ -517,7 +481,7 @@ export function ApprovalDetail({
                       <section className="flex min-w-0 flex-col gap-3">
                         <h3 className="font-medium text-muted-foreground text-xs">可见会话上下文</h3>
                         <p className="text-muted-foreground text-xs">
-                          保存于 {formatTimestamp(audit.captured_at, { style: "audit-tz", emptyFallback: "—" })}{" "}
+                          保存于 {formatApprovalTimestamp(audit.captured_at)}{" "}
                           的会话记录片段。模型实际使用的内容以“模型审查输入”为准。
                         </p>
                         {audit.context_truncated ? (
@@ -564,10 +528,7 @@ export function ApprovalDetail({
                 <div>审查配置指纹 SHA-256：{audit.config_digest || "未记录"}</div>
                 {audit.model_input_digest ? <div>模型审查输入 SHA-256：{audit.model_input_digest}</div> : null}
                 {audit.execution_ended_at ? (
-                  <div>
-                    结果记录时间：
-                    {formatTimestamp(audit.execution_ended_at, { style: "audit-tz", emptyFallback: "—" })}
-                  </div>
+                  <div>结果记录时间：{formatApprovalTimestamp(audit.execution_ended_at)}</div>
                 ) : null}
               </dl>
             </div>
@@ -684,21 +645,14 @@ function ApprovalTable({
                       <StatusBadge status={row.status} />
                       <ResolutionBadge type={row.resolution_type} />
                     </div>
-                    {row.decided_by ? (
-                      <span
-                        className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
-                        title={row.decided_by}
-                      >
-                        {row.decided_by}
-                      </span>
-                    ) : null}
+                    <ApprovalReviewerAttribution decidedBy={row.decided_by} />
                   </div>
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs tabular-nums lg:table-cell">
-                  {formatTimestamp(row.created_at, { style: "audit-tz", emptyFallback: "—" })}
+                  {formatApprovalTimestamp(row.created_at)}
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs tabular-nums xl:table-cell">
-                  {formatTimestamp(row.decided_at, { style: "audit-tz", emptyFallback: "—" })}
+                  {formatApprovalTimestamp(row.decided_at)}
                 </TableCell>
               </TableRow>
               {open ? (
@@ -891,24 +845,13 @@ export function ApprovalRecords({
     decisionLock.current = true;
     setDeciding(true);
     try {
-      await api.interceptDecide(id, decision, rationale);
+      const res = await api.interceptDecide(id, decision, rationale);
       // Invalidate a list request started before this decision.
       request.current++;
       // Optimistically drop the decided item from the independent pending queue
       // for instant feedback; the re-fetch below reconciles with server truth.
-      const resolutionType: InterceptResolutionType = decision === "allowed" ? "human_approved" : "human_denied";
       setRows((prev) =>
-        prev.map((row) =>
-          row.id === id
-            ? {
-                ...row,
-                status: decision,
-                resolution_type: resolutionType,
-                rationale,
-                decided_at: new Date().toISOString(),
-              }
-            : row,
-        ),
+        prev.map((row) => (row.id === id ? applyInterceptDecisionResponse(row, decision, rationale, res) : row)),
       );
       setPendingRows((prev) => prev.filter((row) => row.id !== id));
       setRevision((v) => v + 1);
