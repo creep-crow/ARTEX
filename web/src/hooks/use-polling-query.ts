@@ -2,8 +2,28 @@
 
 import * as React from "react";
 
-import type { AsyncQueryState, AsyncQueryStatus, UseAsyncQueryOptions } from "@/hooks/use-async-query";
 import { createVisibilityPoller } from "@/lib/visibility-poll";
+
+export type AsyncQueryStatus = "loading" | "ready" | "error";
+
+export interface UseAsyncQueryOptions<T> {
+  /** When false, the hook skips automatic fetching until enabled becomes true. */
+  enabled?: boolean;
+  /** Change this key to reset state and start a fresh initial load (e.g. entity ID). */
+  resetKey?: string | number;
+  /** Optional equality check to avoid unnecessary re-renders on identical payloads. */
+  isEqual?: (prev: T, next: T) => boolean;
+}
+
+export interface AsyncQueryState<T> {
+  status: AsyncQueryStatus;
+  data: T | null;
+  error: unknown;
+  refreshError: unknown;
+  isRefreshing: boolean;
+  retry: () => void;
+  setData: React.Dispatch<React.SetStateAction<T | null>>;
+}
 
 export interface UsePollingQueryOptions<T> extends UseAsyncQueryOptions<T> {
   /** Polling interval in milliseconds. */

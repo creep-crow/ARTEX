@@ -1,7 +1,9 @@
 import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 test("web auth client does not read or write tokens in localStorage, document.cookie, or URLs", () => {
   const authSource = readFileSync(new URL("./auth.ts", import.meta.url), "utf8");
@@ -425,4 +427,37 @@ test("navigation, update checks, settings, rewrite rules, and policy audit log e
   assert.match(auditPanelSource, /RequirePermission/);
   assert.match(auditPanelSource, /capability="governance\.audit\.read"/);
   assert.match(auditPanelSource, /PermissionNotice/);
+});
+
+function walkSourceFiles(dir, predicate) {
+  const results = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...walkSourceFiles(full, predicate));
+    } else if (entry.isFile() && predicate(full)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+test("page components do not hardcode user role string checks for permissions", () => {
+  const appRoot = fileURLToPath(new URL("../app", import.meta.url));
+  const pageFiles = walkSourceFiles(appRoot, (file) => /\/page\.tsx$/.test(file));
+  const hardcodedRolePattern = /\b(?:currentUser|user)\.role\s*[!=]==?\s*["'](?:admin|operator|reviewer)["']/;
+  const offending = [];
+
+  for (const file of pageFiles) {
+    const source = readFileSync(file, "utf8");
+    if (hardcodedRolePattern.test(source)) {
+      offending.push(file);
+    }
+  }
+
+  assert.deepEqual(
+    offending,
+    [],
+    `Page components must check capabilities via currentUser.can(...) or workflow permission resolvers instead of hardcoding role strings: ${offending.join(", ")}`,
+  );
 });

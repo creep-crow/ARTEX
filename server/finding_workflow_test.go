@@ -269,8 +269,8 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false); s.m.SetTrafficEnabled(false) })
-	if err := s.m.SetTrafficEnabled(true); err != nil {
+	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false); testSetTrafficEnabled(s.m, false) })
+	if err := testSetTrafficEnabled(s.m, true); err != nil {
 		t.Fatal(err)
 	}
 	seedServerEvidenceFlow(t, s, "reporter-proof", []byte("local proof payload"))

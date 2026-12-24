@@ -185,8 +185,45 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if int64(item["approval_id"].(float64)) != pendingID || item["tool_name"] != "Bash" || item["decision_source"] != "rule" || item["resolution_type"] != "human_approved" || item["decided_by"] != reviewerUser.Email || item["decided_by_id"] != reviewerUser.ID || item["decided_by_role"] != db.RoleReviewer || item["rationale"] != wantRationale {
 		t.Fatalf("json export record mismatch: %+v", item)
 	}
+	jsonCreatedAt, ok := item["created_at"].(string)
+	if !ok || !strings.HasSuffix(jsonCreatedAt, "Z") {
+		t.Fatalf("json export created_at must be UTC RFC3339 string ending in Z, got %#v", item["created_at"])
+	}
+	if _, err := time.Parse(time.RFC3339, jsonCreatedAt); err != nil {
+		t.Fatalf("json export created_at not RFC3339: %q (%v)", jsonCreatedAt, err)
+	}
+	jsonDecidedAt, ok := item["decided_at"].(string)
+	if !ok || !strings.HasSuffix(jsonDecidedAt, "Z") {
+		t.Fatalf("json export decided_at must be UTC RFC3339 string ending in Z, got %#v", item["decided_at"])
+	}
+	if _, err := time.Parse(time.RFC3339, jsonDecidedAt); err != nil {
+		t.Fatalf("json export decided_at not RFC3339: %q (%v)", jsonDecidedAt, err)
+	}
 
-	// CSV export (all rows in scope to also verify formula injection neutralization).
+	// Add an undecided pending row to verify JSON serializes "decided_at": null while CSV emits "".
+	openPendingID, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Read", []byte(`{"path":"/tmp/synth"}`), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	openJSONRec := get("/api/intercept/history/export?format=json&status=pending&task_id="+scope, reviewerToken)
+	if openJSONRec.Code != 200 {
+		t.Fatalf("pending json export: got %d (%s)", openJSONRec.Code, openJSONRec.Body.String())
+	}
+	var pendingExportedJSON []map[string]any
+	if err := json.Unmarshal(openJSONRec.Body.Bytes(), &pendingExportedJSON); err != nil {
+		t.Fatalf("decode pending json export: %v", err)
+	}
+	if len(pendingExportedJSON) != 1 || int64(pendingExportedJSON[0]["approval_id"].(float64)) != openPendingID {
+		t.Fatalf("pending json export mismatch: %+v", pendingExportedJSON)
+	}
+	if decidedVal, exists := pendingExportedJSON[0]["decided_at"]; !exists || decidedVal != nil {
+		t.Fatalf("pending json export decided_at = %#v (exists=%v), want nil", decidedVal, exists)
+	}
+	if pendingCreatedAt, ok := pendingExportedJSON[0]["created_at"].(string); !ok || !strings.HasSuffix(pendingCreatedAt, "Z") {
+		t.Fatalf("pending json export created_at must be UTC RFC3339 ending in Z, got %#v", pendingExportedJSON[0]["created_at"])
+	}
+
+	// CSV export (all rows in scope to also verify formula injection neutralization and JSON/CSV timestamp parity).
 	csvRec := get("/api/intercept/history/export?format=csv&task_id="+scope, reviewerToken)
 	if csvRec.Code != 200 {
 		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
@@ -198,8 +235,8 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse csv export: %v", err)
 	}
-	if len(records) != 3 { // header + 2 rows
-		t.Fatalf("csv row count=%d want 3", len(records))
+	if len(records) != 4 { // header + 3 rows
+		t.Fatalf("csv row count=%d want 4", len(records))
 	}
 	headerIdx := map[string]int{}
 	for i, col := range records[0] {
@@ -208,12 +245,14 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 	if _, hasToolInput := headerIdx["tool_input"]; hasToolInput {
 		t.Fatalf("csv header unexpectedly included tool_input: %v", records[0])
 	}
-	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "rationale"} {
+	for _, reqCol := range []string{"approval_id", "tool_name", "decision_source", "resolution_type", "decided_by", "decided_at", "created_at", "rationale"} {
 		if _, ok := headerIdx[reqCol]; !ok {
 			t.Fatalf("csv header missing %q: %v", reqCol, records[0])
 		}
 	}
 	foundFormula := false
+	foundBash := false
+	foundOpenPending := false
 	for _, row := range records[1:] {
 		if row[headerIdx["tool_name"]] == "Write" {
 			foundFormula = true
@@ -221,9 +260,30 @@ func TestInterceptDecideAuditAndExportHTTP(t *testing.T) {
 				t.Fatalf("csv formula rationale not neutralized: %q", row[headerIdx["rationale"]])
 			}
 		}
+		if row[headerIdx["approval_id"]] == fmt.Sprintf("%d", pendingID) {
+			foundBash = true
+			if row[headerIdx["created_at"]] != jsonCreatedAt {
+				t.Fatalf("created_at mismatch between CSV (%q) and JSON (%q)", row[headerIdx["created_at"]], jsonCreatedAt)
+			}
+			if row[headerIdx["decided_at"]] != jsonDecidedAt {
+				t.Fatalf("decided_at mismatch between CSV (%q) and JSON (%q)", row[headerIdx["decided_at"]], jsonDecidedAt)
+			}
+		}
+		if row[headerIdx["approval_id"]] == fmt.Sprintf("%d", openPendingID) {
+			foundOpenPending = true
+			if row[headerIdx["decided_at"]] != "" {
+				t.Fatalf("pending csv decided_at = %q, want empty string", row[headerIdx["decided_at"]])
+			}
+		}
 	}
 	if !foundFormula {
 		t.Fatal("formula test row missing from CSV export")
+	}
+	if !foundBash {
+		t.Fatal("decided Bash row missing from CSV export")
+	}
+	if !foundOpenPending {
+		t.Fatal("pending Read row missing from CSV export")
 	}
 }
 

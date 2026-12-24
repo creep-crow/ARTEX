@@ -80,6 +80,7 @@ registerHooks({
   },
 });
 
+const { useAsyncQuery } = await import("../hooks/use-async-query.ts");
 const { usePollingQuery } = await import("../hooks/use-polling-query.ts");
 
 function createFakeBrowserEnv(initialHidden = false) {
@@ -406,6 +407,185 @@ test("switching views between mutually exclusive token queries fetches once with
     hook.unmount();
     assert.equal(env.activeTimerCount, 0);
     assert.equal(env.doc.listenerCount, 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test("useAsyncQuery loads once without timers or visibility listeners and supports enabled, resetKey, retry, and setData", async () => {
+  const env = createFakeBrowserEnv(false);
+  const pending = [];
+  let calls = 0;
+
+  try {
+    const fetcher = () => {
+      calls += 1;
+      const d = deferred();
+      pending.push(d);
+      return d.promise;
+    };
+
+    // enabled: false skips initial fetch, ignores retry, and attaches zero timers/listeners.
+    let opts = { enabled: false, resetKey: "a" };
+    const hook = mountHook(() => useAsyncQuery(fetcher, opts));
+    assert.equal(calls, 0);
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.data, null);
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    hook.current.retry();
+    assert.equal(calls, 0);
+
+    // Enabling runs initial fetch with zero timers and zero visibility listeners.
+    opts = { enabled: true, resetKey: "a" };
+    hook.rerender();
+    assert.equal(calls, 1);
+    assert.equal(hook.current.status, "loading");
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    // Ticks and visibility changes do not trigger additional fetches.
+    env.tickAll();
+    env.doc.setHidden(true);
+    env.doc.setHidden(false);
+    assert.equal(calls, 1);
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    // Retry while initial load is in flight overlaps and supersedes the stale request.
+    hook.current.retry();
+    assert.equal(calls, 2);
+
+    pending[0].resolve({ id: "stale" });
+    await flushMicrotasks();
+    assert.equal(hook.current.data, null);
+    assert.equal(hook.current.status, "loading");
+
+    pending[1].resolve({ id: "first" });
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.deepEqual(hook.current.data, { id: "first" });
+    assert.equal(hook.current.isRefreshing, false);
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    // setData supports both direct values and functional updaters.
+    hook.current.setData({ id: "optimistic" });
+    assert.deepEqual(hook.current.data, { id: "optimistic" });
+    hook.current.setData((prev) => (prev ? { id: `${prev.id}-updated` } : null));
+    assert.deepEqual(hook.current.data, { id: "optimistic-updated" });
+
+    // retry when data exists enters isRefreshing without dropping existing data.
+    hook.current.retry();
+    assert.equal(calls, 3);
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.isRefreshing, true);
+    assert.deepEqual(hook.current.data, { id: "optimistic-updated" });
+
+    pending[2].resolve({ id: "refreshed" });
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.isRefreshing, false);
+    assert.deepEqual(hook.current.data, { id: "refreshed" });
+
+    // Changing resetKey resets data and triggers a clean reload with zero timers/listeners.
+    opts = { enabled: true, resetKey: "b" };
+    hook.rerender();
+    assert.equal(calls, 4);
+    assert.equal(hook.current.status, "loading");
+    assert.equal(hook.current.data, null);
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    pending[3].resolve({ id: "reloaded" });
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.deepEqual(hook.current.data, { id: "reloaded" });
+
+    hook.unmount();
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test("useAsyncQuery handles initial and refresh error states and respects isEqual", async () => {
+  const env = createFakeBrowserEnv(false);
+  const pending = [];
+
+  try {
+    const fetcher = () => {
+      const d = deferred();
+      pending.push(d);
+      return d.promise;
+    };
+
+    const hook = mountHook(() =>
+      useAsyncQuery(fetcher, {
+        isEqual: (prev, next) => prev.version === next.version,
+      }),
+    );
+
+    assert.equal(hook.current.status, "loading");
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    // Initial load failure enters error state with error populated.
+    const initialErr = new Error("initial failure");
+    pending[0].reject(initialErr);
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "error");
+    assert.equal(hook.current.error, initialErr);
+    assert.equal(hook.current.refreshError, null);
+    assert.equal(hook.current.data, null);
+
+    // Retry recovers from initial error.
+    hook.current.retry();
+    assert.equal(hook.current.status, "loading");
+    assert.equal(hook.current.error, null);
+
+    const firstPayload = { version: 1, label: "v1" };
+    pending[1].resolve(firstPayload);
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.error, null);
+    assert.equal(hook.current.refreshError, null);
+    assert.equal(hook.current.data, firstPayload);
+
+    // Retry returning an equal payload preserves the existing object reference.
+    hook.current.retry();
+    assert.equal(hook.current.isRefreshing, true);
+    pending[2].resolve({ version: 1, label: "v1-copy" });
+    await flushMicrotasks();
+    assert.equal(hook.current.isRefreshing, false);
+    assert.equal(hook.current.data, firstPayload);
+
+    // Retry failure when data already exists keeps status ready and sets refreshError.
+    hook.current.retry();
+    assert.equal(hook.current.isRefreshing, true);
+    const refreshErr = new Error("refresh failure");
+    pending[3].reject(refreshErr);
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.isRefreshing, false);
+    assert.equal(hook.current.error, null);
+    assert.equal(hook.current.refreshError, refreshErr);
+    assert.equal(hook.current.data, firstPayload);
+
+    // Subsequent successful retry clears refreshError and updates data.
+    hook.current.retry();
+    const nextPayload = { version: 2, label: "v2" };
+    pending[4].resolve(nextPayload);
+    await flushMicrotasks();
+    assert.equal(hook.current.status, "ready");
+    assert.equal(hook.current.refreshError, null);
+    assert.equal(hook.current.data, nextPayload);
+    assert.equal(env.activeTimerCount, 0);
+    assert.equal(env.doc.listenerCount, 0);
+
+    hook.unmount();
   } finally {
     env.restore();
   }
