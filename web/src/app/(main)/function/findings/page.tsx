@@ -70,6 +70,7 @@ import type {
   Severity,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveFindingsPermissions } from "@/lib/workflow-permissions";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import { BulkTriageBar } from "./_components/bulk-triage-bar";
@@ -154,9 +155,7 @@ const EMPTY_STATS: FindingStats = {
 
 export default function FindingsPage() {
   const currentUser = useCurrentUser();
-  const canWriteFindings = !currentUser.loading && currentUser.can("findings.write");
-  const isReadOnly = !canWriteFindings;
-  const showReadOnlyNotice = !currentUser.loading && !canWriteFindings;
+  const { isReadOnly, showReadOnlyNotice } = resolveFindingsPermissions(currentUser, currentUser.loading);
   const [view, setView] = React.useState<FindingView>("flat");
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");

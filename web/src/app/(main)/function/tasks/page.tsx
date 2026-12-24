@@ -161,6 +161,7 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveTasksPermissions } from "@/lib/workflow-permissions";
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
@@ -284,10 +285,10 @@ function tasksPayloadEqual(prev: Task[], next: Task[]): boolean {
 
 export default function TasksPage() {
   const currentUser = useCurrentUser();
-  const canWriteTasks = !currentUser.loading && currentUser.can("tasks.write");
-  const canWriteTaskRewriteRules = !currentUser.loading && currentUser.can("tasks.rewrite_rules.write");
-  const canWriteSettings = !currentUser.loading && currentUser.can("settings.write");
-  const isReadOnly = !currentUser.loading && !canWriteTasks;
+  const { canWriteTasks, canWriteTaskRewriteRules, canWriteSettings, isReadOnly } = resolveTasksPermissions(
+    currentUser,
+    currentUser.loading,
+  );
   const [activeTab, setActiveTab] = React.useState("current");
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);

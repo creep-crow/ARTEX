@@ -69,6 +69,7 @@ import { parseCompanyScopeText } from "@/lib/company-scope";
 import { httpStatusTone } from "@/lib/status";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveAssetsPermissions } from "@/lib/workflow-permissions";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
@@ -108,8 +109,7 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
 
 export default function AssetsPage() {
   const currentUser = useCurrentUser();
-  const canWriteAssets = !currentUser.loading && currentUser.can("assets.write");
-  const isReadOnly = !currentUser.loading && !canWriteAssets;
+  const { canWriteAssets, isReadOnly } = resolveAssetsPermissions(currentUser, currentUser.loading);
 
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);

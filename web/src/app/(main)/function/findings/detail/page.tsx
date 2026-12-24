@@ -58,6 +58,7 @@ import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
 import type { FindingAssignee, FindingSLAPolicy, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { canEditFindingRecord, resolveFindingsPermissions } from "@/lib/workflow-permissions";
 
 import { FindingLineageView } from "./lineage";
 
@@ -152,9 +153,8 @@ function FindingDetailInner() {
     };
   }, []);
 
-  const canWriteFindings = !currentUser.loading && currentUser.can("findings.write");
-  const showReadOnlyNotice = !currentUser.loading && !canWriteFindings;
-  const canEdit = Boolean(finding && !finding.inherited && canWriteFindings);
+  const { canWriteFindings, showReadOnlyNotice } = resolveFindingsPermissions(currentUser, currentUser.loading);
+  const canEdit = canEditFindingRecord(finding, canWriteFindings);
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {

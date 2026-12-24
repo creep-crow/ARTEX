@@ -45,6 +45,7 @@ import { summarizeAssetImportCommit } from "@/lib/asset-import-result";
 import { formatRoleLabel } from "@/lib/auth";
 import type { AssetImportFormat, Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveAssetsPermissions } from "@/lib/workflow-permissions";
 
 const STALE_FIELD_CLASS =
   "border-amber-400 ring-2 ring-amber-100 focus-visible:border-amber-500 focus-visible:ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60";
@@ -78,8 +79,7 @@ function formatFileSize(bytes: number): string {
 
 export function FileImportPanel() {
   const currentUser = useCurrentUser();
-  const canWriteAssets = !currentUser.loading && currentUser.can("assets.write");
-  const isReadOnly = !currentUser.loading && !canWriteAssets;
+  const { canWriteAssets, isReadOnly } = resolveAssetsPermissions(currentUser, currentUser.loading);
 
   const [sourceMode, setSourceMode] = React.useState<AssetImportSourceMode>("file");
   const [file, setFile] = React.useState<File | null>(null);

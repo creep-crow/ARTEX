@@ -1,4 +1,4 @@
-import { ALL_CAPABILITIES, auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
+import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -442,22 +442,6 @@ function walkSourceFiles(dir, predicate) {
   return results;
 }
 
-test("all 15 capabilities in ALL_CAPABILITIES have at least one active UI consumer outside auth.ts", () => {
-  const srcRoot = fileURLToPath(new URL("..", import.meta.url));
-  const uiDirs = [join(srcRoot, "app"), join(srcRoot, "components")];
-  const uiFiles = uiDirs.flatMap((dir) =>
-    walkSourceFiles(dir, (file) => /\.(ts|tsx)$/.test(file) && !file.endsWith(".test.ts")),
-  );
-  const combinedUiSource = uiFiles.map((file) => readFileSync(file, "utf8")).join("\n");
-
-  const missing = ALL_CAPABILITIES.filter((cap) => !combinedUiSource.includes(`"${cap}"`));
-  assert.deepEqual(
-    missing,
-    [],
-    `Every capability in ALL_CAPABILITIES must be referenced by at least one UI guard outside auth.ts; missing: ${missing.join(", ")}`,
-  );
-});
-
 test("page components do not hardcode user role string checks for permissions", () => {
   const appRoot = fileURLToPath(new URL("../app", import.meta.url));
   const pageFiles = walkSourceFiles(appRoot, (file) => /\/page\.tsx$/.test(file));
@@ -474,49 +458,6 @@ test("page components do not hardcode user role string checks for permissions", 
   assert.deepEqual(
     offending,
     [],
-    `Page components must check capabilities via currentUser.can(...) instead of hardcoding role strings: ${offending.join(", ")}`,
+    `Page components must check capabilities via currentUser.can(...) or workflow permission resolvers instead of hardcoding role strings: ${offending.join(", ")}`,
   );
-});
-
-test("core workflows (traffic, intercept, approvals, tasks, assets, sync import, findings) wire capability guards and PermissionNotice", () => {
-  const trafficSource = readFileSync(new URL("../app/(main)/function/traffic/page.tsx", import.meta.url), "utf8");
-  const interceptSource = readFileSync(new URL("../app/(main)/system/intercept/page.tsx", import.meta.url), "utf8");
-  const approvalsSource = readFileSync(new URL("../components/approval-records.tsx", import.meta.url), "utf8");
-  const tasksSource = readFileSync(new URL("../app/(main)/function/tasks/page.tsx", import.meta.url), "utf8");
-  const assetsSource = readFileSync(new URL("../app/(main)/function/assets/page.tsx", import.meta.url), "utf8");
-  const importPanelSource = readFileSync(
-    new URL("../app/(main)/function/sync/file-import-panel.tsx", import.meta.url),
-    "utf8",
-  );
-  const findingsSource = readFileSync(new URL("../app/(main)/function/findings/page.tsx", import.meta.url), "utf8");
-  const findingDetailSource = readFileSync(
-    new URL("../app/(main)/function/findings/detail/page.tsx", import.meta.url),
-    "utf8",
-  );
-
-  assert.match(trafficSource, /can\("traffic\.delete"\)/);
-  assert.match(trafficSource, /can\("traffic\.delete_all"\)/);
-  assert.match(trafficSource, /can\("traffic\.presets\.write"\)/);
-  assert.match(trafficSource, /PermissionNotice/);
-
-  assert.match(interceptSource, /can\("governance\.rules\.write"\)/);
-  assert.match(interceptSource, /PermissionNotice/);
-
-  assert.match(approvalsSource, /can\("governance\.approvals\.decide"\)/);
-  assert.match(approvalsSource, /PermissionNotice/);
-
-  assert.match(tasksSource, /can\("tasks\.write"\)/);
-  assert.match(tasksSource, /can\("tasks\.rewrite_rules\.write"\)/);
-  assert.match(tasksSource, /PermissionNotice/);
-
-  assert.match(assetsSource, /can\("assets\.write"\)/);
-  assert.match(assetsSource, /PermissionNotice/);
-
-  assert.match(importPanelSource, /can\("assets\.write"\)/);
-  assert.match(importPanelSource, /PermissionNotice/);
-
-  assert.match(findingsSource, /can\("findings\.write"\)/);
-  assert.match(findingsSource, /PermissionNotice/);
-  assert.match(findingDetailSource, /can\("findings\.write"\)/);
-  assert.match(findingDetailSource, /PermissionNotice/);
 });

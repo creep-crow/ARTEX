@@ -60,6 +60,7 @@ import type {
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
+import { resolveTasksPermissions } from "@/lib/workflow-permissions";
 
 import { useTaskDetail } from "../task-detail-context";
 
@@ -1423,8 +1424,10 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
 // 仅在本任务处于运行状态时自动加载到内置代理；暂停或结束后自动停用，不污染全局规则。
 function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
   const currentUser = useCurrentUser();
-  const canWriteTaskRewriteRules = !currentUser.loading && currentUser.can("tasks.rewrite_rules.write");
-  const isReadOnly = !currentUser.loading && !canWriteTaskRewriteRules;
+  const { canWriteTaskRewriteRules, isRewriteRulesReadOnly: isReadOnly } = resolveTasksPermissions(
+    currentUser,
+    currentUser.loading,
+  );
 
   const [rules, setRules] = React.useState<ProxyRewriteRule[]>([]);
   const [busy, setBusy] = React.useState(false);

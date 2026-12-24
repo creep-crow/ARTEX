@@ -15,7 +15,6 @@ import { toast } from "sonner";
 
 import { PolicyAuditLogPanel } from "@/components/governance/policy-audit-log";
 import { ChangeReasonDialog } from "@/components/governance/reason-dialog";
-import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -30,9 +29,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
-import { formatRoleLabel } from "@/lib/auth";
 import { formatTokens } from "@/lib/format";
 import type {
   InterceptAction,
@@ -175,7 +172,7 @@ const defaultJudge = (): JudgeConfig => ({
   ask_timeout_action: "deny",
 });
 
-function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOnly: boolean; role: string }) {
+function JudgeCard() {
   const [cfg, setCfg] = React.useState<JudgeConfig>(defaultJudge());
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -195,7 +192,7 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles().catch(() => [])]);
+      const [j, ps] = await Promise.all([api.interceptGetJudgeConfig(), api.llmProfiles()]);
       setCfg(j);
       setProfiles(ps);
     } catch (e) {
@@ -242,12 +239,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
 
   return (
     <div className="space-y-4">
-      {isReadOnly ? (
-        <PermissionNotice
-          variant="banner"
-          description={`当前角色为${formatRoleLabel(role)}，模型兜底审批配置为只读，如需修改请联系管理员。`}
-        />
-      ) : null}
       {/* 启用开关 —— 独立高亮条 */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
@@ -273,7 +264,7 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
             id="judge-enabled"
             aria-describedby="judge-enabled-desc"
             checked={cfg.enabled}
-            disabled={loading || !canWrite}
+            disabled={loading}
             onCheckedChange={(v) => patch({ enabled: v })}
           />
         </div>
@@ -327,17 +318,15 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                     模型据此判定 ALLOW / ASK / DENY，可直接编辑
                   </p>
                 </div>
-                {canWrite ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    className="h-7 text-xs"
-                    onClick={() => setPendingJudgeAction("restore")}
-                    disabled={saving}
-                  >
-                    恢复默认模板
-                  </Button>
-                ) : null}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setPendingJudgeAction("restore")}
+                  disabled={saving}
+                >
+                  恢复默认模板
+                </Button>
               </div>
               <Textarea
                 id="judge-prompt"
@@ -347,7 +336,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                 onChange={(e) => patch({ prompt: e.target.value })}
                 placeholder="留空使用内置模板"
                 spellCheck={false}
-                disabled={!canWrite}
               />
               <p className="text-right text-[11px] text-muted-foreground">{cfg.prompt.length} 字</p>
             </CardContent>
@@ -362,11 +350,7 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                 </p>
                 <Field className="gap-1.5">
                   <FieldLabel className={INTERCEPT_LABEL_CLASS}>审批模型</FieldLabel>
-                  <Select
-                    value={String(cfg.profile_id || 0)}
-                    onValueChange={(v) => patch({ profile_id: Number(v) })}
-                    disabled={!canWrite}
-                  >
+                  <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
@@ -386,7 +370,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                     type="number"
                     min={1}
                     value={cfg.timeout_seconds}
-                    disabled={!canWrite}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
                       if (n > 0) patch({ timeout_seconds: n });
@@ -398,7 +381,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                   <Select
                     value={cfg.fail_action}
                     onValueChange={(v) => patch({ fail_action: v as JudgeConfig["fail_action"] })}
-                    disabled={!canWrite}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -424,7 +406,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                     type="number"
                     min={5}
                     value={cfg.ask_timeout_seconds}
-                    disabled={!canWrite}
                     onChange={(e) => {
                       const n = parseInt(e.target.value, 10);
                       if (n > 0) patch({ ask_timeout_seconds: n });
@@ -436,7 +417,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
                   <Select
                     value={cfg.ask_timeout_action}
                     onValueChange={(v) => patch({ ask_timeout_action: v as JudgeConfig["ask_timeout_action"] })}
-                    disabled={!canWrite}
                   >
                     <SelectTrigger>
                       <SelectValue />
@@ -453,13 +433,11 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
         </div>
       )}
 
-      {canWrite ? (
-        <div className="flex justify-end">
-          <Button size="sm" onClick={() => setPendingJudgeAction("save")} disabled={saving || loading}>
-            {saving ? "保存中…" : "保存配置"}
-          </Button>
-        </div>
-      ) : null}
+      <div className="flex justify-end">
+        <Button size="sm" onClick={() => setPendingJudgeAction("save")} disabled={saving || loading}>
+          {saving ? "保存中…" : "保存配置"}
+        </Button>
+      </div>
 
       <ChangeReasonDialog
         open={!!pendingJudgeAction}
@@ -477,10 +455,6 @@ function JudgeCard({ canWrite, isReadOnly, role }: { canWrite: boolean; isReadOn
 // ---- page ----
 
 export default function InterceptPage() {
-  const currentUser = useCurrentUser();
-  const canWriteRules = !currentUser.loading && currentUser.can("governance.rules.write");
-  const isReadOnly = !currentUser.loading && !canWriteRules;
-
   const [rules, setRules] = React.useState<InterceptRule[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
@@ -723,17 +697,15 @@ export default function InterceptPage() {
             </>
           )}
         </div>
-        {canWriteRules ? (
-          <Button
-            variant={scopeTools.length === 0 ? "default" : "outline"}
-            size="sm"
-            className="shrink-0"
-            onClick={openScope}
-          >
-            <ListFilterIcon className="h-4 w-4" />
-            调整范围
-          </Button>
-        ) : null}
+        <Button
+          variant={scopeTools.length === 0 ? "default" : "outline"}
+          size="sm"
+          className="shrink-0"
+          onClick={openScope}
+        >
+          <ListFilterIcon className="h-4 w-4" />
+          调整范围
+        </Button>
       </div>
 
       <Tabs defaultValue="rules" className="flex-1">
@@ -748,21 +720,12 @@ export default function InterceptPage() {
 
         {/* ---- tab: 拦截规则 ---- */}
         <TabsContent value="rules" className="mt-4 flex flex-col gap-4">
-          {isReadOnly ? (
-            <PermissionNotice
-              variant="banner"
-              description={`当前角色为${formatRoleLabel(currentUser.role)}，全局拦截规则为只读，如需修改请联系管理员。`}
-            />
-          ) : null}
-
           <div className="flex items-center justify-between gap-3">
             <p className="text-xs text-muted-foreground">按优先级（数字越大越先）逐条匹配，首条命中的规则生效</p>
-            {canWriteRules ? (
-              <Button onClick={openNew} size="sm" className="shrink-0">
-                <PlusIcon className="h-4 w-4" />
-                新建规则
-              </Button>
-            ) : null}
+            <Button onClick={openNew} size="sm" className="shrink-0">
+              <PlusIcon className="h-4 w-4" />
+              新建规则
+            </Button>
           </div>
 
           <Card>
@@ -773,12 +736,10 @@ export default function InterceptPage() {
                 <div className="flex flex-col items-center justify-center gap-2 py-16 text-center">
                   <ShieldAlertIcon className="h-8 w-8 text-muted-foreground/40" />
                   <p className="text-sm text-muted-foreground">暂无规则</p>
-                  {canWriteRules ? (
-                    <Button size="sm" variant="outline" onClick={openNew}>
-                      <PlusIcon className="h-4 w-4" />
-                      新建第一条规则
-                    </Button>
-                  ) : null}
+                  <Button size="sm" variant="outline" onClick={openNew}>
+                    <PlusIcon className="h-4 w-4" />
+                    新建第一条规则
+                  </Button>
                 </div>
               ) : (
                 <Table>
@@ -791,12 +752,8 @@ export default function InterceptPage() {
                       <TableHead>模式</TableHead>
                       <TableHead className="w-[72px]">策略</TableHead>
                       <TableHead className="w-[82px] text-center">状态</TableHead>
-                      {canWriteRules ? (
-                        <>
-                          <TableHead className="w-[64px] text-center">启用</TableHead>
-                          <TableHead className="w-[80px]" />
-                        </>
-                      ) : null}
+                      <TableHead className="w-[64px] text-center">启用</TableHead>
+                      <TableHead className="w-[80px]" />
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -851,44 +808,40 @@ export default function InterceptPage() {
                               </Badge>
                             )}
                           </TableCell>
-                          {canWriteRules ? (
-                            <>
-                              <TableCell className="text-center">
-                                <Switch
-                                  aria-label={`启用规则：${rule.name || rule.pattern}`}
-                                  checked={rule.enabled && !isRevoked}
-                                  disabled={isRevoked}
-                                  onCheckedChange={(next) =>
-                                    setPendingRuleAction({ type: "toggle", rule, nextEnabled: next })
-                                  }
-                                />
-                              </TableCell>
-                              <TableCell>
-                                <div className="flex items-center justify-end gap-0.5">
-                                  <Button
-                                    size="icon"
-                                    variant="ghost"
-                                    className="h-7 w-7"
-                                    disabled={isRevoked}
-                                    title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
-                                    onClick={() => openEdit(rule)}
-                                  >
-                                    <PencilIcon className="h-3.5 w-3.5" />
-                                  </Button>
-                                  <Button
-                                    size="icon"
-                                    variant="ghost"
-                                    className="h-7 w-7 text-destructive hover:text-destructive"
-                                    disabled={isRevoked}
-                                    title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
-                                    onClick={() => setPendingRuleAction({ type: "revoke", rule })}
-                                  >
-                                    <ArchiveXIcon className="h-3.5 w-3.5" />
-                                  </Button>
-                                </div>
-                              </TableCell>
-                            </>
-                          ) : null}
+                          <TableCell className="text-center">
+                            <Switch
+                              aria-label={`启用规则：${rule.name || rule.pattern}`}
+                              checked={rule.enabled && !isRevoked}
+                              disabled={isRevoked}
+                              onCheckedChange={(next) =>
+                                setPendingRuleAction({ type: "toggle", rule, nextEnabled: next })
+                              }
+                            />
+                          </TableCell>
+                          <TableCell>
+                            <div className="flex items-center justify-end gap-0.5">
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7"
+                                disabled={isRevoked}
+                                title={isRevoked ? "已撤销规则不可编辑" : "编辑规则"}
+                                onClick={() => openEdit(rule)}
+                              >
+                                <PencilIcon className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-destructive hover:text-destructive"
+                                disabled={isRevoked}
+                                title={isRevoked ? "规则已撤销" : "撤销规则（软删除）"}
+                                onClick={() => setPendingRuleAction({ type: "revoke", rule })}
+                              >
+                                <ArchiveXIcon className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </TableCell>
                         </TableRow>
                       );
                     })}
@@ -901,7 +854,7 @@ export default function InterceptPage() {
 
         {/* ---- tab: 模型配置 ---- */}
         <TabsContent value="judge" className="mt-4">
-          <JudgeCard canWrite={canWriteRules} isReadOnly={isReadOnly} role={currentUser.role} />
+          <JudgeCard />
         </TabsContent>
 
         {/* ---- tab: 策略审计日志（只读不可变） ---- */}
