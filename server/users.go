@@ -305,5 +305,9 @@ func (s *Server) getGovernanceAuditLogs(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 500, err.Error())
 		return
 	}
+	red := s.redactor()
+	for i := range entries {
+		entries[i].Detail = redactRawJSON(red, entries[i].Detail)
+	}
 	writeJSON(w, 200, map[string]any{"entries": entries})
 }
