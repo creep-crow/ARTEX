@@ -995,7 +995,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-status-destructive-foreground">
+                {taskFindings.length}
+              </div>
               <div className="text-xs text-muted-foreground">确认漏洞</div>
             </div>
             <div>
@@ -1007,7 +1009,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               <div className="text-xs text-muted-foreground">待执行测试项</div>
             </div>
             <div>
-              <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
+              <div className="text-2xl font-semibold tabular-nums text-status-destructive-foreground">
+                {blocked.length}
+              </div>
               <div className="text-xs text-muted-foreground">受阻测试项</div>
             </div>
           </CardContent>

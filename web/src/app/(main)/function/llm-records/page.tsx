@@ -522,7 +522,7 @@ export default function LLMRecordsPage() {
                     <pre
                       className={cn(
                         "p-3 font-mono text-xs break-all whitespace-pre-wrap",
-                        selected.status !== "ok" && "text-red-600 dark:text-red-400",
+                        selected.status !== "ok" && "text-status-destructive-foreground",
                       )}
                     >
                       {respText || "（空）"}

@@ -55,7 +55,7 @@ export function TodoPopover({
           type="button"
           disabled={disabled}
           title={disabled ? "本会话暂无 Todo" : "查看最近 Todo"}
-          className="text-muted-foreground/70 hover:text-primary flex items-center gap-0.5 text-xs disabled:pointer-events-none disabled:opacity-40"
+          className="text-muted-foreground hover:text-primary flex items-center gap-0.5 text-xs disabled:pointer-events-none disabled:opacity-40"
         >
           <ListTodo className="size-3" />
           Todo

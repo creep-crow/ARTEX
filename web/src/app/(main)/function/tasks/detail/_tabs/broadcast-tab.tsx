@@ -79,7 +79,7 @@ const KIND_META: Record<string, KindMeta> = {
     label: "漏洞",
     icon: BugIcon,
     dot: "bg-rose-500",
-    chip: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+    chip: "bg-status-critical text-status-critical-foreground",
   },
   hint: {
     label: "提示",
