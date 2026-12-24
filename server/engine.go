@@ -160,10 +160,11 @@ type taskRuntime struct {
 }
 
 type workExecution struct {
-	cancel context.CancelCauseFunc
-	done   chan error
-	action string // user action: pause | cancel
-	audit  *db.GovernanceAuditInput
+	cancel        context.CancelCauseFunc
+	done          chan error
+	action        string                   // active waiter reservation: pause | cancel
+	settledAction string                   // accepted control action that cancelled this work (immutable once set)
+	audit         *db.GovernanceAuditInput // operator audit metadata for the accepted control action (immutable once set)
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -414,8 +415,14 @@ func (e *Engine) detachWorkWithAudit(intentID int64) (action string, audit *db.G
 	run := e.work[intentID]
 	if run != nil {
 		delete(e.work, intentID)
-		action = run.action
-		audit = run.audit
+		action = run.settledAction
+		if action == "" {
+			action = run.action
+		}
+		if run.audit != nil {
+			auditCopy := *run.audit
+			audit = &auditCopy
+		}
 		run.cancel(agent.AbortWorkFinished) // release resources (no-op if already cancelled)
 	}
 	e.workMu.Unlock()
@@ -455,17 +462,24 @@ func (e *Engine) ControlWorkAudited(ctx context.Context, intentID int64, action 
 		e.workMu.Unlock()
 		return fmt.Errorf("%w: 意图 %d 正在执行 %s 操作", errWorkControlConflict, intentID, run.action)
 	}
+	if run.settledAction != "" && run.settledAction != action {
+		e.workMu.Unlock()
+		return fmt.Errorf("%w: 意图 %d 正在执行 %s 操作", errWorkControlConflict, intentID, run.settledAction)
+	}
 	run.action = action
-	if audit != nil {
-		auditCopy := *audit
-		run.audit = &auditCopy
+	if run.settledAction == "" {
+		run.settledAction = action
+		if audit != nil {
+			auditCopy := *audit
+			run.audit = &auditCopy
+		}
+		cause := error(agent.AbortWorkPausedByUser)
+		if action == "cancel" {
+			cause = agent.AbortWorkCancelledByUser
+		}
+		run.cancel(cause)
 	}
 	done := run.done
-	cause := error(agent.AbortWorkPausedByUser)
-	if action == "cancel" {
-		cause = agent.AbortWorkCancelledByUser
-	}
-	run.cancel(cause)
 	e.workMu.Unlock()
 
 	timer := time.NewTimer(workControlWaitTimeout)
@@ -482,17 +496,78 @@ func (e *Engine) ControlWorkAudited(ctx context.Context, intentID int64, action 
 	}
 }
 
-// releaseWorkControl drops only this caller's reservation after its wait is
-// cancelled. The work context stays cancelled; runWorkerStep recognizes the
-// named cancellation cause and settles the intent into the recoverable paused
-// state even if the HTTP caller has gone away.
+// releaseWorkControl drops only this caller's active wait reservation after its
+// wait is cancelled. The accepted control action, operator audit metadata, and
+// work context cancellation stay attached through settlement so delayed worker
+// completion still commits with the original operator's attribution and retries
+// cannot overwrite it.
 func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action string) {
 	e.workMu.Lock()
 	if current := e.work[intentID]; current == run && current.action == action {
 		current.action = ""
-		current.audit = nil
 	}
 	e.workMu.Unlock()
+}
+
+// settleDetachedWorkControl detaches the live work handle and, if a user pause
+// or cancel stopped this run, persists the corresponding intent state transition
+// (with transactional governance audit for pause) and notifies any waiting caller.
+// When pause or cancel-barrier persistence fails after detaching the worker (for
+// example on a failed audit insert), the intent is returned from running to open
+// so it can never be left permanently running without an active worker.
+func (e *Engine) settleDetachedWorkControl(t *Task, name string, intentID int64, workCause error) bool {
+	action, pauseAudit, completeWork := e.detachWorkWithAudit(intentID)
+	// A caller may stop waiting and release its in-memory reservation before the
+	// agent honors cancellation. The named context cause remains authoritative and
+	// still settles the stopped run into a recoverable state.
+	if action == "" {
+		switch {
+		case errors.Is(workCause, agent.AbortWorkPausedByUser):
+			action = "pause"
+		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
+			action = "cancel"
+		}
+	}
+	var controlErr error
+	defer func() { completeWork(controlErr) }()
+	if action == "pause" {
+		if pauseAudit != nil {
+			controlErr = transitionIntentStateAudited(context.Background(), t.Store, t.ID, intentID, "running", "paused", "intent.paused", pauseAudit)
+		} else {
+			controlErr = transitionIntentState(t.Store, intentID, "running", "paused")
+		}
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 暂停状态落库失败: %v", name, t.ID, intentID, controlErr)
+			if !errors.Is(controlErr, db.ErrIntentStateConflict) {
+				if reopenErr := transitionIntentState(t.Store, intentID, "running", "open"); reopenErr != nil && !errors.Is(reopenErr, db.ErrIntentStateConflict) {
+					log.Printf("[worker %s] task %s 意图 #%d 暂停失败后回退 open 失败: %v", name, t.ID, intentID, reopenErr)
+				}
+			}
+			return true
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 已暂停", name, t.ID, intentID)
+		e.touch(t.ID)
+		return true
+	}
+	if action == "cancel" {
+		// Park the stopped run in paused before handing cleanup to the API. If the
+		// request disconnects after cancellation, the intent remains recoverable and
+		// a later cancel can finish cleanup instead of leaving a phantom running row.
+		controlErr = transitionIntentState(t.Store, intentID, "running", "paused")
+		if controlErr != nil {
+			log.Printf("[worker %s] task %s 意图 #%d 取消栅栏落库失败: %v", name, t.ID, intentID, controlErr)
+			if !errors.Is(controlErr, db.ErrIntentStateConflict) {
+				if reopenErr := transitionIntentState(t.Store, intentID, "running", "open"); reopenErr != nil && !errors.Is(reopenErr, db.ErrIntentStateConflict) {
+					log.Printf("[worker %s] task %s 意图 #%d 取消栅栏失败后回退 open 失败: %v", name, t.ID, intentID, reopenErr)
+				}
+			}
+			return true
+		}
+		log.Printf("[worker %s] task %s 意图 #%d 已停止，等待取消清理", name, t.ID, intentID)
+		e.touch(t.ID)
+		return true
+	}
+	return false
 }
 
 func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
@@ -1080,45 +1155,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
 	killed := workCtx.Err() != nil && ectx.Err() == nil
-	action, pauseAudit, completeWork := e.detachWorkWithAudit(intent.ID)
-	// A caller may stop waiting and release its in-memory reservation before the
-	// agent honors cancellation. The named context cause remains authoritative and
-	// still settles the stopped run into a recoverable state.
-	if action == "" {
-		switch {
-		case errors.Is(workCause, agent.AbortWorkPausedByUser):
-			action = "pause"
-		case errors.Is(workCause, agent.AbortWorkCancelledByUser):
-			action = "cancel"
-		}
-	}
-	var controlErr error
-	defer func() { completeWork(controlErr) }()
-	if action == "pause" {
-		if pauseAudit != nil {
-			controlErr = transitionIntentStateAudited(context.Background(), t.Store, t.ID, intent.ID, "running", "paused", "intent.paused", pauseAudit)
-		} else {
-			controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
-		}
-		if controlErr != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 暂停状态落库失败: %v", name, t.ID, intent.ID, controlErr)
-			return true
-		}
-		log.Printf("[worker %s] task %s 意图 #%d 已暂停", name, t.ID, intent.ID)
-		e.touch(t.ID)
-		return true
-	}
-	if action == "cancel" {
-		// Park the stopped run in paused before handing cleanup to the API. If the
-		// request disconnects after cancellation, the intent remains recoverable and
-		// a later cancel can finish cleanup instead of leaving a phantom running row.
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
-		if controlErr != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 取消栅栏落库失败: %v", name, t.ID, intent.ID, controlErr)
-			return true
-		}
-		log.Printf("[worker %s] task %s 意图 #%d 已停止，等待取消清理", name, t.ID, intent.ID)
-		e.touch(t.ID)
+	if e.settleDetachedWorkControl(t, name, intent.ID, workCause) {
 		return true
 	}
 	// if a pause cancelled this run mid-flight, return the intent to the frontier

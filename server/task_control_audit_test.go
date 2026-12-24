@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"testing"
@@ -208,22 +210,17 @@ func TestTaskAndIntentControlAuditEventsHTTP(t *testing.T) {
 	if err := task1.Store.SetIntentState(runIntentID, "running"); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate active worker goroutine settling via detachWorkWithAudit + transitionIntentStateAudited.
+	// Simulate active worker goroutine settling via the production Engine helper.
 	startFakeWorker := func(iid int64) {
 		wCtx, wCancel := context.WithCancelCause(context.Background())
 		s.engine.registerWork(iid, wCancel)
 		go func() {
 			<-wCtx.Done()
-			action, pauseAudit, complete := s.engine.detachWorkWithAudit(iid)
-			var settleErr error
-			if action == "pause" {
-				settleErr = transitionIntentStateAudited(context.Background(), task1.Store, task1.ID, iid, "running", "paused", "intent.paused", pauseAudit)
-			}
-			complete(settleErr)
+			s.engine.settleDetachedWorkControl(task1, "worker-test", iid, context.Cause(wCtx))
 		}()
 	}
 
-	// Intent pause rollback on audit failure -> HTTP 500 + DB stays running.
+	// Intent pause rollback on audit failure -> HTTP 500 + DB returned to open (not paused, not stranded running).
 	startFakeWorker(runIntentID)
 	pg.SetAuditWriteHook(func(_ *sql.Tx, _ db.GovernanceAuditEvent) error { return boom })
 	rec = doAuthJSON(t, h, opTok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task1.ID, runIntentID), map[string]any{
@@ -233,12 +230,23 @@ func TestTaskAndIntentControlAuditEventsHTTP(t *testing.T) {
 	if rec.Code != 500 {
 		t.Fatalf("intent pause with audit hook = %d, want 500; body=%s", rec.Code, rec.Body.String())
 	}
-	if n, err := task1.Store.GetNode(runIntentID); err != nil || n == nil || n.State != "running" {
-		t.Fatalf("expected intent state rolled back to running, got n=%+v err=%v", n, err)
+	if n, err := task1.Store.GetNode(runIntentID); err != nil || n == nil || n.State != "open" {
+		t.Fatalf("expected intent state returned to open after detached pause audit failure, got n=%+v err=%v", n, err)
+	}
+	if _, pauseAuditTotal := queryAuditEventsHTTP(t, h, revTok, map[string]string{
+		"resource_type": "intent",
+		"resource_id":   strconv.FormatInt(runIntentID, 10),
+		"action":        "intent.paused",
+	}); pauseAuditTotal != 0 {
+		t.Fatalf("expected 0 intent.paused audit events after audit rollback, got %d", pauseAuditTotal)
 	}
 
-	// Intent pause commit -> HTTP 200 + intent.paused audit row.
+	// Re-claim the returned open intent and verify pause commits -> HTTP 200 + intent.paused audit row.
 	pg.SetAuditWriteHook(nil)
+	claimed, err := task1.Store.ClaimIntent(runIntentID, "worker-test")
+	if err != nil || !claimed {
+		t.Fatalf("expected returned open intent to be reclaimable, claimed=%v err=%v", claimed, err)
+	}
 	startFakeWorker(runIntentID)
 	rec = doAuthJSON(t, h, opTok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task1.ID, runIntentID), map[string]any{
 		"action": "pause",
@@ -492,5 +500,245 @@ func TestInterceptDecideTransactionalAuditRollbackHTTP(t *testing.T) {
 	}
 	if auditCount != 1 {
 		t.Fatalf("expected 1 governance_audit_logs row for approval.allowed, got %d", auditCount)
+	}
+}
+
+func doAuthJSONWithContext(t *testing.T, ctx context.Context, h http.Handler, token, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf).WithContext(ctx)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestIntentPauseDelayedCompletionAndRetryPreservesOperatorHTTP(t *testing.T) {
+	s, h := newRBACTestServer(t)
+	pg := s.m.pg
+
+	opATok, opAUser := testAuthToken(t, s, db.RoleOperator)
+	opBTok, _ := testAuthToken(t, s, db.RoleAdmin)
+	revTok, _ := testAuthToken(t, s, db.RoleReviewer)
+	opAActor := Actor{ID: opAUser.ID, Username: opAUser.Username, Email: opAUser.Email, Role: opAUser.Role}.Label()
+
+	task, err := s.m.CreateTask("delayed pause audit task", "verify delayed settlement and retry attribution", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startGatedWorker := func(iid int64) (cancelled <-chan struct{}, release chan struct{}, settled <-chan struct{}) {
+		wCtx, wCancel := context.WithCancelCause(context.Background())
+		s.engine.registerWork(iid, wCancel)
+		cancelledCh := make(chan struct{})
+		releaseCh := make(chan struct{})
+		settledCh := make(chan struct{})
+		go func() {
+			defer close(settledCh)
+			<-wCtx.Done()
+			close(cancelledCh)
+			<-releaseCh
+			s.engine.settleDetachedWorkControl(task, "worker-gated", iid, context.Cause(wCtx))
+		}()
+		return cancelledCh, releaseCh, settledCh
+	}
+
+	// 1. Delayed completion after HTTP request cancellation still commits audited intent.paused
+	// with Operator A's actor and reason.
+	delayedID, err := task.Store.AddIntent(map[string]any{"summary": "delayed pause intent"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(delayedID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	cancelledCh, releaseCh, settledCh := startGatedWorker(delayedID)
+
+	reqACtx, cancelReqA := context.WithCancel(context.Background())
+	reqADone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqADone <- doAuthJSONWithContext(t, reqACtx, h, opATok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task.ID, delayedID), map[string]any{
+			"action": "pause",
+			"reason": "operator A delayed pause",
+		})
+	}()
+	select {
+	case <-cancelledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker cancellation")
+	}
+	cancelReqA()
+	select {
+	case rec := <-reqADone:
+		if rec.Code == 200 {
+			t.Fatalf("expected cancelled HTTP wait not to return 200, got %d %s", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cancelled HTTP request to return")
+	}
+
+	// Worker now finishes settling after the HTTP request is gone.
+	close(releaseCh)
+	select {
+	case <-settledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for delayed worker settlement")
+	}
+
+	if n, err := task.Store.GetNode(delayedID); err != nil || n == nil || n.State != "paused" {
+		t.Fatalf("expected delayed intent settled to paused, got n=%+v err=%v", n, err)
+	}
+	delayedEvs, delayedTotal := queryAuditEventsHTTP(t, h, revTok, map[string]string{
+		"resource_type": "intent",
+		"resource_id":   strconv.FormatInt(delayedID, 10),
+		"action":        "intent.paused",
+	})
+	if delayedTotal != 1 || len(delayedEvs) != 1 {
+		t.Fatalf("expected 1 intent.paused audit event after delayed completion, got total=%d len=%d", delayedTotal, len(delayedEvs))
+	}
+	if delayedEvs[0].Actor != opAActor || delayedEvs[0].ActorRole != db.RoleOperator || delayedEvs[0].Reason != "operator A delayed pause" {
+		t.Fatalf("unexpected delayed pause attribution: %+v (want actor=%q role=%q)", delayedEvs[0], opAActor, db.RoleOperator)
+	}
+
+	// 2. Retry by Operator B after Operator A's HTTP cancellation preserves Operator A's attribution.
+	retryID, err := task.Store.AddIntent(map[string]any{"summary": "retried pause intent"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(retryID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	cancelledCh, releaseCh, settledCh = startGatedWorker(retryID)
+
+	reqACtx, cancelReqA = context.WithCancel(context.Background())
+	reqADone = make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqADone <- doAuthJSONWithContext(t, reqACtx, h, opATok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task.ID, retryID), map[string]any{
+			"action": "pause",
+			"reason": "operator A original reason",
+		})
+	}()
+	select {
+	case <-cancelledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker cancellation before retry")
+	}
+	cancelReqA()
+	select {
+	case <-reqADone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Operator A request cancellation")
+	}
+
+	// Operator B retries pause while worker is still winding down.
+	reqBDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqBDone <- doAuthJSON(t, h, opBTok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task.ID, retryID), map[string]any{
+			"action": "pause",
+			"reason": "operator B retry reason",
+		})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s.engine.workMu.Lock()
+		reserved := s.engine.work[retryID] != nil && s.engine.work[retryID].action == "pause"
+		s.engine.workMu.Unlock()
+		if reserved {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	close(releaseCh)
+	select {
+	case <-settledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retried worker settlement")
+	}
+	select {
+	case recB := <-reqBDone:
+		if recB.Code != 200 {
+			t.Fatalf("Operator B retry = %d, want 200; body=%s", recB.Code, recB.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Operator B retry response")
+	}
+
+	retryEvs, retryTotal := queryAuditEventsHTTP(t, h, revTok, map[string]string{
+		"resource_type": "intent",
+		"resource_id":   strconv.FormatInt(retryID, 10),
+		"action":        "intent.paused",
+	})
+	if retryTotal != 1 || len(retryEvs) != 1 {
+		t.Fatalf("expected 1 intent.paused audit event for retried pause, got total=%d len=%d", retryTotal, len(retryEvs))
+	}
+	if retryEvs[0].Actor != opAActor || retryEvs[0].ActorRole != db.RoleOperator || retryEvs[0].Reason != "operator A original reason" {
+		t.Fatalf("retry overwrote original operator attribution: got %+v, want actor=%q role=%q reason=%q",
+			retryEvs[0], opAActor, db.RoleOperator, "operator A original reason")
+	}
+
+	// 3. Failed audit insert after detaching worker during delayed completion must not leave
+	// a permanently running intent without an active worker.
+	failID, err := task.Store.AddIntent(map[string]any{"summary": "audit fail recovery intent"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := task.Store.SetIntentState(failID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pg.SetAuditWriteHook(nil) })
+	pg.SetAuditWriteHook(func(_ *sql.Tx, _ db.GovernanceAuditEvent) error {
+		return errors.New("injected audit insert error")
+	})
+
+	cancelledCh, releaseCh, settledCh = startGatedWorker(failID)
+	reqFailDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		reqFailDone <- doAuthJSON(t, h, opATok, http.MethodPost, fmt.Sprintf("/api/tasks/%s/intents/%d/control", task.ID, failID), map[string]any{
+			"action": "pause",
+			"reason": "pause fails audit",
+		})
+	}()
+	select {
+	case <-cancelledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker cancellation on audit failure case")
+	}
+	close(releaseCh)
+	select {
+	case <-settledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for worker settlement on audit failure case")
+	}
+	select {
+	case recFail := <-reqFailDone:
+		if recFail.Code != 500 {
+			t.Fatalf("pause with audit insert failure = %d, want 500; body=%s", recFail.Code, recFail.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for audit failure HTTP response")
+	}
+
+	s.engine.workMu.Lock()
+	hasWorker := s.engine.work[failID] != nil
+	s.engine.workMu.Unlock()
+	if hasWorker {
+		t.Fatalf("expected worker handle for intent %d to be detached", failID)
+	}
+	if n, err := task.Store.GetNode(failID); err != nil || n == nil || n.State != "open" {
+		t.Fatalf("expected detached intent with failed audit to recover to open (not stuck running), got n=%+v err=%v", n, err)
+	}
+	if claimed, err := task.Store.ClaimIntent(failID, "worker-reclaim"); err != nil || !claimed {
+		t.Fatalf("expected recovered open intent to be reclaimable by worker pool, claimed=%v err=%v", claimed, err)
 	}
 }
