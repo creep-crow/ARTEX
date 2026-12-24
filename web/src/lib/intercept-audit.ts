@@ -1,7 +1,21 @@
 import type { InterceptApprovalFilter, InterceptApprovalRow, InterceptDecideResponse } from "./types";
 
 export const MAX_RATIONALE_LENGTH = 1000;
+export const REDACTED_PLACEHOLDER = "[REDACTED]";
 export const EMPTY_APPROVAL_REASON = "未记录审批理由";
+
+export function containsRedactedPlaceholder(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.includes(REDACTED_PLACEHOLDER);
+  }
+  if (Array.isArray(value)) {
+    return value.some((item) => containsRedactedPlaceholder(item));
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value).some((item) => containsRedactedPlaceholder(item));
+  }
+  return false;
+}
 
 export type InterceptCardFetchState = "loading" | "ready" | "error";
 

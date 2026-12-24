@@ -8,6 +8,7 @@ import {
   ChevronRight,
   CrosshairIcon,
   Flag,
+  LockIcon,
   MessageSquare,
   PaperclipIcon,
   ShieldAlertIcon,
@@ -37,6 +38,7 @@ import { formatBytes } from "@/lib/format";
 import {
   applyInterceptDecisionResponse,
   canActOnInterceptCard,
+  containsRedactedPlaceholder,
   type InterceptCardFetchState,
 } from "@/lib/intercept-audit";
 import { statusTextClasses } from "@/lib/status";
@@ -308,7 +310,18 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     }
   }
 
-  const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
+  // Prefer the server-redacted record.tool_input when pendingId is present so
+  // raw activity details never bypass server-side default redaction.
+  const displayInput = pendingId ? record?.tool_input : detail?.input;
+  const inputStr = displayInput ? JSON.stringify(displayInput).slice(0, 200) : null;
+  const hasRedacted = containsRedactedPlaceholder([
+    displayInput,
+    record?.reason,
+    record?.rationale,
+    record?.rule_name,
+    record?.conv_title,
+    record?.conv_agent_key,
+  ]);
   const canAct = canActOnInterceptCard(fetchState, record, step.inherited);
 
   return (
@@ -323,6 +336,15 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
                 {toolName}
               </code>
               {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
+              {hasRedacted ? (
+                <span
+                  className="inline-flex items-center gap-1 rounded border bg-muted/60 px-1.5 py-0.5 font-normal text-[11px] text-muted-foreground"
+                  data-testid="intercept-card-redaction-notice"
+                >
+                  <LockIcon className="h-3 w-3 shrink-0 text-emerald-600" />
+                  敏感凭据已默认脱敏
+                </span>
+              ) : null}
             </div>
             {fetchState === "ready" && record ? (
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
@@ -398,7 +420,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           toolName={toolName}
           toolInput={
             (record?.tool_input ??
-              (detail?.input && typeof detail.input === "object"
+              (!pendingId && detail?.input && typeof detail.input === "object"
                 ? (detail.input as Record<string, unknown>)
                 : null)) as Record<string, unknown> | null
           }

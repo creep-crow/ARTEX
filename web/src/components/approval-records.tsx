@@ -9,6 +9,7 @@ import {
   ClipboardListIcon,
   CopyIcon,
   DownloadIcon,
+  LockIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   XIcon,
@@ -43,6 +44,7 @@ import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
 import {
   applyInterceptDecisionResponse,
+  containsRedactedPlaceholder,
   EMPTY_APPROVAL_REASON,
   localDateTimeToRfc3339,
   resolutionTypeLabel,
@@ -333,9 +335,26 @@ export function ApprovalDetail({
   const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
   let initialLabel = approvalSource(row) === "model" ? "模型初判" : "规则初判";
   if (audit?.model_fallback) initialLabel = "模型异常回退";
+  const hasRedacted = containsRedactedPlaceholder([
+    row.tool_input,
+    current.reason,
+    current.rationale,
+    current.rule_name,
+    current.agent_name,
+    audit,
+  ]);
 
   return (
     <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
+      {hasRedacted ? (
+        <div
+          className="flex items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-muted-foreground text-xs"
+          data-testid="approval-redaction-notice"
+        >
+          <LockIcon className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+          <span>敏感凭据已默认脱敏（显示为 [REDACTED]）。</span>
+        </div>
+      ) : null}
       <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <CodeBlock
@@ -890,6 +909,7 @@ export function ApprovalRecords({
       ...row,
     }));
   const title = taskId ? "拦截审批" : "审批记录";
+  const hasRedactedRows = containsRedactedPlaceholder([rows, pending]);
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -903,7 +923,18 @@ export function ApprovalRecords({
           刷新
         </Button>
       </div>
-      <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
+        {hasRedactedRows ? (
+          <span
+            className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 text-muted-foreground text-xs"
+            data-testid="approval-list-redaction-notice"
+          >
+            <LockIcon className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+            敏感凭据已默认脱敏（显示为 [REDACTED]）
+          </span>
+        ) : null}
+      </div>
       {capabilitiesLoaded && !canDecideApprovals ? (
         <PermissionNotice
           title="审批记录只读视图"

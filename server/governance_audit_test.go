@@ -501,3 +501,236 @@ func TestGovernanceAuditHalfOpenTimezoneDateFilterHTTP(t *testing.T) {
 		t.Fatalf("expected start-midnight and beijing-0100, got %+v", gotReasons)
 	}
 }
+
+func TestGovernanceAuditReadRedactsLegacyAndNewRowsHTTP(t *testing.T) {
+	_, tempDSN, drop := createDisposableTestDB(t, "gov_audit_redact")
+	t.Cleanup(func() {
+		if err := drop(); err != nil {
+			t.Errorf("%v", err)
+		}
+	})
+	d, err := db.Open(tempDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close disposable test db: %v", err)
+		}
+	})
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	tag := fmt.Sprintf("govredact-%d", time.Now().UnixNano())
+	actor := "reviewer." + tag + "@example.invalid"
+	token := createGovernanceAuditTestToken(t, d, "reviewer-"+tag, actor, "Reviewer", db.RoleReviewer, "ses-"+tag)
+
+	// --- Read path 1: GET /api/governance/audit-events ---
+	// 1a. Insert a legacy unredacted row directly via SQL (bypassing Go write redaction)
+	// to simulate pre-existing immutable rows in governance_audit_events.
+	legacyEventID := "evt-legacy-" + tag
+	legacyBefore := `{"id":7001,"name":"SYNTH-RULE-7001","pattern":"^curl.*api_key=SYNTHETIC_PRIVATE_PLACEHOLDER$","message":"Bearer PRIVATE_SAMPLE_TOKEN_0001","rationale":"legacy rationale Bearer PRIVATE_SAMPLE_TOKEN_0001","justification":"legacy justification api_key=SYNTHETIC_PRIVATE_PLACEHOLDER","revocation_reason":"password=SYNTHETIC_PRIVATE_PLACEHOLDER"}`
+	legacyAfter := `{"id":7001,"name":"SYNTH-RULE-7001","pattern":"^curl.*Bearer PRIVATE_SAMPLE_TOKEN_0001$","message":"api_key=SYNTHETIC_PRIVATE_PLACEHOLDER","rationale":"after rationale api_key=SYNTHETIC_PRIVATE_PLACEHOLDER","justification":"after justification Bearer PRIVATE_SAMPLE_TOKEN_0001","revocation_reason":"Bearer PRIVATE_SAMPLE_TOKEN_0001"}`
+	if _, err := d.Exec(`
+		INSERT INTO governance_audit_events(
+			event_id, resource_type, resource_id, action, actor, actor_role, reason, before_snapshot, after_snapshot
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb)`,
+		legacyEventID, "intercept_rule", "legacy-"+tag, "rule.revoked",
+		actor, db.RoleAdmin, "legacy rationale Bearer PRIVATE_SAMPLE_TOKEN_0001 justification api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		legacyBefore, legacyAfter,
+	); err != nil {
+		t.Fatalf("insert legacy audit event row: %v", err)
+	}
+
+	// 1b. Insert a new governance_audit_events row via InsertGovernanceAuditEventTx with synthetic rationale/justification.
+	tx, err := d.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.InsertGovernanceAuditEventTx(t.Context(), tx, db.GovernanceAuditEvent{
+		EventID:      "evt-new-" + tag,
+		ResourceType: "intercept_rule",
+		ResourceID:   "legacy-" + tag,
+		Action:       "rule.updated",
+		Actor:        actor,
+		ActorRole:    db.RoleAdmin,
+		Reason:       "new rationale Bearer PRIVATE_SAMPLE_TOKEN_0001 justification api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+	}); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("InsertGovernanceAuditEventTx: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/governance/audit-events?resource_id=legacy-"+tag, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("GET /api/governance/audit-events: got %d %s", rec.Code, rec.Body.String())
+	}
+
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("/api/governance/audit-events leaked %q in response: %s", secret, bodyStr)
+		}
+	}
+	var resp struct {
+		Events []db.GovernanceAuditEvent `json:"events"`
+		Total  int                       `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Total != 2 || len(resp.Events) != 2 {
+		t.Fatalf("expected 2 audit events (legacy + new), got total=%d len=%d", resp.Total, len(resp.Events))
+	}
+	for _, ev := range resp.Events {
+		if ev.Actor != actor || ev.ActorRole != db.RoleAdmin {
+			t.Errorf("audit event actor attribution lost: actor=%q role=%q", ev.Actor, ev.ActorRole)
+		}
+		if !strings.Contains(ev.Reason, "[REDACTED]") {
+			t.Errorf("expected redacted reason for %s, got %q", ev.EventID, ev.Reason)
+		}
+		if ev.EventID == legacyEventID {
+			if !json.Valid(ev.BeforeSnapshot) || !json.Valid(ev.AfterSnapshot) {
+				t.Errorf("expected valid JSON snapshots, before=%s after=%s", string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+			}
+			if !strings.Contains(string(ev.BeforeSnapshot), "[REDACTED]") || !strings.Contains(string(ev.AfterSnapshot), "[REDACTED]") {
+				t.Errorf("expected [REDACTED] in legacy snapshots, before=%s after=%s", string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+			}
+		}
+	}
+
+	// Verify legacy row in governance_audit_events was NOT rewritten in place.
+	var storedLegacyEventReason string
+	if err := d.QueryRow(`SELECT reason FROM governance_audit_events WHERE event_id=$1`, legacyEventID).Scan(&storedLegacyEventReason); err != nil {
+		t.Fatalf("query legacy governance_audit_events row: %v", err)
+	}
+	if !strings.Contains(storedLegacyEventReason, "PRIVATE_SAMPLE_TOKEN_0001") {
+		t.Fatalf("legacy governance_audit_events row should remain immutable in DB, got %q", storedLegacyEventReason)
+	}
+
+	// --- Read path 2: GET /api/audit/governance ---
+	// 2a. Insert a legacy unredacted row directly via SQL into governance_audit_logs
+	// (simulating pre-existing immutable audit history containing raw rationale & justification).
+	legacyLogResourceID := "legacy-approval-" + tag
+	legacyLogActorID := "usr-legacy-" + tag
+	legacyLogActorEmail := "legacy.reviewer." + tag + "@example.invalid"
+	legacyLogDetail := `{"decision":"allowed","rationale":"SYNTH-LEGACY-9101 Bearer PRIVATE_SAMPLE_TOKEN_0001","justification":"SYNTH-LEGACY-9101 api_key=SYNTHETIC_PRIVATE_PLACEHOLDER","headers":{"Cookie":["synthetic_session=REVIEW_SYNTH_1"],"X-Api-Key":["REVIEW_SYNTH_2"]}}`
+	if _, err := d.Exec(`
+		INSERT INTO governance_audit_logs(actor_id, actor_email, actor_role, action, resource_type, resource_id, detail)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+		legacyLogActorID, legacyLogActorEmail, db.RoleReviewer,
+		"approval.allowed", "intercept_pending", legacyLogResourceID, legacyLogDetail,
+	); err != nil {
+		t.Fatalf("insert legacy governance_audit_logs row: %v", err)
+	}
+
+	// 2b. Append a new governance_audit_logs row via the live approval decision endpoint
+	// (POST /api/intercept/pending/{id}/decide -> s.recordAudit -> db.RecordGovernanceAudit -> marshalAuditDetail).
+	rule, err := d.CreateInterceptRule("SYNTH-GOV-LOG Rule", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatalf("CreateInterceptRule: %v", err)
+	}
+	pendingID, err := d.CreateInterceptPending(rule.ID, 0, "task-"+tag, "worker", "Bash", []byte(`{"command":"echo ok"}`), "rule ask", nil)
+	if err != nil {
+		t.Fatalf("CreateInterceptPending: %v", err)
+	}
+	decideBody, _ := json.Marshal(map[string]any{
+		"decision":      "allowed",
+		"rationale":     "SYNTH-NEW-9102 Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		"justification": "SYNTH-NEW-9102 api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+	})
+	decReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), bytes.NewReader(decideBody))
+	decReq.Header.Set("Content-Type", "application/json")
+	decReq.Header.Set("Authorization", "Bearer "+token)
+	decRec := httptest.NewRecorder()
+	h.ServeHTTP(decRec, decReq)
+	if decRec.Code != 200 {
+		t.Fatalf("POST /api/intercept/pending/%d/decide: got %d %s", pendingID, decRec.Code, decRec.Body.String())
+	}
+
+	// Verify the newly appended row in governance_audit_logs was scrubbed BEFORE append.
+	var storedNewDetail []byte
+	var storedNewActorEmail, storedNewActorRole string
+	if err := d.QueryRow(`
+		SELECT actor_email, actor_role, detail
+		FROM governance_audit_logs
+		WHERE resource_type='intercept_pending' AND resource_id=$1
+		ORDER BY id DESC LIMIT 1`,
+		fmt.Sprintf("%d", pendingID),
+	).Scan(&storedNewActorEmail, &storedNewActorRole, &storedNewDetail); err != nil {
+		t.Fatalf("query newly appended governance_audit_logs row: %v", err)
+	}
+	if storedNewActorEmail != actor || storedNewActorRole != db.RoleReviewer {
+		t.Fatalf("new audit log actor attribution lost: email=%q role=%q", storedNewActorEmail, storedNewActorRole)
+	}
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(string(storedNewDetail), secret) {
+			t.Fatalf("newly appended governance_audit_logs.detail leaked %q before read: %s", secret, string(storedNewDetail))
+		}
+	}
+	if !strings.Contains(string(storedNewDetail), "[REDACTED]") || !strings.Contains(string(storedNewDetail), "SYNTH-NEW-9102") {
+		t.Fatalf("unexpected newly appended governance_audit_logs.detail: %s", string(storedNewDetail))
+	}
+
+	// Query GET /api/audit/governance and verify BOTH legacy and new entries are scrubbed with intact actor attribution.
+	logReq := httptest.NewRequest(http.MethodGet, "/api/audit/governance?limit=50", nil)
+	logReq.Header.Set("Authorization", "Bearer "+token)
+	logRec := httptest.NewRecorder()
+	h.ServeHTTP(logRec, logReq)
+	if logRec.Code != 200 {
+		t.Fatalf("GET /api/audit/governance: got %d %s", logRec.Code, logRec.Body.String())
+	}
+	logBody := logRec.Body.String()
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER", "REVIEW_SYNTH_1", "REVIEW_SYNTH_2"} {
+		if strings.Contains(logBody, secret) {
+			t.Fatalf("GET /api/audit/governance leaked %q in response: %s", secret, logBody)
+		}
+	}
+	var logResp struct {
+		Entries []db.GovernanceAuditLog `json:"entries"`
+	}
+	if err := json.Unmarshal(logRec.Body.Bytes(), &logResp); err != nil {
+		t.Fatalf("unmarshal /api/audit/governance response: %v", err)
+	}
+	var foundLegacy, foundNew bool
+	pendingResID := fmt.Sprintf("%d", pendingID)
+	for _, entry := range logResp.Entries {
+		switch entry.ResourceID {
+		case legacyLogResourceID:
+			foundLegacy = true
+			if entry.ActorID != legacyLogActorID || entry.ActorEmail != legacyLogActorEmail || entry.ActorRole != db.RoleReviewer {
+				t.Errorf("legacy log actor attribution lost: %+v", entry)
+			}
+			if !json.Valid(entry.Detail) || !strings.Contains(string(entry.Detail), "[REDACTED]") || !strings.Contains(string(entry.Detail), "SYNTH-LEGACY-9101") {
+				t.Errorf("unexpected redacted legacy log detail: %s", string(entry.Detail))
+			}
+		case pendingResID:
+			foundNew = true
+			if entry.ActorID == "" || entry.ActorEmail != actor || entry.ActorRole != db.RoleReviewer {
+				t.Errorf("new approval log actor attribution lost: %+v", entry)
+			}
+			if !json.Valid(entry.Detail) || !strings.Contains(string(entry.Detail), "[REDACTED]") || !strings.Contains(string(entry.Detail), "SYNTH-NEW-9102") {
+				t.Errorf("unexpected redacted new approval log detail: %s", string(entry.Detail))
+			}
+		}
+	}
+	if !foundLegacy || !foundNew {
+		t.Fatalf("expected both legacy (%v) and new (%v) governance_audit_logs entries in response", foundLegacy, foundNew)
+	}
+
+	// Verify legacy row in governance_audit_logs was NOT rewritten in place.
+	var storedLegacyLogDetail string
+	if err := d.QueryRow(`SELECT detail::text FROM governance_audit_logs WHERE resource_id=$1`, legacyLogResourceID).Scan(&storedLegacyLogDetail); err != nil {
+		t.Fatalf("query legacy governance_audit_logs row: %v", err)
+	}
+	if !strings.Contains(storedLegacyLogDetail, "PRIVATE_SAMPLE_TOKEN_0001") {
+		t.Fatalf("legacy governance_audit_logs row should remain immutable in DB, got %q", storedLegacyLogDetail)
+	}
+}

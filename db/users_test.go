@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -501,5 +502,91 @@ func TestMigrateLegacyAdminPreservesReadError(t *testing.T) {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "42P01" {
 		t.Fatalf("expected PostgreSQL undefined_table (42P01) error, got %T: %v", err, err)
+	}
+}
+
+func TestMarshalAuditDetailRedactsSecretsAndPreservesStructure(t *testing.T) {
+	raw, err := marshalAuditDetail(map[string]any{
+		"decision":      "allowed",
+		"rationale":     "approved with Bearer PRIVATE_SAMPLE_TOKEN_0001 for SYNTH-AUDIT-8101",
+		"justification": "verified api_key=SYNTHETIC_PRIVATE_PLACEHOLDER on SYNTH-AUDIT-8101",
+		"headers": map[string]any{
+			"Cookie":    []string{"synthetic_session=REVIEW_SYNTH_1"},
+			"X-Api-Key": []string{"REVIEW_SYNTH_2"},
+			"Accept":    []string{"application/json"},
+		},
+		"input_tokens": 42,
+	})
+	if err != nil {
+		t.Fatalf("marshalAuditDetail: %v", err)
+	}
+	if !json.Valid(raw) {
+		t.Fatalf("marshalAuditDetail returned invalid JSON: %s", string(raw))
+	}
+	got := string(raw)
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER", "REVIEW_SYNTH_1", "REVIEW_SYNTH_2"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("marshalAuditDetail leaked secret %q in %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Errorf("expected [REDACTED] placeholder in %s", got)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal detail: %v", err)
+	}
+	if parsed["decision"] != "allowed" {
+		t.Errorf("decision = %v, want allowed", parsed["decision"])
+	}
+	if !strings.Contains(fmt.Sprint(parsed["rationale"]), "SYNTH-AUDIT-8101") || !strings.Contains(fmt.Sprint(parsed["justification"]), "SYNTH-AUDIT-8101") {
+		t.Errorf("expected non-secret rationale/justification context preserved, got %+v", parsed)
+	}
+}
+
+func TestRecordGovernanceAuditRedactsDetailBeforeAppend(t *testing.T) {
+	d := openUserTestDB(t)
+	tag := fmt.Sprintf("gov-log-redact-%d", time.Now().UnixNano())
+	actorID := "usr-reviewer-" + tag
+	actorEmail := "reviewer." + tag + "@example.invalid"
+
+	if err := d.RecordGovernanceAudit(
+		actorID,
+		actorEmail,
+		RoleReviewer,
+		"approval.allowed",
+		"intercept_pending",
+		"pending-"+tag,
+		map[string]any{
+			"decision":      "allowed",
+			"rationale":     "SYNTH-AUDIT-8102 Bearer PRIVATE_SAMPLE_TOKEN_0001",
+			"justification": "SYNTH-AUDIT-8102 api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		},
+	); err != nil {
+		t.Fatalf("RecordGovernanceAudit: %v", err)
+	}
+
+	var storedActorID, storedActorEmail, storedActorRole string
+	var storedDetail []byte
+	if err := d.QueryRow(
+		`SELECT actor_id, actor_email, actor_role, detail FROM governance_audit_logs WHERE resource_id=$1 ORDER BY id DESC LIMIT 1`,
+		"pending-"+tag,
+	).Scan(&storedActorID, &storedActorEmail, &storedActorRole, &storedDetail); err != nil {
+		t.Fatalf("query stored audit log: %v", err)
+	}
+	if storedActorID != actorID || storedActorEmail != actorEmail || storedActorRole != RoleReviewer {
+		t.Fatalf("actor attribution altered: got (%q, %q, %q), want (%q, %q, %q)",
+			storedActorID, storedActorEmail, storedActorRole, actorID, actorEmail, RoleReviewer)
+	}
+	if !json.Valid(storedDetail) {
+		t.Fatalf("stored detail is invalid JSON: %s", string(storedDetail))
+	}
+	for _, secret := range []string{"PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
+		if strings.Contains(string(storedDetail), secret) {
+			t.Errorf("stored governance_audit_logs.detail leaked %q: %s", secret, string(storedDetail))
+		}
+	}
+	if !strings.Contains(string(storedDetail), "[REDACTED]") || !strings.Contains(string(storedDetail), "SYNTH-AUDIT-8102") {
+		t.Errorf("unexpected stored detail: %s", string(storedDetail))
 	}
 }
