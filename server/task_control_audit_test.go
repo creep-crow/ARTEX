@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -17,7 +18,43 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/llm"
 )
+
+// blockingAuditLLMProvider is a local no-op llm.Provider that blocks until ctx
+// cancellation so background planner/worker loops never make external calls or
+// dereference a nil provider in sidequestion.Attach.
+type blockingAuditLLMProvider struct{}
+
+func (blockingAuditLLMProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	<-ctx.Done()
+	return llm.Message{}, "", llm.Usage{}, ctx.Err()
+}
+
+func (blockingAuditLLMProvider) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		<-ctx.Done()
+		yield(llm.StreamEvent{}, ctx.Err())
+	}
+}
+
+func createAuditTestTask(t *testing.T, s *Server, name, goal string) *Task {
+	t.Helper()
+	task, err := s.m.CreateTask(name, goal, nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		s.engine.StopTask(task.ID)
+		drainCtx, stopDrain := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopDrain()
+		_ = s.waitTaskQuiescent(drainCtx, task.ID)
+		if _, err := s.m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+			t.Errorf("cleanup delete task %s: %v", task.ID, err)
+		}
+	})
+	return task
+}
 
 func queryAuditEventsHTTP(t *testing.T, h http.Handler, token string, params map[string]string) ([]db.GovernanceAuditEvent, int) {
 	t.Helper()
@@ -47,28 +84,29 @@ func TestTaskAndIntentControlAuditEventsHTTP(t *testing.T) {
 	revTok, _ := testAuthToken(t, s, db.RoleReviewer)
 	opActor := Actor{ID: opUser.ID, Username: opUser.Username, Email: opUser.Email, Role: opUser.Role}.Label()
 
-	// Configure authoritative agent resolver so resume/rerun admission succeeds
-	// cleanly without starting external LLM calls.
-	planner, worker := new(agent.Planner), new(agent.Worker)
-	s.engine.SetAuthoritativeAgentResolver(func(_ *Task) (*agent.Planner, *agent.Worker) {
-		return planner, worker
-	})
-
-	task1, err := s.m.CreateTask("audit task 1", "verify control audit", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	task2, err := s.m.CreateTask("audit task 2", "verify batch audit", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskDone, err := s.m.CreateTask("audit task done", "terminal conflict item", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	task1 := createAuditTestTask(t, s, "audit task 1", "verify control audit")
+	task2 := createAuditTestTask(t, s, "audit task 2", "verify batch audit")
+	taskDone := createAuditTestTask(t, s, "audit task done", "terminal conflict item")
 	if err := s.m.SetTaskStatus(taskDone.ID, "done"); err != nil {
 		t.Fatal(err)
 	}
+
+	// Configure authoritative agent resolver scoped strictly to this test's own
+	// fixture tasks, backed by a blocking local provider so resume/rerun admission
+	// succeeds cleanly without external calls or nil-provider panics.
+	ownedTasks := map[string]bool{
+		task1.ID:    true,
+		task2.ID:    true,
+		taskDone.ID: true,
+	}
+	planner := agent.NewPlanner(blockingAuditLLMProvider{}, "test-model", s.m.dir, nil, 10000, 1)
+	worker := agent.NewWorker(blockingAuditLLMProvider{}, "test-model", s.m.dir, nil, 10000, 1)
+	s.engine.SetAuthoritativeAgentResolver(func(task *Task) (*agent.Planner, *agent.Worker) {
+		if task == nil || !ownedTasks[task.ID] {
+			return nil, nil
+		}
+		return planner, worker
+	})
 
 	boom := errors.New("injected governance_audit_events write failure")
 	t.Cleanup(func() { pg.SetAuditWriteHook(nil) })
@@ -532,10 +570,7 @@ func TestIntentPauseDelayedCompletionAndRetryPreservesOperatorHTTP(t *testing.T)
 	revTok, _ := testAuthToken(t, s, db.RoleReviewer)
 	opAActor := Actor{ID: opAUser.ID, Username: opAUser.Username, Email: opAUser.Email, Role: opAUser.Role}.Label()
 
-	task, err := s.m.CreateTask("delayed pause audit task", "verify delayed settlement and retry attribution", nil, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	task := createAuditTestTask(t, s, "delayed pause audit task", "verify delayed settlement and retry attribution")
 
 	startGatedWorker := func(iid int64) (cancelled <-chan struct{}, release chan struct{}, settled <-chan struct{}) {
 		wCtx, wCancel := context.WithCancelCause(context.Background())
@@ -740,5 +775,8 @@ func TestIntentPauseDelayedCompletionAndRetryPreservesOperatorHTTP(t *testing.T)
 	}
 	if claimed, err := task.Store.ClaimIntent(failID, "worker-reclaim"); err != nil || !claimed {
 		t.Fatalf("expected recovered open intent to be reclaimable by worker pool, claimed=%v err=%v", claimed, err)
+	}
+	if err := task.Store.SetIntentState(failID, "stopped"); err != nil {
+		t.Fatalf("release claimed intent %d: %v", failID, err)
 	}
 }
