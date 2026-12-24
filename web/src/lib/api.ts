@@ -75,6 +75,7 @@ import type {
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
+  InterceptDecideResponse,
   InterceptDetail,
   InterceptPending,
   InterceptRule,
@@ -1591,9 +1592,9 @@ export const api = {
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
-  interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
+  interceptGetOne: (id: number) => get<InterceptApprovalRow>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied", rationale: string) =>
-    post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision, rationale }),
+    post<InterceptDecideResponse>(`/intercept/pending/${id}/decide`, { decision, rationale }),
   interceptExport: async (
     format: "csv" | "json",
     filter: InterceptApprovalFilter = {},

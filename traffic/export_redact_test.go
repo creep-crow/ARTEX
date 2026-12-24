@@ -170,3 +170,196 @@ func TestRedactTextPatternsCoversAllProviderTokens(t *testing.T) {
 		t.Errorf("unexpected RedactTextPatterns output: %q", got)
 	}
 }
+
+func TestJSONRedactionParity(t *testing.T) {
+	r := DefaultExportRedactor()
+
+	t.Run("malformed JSON", func(t *testing.T) {
+		raw := []byte(`{"user":"alice","password":"synthetic_secret_value`)
+		if got, ok := redactJSONBody(raw); ok || got != nil {
+			t.Fatalf("redactJSONBody(malformed) = (%q, %v), want (nil, false)", got, ok)
+		}
+		got, err := r.RedactJSON(raw)
+		if err == nil || got != nil {
+			t.Fatalf("RedactJSON(malformed) = (%q, %v), want (nil, error)", got, err)
+		}
+		if !strings.HasPrefix(err.Error(), "parse JSON for redaction:") {
+			t.Fatalf("RedactJSON(malformed) err = %q, want prefix %q", err.Error(), "parse JSON for redaction:")
+		}
+	})
+
+	t.Run("trailing tokens", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{name: "extra JSON object", raw: `{"ok":true}{"extra":1}`},
+			{name: "trailing garbage", raw: `{"ok":true} trailing`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(tc.raw)
+				if got, ok := redactJSONBody(raw); ok || got != nil {
+					t.Fatalf("redactJSONBody(%s) = (%q, %v), want (nil, false)", tc.name, got, ok)
+				}
+				got, err := r.RedactJSON(raw)
+				if err == nil || got != nil {
+					t.Fatalf("RedactJSON(%s) = (%q, %v), want (nil, error)", tc.name, got, err)
+				}
+				if err.Error() != "trailing data in JSON for redaction" {
+					t.Fatalf("RedactJSON(%s) err = %q, want %q", tc.name, err.Error(), "trailing data in JSON for redaction")
+				}
+			})
+		}
+	})
+
+	t.Run("whitespace-only input", func(t *testing.T) {
+		for _, raw := range [][]byte{[]byte(""), []byte("   \t\r\n  ")} {
+			if got, ok := redactJSONBody(raw); ok || got != nil {
+				t.Fatalf("redactJSONBody(%q) = (%q, %v), want (nil, false)", raw, got, ok)
+			}
+			got, err := r.RedactJSON(raw)
+			if err != nil {
+				t.Fatalf("RedactJSON(%q) unexpected error: %v", raw, err)
+			}
+			if !bytes.Equal(got, raw) {
+				t.Fatalf("RedactJSON(%q) = %q, want original bytes unchanged", raw, got)
+			}
+		}
+	})
+
+	t.Run("unchanged fast path", func(t *testing.T) {
+		raw := []byte("{\n  \"id\": 9007199254740993,\n  \"input_tokens\": 42,\n  \"note\": \"a < b & c > d\"\n}")
+		gotBody, ok := redactJSONBody(raw)
+		if !ok {
+			t.Fatalf("redactJSONBody(unchanged) ok = false, want true")
+		}
+		if !bytes.Equal(gotBody, raw) {
+			t.Fatalf("redactJSONBody(unchanged) = %q, want exact original bytes %q", gotBody, raw)
+		}
+		gotExport, err := r.RedactJSON(raw)
+		if err != nil {
+			t.Fatalf("RedactJSON(unchanged) error: %v", err)
+		}
+		if !bytes.Equal(gotExport, raw) {
+			t.Fatalf("RedactJSON(unchanged) = %q, want exact original bytes %q", gotExport, raw)
+		}
+	})
+
+	t.Run("HTML characters unescaped and no trailing newline", func(t *testing.T) {
+		raw := []byte(`{"expr":"a < b & c > d","api_key":"synthetic_secret_123"}`)
+		gotBody, ok := redactJSONBody(raw)
+		if !ok {
+			t.Fatalf("redactJSONBody(html) ok = false, want true")
+		}
+		gotExport, err := r.RedactJSON(raw)
+		if err != nil {
+			t.Fatalf("RedactJSON(html) error: %v", err)
+		}
+		for label, got := range map[string][]byte{"redactJSONBody": gotBody, "RedactJSON": gotExport} {
+			s := string(got)
+			if strings.HasSuffix(s, "\n") {
+				t.Fatalf("%s unexpectedly ended with newline: %q", label, s)
+			}
+			if !strings.Contains(s, `"expr":"a < b & c > d"`) {
+				t.Fatalf("%s escaped HTML characters in %q", label, s)
+			}
+			if !strings.Contains(s, `"api_key":"[REDACTED]"`) || strings.Contains(s, "synthetic_secret_123") {
+				t.Fatalf("%s failed to redact api_key in %q", label, s)
+			}
+		}
+		if !bytes.Equal(gotBody, gotExport) {
+			t.Fatalf("output mismatch: redactJSONBody=%q vs RedactJSON=%q", gotBody, gotExport)
+		}
+	})
+
+	t.Run("numeric token counters and sensitive keys", func(t *testing.T) {
+		raw := []byte(`{"usage":{"input_tokens":120,"output_tokens":45,"total_tokens":165,"prompt_token_count":99,"tokens_used":200,"big_id":9007199254740993},"access_token":"synthetic_tok_123","tokens":["synthetic_a","synthetic_b"],"empty_secret":"","null_secret":null}`)
+		gotBody, ok := redactJSONBody(raw)
+		if !ok {
+			t.Fatalf("redactJSONBody(counters) ok = false, want true")
+		}
+		gotExport, err := r.RedactJSON(raw)
+		if err != nil {
+			t.Fatalf("RedactJSON(counters) error: %v", err)
+		}
+		if !bytes.Equal(gotBody, gotExport) {
+			t.Fatalf("output mismatch: redactJSONBody=%q vs RedactJSON=%q", gotBody, gotExport)
+		}
+		s := string(gotBody)
+		for _, want := range []string{
+			`"input_tokens":120`,
+			`"output_tokens":45`,
+			`"total_tokens":165`,
+			`"prompt_token_count":99`,
+			`"tokens_used":200`,
+			`"big_id":9007199254740993`,
+			`"access_token":"[REDACTED]"`,
+			`"tokens":"[REDACTED]"`,
+			`"empty_secret":""`,
+			`"null_secret":null`,
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("missing %s in %s", want, s)
+			}
+		}
+		for _, leak := range []string{"synthetic_tok_123", "synthetic_a", "synthetic_b"} {
+			if strings.Contains(s, leak) {
+				t.Fatalf("leaked %s in %s", leak, s)
+			}
+		}
+	})
+
+	t.Run("leaf string redaction callbacks", func(t *testing.T) {
+		// Shared leaf redaction: URL query credentials and provider secret patterns.
+		shared := []byte(`{"url":"https://target.example.test/api?access_token=synthetic_url_tok_1&page=2","items":["token sk-1234567890abcdef1234 ok"]}`)
+		gotBody, ok := redactJSONBody(shared)
+		if !ok {
+			t.Fatalf("redactJSONBody(shared leaves) ok = false, want true")
+		}
+		gotExport, err := r.RedactJSON(shared)
+		if err != nil {
+			t.Fatalf("RedactJSON(shared leaves) error: %v", err)
+		}
+		if !bytes.Equal(gotBody, gotExport) {
+			t.Fatalf("shared leaf output mismatch: redactJSONBody=%q vs RedactJSON=%q", gotBody, gotExport)
+		}
+		s := string(gotBody)
+		for _, leak := range []string{"synthetic_url_tok_1", "sk-1234567890abcdef1234"} {
+			if strings.Contains(s, leak) {
+				t.Fatalf("shared leaf redaction leaked %s in %s", leak, s)
+			}
+		}
+		if !strings.Contains(s, `access_token=[REDACTED]&page=2`) {
+			t.Fatalf("shared leaf redaction did not mask URL token in %s", s)
+		}
+
+		// Caller-specific leaf callback: ExportRedactor.RedactText redacts embedded
+		// HTTP header lines and inline URLs inside prose, whereas redactStringValue
+		// only applies RedactURL to full http(s) strings plus RedactTextPatterns.
+		embedded := []byte(`{"note":"Cookie: session=synthetic_cookie_val_42; see https://target.example.test/x?access_token=synthetic_inline_tok_9"}`)
+		gotExportEmbedded, err := r.RedactJSON(embedded)
+		if err != nil {
+			t.Fatalf("RedactJSON(embedded) error: %v", err)
+		}
+		exportStr := string(gotExportEmbedded)
+		for _, leak := range []string{"synthetic_cookie_val_42", "synthetic_inline_tok_9"} {
+			if strings.Contains(exportStr, leak) {
+				t.Fatalf("RedactJSON(embedded) leaked %s in %s", leak, exportStr)
+			}
+		}
+		if !strings.Contains(exportStr, "Cookie: session=[REDACTED]") {
+			t.Fatalf("RedactJSON(embedded) missing redacted Cookie header in %s", exportStr)
+		}
+
+		// Disabled ExportRedactor remains a pass-through.
+		noop := NoopExportRedactor()
+		rawNoop := []byte(`{"api_key":"synthetic_secret_noop"}`)
+		gotNoop, err := noop.RedactJSON(rawNoop)
+		if err != nil {
+			t.Fatalf("NoopExportRedactor.RedactJSON error: %v", err)
+		}
+		if !bytes.Equal(gotNoop, rawNoop) {
+			t.Fatalf("NoopExportRedactor.RedactJSON = %q, want %q", gotNoop, rawNoop)
+		}
+	})
+}
