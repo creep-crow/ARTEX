@@ -1,11 +1,22 @@
 import type { Capability, CurrentUser } from "./auth";
 import type { TrafficDeleteMode } from "./traffic-error-state";
 
-export type CapabilitySubject = Pick<CurrentUser, "id" | "role" | "capabilities"> | null | undefined;
+export type CapabilitySubject = Pick<CurrentUser, "id" | "role" | "roleVerified" | "capabilities"> | null | undefined;
 
 function canWhenReady(user: CapabilitySubject, loading: boolean, capability: Capability): boolean {
-  if (loading || !user || !user.id || !user.capabilities) return false;
-  return user.capabilities[capability] === true;
+  if (
+    loading ||
+    !user ||
+    typeof user.id !== "string" ||
+    !user.id.trim() ||
+    user.roleVerified === false ||
+    !user.capabilities ||
+    typeof user.capabilities !== "object" ||
+    Array.isArray(user.capabilities)
+  ) {
+    return false;
+  }
+  return Object.hasOwn(user.capabilities, capability) && user.capabilities[capability] === true;
 }
 
 export interface TrafficPermissions {

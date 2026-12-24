@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/format";
@@ -111,6 +112,7 @@ export function PolicyAuditLogPanel({ defaultResourceType = "" }: { defaultResou
 }
 
 function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceType?: string }) {
+  const { canViewGovernanceAudit } = useGovernanceCapabilities();
   const [events, setEvents] = React.useState<GovernanceAuditEvent[]>([]);
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);
@@ -139,6 +141,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
   }, []);
 
   const load = React.useCallback(async () => {
+    if (!canViewGovernanceAudit) return;
     const runner = runnerRef.current;
     if (!runner) return;
 
@@ -162,11 +165,12 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
       },
       onFinish: () => setLoading(false),
     });
-  }, [page, resourceType, action, actor, resourceId, fromDate, toDate]);
+  }, [canViewGovernanceAudit, page, resourceType, action, actor, resourceId, fromDate, toDate]);
 
   React.useEffect(() => {
+    if (!canViewGovernanceAudit) return;
     void load();
-  }, [load]);
+  }, [canViewGovernanceAudit, load]);
 
   function resetFilters() {
     setResourceType(defaultResourceType);

@@ -24,6 +24,7 @@ import {
   ResolutionBadge,
   StatusBadge,
 } from "@/components/approval-summary";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -35,8 +36,11 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import {
   applyInterceptDecisionResponse,
   EMPTY_APPROVAL_REASON,
@@ -289,6 +293,8 @@ export function ApprovalDetail({
   defaultExpanded?: boolean;
   onResolved?: (status: "allowed" | "denied" | "timeout") => void;
 }) {
+  const { canDecideApprovals } = useGovernanceCapabilities();
+  const effectiveReadOnly = Boolean(readOnly) || !canDecideApprovals;
   const [detail, setDetail] = React.useState<InterceptDetail | null>(null);
   const [error, setError] = React.useState("");
   const [retry, setRetry] = React.useState(0);
@@ -417,7 +423,7 @@ export function ApprovalDetail({
               </>
             ) : null}
           </dl>
-          {!readOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
+          {!effectiveReadOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
         </div>
       </div>
       {error ? (
@@ -563,12 +569,14 @@ function ApprovalTable({
   decide,
   revision,
   label,
+  readOnly = false,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
   revision: number;
   label: string;
+  readOnly?: boolean;
 }) {
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
   const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
@@ -659,7 +667,7 @@ function ApprovalTable({
                 <TableRow className="hover:bg-transparent has-aria-expanded:bg-transparent">
                   <TableCell colSpan={columns} className="whitespace-normal p-0">
                     <section id={panelID} aria-label={`审批详情 #${row.id}`}>
-                      <ApprovalDetail row={row} busy={busy} decide={decide} revision={revision} />
+                      <ApprovalDetail row={row} busy={busy} decide={decide} revision={revision} readOnly={readOnly} />
                     </section>
                   </TableCell>
                 </TableRow>
@@ -681,6 +689,8 @@ export function ApprovalRecords({
   pollingEnabled?: boolean;
   onMutated?: () => void;
 }) {
+  const { role } = useCurrentUser();
+  const { canDecideApprovals, canExportApprovals, loaded: capabilitiesLoaded } = useGovernanceCapabilities();
   const [rows, setRows] = React.useState<InterceptApprovalRow[]>([]);
   const [pendingRows, setPendingRows] = React.useState<InterceptPending[]>([]);
   const [page, setPage] = React.useState(1);
@@ -820,7 +830,7 @@ export function ApprovalRecords({
   };
 
   const handleExport = async (format: "csv" | "json") => {
-    if (exporting) return;
+    if (!canExportApprovals || exporting) return;
     setExporting(format);
     try {
       const blob = await api.interceptExport(format, filter, taskId);
@@ -841,7 +851,7 @@ export function ApprovalRecords({
   };
 
   const decide: Decide = async (id, decision, rationale) => {
-    if (decisionLock.current) return;
+    if (!canDecideApprovals || decisionLock.current) return;
     decisionLock.current = true;
     setDeciding(true);
     try {
@@ -894,6 +904,12 @@ export function ApprovalRecords({
         </Button>
       </div>
       <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
+      {capabilitiesLoaded && !canDecideApprovals ? (
+        <PermissionNotice
+          title="审批记录只读视图"
+          description={`审批裁决与历史导出仅对审阅者 (reviewer) 和管理员 (admin) 开放，当前角色为${formatRoleLabel(role)}。`}
+        />
+      ) : null}
       <FieldGroup className="flex-row flex-wrap items-end gap-3" aria-label="审批记录筛选">
         <Field className="w-full sm:w-40">
           <FieldLabel htmlFor={`${filterID}-status`}>审批状态</FieldLabel>
@@ -1011,16 +1027,18 @@ export function ApprovalRecords({
             清除筛选
           </Button>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "csv" ? "导出中…" : "导出 CSV"}
-          </Button>
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "json" ? "导出中…" : "导出 JSON"}
-          </Button>
-        </div>
+        {canExportApprovals ? (
+          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "csv" ? "导出中…" : "导出 CSV"}
+            </Button>
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "json" ? "导出中…" : "导出 JSON"}
+            </Button>
+          </div>
+        ) : null}
       </FieldGroup>
       {error ? (
         <Alert variant="destructive">
@@ -1036,9 +1054,19 @@ export function ApprovalRecords({
         <section className="overflow-hidden rounded-xl border">
           <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
             <ShieldAlertIcon className="size-4" />
-            待处理（{pending.length}）<span className="text-muted-foreground text-xs">展开后允许或拒绝</span>
+            待处理（{pending.length}）
+            <span className="text-muted-foreground text-xs">
+              {canDecideApprovals ? "展开后允许或拒绝" : "当前角色仅可查看，不可执行审批"}
+            </span>
           </div>
-          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="待处理审批" />
+          <ApprovalTable
+            rows={pending}
+            busy={deciding}
+            decide={decide}
+            revision={revision}
+            label="待处理审批"
+            readOnly={!canDecideApprovals}
+          />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">
@@ -1068,7 +1096,14 @@ export function ApprovalRecords({
           </Empty>
         ) : null}
         {rows.length ? (
-          <ApprovalTable rows={rows} busy={deciding} decide={decide} revision={revision} label="审批记录列表" />
+          <ApprovalTable
+            rows={rows}
+            busy={deciding}
+            decide={decide}
+            revision={revision}
+            label="审批记录列表"
+            readOnly={!canDecideApprovals}
+          />
         ) : null}
         {!loading && !error ? (
           <TablePagination
