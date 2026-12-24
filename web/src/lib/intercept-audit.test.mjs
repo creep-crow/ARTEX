@@ -1,5 +1,8 @@
 import {
+  applyInterceptDecisionResponse,
+  approvalStatusLabel,
   buildInterceptFilterParams,
+  canActOnInterceptCard,
   localDateTimeToRfc3339,
   MAX_RATIONALE_LENGTH,
   resolutionTypeLabel,
@@ -60,4 +63,78 @@ test("resolutionTypeLabel and localDateTimeToRfc3339 handle known and empty valu
   assert.equal(localDateTimeToRfc3339("not-a-date"), undefined);
   const iso = localDateTimeToRfc3339("2026-07-26T08:00");
   assert.ok(iso?.endsWith("Z"));
+});
+
+test("canActOnInterceptCard blocks buttons during loading, error, finalized, and inherited states", () => {
+  const synthFixtures = [
+    { id: "SYNTH-APR-9001", status: "pending", resolution_type: "", inherited: false, canAct: true },
+    { id: "SYNTH-APR-9002", status: "allowed", resolution_type: "human_approved", inherited: true, canAct: false },
+    { id: "SYNTH-APR-9003", status: "denied", resolution_type: "human_denied", inherited: false, canAct: false },
+    { id: "SYNTH-APR-9004", status: "timeout", resolution_type: "timeout", inherited: false, canAct: false },
+    { id: "SYNTH-APR-9005", status: "pending", resolution_type: "", inherited: true, canAct: false },
+    { id: "SYNTH-APR-9006", status: "allowed", resolution_type: "auto_allowed", inherited: false, canAct: false },
+    { id: "SYNTH-APR-9007", status: "denied", resolution_type: "canceled", inherited: false, canAct: false },
+  ];
+
+  for (const fx of synthFixtures) {
+    // Loading and error must never allow decision actions.
+    assert.equal(canActOnInterceptCard("loading", fx, fx.inherited), false, `${fx.id} loading`);
+    assert.equal(canActOnInterceptCard("error", fx, fx.inherited), false, `${fx.id} error`);
+    assert.equal(canActOnInterceptCard("ready", null, fx.inherited), false, `${fx.id} null record`);
+    // Ready state allows actions only when pending and not inherited.
+    assert.equal(canActOnInterceptCard("ready", fx, fx.inherited), fx.canAct, `${fx.id} ready`);
+  }
+});
+
+test("approvalStatusLabel and resolutionTypeLabel distinguish canceled from human denial", () => {
+  // SYNTH-APR-9002: inherited human approved
+  assert.equal(approvalStatusLabel("allowed"), "已允许");
+  assert.equal(resolutionTypeLabel("human_approved"), "人工允许");
+  // SYNTH-APR-9003: human denied
+  assert.equal(approvalStatusLabel("denied"), "已拒绝");
+  assert.equal(resolutionTypeLabel("human_denied"), "人工拒绝");
+  // SYNTH-APR-9004: timeout
+  assert.equal(approvalStatusLabel("timeout"), "已超时");
+  assert.equal(resolutionTypeLabel("timeout"), "审批超时");
+  // SYNTH-APR-9007: canceled (must show both 已拒绝 and 已取消, distinct from 人工拒绝)
+  assert.equal(approvalStatusLabel("denied"), "已拒绝");
+  assert.equal(resolutionTypeLabel("canceled"), "已取消");
+  assert.notEqual(resolutionTypeLabel("canceled"), resolutionTypeLabel("human_denied"));
+});
+
+test("applyInterceptDecisionResponse populates verified decided_by, decided_by_role, and resolution_type", () => {
+  const pending = {
+    id: 9001,
+    agent_name: "worker",
+    tool_name: "Bash",
+    tool_input: { command: "echo SYNTH-APR-9001" },
+    status: "pending",
+    reason: "rule ask",
+    created_at: "2026-07-26T08:00:00Z",
+    conv_title: "Synthetic Conv",
+    conv_agent_key: "pentest",
+    rule_name: "SYNTH-APR Bash Guard",
+  };
+  const updated = applyInterceptDecisionResponse(
+    pending,
+    "allowed",
+    "Verified read-only command",
+    {
+      ok: true,
+      decision: "allowed",
+      decided_by: "reviewer-alex@example.invalid",
+      decided_by_id: "usr-synth-01",
+      decided_by_email: "reviewer-alex@example.invalid",
+      decided_by_role: "reviewer",
+      rationale: "Verified read-only command",
+      decision_justification: "Verified read-only command",
+    },
+    "2026-07-26T08:01:00Z",
+  );
+  assert.equal(updated.status, "allowed");
+  assert.equal(updated.resolution_type, "human_approved");
+  assert.equal(updated.decided_by, "reviewer-alex@example.invalid");
+  assert.equal(updated.decided_by_role, "reviewer");
+  assert.equal(updated.rule_name, "SYNTH-APR Bash Guard");
+  assert.equal(updated.decided_at, "2026-07-26T08:01:00Z");
 });
