@@ -1,4 +1,4 @@
-import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability } from "./auth.ts";
+import { auth, clearLegacyStoredToken, formatRoleLabel, hasCapability, toCurrentUser } from "./auth.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -379,6 +379,14 @@ test("fetchCurrentUser stores capability manifest and hasCapability denies by de
     assert.equal(formatRoleLabel("admin"), "管理员 (admin)");
     assert.equal(formatRoleLabel("operator"), "运维 (operator)");
     assert.equal(formatRoleLabel("reviewer"), "审阅者 (reviewer)");
+
+    // Unknown role normalized through toCurrentUser must mark roleVerified=false and fail closed in hasCapability
+    const unverifiedRoleUser = toCurrentUser(
+      /** @type {any} */ ({ id: "usr-future-1", name: "Stub", username: "stub", role: "future-role" }),
+      { "governance.approvals.decide": true },
+    );
+    assert.equal(unverifiedRoleUser.roleVerified, false);
+    assert.equal(hasCapability(unverifiedRoleUser, "governance.approvals.decide"), false);
   } finally {
     globalThis.fetch = origFetch;
     if (origMock !== undefined) process.env.NEXT_PUBLIC_MOCK = origMock;

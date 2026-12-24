@@ -6,10 +6,10 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { type GovernanceCapabilities, getGovernanceCapabilities } from "@/lib/governance-capabilities";
 
 export function useGovernanceCapabilities(): GovernanceCapabilities {
-  const { id, role, capabilities, loading } = useCurrentUser();
+  const { id, role, roleVerified, capabilities, loading } = useCurrentUser();
 
   return useMemo(
-    () => getGovernanceCapabilities({ id, role, capabilities, loading }),
-    [id, role, capabilities, loading],
+    () => getGovernanceCapabilities({ id, role, roleVerified, capabilities, loading }),
+    [id, role, roleVerified, capabilities, loading],
   );
 }

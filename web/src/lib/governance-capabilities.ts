@@ -11,7 +11,7 @@ export interface GovernanceCapabilities {
   canViewLLMProfiles: boolean;
 }
 
-export type GovernanceCapabilityUser = Partial<Pick<CurrentUser, "id" | "role" | "capabilities">> & {
+export type GovernanceCapabilityUser = Partial<Pick<CurrentUser, "id" | "role" | "roleVerified" | "capabilities">> & {
   loading?: boolean;
 };
 
@@ -65,40 +65,52 @@ function isVerifiedRole(role: unknown): role is UserRole {
   return role === "admin" || role === "reviewer" || role === "operator";
 }
 
-function allowWithManifest(roleAllowed: boolean, capabilities: CapabilityMap | undefined, key: string): boolean {
-  if (!roleAllowed) return false;
-  if (capabilities && typeof capabilities[key] === "boolean") {
-    return capabilities[key];
-  }
-  return true;
+function isCapabilityMap(value: unknown): value is CapabilityMap {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasManifestGrant(capabilities: CapabilityMap, key: string): boolean {
+  return Object.hasOwn(capabilities, key) && capabilities[key] === true;
 }
 
 /**
  * Resolves governance UI capabilities for the current user.
  *
  * Fails closed whenever the user profile is absent, still loading, has an empty
- * `id` (e.g. `EMPTY_USER` before `/api/auth/me` resolves), or carries an
- * unrecognized role.
+ * `id` (e.g. `EMPTY_USER` before `/api/auth/me` resolves), carries an
+ * unrecognized/unverified role (including `toCurrentUser` fallback with
+ * `roleVerified === false`), or lacks a server capability manifest. Any grant
+ * omitted from `user.capabilities` stays disabled, matching `hasCapability`.
  */
 export function getGovernanceCapabilities(user: GovernanceCapabilityUser | null | undefined): GovernanceCapabilities {
   if (!user || user.loading === true) {
     return EMPTY_GOVERNANCE_CAPABILITIES;
   }
   const id = typeof user.id === "string" ? user.id.trim() : "";
-  if (!id || !isVerifiedRole(user.role)) {
+  if (!id || user.roleVerified === false || !isVerifiedRole(user.role)) {
+    return EMPTY_GOVERNANCE_CAPABILITIES;
+  }
+  if (!isCapabilityMap(user.capabilities)) {
     return EMPTY_GOVERNANCE_CAPABILITIES;
   }
 
   const base = GOVERNANCE_ROLE_CAPABILITY_MATRIX[user.role];
   const manifest = user.capabilities;
 
+  const canDecideApprovals = base.canDecideApprovals && hasManifestGrant(manifest, "governance.approvals.decide");
+  const canViewGovernanceAudit = base.canViewGovernanceAudit && hasManifestGrant(manifest, "governance.audit.read");
+  const canExportApprovals = base.canExportApprovals && canDecideApprovals && canViewGovernanceAudit;
+  const canManageGlobalRules = base.canManageGlobalRules && hasManifestGrant(manifest, "governance.rules.write");
+  const canManageJudgeConfig = base.canManageJudgeConfig && hasManifestGrant(manifest, "governance.rules.write");
+  const canViewLLMProfiles = base.canViewLLMProfiles && hasManifestGrant(manifest, "tasks.write");
+
   return {
     loaded: true,
-    canDecideApprovals: allowWithManifest(base.canDecideApprovals, manifest, "governance.approvals.decide"),
-    canExportApprovals: base.canExportApprovals,
-    canViewGovernanceAudit: allowWithManifest(base.canViewGovernanceAudit, manifest, "governance.audit.read"),
-    canManageGlobalRules: allowWithManifest(base.canManageGlobalRules, manifest, "governance.rules.write"),
-    canManageJudgeConfig: base.canManageJudgeConfig,
-    canViewLLMProfiles: base.canViewLLMProfiles,
+    canDecideApprovals,
+    canExportApprovals,
+    canViewGovernanceAudit,
+    canManageGlobalRules,
+    canManageJudgeConfig,
+    canViewLLMProfiles,
   };
 }
