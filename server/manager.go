@@ -1295,11 +1295,27 @@ func marshalControlAuditSnapshot(v any) (json.RawMessage, error) {
 	return json.RawMessage(b), nil
 }
 
-func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
-	return m.ApplyTaskAdmissionAudited(context.Background(), id, expectedStatus, status, queued, mode, preservePosition, nil, "", nil)
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedStatus, status string, queued bool, mode string, preservePosition bool, audit *pgdb.GovernanceAuditInput, auditAction string, extraMeta map[string]any) error {
+type taskControlSnapshot struct {
+	status    string
+	paused    bool
+	queued    bool
+	queueMode string
+}
+
+func (m *Manager) applyTaskControlAudited(
+	ctx context.Context,
+	id string,
+	audit *pgdb.GovernanceAuditInput,
+	auditAction string,
+	extraMeta map[string]any,
+	notFoundMsg string,
+	mutate func(ctx context.Context, q rowQuerier, taskID int64, before taskControlSnapshot) (taskControlSnapshot, error),
+	updateMem func(state *taskLifecycleState),
+) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1309,6 +1325,96 @@ func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedSta
 	if err != nil {
 		return err
 	}
+
+	if audit == nil {
+		_, err = mutate(ctx, m.pg, n, taskControlSnapshot{})
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New(notFoundMsg)
+		}
+		if err != nil {
+			return err
+		}
+	} else {
+		tx, err := m.pg.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+
+		var before taskControlSnapshot
+		err = tx.QueryRowContext(ctx, `SELECT status, paused, queued, COALESCE(queue_mode,'')
+			FROM tasks
+			WHERE id=$1 AND deleted_at IS NULL
+			FOR UPDATE`, n).Scan(&before.status, &before.paused, &before.queued, &before.queueMode)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New(notFoundMsg)
+		}
+		if err != nil {
+			return err
+		}
+
+		after, err := mutate(ctx, tx, n, before)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New(notFoundMsg)
+		}
+		if err != nil {
+			return err
+		}
+
+		beforeSnap, err := marshalControlAuditSnapshot(map[string]any{
+			"task_id":    id,
+			"status":     before.status,
+			"paused":     before.paused,
+			"queued":     before.queued,
+			"queue_mode": before.queueMode,
+		})
+		if err != nil {
+			return err
+		}
+		afterMap := map[string]any{
+			"task_id":    id,
+			"status":     after.status,
+			"paused":     after.paused,
+			"queued":     after.queued,
+			"queue_mode": after.queueMode,
+		}
+		for k, v := range extraMeta {
+			afterMap[k] = v
+		}
+		afterSnap, err := marshalControlAuditSnapshot(afterMap)
+		if err != nil {
+			return err
+		}
+		if _, err := m.pg.InsertGovernanceAuditEventTx(ctx, tx, pgdb.GovernanceAuditEvent{
+			ResourceType:   "task",
+			ResourceID:     id,
+			Action:         auditAction,
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         audit.Reason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		}); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(updateMem)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued bool, mode string, preservePosition bool) error {
+	return m.ApplyTaskAdmissionAudited(context.Background(), id, expectedStatus, status, queued, mode, preservePosition, nil, "", nil)
+}
+
+func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedStatus, status string, queued bool, mode string, preservePosition bool, audit *pgdb.GovernanceAuditInput, auditAction string, extraMeta map[string]any) error {
 	if queued {
 		if mode != "bootstrap" && mode != "resume" {
 			return fmt.Errorf("invalid queue mode %q", mode)
@@ -1348,92 +1454,27 @@ func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedSta
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
 	RETURNING queued_at, queue_mode, completed_at, first_run_at, deadline_at`
 
-	if audit == nil {
-		err = m.pg.QueryRowContext(ctx, updateSQL, n, status, queued, mode, preservePosition, expectedStatus).
-			Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		tx, err := m.pg.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback() //nolint:errcheck
-
-		var beforeStatus, beforeQueueMode string
-		var beforePaused, beforeQueued bool
-		err = tx.QueryRowContext(ctx, `SELECT status, paused, queued, COALESCE(queue_mode,'')
-			FROM tasks
-			WHERE id=$1 AND deleted_at IS NULL
-			FOR UPDATE`, n).Scan(&beforeStatus, &beforePaused, &beforeQueued, &beforeQueueMode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
-		}
-		if err != nil {
-			return err
-		}
-
-		err = tx.QueryRowContext(ctx, updateSQL, n, status, queued, mode, preservePosition, expectedStatus).
-			Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
-		}
-		if err != nil {
-			return err
-		}
-
-		beforeSnap, err := marshalControlAuditSnapshot(map[string]any{
-			"task_id":    id,
-			"status":     beforeStatus,
-			"paused":     beforePaused,
-			"queued":     beforeQueued,
-			"queue_mode": beforeQueueMode,
-		})
-		if err != nil {
-			return err
-		}
-		afterMap := map[string]any{
-			"task_id":    id,
-			"status":     status,
-			"paused":     false,
-			"queued":     queued,
-			"queue_mode": committedMode,
-		}
-		for k, v := range extraMeta {
-			afterMap[k] = v
-		}
-		afterSnap, err := marshalControlAuditSnapshot(afterMap)
-		if err != nil {
-			return err
-		}
-		action := auditAction
-		if action == "" {
-			action = "task.resumed"
-		}
-		if _, err := m.pg.InsertGovernanceAuditEventTx(ctx, tx, pgdb.GovernanceAuditEvent{
-			ResourceType:   "task",
-			ResourceID:     id,
-			Action:         action,
-			Actor:          audit.Actor,
-			ActorRole:      audit.ActorRole,
-			Reason:         audit.Reason,
-			BeforeSnapshot: beforeSnap,
-			AfterSnapshot:  afterSnap,
-		}); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
+	action := auditAction
+	if action == "" {
+		action = "task.resumed"
 	}
+	notFoundMsg := fmt.Sprintf("task %s lifecycle changed before admission (expected status %q)", id, expectedStatus)
 
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
+	return m.applyTaskControlAudited(ctx, id, audit, action, extraMeta, notFoundMsg,
+		func(ctx context.Context, q rowQuerier, taskID int64, _ taskControlSnapshot) (taskControlSnapshot, error) {
+			err := q.QueryRowContext(ctx, updateSQL, taskID, status, queued, mode, preservePosition, expectedStatus).
+				Scan(&queuedAt, &committedMode, &completedAt, &firstRunAt, &deadlineAt)
+			if err != nil {
+				return taskControlSnapshot{}, err
+			}
+			return taskControlSnapshot{
+				status:    status,
+				paused:    false,
+				queued:    queued,
+				queueMode: committedMode,
+			}, nil
+		},
+		func(state *taskLifecycleState) {
 			state.Status = status
 			state.Paused = false
 			state.Queued = queued
@@ -1454,10 +1495,8 @@ func (m *Manager) ApplyTaskAdmissionAudited(ctx context.Context, id, expectedSta
 			if deadlineAt.Valid {
 				state.DeadlineAt = deadlineAt.Time.Unix()
 			}
-		})
-	}
-	m.mu.Unlock()
-	return nil
+		},
+	)
 }
 
 // ApplyTaskPause atomically removes a task from the admission queue and records
@@ -1472,15 +1511,6 @@ func (m *Manager) ApplyTaskPause(id string) error {
 // attributed governance_audit_events row inside the same SQL transaction
 // (fail-closed). In-memory lifecycle state is updated only after commit.
 func (m *Manager) ApplyTaskPauseAudited(ctx context.Context, id string, audit *pgdb.GovernanceAuditInput, extraMeta map[string]any) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
 	var mode string
 	const pauseSQL = `UPDATE tasks
 		SET paused=true, queued=false, queued_at=NULL
@@ -1488,94 +1518,27 @@ func (m *Manager) ApplyTaskPauseAudited(ctx context.Context, id string, audit *p
 		  AND status NOT IN ('done','failed','timeout')
 		RETURNING COALESCE(queue_mode,'')`
 
-	if audit == nil {
-		err = m.pg.QueryRowContext(ctx, pauseSQL, n).Scan(&mode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s is unavailable for pause", id)
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		tx, err := m.pg.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback() //nolint:errcheck
+	notFoundMsg := fmt.Sprintf("task %s is unavailable for pause", id)
 
-		var beforeStatus, beforeQueueMode string
-		var beforePaused, beforeQueued bool
-		err = tx.QueryRowContext(ctx, `SELECT status, paused, queued, COALESCE(queue_mode,'')
-			FROM tasks
-			WHERE id=$1 AND deleted_at IS NULL
-			FOR UPDATE`, n).Scan(&beforeStatus, &beforePaused, &beforeQueued, &beforeQueueMode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s is unavailable for pause", id)
-		}
-		if err != nil {
-			return err
-		}
-
-		err = tx.QueryRowContext(ctx, pauseSQL, n).Scan(&mode)
-		if errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("task %s is unavailable for pause", id)
-		}
-		if err != nil {
-			return err
-		}
-
-		beforeSnap, err := marshalControlAuditSnapshot(map[string]any{
-			"task_id":    id,
-			"status":     beforeStatus,
-			"paused":     beforePaused,
-			"queued":     beforeQueued,
-			"queue_mode": beforeQueueMode,
-		})
-		if err != nil {
-			return err
-		}
-		afterMap := map[string]any{
-			"task_id":    id,
-			"status":     beforeStatus,
-			"paused":     true,
-			"queued":     false,
-			"queue_mode": mode,
-		}
-		for k, v := range extraMeta {
-			afterMap[k] = v
-		}
-		afterSnap, err := marshalControlAuditSnapshot(afterMap)
-		if err != nil {
-			return err
-		}
-		if _, err := m.pg.InsertGovernanceAuditEventTx(ctx, tx, pgdb.GovernanceAuditEvent{
-			ResourceType:   "task",
-			ResourceID:     id,
-			Action:         "task.paused",
-			Actor:          audit.Actor,
-			ActorRole:      audit.ActorRole,
-			Reason:         audit.Reason,
-			BeforeSnapshot: beforeSnap,
-			AfterSnapshot:  afterSnap,
-		}); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-	}
-
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
+	return m.applyTaskControlAudited(ctx, id, audit, "task.paused", extraMeta, notFoundMsg,
+		func(ctx context.Context, q rowQuerier, taskID int64, before taskControlSnapshot) (taskControlSnapshot, error) {
+			if err := q.QueryRowContext(ctx, pauseSQL, taskID).Scan(&mode); err != nil {
+				return taskControlSnapshot{}, err
+			}
+			return taskControlSnapshot{
+				status:    before.status,
+				paused:    true,
+				queued:    false,
+				queueMode: mode,
+			}, nil
+		},
+		func(state *taskLifecycleState) {
 			state.Paused = true
 			state.Queued = false
 			state.QueuedAt = 0
 			state.QueueMode = mode
-		})
-	}
-	m.mu.Unlock()
-	return nil
+		},
+	)
 }
 
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
