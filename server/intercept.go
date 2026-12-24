@@ -267,7 +267,9 @@ func redactInterceptApprovalRow(red *redact.Redactor, r *db.InterceptApprovalRow
 
 // redactInterceptRecord redacts either a *db.InterceptPending or an enriched
 // *db.InterceptApprovalRow (including added display fields such as rule_name,
-// conv_title, conv_agent_key, and rule_revocation_reason).
+// conv_title, conv_agent_key, and rule_revocation_reason). Supporting both
+// concrete types keeps interceptGetOne compatible with enriched
+// GetInterceptPending rows.
 func redactInterceptRecord(red *redact.Redactor, rec any) {
 	switch v := rec.(type) {
 	case *db.InterceptApprovalRow:
@@ -296,6 +298,7 @@ func redactInterceptAudit(red *redact.Redactor, a *db.InterceptAudit) {
 	a.Output = red.Redact(a.Output)
 	a.RuleName = red.Redact(a.RuleName)
 	a.ConvTitle = red.Redact(a.ConvTitle)
+	a.ConvAgentKey = red.Redact(a.ConvAgentKey)
 }
 
 func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
@@ -313,7 +316,6 @@ func utcSecondPtr(t *time.Time) *time.Time {
 	u := t.UTC().Truncate(time.Second)
 	return &u
 }
-
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -353,7 +355,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	redactInterceptRecord(s.redactor(), p)
+	redactInterceptApprovalRow(s.redactor(), p)
 	writeJSON(w, 200, p)
 }
 
@@ -580,6 +582,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	redactedRationale := s.redactor().Redact(rationale)
 	writeJSON(w, 200, map[string]any{
 		"ok":                     true,
 		"decision":               req.Decision,
@@ -587,8 +590,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		"decided_by_id":          actor.ID,
 		"decided_by_email":       actor.Email,
 		"decided_by_role":        actor.Role,
-		"rationale":              rationale,
-		"decision_justification": rationale,
+		"rationale":              redactedRationale,
+		"decision_justification": redactedRationale,
 	})
 }
 

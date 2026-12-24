@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/redact"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
@@ -918,7 +919,11 @@ func marshalAuditDetail(detail any) (json.RawMessage, error) {
 	if len(b) == 0 || string(b) == "null" {
 		return json.RawMessage("{}"), nil
 	}
-	return json.RawMessage(b), nil
+	redacted, err := redact.Default().RedactJSON(b)
+	if err != nil {
+		return json.RawMessage(b), nil
+	}
+	return json.RawMessage(redacted), nil
 }
 
 func (d *DB) recordGovernanceAuditTx(tx *sql.Tx, entry GovernanceAuditLogInput) error {

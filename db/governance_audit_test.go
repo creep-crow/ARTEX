@@ -1050,3 +1050,92 @@ func TestTaskInterceptRuleAuditedLifecycleAndRollback(t *testing.T) {
 		t.Fatal("expected DELETE on governance_audit_events to fail via append-only trigger")
 	}
 }
+
+func TestGovernanceAuditRedactsInterceptRuleSnapshotsAndReason(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+
+	auditCreate := GovernanceAuditInput{
+		Actor:     "admin-synth@example.invalid",
+		ActorRole: "admin",
+		Reason:    "create SYNTH-RULE-7001 with Bearer PRIVATE_SAMPLE_TOKEN_0001",
+	}
+	patternWithSecret := `^curl\s+.*api_key=SYNTHETIC_PRIVATE_PLACEHOLDER$`
+	msgWithSecret := "Blocked credential leak Bearer PRIVATE_SAMPLE_TOKEN_0001"
+	rule, err := d.CreateInterceptRuleAudited(
+		ctx, "SYNTH-RULE-7001", "tool_input", "regex", patternWithSecret,
+		"ask", msgWithSecret, 50, true, false, 0, "deny", auditCreate,
+	)
+	if err != nil {
+		t.Fatalf("CreateInterceptRuleAudited: %v", err)
+	}
+	// Live rule row must remain untouched for operational matching.
+	if rule.Pattern != patternWithSecret || rule.Message != msgWithSecret {
+		t.Fatalf("live rule unexpectedly modified: pattern=%q message=%q", rule.Pattern, rule.Message)
+	}
+
+	auditUpdate := GovernanceAuditInput{
+		Actor:     "admin-synth@example.invalid",
+		ActorRole: "admin",
+		Reason:    "update rule password=SYNTHETIC_PRIVATE_PLACEHOLDER",
+	}
+	updated, err := d.UpdateInterceptRuleAudited(
+		ctx, rule.ID, "SYNTH-RULE-7001", "tool_input", "regex", `^curl\s+.*Authorization:\s+Bearer PRIVATE_SAMPLE_TOKEN_0001$`,
+		"deny", "Updated message api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", 60, true, false, 0, "deny", auditUpdate,
+	)
+	if err != nil {
+		t.Fatalf("UpdateInterceptRuleAudited: %v", err)
+	}
+
+	auditRevoke := GovernanceAuditInput{
+		Actor:     "admin-synth@example.invalid",
+		ActorRole: "admin",
+		Reason:    "revoke SYNTH-RULE-7001 Bearer PRIVATE_SAMPLE_TOKEN_0001",
+	}
+	if _, err := d.RevokeInterceptRuleAudited(ctx, updated.ID, auditRevoke); err != nil {
+		t.Fatalf("RevokeInterceptRuleAudited: %v", err)
+	}
+
+	events, total, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "intercept_rule",
+		ResourceID:   fmt.Sprintf("%d", rule.ID),
+	})
+	if err != nil {
+		t.Fatalf("ListGovernanceAuditEvents: %v", err)
+	}
+	if total != 3 || len(events) != 3 {
+		t.Fatalf("expected 3 audit events, got total=%d len=%d", total, len(events))
+	}
+
+	for _, ev := range events {
+		if strings.Contains(ev.Reason, "PRIVATE_SAMPLE_TOKEN_0001") || strings.Contains(ev.Reason, "SYNTHETIC_PRIVATE_PLACEHOLDER") {
+			t.Errorf("audit event %s leaked secret in reason: %q", ev.Action, ev.Reason)
+		}
+		if !strings.Contains(ev.Reason, RedactedValue) {
+			t.Errorf("audit event %s expected %q in reason, got %q", ev.Action, RedactedValue, ev.Reason)
+		}
+		for label, snap := range map[string]json.RawMessage{"before": ev.BeforeSnapshot, "after": ev.AfterSnapshot} {
+			if len(snap) == 0 {
+				continue
+			}
+			if !json.Valid(snap) {
+				t.Errorf("audit event %s %s snapshot is invalid JSON", ev.Action, label)
+			}
+			s := string(snap)
+			if strings.Contains(s, "PRIVATE_SAMPLE_TOKEN_0001") || strings.Contains(s, "SYNTHETIC_PRIVATE_PLACEHOLDER") {
+				t.Errorf("audit event %s %s snapshot leaked secret: %s", ev.Action, label, s)
+			}
+			if !strings.Contains(s, RedactedValue) {
+				t.Errorf("audit event %s %s snapshot missing %q", ev.Action, label, RedactedValue)
+			}
+			// Non-secret regex syntax in pattern must be preserved.
+			var parsed InterceptRule
+			if err := json.Unmarshal(snap, &parsed); err != nil {
+				t.Errorf("unmarshal %s %s snapshot: %v", ev.Action, label, err)
+			}
+			if !strings.HasPrefix(parsed.Pattern, `^curl\s+`) {
+				t.Errorf("non-secret regex syntax lost in %s %s snapshot pattern: %q", ev.Action, label, parsed.Pattern)
+			}
+		}
+	}
+}

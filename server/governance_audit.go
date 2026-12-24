@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,59 +22,18 @@ func (s *Server) redactor() *redact.Redactor {
 }
 
 func redactRawJSON(red *redact.Redactor, raw json.RawMessage) json.RawMessage {
-	if len(bytes.TrimSpace(raw)) == 0 {
+	if len(raw) == 0 {
 		return raw
 	}
 	if red == nil {
 		red = redact.Default()
 	}
-	var val any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&val); err != nil {
-		return raw
-	}
-	redacted, changed := redactJSONValue(red, val)
-	if !changed {
-		return raw
-	}
-	out, err := json.Marshal(redacted)
+	out, err := red.RedactJSON(raw)
 	if err != nil {
 		return raw
 	}
 	return json.RawMessage(out)
 }
-
-func redactJSONValue(red *redact.Redactor, v any) (any, bool) {
-	switch typed := v.(type) {
-	case string:
-		out := red.Redact(typed)
-		return out, out != typed
-	case []any:
-		changed := false
-		for i, item := range typed {
-			next, c := redactJSONValue(red, item)
-			if c {
-				typed[i] = next
-				changed = true
-			}
-		}
-		return typed, changed
-	case map[string]any:
-		changed := false
-		for k, item := range typed {
-			next, c := redactJSONValue(red, item)
-			if c {
-				typed[k] = next
-				changed = true
-			}
-		}
-		return typed, changed
-	default:
-		return v, false
-	}
-}
-
 func (s *Server) auditInput(r *http.Request, bodyReason string) db.GovernanceAuditInput {
 	var actorLabel, actorRole string
 	if actor, ok := actorFromContext(r.Context()); ok {
@@ -227,6 +185,12 @@ func (s *Server) governanceListAuditEvents(w http.ResponseWriter, r *http.Reques
 	}
 	if events == nil {
 		events = []db.GovernanceAuditEvent{}
+	}
+	red := s.redactor()
+	for i := range events {
+		events[i].Reason = red.Redact(events[i].Reason)
+		events[i].BeforeSnapshot = redactRawJSON(red, events[i].BeforeSnapshot)
+		events[i].AfterSnapshot = redactRawJSON(red, events[i].AfterSnapshot)
 	}
 	writeJSON(w, 200, map[string]any{
 		"events":        events,
