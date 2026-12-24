@@ -222,8 +222,8 @@ func TestSettingsProxyMaskingAndWebSearchTest(t *testing.T) {
 	origGlobal := m.GlobalProxy()
 	origOn, origBackend, origBrave, origTavily, origWSProxy := m.WebSearch()
 	t.Cleanup(func() {
-		_ = m.SetGlobalProxy(origGlobal)
-		_ = m.SetWebSearch(origOn, origBackend, &origBrave, &origTavily, &origWSProxy)
+		_ = testSetGlobalProxy(m, origGlobal)
+		_ = testSetWebSearch(m, origOn, origBackend, &origBrave, &origTavily, &origWSProxy)
 	})
 
 	var (

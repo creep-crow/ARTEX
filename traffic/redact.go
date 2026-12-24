@@ -367,29 +367,34 @@ func redactBodyReliable(mimeType string, body []byte) ([]byte, string) {
 	return []byte(RedactTextPatterns(string(body))), ""
 }
 
-func redactJSONBody(body []byte) ([]byte, bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
+func redactJSONDocument(raw []byte, redactString func(string) string) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var parsed any
 	if err := dec.Decode(&parsed); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("parse JSON for redaction: %w", err)
 	}
 	// Ensure there is no trailing non-JSON data or extra JSON documents.
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, false
+		return nil, fmt.Errorf("trailing data in JSON for redaction")
 	}
-	redacted, changed := redactJSONValue(parsed)
+	redacted, changed := redactJSONValue(parsed, redactString)
 	if !changed {
-		return body, true
+		return raw, nil
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(redacted); err != nil {
-		return nil, false
+		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func redactJSONBody(body []byte) ([]byte, bool) {
+	redacted, err := redactJSONDocument(body, redactStringValue)
+	return redacted, err == nil
 }
 
 func isNumericTokenCounterKey(name string) bool {
@@ -399,7 +404,7 @@ func isNumericTokenCounterKey(name string) bool {
 		strings.HasSuffix(norm, "tokensused")
 }
 
-func redactJSONValue(v any) (any, bool) {
+func redactJSONValue(v any, redactString func(string) string) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
 		changed := false
@@ -418,7 +423,7 @@ func redactJSONValue(v any) (any, bool) {
 				}
 				continue
 			}
-			nv, c := redactJSONValue(val)
+			nv, c := redactJSONValue(val, redactString)
 			if c {
 				x[k] = nv
 				changed = true
@@ -428,7 +433,7 @@ func redactJSONValue(v any) (any, bool) {
 	case []any:
 		changed := false
 		for i, elem := range x {
-			nv, c := redactJSONValue(elem)
+			nv, c := redactJSONValue(elem, redactString)
 			if c {
 				x[i] = nv
 				changed = true
@@ -436,7 +441,10 @@ func redactJSONValue(v any) (any, bool) {
 		}
 		return x, changed
 	case string:
-		nv := redactStringValue(x)
+		if redactString == nil {
+			return v, false
+		}
+		nv := redactString(x)
 		return nv, nv != x
 	default:
 		return v, false

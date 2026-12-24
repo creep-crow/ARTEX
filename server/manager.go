@@ -322,17 +322,6 @@ func (m *Manager) ConcurrencyLimit() (enabled bool, limit int) {
 	return true, limit
 }
 
-// SetConcurrency persists the running-task concurrency cap. limit<1 is clamped to 1.
-func (m *Manager) SetConcurrency(enabled bool, limit int) error {
-	if limit < 1 {
-		limit = defaultConcurrencyLimit
-	}
-	if err := m.pg.SetSetting(settingConcurrencyLimit, strconv.Itoa(limit)); err != nil {
-		return err
-	}
-	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
-}
-
 // Workers returns the configured concurrent work-agent count (default 3). Read
 // per-task at engine.Run, so a change applies to tasks started afterwards.
 func (m *Manager) Workers() int {
@@ -346,17 +335,6 @@ func (m *Manager) Workers() int {
 	}
 	return n
 }
-
-// SetWorkers persists the concurrent work-agent count. Values <=0 are rejected.
-func (m *Manager) SetWorkers(n int) error {
-	if n <= 0 {
-		return fmt.Errorf("workers 必须 >0")
-	}
-	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
-}
-
-// Enrich returns the asset auto-completion engine (may be nil if init failed).
-func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
@@ -498,16 +476,6 @@ func (m *Manager) TrafficEnabled() bool {
 	return m.trafficOn
 }
 
-// SetTrafficEnabled persists and applies the traffic-capture toggle. Callers must
-// rebuild the agents (applyLLM) afterwards so the new proxy/tools/prompt take hold.
-func (m *Manager) SetTrafficEnabled(on bool) error {
-	if err := m.pg.SetBool(settingTrafficCapture, on); err != nil {
-		return err
-	}
-	m.applyTrafficEnabled(on)
-	return nil
-}
-
 func (m *Manager) applyTrafficEnabled(on bool) {
 	m.mu.Lock()
 	m.trafficOn = on
@@ -526,16 +494,6 @@ func (m *Manager) LLMRecordEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.llmRecOn
-}
-
-// SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at
-// once — no applyLLM needed, since the recorder reads the flag on every call.
-func (m *Manager) SetLLMRecordEnabled(on bool) error {
-	if err := m.pg.SetBool(settingLLMRecord, on); err != nil {
-		return err
-	}
-	m.applyLLMRecordEnabled(on)
-	return nil
 }
 
 func (m *Manager) applyLLMRecordEnabled(on bool) {
@@ -562,20 +520,6 @@ func (m *Manager) LLMRecordRedactPatterns() string {
 	return m.llmRedactP
 }
 
-// SetLLMRecordRedactPatterns validates, persists, and activates custom regex
-// redaction patterns. Invalid regexes are rejected without modifying state.
-func (m *Manager) SetLLMRecordRedactPatterns(raw string) error {
-	r, err := redact.New(redact.ParsePatterns(raw))
-	if err != nil {
-		return err
-	}
-	if err := m.pg.SetSetting(settingLLMRecordRedactPatterns, raw); err != nil {
-		return err
-	}
-	m.applyLLMRecordRedactPatterns(r, raw)
-	return nil
-}
-
 func (m *Manager) applyLLMRecordRedactPatterns(r *redact.Redactor, raw string) {
 	m.mu.Lock()
 	m.llmRedactor = r
@@ -593,18 +537,6 @@ func (m *Manager) LLMRecordMaxCaptureBytes() int {
 	return m.llmCapBytes
 }
 
-// SetLLMRecordMaxCaptureBytes validates, persists, and applies the wire capture cap.
-func (m *Manager) SetLLMRecordMaxCaptureBytes(limit int) error {
-	if limit < minLLMRecordMaxCaptureBytes {
-		return fmt.Errorf("llm_record_max_capture_bytes 必须 >= %d", minLLMRecordMaxCaptureBytes)
-	}
-	if err := m.pg.SetSetting(settingLLMRecordMaxCaptureBytes, strconv.Itoa(limit)); err != nil {
-		return err
-	}
-	m.applyLLMRecordMaxCaptureBytes(limit)
-	return nil
-}
-
 func (m *Manager) applyLLMRecordMaxCaptureBytes(limit int) {
 	m.mu.Lock()
 	m.llmCapBytes = limit
@@ -618,12 +550,6 @@ func (m *Manager) ArchiveIncludeLLMRecords() bool {
 		return false
 	}
 	return m.pg.GetBool(settingArchiveIncludeLLMRecords, false)
-}
-
-// SetArchiveIncludeLLMRecords persists the opt-in toggle for including redacted
-// llm_records in task archives.
-func (m *Manager) SetArchiveIncludeLLMRecords(on bool) error {
-	return m.pg.SetBool(settingArchiveIncludeLLMRecords, on)
 }
 
 // ApprovalDecisionRevocationMode returns the active PQ-4 policy gate mode.
@@ -723,15 +649,6 @@ func (m *Manager) RetentionPolicyValidated() (pgdb.RetentionPolicy, error) {
 	return policy, nil
 }
 
-// SetRetentionDays persists a validated TTL (in days; 0 disables pruning) for
-// one retention setting key.
-func (m *Manager) SetRetentionDays(key string, days int) error {
-	if err := pgdb.ValidateRetentionDays(days); err != nil {
-		return fmt.Errorf("%s 需在 0 到 %d 天之间", key, pgdb.MaxRetentionDays)
-	}
-	return m.pg.SetSetting(key, strconv.Itoa(days))
-}
-
 // RetentionPruneIntervalMinutes returns the background pruning cadence in minutes.
 func (m *Manager) RetentionPruneIntervalMinutes() int {
 	if m.pg == nil {
@@ -748,25 +665,11 @@ func (m *Manager) RetentionPruneIntervalMinutes() int {
 	return n
 }
 
-// SetRetentionPruneIntervalMinutes persists the pruning cadence (1..1440 min).
-func (m *Manager) SetRetentionPruneIntervalMinutes(mins int) error {
-	if mins < 1 || mins > 24*60 {
-		return fmt.Errorf("retention_prune_interval_minutes 需在 1 到 1440 分钟之间")
-	}
-	return m.pg.SetSetting(settingRetentionPruneInterval, strconv.Itoa(mins))
-}
-
 // NoaCompactionEnabled reports whether the experimental noa context-compression
 // mechanism is on (默认关；settings.noa_compaction). Read per agent run via the
 // injected resolver, so a toggle takes effect on the next run without rebuild.
 func (m *Manager) NoaCompactionEnabled() bool {
 	return m.pg.GetBool(settingNoaCompaction, false)
-}
-
-// SetNoaCompaction persists the noa toggle. Effective on the next agent run —
-// the resolver reads it per run, so no rebuild is needed.
-func (m *Manager) SetNoaCompaction(on bool) error {
-	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
 // LLMPoolEnabled reports whether LLM failover ("轮询") is on (默认关；
@@ -779,10 +682,6 @@ func (m *Manager) LLMPoolEnabled() bool {
 	return m.pg.GetBool(settingLLMPoolOn, false)
 }
 
-// SetLLMPoolEnabled persists the failover toggle. Callers rebuild agents
-// (applyLLM) afterwards so it takes effect.
-func (m *Manager) SetLLMPoolEnabled(on bool) error { return m.pg.SetBool(settingLLMPoolOn, on) }
-
 // LLMPoolBindFallback reports whether an agent/task that is BOUND to a specific
 // profile still falls back to the chain when that profile fails (默认关：绑定即
 // 独占，失败即失败). Only meaningful while LLMPoolEnabled.
@@ -791,12 +690,6 @@ func (m *Manager) LLMPoolBindFallback() bool {
 		return false
 	}
 	return m.pg.GetBool(settingLLMPoolBindFallback, false)
-}
-
-// SetLLMPoolBindFallback persists the bound-profile fallback toggle. Callers
-// rebuild agents (applyLLM) afterwards.
-func (m *Manager) SetLLMPoolBindFallback(on bool) error {
-	return m.pg.SetBool(settingLLMPoolBindFallback, on)
 }
 
 // WebSearch returns the current web-search config: whether it is enabled, the
@@ -843,40 +736,6 @@ func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
 		return "", "", ""
 	}
 	return p.BaseURL, p.APIKey, p.Model
-}
-
-// SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
-// proxy are each left untouched when nil (so toggling the switch doesn't wipe a saved
-// key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
-// afterwards so the settings take effect.
-func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
-	backend = strings.TrimSpace(backend)
-	if backend == "" {
-		backend = defaultWebSearchBackend
-	}
-	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
-		return err
-	}
-	if err := m.pg.SetSetting(settingWebSearchBackend, backend); err != nil {
-		return err
-	}
-	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
-			return err
-		}
-	}
-	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
-			return err
-		}
-	}
-	if proxy != nil {
-		if err := m.pg.SetSetting(settingWebSearchProxy, strings.TrimSpace(*proxy)); err != nil {
-			return err
-		}
-	}
-	m.applyWebSearch(on, backend, braveKey, tavilyKey, proxy)
-	return nil
 }
 
 func (m *Manager) applyWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) {
@@ -1061,23 +920,6 @@ func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
-}
-
-// SetGlobalProxy validates, persists and applies the global egress proxy
-// (http/https/socks5, optional user:pass; empty = direct). It updates the MITM's
-// upstream immediately; callers must rebuild agents (applyLLM) afterwards so the
-// capture-off path (bash env / WebFetch) picks up the change too.
-func (m *Manager) SetGlobalProxy(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw != "" {
-		if _, err := traffic.ValidateProxyURL(raw); err != nil {
-			return err
-		}
-	}
-	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
-		return err
-	}
-	return m.applyGlobalProxy(raw)
 }
 
 func (m *Manager) applyGlobalProxy(raw string) error {
@@ -1596,32 +1438,6 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 			state.QueuedAt = queuedAt.UnixNano()
 			state.Queued = true
 			state.QueueMode = committedMode
-		})
-	}
-	m.mu.Unlock()
-	return nil
-}
-
-// DequeueTask removes the concurrency hold. clearMode=false is used when a user
-// pauses a queued task so a later resume still knows whether bootstrap is needed.
-func (m *Manager) DequeueTask(id string, clearMode bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.Dequeue(n, clearMode); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Queued = false
-			state.QueuedAt = 0
-			if clearMode {
-				state.QueueMode = ""
-			}
 		})
 	}
 	m.mu.Unlock()

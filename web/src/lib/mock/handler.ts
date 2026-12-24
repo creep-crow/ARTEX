@@ -3728,7 +3728,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     row.decided_at = new Date().toISOString();
     row.resolution_type = resolutionType;
     row.decided_by = "ARTEX";
+    row.decided_by_role = "admin";
     row.rationale = rationale;
+    row.decision_justification = rationale;
     const detail = mockInterceptDetails[id];
     if (detail) {
       detail.effective_action = b.decision === "allowed" ? "allow" : "deny";
@@ -3739,15 +3741,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
       detail.output = b.decision === "allowed" ? "演示模式未执行工具。" : "";
     }
-    return { ok: true };
+    return {
+      ok: true,
+      decision: b.decision,
+      decided_by: "ARTEX",
+      decided_by_role: "admin",
+      rationale,
+      decision_justification: rationale,
+    };
   }
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
     const row = mockInterceptHistory.find((r) => r.id === Number(seg[2]));
     if (!row) throw new Error("审批记录不存在");
     return { ...row, audit: mockInterceptDetails[row.id] ?? null };
   }
-  if (seg[0] === "intercept" && seg[1] === "pending" && seg.length === 3 && m === "GET")
-    return mockInterceptPending.find((p) => p.id === Number(seg[2])) ?? null;
+  if (seg[0] === "intercept" && seg[1] === "pending" && seg.length === 3 && m === "GET") {
+    const id = Number(seg[2]);
+    const row = mockInterceptHistory.find((r) => r.id === id);
+    if (row) return row;
+    const pending = mockInterceptPending.find((p) => p.id === id);
+    if (pending) return { conv_title: "", conv_agent_key: "", rule_name: "", ...pending };
+    throw new Error("not found");
+  }
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";

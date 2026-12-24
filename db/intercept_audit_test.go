@@ -300,3 +300,73 @@ func TestInterceptAuditAndFilters(t *testing.T) {
 		}
 	})
 }
+
+func TestGetInterceptPendingReturnsApprovalRow(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	scope := "approval-get-one-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	conv, err := d.CreateConversation("pentest", "SYNTH-APR Conversation", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
+
+	rule, err := d.CreateInterceptRule("SYNTH-APR Bash Guard", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	id, err := d.CreateInterceptPending(rule.ID, conv.ID, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9007"}`), "rule ask", &InterceptAudit{
+		RunID: "run-9007", ToolUseID: "call-9007", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := d.GetInterceptPending(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatalf("GetInterceptPending(%d) returned nil", id)
+	}
+	if got.ID != id || got.ToolName != "Bash" || got.Status != "pending" || got.DecisionSource != "rule" {
+		t.Fatalf("unexpected pending base fields: %+v", got)
+	}
+	if got.RuleName != "SYNTH-APR Bash Guard" || got.ConvTitle != "SYNTH-APR Conversation" || got.ConvAgentKey != "pentest" {
+		t.Fatalf("unexpected enriched fields: rule_name=%q conv_title=%q conv_agent_key=%q", got.RuleName, got.ConvTitle, got.ConvAgentKey)
+	}
+
+	if ok, err := d.ResolveInterceptAudit(id, "denied", "deny", "工作已取消", ResolutionCanceled, "", ""); err != nil || !ok {
+		t.Fatalf("resolve canceled: ok=%v err=%v", ok, err)
+	}
+	// Delete conversation and revoke rule; snapshot fallbacks should still populate enriched fields.
+	if err := d.DeleteConversation(conv.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteInterceptRule(rule.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := d.GetInterceptPending(id)
+	if err != nil || after == nil {
+		t.Fatalf("GetInterceptPending after delete: row=%v err=%v", after, err)
+	}
+	if after.Status != "denied" || after.ResolutionType != ResolutionCanceled {
+		t.Fatalf("unexpected resolved state: status=%q resolution_type=%q", after.Status, after.ResolutionType)
+	}
+	if after.RuleName != "SYNTH-APR Bash Guard" || after.ConvTitle != "SYNTH-APR Conversation" || after.ConvAgentKey != "pentest" {
+		t.Fatalf("snapshot fallback mismatch: rule_name=%q conv_title=%q conv_agent_key=%q", after.RuleName, after.ConvTitle, after.ConvAgentKey)
+	}
+
+	missing, err := d.GetInterceptPending(-999999)
+	if err != nil || missing != nil {
+		t.Fatalf("missing id: row=%v err=%v want nil, nil", missing, err)
+	}
+}
