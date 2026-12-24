@@ -296,6 +296,7 @@ func redactInterceptAudit(red *redact.Redactor, a *db.InterceptAudit) {
 	a.Output = red.Redact(a.Output)
 	a.RuleName = red.Redact(a.RuleName)
 	a.ConvTitle = red.Redact(a.ConvTitle)
+	a.ConvAgentKey = red.Redact(a.ConvAgentKey)
 }
 
 func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
@@ -345,7 +346,7 @@ func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not found")
 		return
 	}
-	redactInterceptRecord(s.redactor(), p)
+	redactInterceptApprovalRow(s.redactor(), p)
 	writeJSON(w, 200, p)
 }
 
@@ -577,6 +578,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		"rationale":     rationale,
 		"justification": rationale,
 	})
+	redactedRationale := s.redactor().Redact(rationale)
 	writeJSON(w, 200, map[string]any{
 		"ok":                     true,
 		"decision":               req.Decision,
@@ -584,8 +586,8 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		"decided_by_id":          actor.ID,
 		"decided_by_email":       actor.Email,
 		"decided_by_role":        actor.Role,
-		"rationale":              rationale,
-		"decision_justification": rationale,
+		"rationale":              redactedRationale,
+		"decision_justification": redactedRationale,
 	})
 }
 

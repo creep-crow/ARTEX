@@ -560,11 +560,21 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 	h := s.Handler()
 
 	operatorToken, _ := testAuthToken(t, s, db.RoleOperator)
-	reviewerToken, _ := testAuthToken(t, s, db.RoleReviewer)
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
 	adminToken, _ := testAuthToken(t, s, db.RoleAdmin)
 
 	scope := "approval-redact-http-" + t.Name()
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	conv, err := d.CreateConversation(
+		"agent Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		"Conv api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
 
 	rule, err := d.CreateInterceptRule(
 		"Rule Bearer PRIVATE_SAMPLE_TOKEN_0001", "tool_name", "string", "Bash", "ask",
@@ -592,7 +602,7 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 	}
 
 	pendingID, err := d.CreateInterceptPending(
-		rule.ID, 0, scope, "worker Bearer PRIVATE_SAMPLE_TOKEN_0001", "Bash",
+		rule.ID, conv.ID, scope, "worker Bearer PRIVATE_SAMPLE_TOKEN_0001", "Bash",
 		toolInput, "reason api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", audit,
 	)
 	if err != nil {
@@ -601,7 +611,7 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 
 	// Create a second decided item with secrets in reason + rationale for export & detail tests.
 	decidedID, err := d.CreateInterceptPending(
-		rule.ID, 0, scope, "worker api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", "Bash",
+		rule.ID, conv.ID, scope, "worker api_key=SYNTHETIC_PRIVATE_PLACEHOLDER", "Bash",
 		toolInput, "reason Bearer PRIVATE_SAMPLE_TOKEN_0001", audit,
 	)
 	if err != nil {
@@ -640,6 +650,62 @@ func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 		}
 		if !strings.Contains(body, "[REDACTED]") {
 			t.Errorf("%s expected [REDACTED] placeholder in response", label)
+		}
+	}
+
+	// Verify POST /api/intercept/pending/{id}/decide redacts rationale and
+	// decision_justification in its immediate response while retaining actor info.
+	assertNoSecrets("POST decide response", decRec.Body.String())
+	var decideResp struct {
+		OK                    bool   `json:"ok"`
+		Decision              string `json:"decision"`
+		DecidedBy             string `json:"decided_by"`
+		DecidedByID           string `json:"decided_by_id"`
+		DecidedByEmail        string `json:"decided_by_email"`
+		DecidedByRole         string `json:"decided_by_role"`
+		Rationale             string `json:"rationale"`
+		DecisionJustification string `json:"decision_justification"`
+	}
+	if err := json.Unmarshal(decRec.Body.Bytes(), &decideResp); err != nil {
+		t.Fatalf("unmarshal decide response: %v", err)
+	}
+	if !decideResp.OK || decideResp.Decision != "allowed" {
+		t.Errorf("unexpected decide status fields: %+v", decideResp)
+	}
+	if decideResp.DecidedBy != reviewerUser.Email || decideResp.DecidedByID != reviewerUser.ID || decideResp.DecidedByEmail != reviewerUser.Email || decideResp.DecidedByRole != db.RoleReviewer {
+		t.Errorf("decide response lost actor attribution: got %+v want email=%q id=%q role=%q", decideResp, reviewerUser.Email, reviewerUser.ID, db.RoleReviewer)
+	}
+	if !strings.Contains(decideResp.Rationale, "[REDACTED]") || !strings.Contains(decideResp.DecisionJustification, "[REDACTED]") {
+		t.Errorf("decide response expected redacted rationale/decision_justification: %+v", decideResp)
+	}
+
+	// Verify subsequent GET /api/intercept/pending/{id} returns redacted enriched
+	// fields (including rule_name, conv_title, conv_agent_key, rationale,
+	// decision_justification) and retains actor attribution.
+	decidedGetRec := get(fmt.Sprintf("/api/intercept/pending/%d", decidedID), reviewerToken)
+	if decidedGetRec.Code != 200 {
+		t.Fatalf("subsequent GET pending/%d: got %d %s", decidedID, decidedGetRec.Code, decidedGetRec.Body.String())
+	}
+	assertNoSecrets("subsequent GET pending/{id}", decidedGetRec.Body.String())
+	var decidedRow db.InterceptApprovalRow
+	if err := json.Unmarshal(decidedGetRec.Body.Bytes(), &decidedRow); err != nil {
+		t.Fatalf("unmarshal subsequent GET pending/%d: %v", decidedID, err)
+	}
+	if decidedRow.DecidedBy != reviewerUser.Email || decidedRow.DecidedByID != reviewerUser.ID || decidedRow.DecidedByEmail != reviewerUser.Email || decidedRow.DecidedByRole != db.RoleReviewer {
+		t.Errorf("subsequent GET lost actor attribution: %+v", decidedRow)
+	}
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"rule_name", decidedRow.RuleName},
+		{"conv_title", decidedRow.ConvTitle},
+		{"conv_agent_key", decidedRow.ConvAgentKey},
+		{"rationale", decidedRow.Rationale},
+		{"decision_justification", decidedRow.DecisionJustification},
+	} {
+		if !strings.Contains(field.val, "[REDACTED]") {
+			t.Errorf("subsequent GET %s expected [REDACTED], got %q", field.name, field.val)
 		}
 	}
 
