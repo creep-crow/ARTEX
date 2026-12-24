@@ -1,3 +1,4 @@
+import { hasCapability, toCurrentUser } from "./auth.ts";
 import {
   canEditFindingRecord,
   canExecuteTrafficDelete,
@@ -228,4 +229,64 @@ test("tasks, assets/sync, and findings permissions respect capability manifests 
   assert.equal(canEditFindingRecord({ inherited: false }, operatorFindings.canWriteFindings), true);
   assert.equal(canEditFindingRecord({ inherited: true }, operatorFindings.canWriteFindings), false);
   assert.equal(canEditFindingRecord(null, operatorFindings.canWriteFindings), false);
+});
+
+test("all workflow resolvers fail closed for unverified normalized roles, blank ids, and inherited capability keys", () => {
+  const futureRoleUser = toCurrentUser(
+    /** @type {any} */ ({ id: "fixture", name: "stub", username: "stub", role: "future-role" }),
+    {
+      "tasks.write": true,
+      "tasks.rewrite_rules.write": true,
+      "settings.write": true,
+      "assets.write": true,
+      "findings.write": true,
+      "traffic.delete": true,
+      "traffic.delete_all": true,
+      "traffic.presets.write": true,
+      "traffic.rewrite_rules.write": true,
+    },
+  );
+  assert.equal(futureRoleUser.roleVerified, false);
+  assert.equal(hasCapability(futureRoleUser, "tasks.write"), false);
+
+  const inheritedCaps = Object.assign(Object.create({ "tasks.write": true, "assets.write": true }), {});
+  const inheritedCapsUser = {
+    id: "usr-proto-1",
+    role: "operator",
+    capabilities: inheritedCaps,
+  };
+  assert.equal(hasCapability(inheritedCapsUser, "tasks.write"), false);
+
+  const blankIdUser = {
+    id: "   ",
+    role: "admin",
+    capabilities: ADMIN_USER.capabilities,
+  };
+  assert.equal(hasCapability(blankIdUser, "tasks.write"), false);
+
+  for (const user of [futureRoleUser, inheritedCapsUser, blankIdUser]) {
+    const tasks = resolveTasksPermissions(user, false);
+    assert.equal(tasks.canWriteTasks, false);
+    assert.equal(tasks.canWriteTaskRewriteRules, false);
+    assert.equal(tasks.canWriteSettings, false);
+    assert.equal(tasks.isReadOnly, true);
+    assert.equal(tasks.isRewriteRulesReadOnly, true);
+
+    const traffic = resolveTrafficPermissions(user, false);
+    assert.equal(traffic.canDeleteTraffic, false);
+    assert.equal(traffic.canDeleteAllTraffic, false);
+    assert.equal(traffic.canWritePresets, false);
+    assert.equal(traffic.canManageRewriteRules, false);
+    assert.equal(traffic.canWriteSettings, false);
+    assert.equal(traffic.showPermissionNotice, true);
+
+    const assets = resolveAssetsPermissions(user, false);
+    assert.equal(assets.canWriteAssets, false);
+    assert.equal(assets.isReadOnly, true);
+
+    const findings = resolveFindingsPermissions(user, false);
+    assert.equal(findings.canWriteFindings, false);
+    assert.equal(findings.isReadOnly, true);
+    assert.equal(findings.showReadOnlyNotice, true);
+  }
 });
