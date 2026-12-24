@@ -291,41 +291,68 @@ func createExclusiveLegacyKeyFile(keyDir, primaryDest string) (*os.File, string,
 }
 
 func resolveRealDir(dir string) (string, error) {
+	const maxSymlinkHops = 40
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err == nil {
-		return filepath.Clean(real), nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	// Walk up to the deepest existing ancestor so non-existent nested paths
-	// (e.g. <workspace>/sub/keys) are still checked against the real workspace.
-	cur := abs
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
+	curPath := abs
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		real, err := filepath.EvalSymlinks(curPath)
+		if err == nil {
+			return filepath.Clean(real), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		resolved, rerr := filepath.EvalSymlinks(cur)
-		if rerr == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolved)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
+		// Walk up to the deepest existing ancestor so non-existent nested paths
+		// (e.g. <workspace>/sub/keys) and dangling symlinks (e.g. link -> <workspace>/audit)
+		// are still checked against the real workspace.
+		cur := curPath
+		var tail []string
+		followedSymlink := false
+		for {
+			if fi, lerr := os.Lstat(cur); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", rerr
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				parts := make([]string, 0, len(tail)+1)
+				parts = append(parts, target)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				curPath = filepath.Clean(filepath.Join(parts...))
+				followedSymlink = true
+				break
 			}
-			return filepath.Clean(filepath.Join(parts...)), nil
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return "", err
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr == nil {
+				parts := make([]string, 0, len(tail)+1)
+				parts = append(parts, resolved)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				return filepath.Clean(filepath.Join(parts...)), nil
+			}
+			if !errors.Is(rerr, os.ErrNotExist) {
+				return "", rerr
+			}
 		}
-		if !errors.Is(rerr, os.ErrNotExist) {
-			return "", rerr
+		if !followedSymlink {
+			return "", err
 		}
 	}
+	return "", fmt.Errorf("too many symlink hops resolving %s", dir)
 }
 
 func isSameOrWithinDir(targetDir, rootDir string) bool {

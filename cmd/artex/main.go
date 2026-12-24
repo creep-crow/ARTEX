@@ -110,6 +110,10 @@ func run() int {
 	if err := server.MigrateLegacyJWTKey(config.BaseDir(), mgr.Dir()); err != nil {
 		log.Fatalf("[auth] migrate legacy jwt key: %v", err)
 	}
+	auditDir := filepath.Join(config.BaseDir(), "audit")
+	if err := server.MigrateLegacyExportAuditLog(auditDir, mgr.Dir()); err != nil {
+		log.Fatalf("[audit] migrate legacy export redaction audit log: %v", err)
+	}
 
 	skillDir := config.SkillDir()
 	if abs, err := filepath.Abs(skillDir); err == nil {
@@ -117,6 +121,9 @@ func run() int {
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
 	srv := server.New(ctx, mgr, skillDir)
+	if err := srv.SetAuditDir(auditDir); err != nil {
+		log.Fatalf("[audit] configure export redaction audit dir: %v", err)
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

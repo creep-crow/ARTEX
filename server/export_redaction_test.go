@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -672,4 +674,330 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 	if !strings.Contains(string(auditRaw), adminUser.Email) {
 		t.Fatalf("expected audit log to attribute admin %q, got: %s", adminUser.Email, string(auditRaw))
 	}
+}
+
+func TestExportAuditLogIsolatedFromWorkspace(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		configureExplicit bool
+	}{
+		{"default_derived_sibling_dir", false},
+		{"explicit_isolated_audit_dir", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			s := &Server{
+				m: &Manager{dir: workDir},
+			}
+			if tc.configureExplicit {
+				auditDir := t.TempDir()
+				if err := s.SetAuditDir(auditDir); err != nil {
+					t.Fatalf("SetAuditDir(%s): %v", auditDir, err)
+				}
+			}
+
+			opTok, _ := testAuthToken(t, s, db.RoleOperator)
+			adminDec := exportRedactionDecision{
+				Redacted: false,
+				Actor:    "admin@example.invalid",
+				Reason:   "INC-ISO-1001 isolated audit verification",
+			}
+			auditReq := exportRedactionRequest{
+				Operation:  "findings_export",
+				Format:     "md-single",
+				Scope:      "selected",
+				FindingIDs: []int64{42},
+			}
+
+			if err := s.recordUnredactedAudit(nil, adminDec, auditReq); err != nil {
+				t.Fatalf("initial recordUnredactedAudit failed: %v", err)
+			}
+
+			auditPath := s.exportAuditLogPath()
+			if auditPath == "" {
+				t.Fatalf("exportAuditLogPath() returned empty path")
+			}
+			realWorkDir, err := resolveRealDir(workDir)
+			if err != nil {
+				t.Fatalf("resolveRealDir(workDir): %v", err)
+			}
+			realAuditDir, err := resolveRealDir(filepath.Dir(auditPath))
+			if err != nil {
+				t.Fatalf("resolveRealDir(auditDir): %v", err)
+			}
+			if isSameOrWithinDir(realAuditDir, realWorkDir) {
+				t.Fatalf("export audit log dir %s must be outside workspace %s", realAuditDir, realWorkDir)
+			}
+
+			doReq := func(method, target, body string) (int, string) {
+				t.Helper()
+				req := httptest.NewRequest(method, target, strings.NewReader(body))
+				req.Header.Set("Authorization", "Bearer "+opTok)
+				if body != "" {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, req)
+				return rec.Code, rec.Body.String()
+			}
+
+			// Operator attempts to read, download, overwrite, delete, mkdir, and upload over audit/export-redaction-audit.jsonl.
+			readCode, readBody := doReq(http.MethodGet, "/api/workspace/read?path=audit/export-redaction-audit.jsonl", "")
+			if readCode == http.StatusOK || strings.Contains(readBody, "INC-ISO-1001") {
+				t.Fatalf("operator read exposed audit log: code=%d body=%s", readCode, readBody)
+			}
+			dlCode, dlBody := doReq(http.MethodGet, "/api/workspace/download?path=audit/export-redaction-audit.jsonl", "")
+			if dlCode == http.StatusOK || strings.Contains(dlBody, "INC-ISO-1001") {
+				t.Fatalf("operator download exposed audit log: code=%d body=%s", dlCode, dlBody)
+			}
+			_, _ = doReq(http.MethodPost, "/api/workspace/write", `{"path":"audit/export-redaction-audit.jsonl","content":"{\"tampered\":\"CANARY\"}\n"}`)
+			_, _ = doReq(http.MethodDelete, "/api/workspace/delete?path=audit/export-redaction-audit.jsonl", "")
+			_, _ = doReq(http.MethodPost, "/api/workspace/mkdir", `{"path":"audit/export-redaction-audit.jsonl"}`)
+
+			mpBody, mpCT := makeMultipartUpload(t, map[string][]byte{
+				"export-redaction-audit.jsonl": []byte(`{"uploaded":"CANARY"}` + "\n"),
+			})
+			uploadRec := doWSRequest(t, s.Handler(), "Bearer "+opTok, http.MethodPost, "/api/workspace/upload?path=audit", mpBody, mpCT)
+			_ = uploadRec
+
+			// Real audit log must remain intact and free of operator tamper canaries.
+			rawAfterTamper, err := os.ReadFile(auditPath)
+			if err != nil {
+				t.Fatalf("read isolated audit log after operator workspace ops: %v", err)
+			}
+			if strings.Contains(string(rawAfterTamper), "CANARY") {
+				t.Fatalf("isolated audit log was tampered via workspace API: %s", string(rawAfterTamper))
+			}
+			if !strings.Contains(string(rawAfterTamper), "INC-ISO-1001") {
+				t.Fatalf("isolated audit log lost original entry: %s", string(rawAfterTamper))
+			}
+
+			// Subsequent admin audit write must still succeed despite workspace audit/export-redaction-audit.jsonl being a directory.
+			adminDec2 := exportRedactionDecision{
+				Redacted: false,
+				Actor:    "admin@example.invalid",
+				Reason:   "INC-ISO-1002 second audit entry",
+			}
+			if err := s.recordUnredactedAudit(nil, adminDec2, auditReq); err != nil {
+				t.Fatalf("subsequent recordUnredactedAudit failed: %v", err)
+			}
+			rawFinal, err := os.ReadFile(auditPath)
+			if err != nil {
+				t.Fatalf("read isolated audit log after second write: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(rawFinal)), "\n")
+			if len(lines) != 2 {
+				t.Fatalf("expected 2 valid JSONL entries, got %d: %s", len(lines), string(rawFinal))
+			}
+			for i, line := range lines {
+				var entry ExportRedactionAuditEntry
+				if err := json.Unmarshal([]byte(line), &entry); err != nil {
+					t.Fatalf("line %d invalid JSON: %v (%s)", i, err, line)
+				}
+			}
+		})
+	}
+}
+
+func TestExportAuditDirValidationFailsClosed(t *testing.T) {
+	workDir := t.TempDir()
+	s := &Server{m: &Manager{dir: workDir}}
+
+	if err := s.SetAuditDir(""); err == nil {
+		t.Fatalf("SetAuditDir(\"\") succeeded, want error")
+	}
+	if err := s.SetAuditDir(workDir); err == nil {
+		t.Fatalf("SetAuditDir(workDir) succeeded, want error")
+	}
+	if err := s.SetAuditDir(filepath.Join(workDir, "audit")); err == nil {
+		t.Fatalf("SetAuditDir(workDir/audit) succeeded, want error")
+	}
+
+	if runtime.GOOS != "windows" {
+		linkParent := t.TempDir()
+		linkToWork := filepath.Join(linkParent, "audit-link")
+		if err := os.Symlink(filepath.Join(workDir, "audit"), linkToWork); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAuditDir(linkToWork); err == nil {
+			t.Fatalf("SetAuditDir(symlink into workDir) succeeded, want error")
+		}
+	}
+
+	// Direct misconfiguration on Server.auditDir must also fail closed at write time.
+	s.auditDir = filepath.Join(workDir, "audit")
+	err := s.recordUnredactedAudit(nil, exportRedactionDecision{
+		Redacted: false,
+		Actor:    "admin@example.invalid",
+		Reason:   "INC-MISCONFIG",
+	}, exportRedactionRequest{Operation: "findings_export"})
+	if err == nil {
+		t.Fatalf("recordUnredactedAudit succeeded with auditDir inside workspace, want error")
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "audit", exportAuditLogFilename)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no audit file created inside workspace on misconfiguration, stat err=%v", statErr)
+	}
+}
+
+func TestMigrateLegacyExportAuditLog(t *testing.T) {
+	t.Run("fresh_install_noop", func(t *testing.T) {
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		dataDir := t.TempDir()
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
+			t.Fatalf("MigrateLegacyExportAuditLog() error = %v", err)
+		}
+		if _, err := os.Stat(auditDir); !os.IsNotExist(err) {
+			t.Fatalf("expected fresh install not to create auditDir, stat err=%v", err)
+		}
+	})
+
+	t.Run("legacy_upgrade_moves_file_and_sets_0600", func(t *testing.T) {
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		dataDir := t.TempDir()
+		legacyDir := filepath.Join(dataDir, "audit")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+		legacyLine := `{"timestamp":"2026-01-01T00:00:00Z","actor":"admin@example.invalid","operation":"findings_export","redacted":false,"reason":"INC-LEGACY-1"}` + "\n"
+		if err := os.WriteFile(legacyPath, []byte(legacyLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
+			t.Fatalf("MigrateLegacyExportAuditLog() error = %v", err)
+		}
+
+		destPath := filepath.Join(auditDir, exportAuditLogFilename)
+		got, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("read migrated audit log: %v", err)
+		}
+		if string(got) != legacyLine {
+			t.Fatalf("migrated content = %q, want %q", string(got), legacyLine)
+		}
+		info, err := os.Stat(destPath)
+		if err != nil {
+			t.Fatalf("stat migrated audit log: %v", err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("migrated audit log mode = %04o, want 0600", info.Mode().Perm())
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy audit log %s to be removed, stat err=%v", legacyPath, err)
+		}
+	})
+
+	t.Run("target_exists_appends_preserving_prior_lines", func(t *testing.T) {
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		dataDir := t.TempDir()
+		if err := os.MkdirAll(auditDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		destPath := filepath.Join(auditDir, exportAuditLogFilename)
+		// Deliberately omit trailing newline to verify newline separation.
+		existingLine := `{"timestamp":"2026-01-02T00:00:00Z","actor":"admin@example.invalid","operation":"report","redacted":false,"reason":"INC-EXISTING"}`
+		if err := os.WriteFile(destPath, []byte(existingLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyDir := filepath.Join(dataDir, "audit")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+		legacyLine := `{"timestamp":"2026-01-01T00:00:00Z","actor":"admin@example.invalid","operation":"findings_export","redacted":false,"reason":"INC-LEGACY-APPEND"}`
+		if err := os.WriteFile(legacyPath, []byte(legacyLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
+			t.Fatalf("MigrateLegacyExportAuditLog() error = %v", err)
+		}
+
+		got, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("read merged audit log: %v", err)
+		}
+		want := existingLine + "\n" + legacyLine + "\n"
+		if string(got) != want {
+			t.Fatalf("merged content = %q, want %q", string(got), want)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy audit log to be removed, stat err=%v", err)
+		}
+	})
+
+	t.Run("rejects_symlinks_and_non_regular_legacy_paths", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		secretOutside := filepath.Join(t.TempDir(), "outside.txt")
+		if err := os.WriteFile(secretOutside, []byte("DO_NOT_READ"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: legacy file itself is a symlink.
+		dataDir1 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dataDir1, "audit"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(secretOutside, filepath.Join(dataDir1, "audit", exportAuditLogFilename)); err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir1); err == nil {
+			t.Fatalf("expected error when legacy audit file is a symlink")
+		}
+
+		// Case 2: legacy audit directory is a symlink.
+		dataDir2 := t.TempDir()
+		outsideAuditDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outsideAuditDir, exportAuditLogFilename), []byte("OUTSIDE\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideAuditDir, filepath.Join(dataDir2, "audit")); err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir2); err == nil {
+			t.Fatalf("expected error when legacy audit dir is a symlink")
+		}
+
+		// Case 3: legacy file path is a directory.
+		dataDir3 := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dataDir3, "audit", exportAuditLogFilename), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir3); err == nil {
+			t.Fatalf("expected error when legacy audit file path is a directory")
+		}
+
+		// Ensure nothing leaked into auditDir.
+		if _, err := os.Stat(filepath.Join(auditDir, exportAuditLogFilename)); !os.IsNotExist(err) {
+			t.Fatalf("expected no migrated file on rejected legacy paths, stat err=%v", err)
+		}
+	})
+
+	t.Run("rejects_target_inside_workspace", func(t *testing.T) {
+		dataDir := t.TempDir()
+		legacyDir := filepath.Join(dataDir, "audit")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+		if err := os.WriteFile(legacyPath, []byte(`{"reason":"KEEP"}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyExportAuditLog(filepath.Join(dataDir, "audit"), dataDir); err == nil {
+			t.Fatalf("expected error when auditDir is inside dataDir")
+		}
+		if err := MigrateLegacyExportAuditLog(dataDir, dataDir); err == nil {
+			t.Fatalf("expected error when auditDir equals dataDir")
+		}
+		// Legacy file must be preserved when failing closed.
+		if _, err := os.Stat(legacyPath); err != nil {
+			t.Fatalf("expected legacy file to remain preserved on fail-closed error, stat err=%v", err)
+		}
+	})
 }

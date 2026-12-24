@@ -130,8 +130,10 @@ type Server struct {
 	retentionWake chan struct{}
 	side          *sideQuestionState
 
-	// Export/archive redaction opt-out policy (disabled by default) and audit log mutex.
+	// Export/archive redaction opt-out policy (disabled by default), isolated
+	// audit log directory (outside s.m.dir), and audit log mutex.
 	allowUnredactedExports bool
+	auditDir               string
 	auditMu                sync.Mutex
 
 	apiRouterMu sync.RWMutex
