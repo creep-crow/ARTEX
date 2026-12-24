@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { DownloadIcon, EyeOffIcon, Trash2Icon, XIcon } from "lucide-react";
+import { DownloadIcon, EyeOffIcon, Trash2Icon, UserCheckIcon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -20,6 +20,7 @@ interface BulkTriageBarProps {
   updatingStatus: boolean;
   deleting: boolean;
   onStatusChange: (status: FindingStatus) => void;
+  onAssign: () => void;
   onExport: () => void;
   onDelete: () => void;
   onClear: () => void;
@@ -31,6 +32,7 @@ export function BulkTriageBar({
   updatingStatus,
   deleting,
   onStatusChange,
+  onAssign,
   onExport,
   onDelete,
   onClear,
@@ -80,6 +82,11 @@ export function BulkTriageBar({
             ))}
           </SelectContent>
         </Select>
+
+        <Button size="sm" variant="outline" disabled={busy} onClick={onAssign}>
+          <UserCheckIcon />
+          批量指派 / SLA
+        </Button>
 
         <Button size="sm" variant="outline" disabled={busy} onClick={onExport}>
           <DownloadIcon />

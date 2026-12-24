@@ -2464,7 +2464,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/exploration/findings/batch/status" && m === "PATCH") {
     const rawIds = Array.isArray(b.ids) ? b.ids.map((x) => String(x)) : [];
-    const nextStatus = String(b.status ?? "");
+    const nextStatus = typeof b.status === "string" ? b.status.trim() : "";
+    const hasAssignee = Object.hasOwn(b, "assignee_id");
+    const hasSla = Object.hasOwn(b, "sla_due_at");
+    const hasRiskUntil = Object.hasOwn(b, "risk_accepted_until");
+    const hasDup = Object.hasOwn(b, "duplicate_of");
+    const noteText = typeof b.note === "string" ? b.note.trim() : "";
+    if (!nextStatus && !hasAssignee && !hasSla) throw new Error("status, assignee_id, or sla_due_at is required");
     if (rawIds.length === 0 || rawIds.length > 200) throw new Error("ids must contain 1-200 finding ids");
     const uniqueIds = [...new Set(rawIds)];
     const updated_ids: string[] = [];
@@ -2476,11 +2482,55 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         missing_ids.push(id);
         continue;
       }
-      if (finding.status === nextStatus) {
-        unchanged_ids.push(id);
-      } else {
+      let changed = false;
+      if (nextStatus && finding.status !== nextStatus) {
         finding.status = nextStatus as typeof finding.status;
+        changed = true;
+      }
+      if (hasAssignee) {
+        const nextAssignee = typeof b.assignee_id === "string" ? b.assignee_id.trim() : "";
+        const prevAssignee = finding.assignee_id ?? "";
+        if (nextAssignee !== prevAssignee) {
+          finding.assignee_id = nextAssignee || undefined;
+          const user = mockAssignees.find((u) => u.id === nextAssignee);
+          finding.assignee_name = user?.display_name ?? undefined;
+          finding.assignee_username = user?.username ?? undefined;
+          finding.assignee_role = user?.role ?? undefined;
+          changed = true;
+        }
+      }
+      if (hasSla) {
+        const nextSla = typeof b.sla_due_at === "string" && b.sla_due_at.trim() ? b.sla_due_at.trim() : undefined;
+        if ((finding.sla_due_at ?? undefined) !== nextSla) {
+          finding.sla_due_at = nextSla;
+          changed = true;
+        }
+      }
+      if (hasRiskUntil) {
+        const nextRisk =
+          typeof b.risk_accepted_until === "string" && b.risk_accepted_until.trim()
+            ? b.risk_accepted_until.trim()
+            : undefined;
+        if ((finding.risk_accepted_until ?? undefined) !== nextRisk) {
+          finding.risk_accepted_until = nextRisk;
+          changed = true;
+        }
+      }
+      if (hasDup) {
+        const nextDup =
+          b.duplicate_of != null && String(b.duplicate_of).trim() ? String(b.duplicate_of).trim() : undefined;
+        if ((finding.duplicate_of ?? undefined) !== nextDup) {
+          finding.duplicate_of = nextDup;
+          changed = true;
+        }
+      }
+      if (noteText) {
+        changed = true;
+      }
+      if (changed) {
         updated_ids.push(id);
+      } else {
+        unchanged_ids.push(id);
       }
     }
     return {

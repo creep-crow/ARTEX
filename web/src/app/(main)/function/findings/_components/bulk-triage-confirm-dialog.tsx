@@ -4,6 +4,7 @@ import * as React from "react";
 
 import { EyeOffIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 
+import { FindingTriageFields } from "@/components/finding-triage-fields";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,31 +19,33 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Spinner } from "@/components/ui/spinner";
 import {
   type BulkScopeMode,
+  type BulkTriagePendingAction,
   buildBulkReviewChecklist,
+  createInitialBulkTriageForm,
   defaultBulkScopeMode,
   hasSelectionVisibilityChanged,
   partitionSelectedIds,
   resolveBulkTargetIds,
   type SelectedFindingSummary,
   snapshotSelectionVisibility,
+  validateBulkTriageForm,
 } from "@/lib/findings-bulk-triage";
 import { statusMeta } from "@/lib/status";
-import type { FindingStatus } from "@/lib/types";
+import type { BatchFindingTriageExtra, FindingAssignee } from "@/lib/types";
 
 import { MAX_BULK_MUTATION_SIZE } from "./bulk-triage-bar";
 
-export type { SelectedFindingSummary };
-
-export type BulkTriagePendingAction = { type: "status"; status: FindingStatus } | { type: "delete" };
+export type { BulkTriagePendingAction, SelectedFindingSummary };
 
 interface BulkTriageConfirmDialogProps {
   action: BulkTriagePendingAction;
   selectedIds: string[];
   visibleIds: Set<string>;
   summaries: Record<string, SelectedFindingSummary>;
+  assignees: FindingAssignee[];
   submitting: boolean;
   onExcludeId: (id: string) => void;
-  onConfirm: (targetIds: string[]) => void;
+  onConfirm: (targetIds: string[], extra?: BatchFindingTriageExtra) => void;
   onClose: () => void;
 }
 
@@ -51,6 +54,7 @@ export function BulkTriageConfirmDialog({
   selectedIds,
   visibleIds,
   summaries,
+  assignees,
   submitting,
   onExcludeId,
   onConfirm,
@@ -76,11 +80,18 @@ export function BulkTriageConfirmDialog({
   );
   const effectiveScopeMode: BulkScopeMode | null = visibilityChanged ? null : scopeMode;
 
+  const [form, setForm] = React.useState(createInitialBulkTriageForm);
+
   const isDelete = action.type === "delete";
+  const isAssign = action.type === "assign";
   const targetStatusLabel = action.type === "status" ? statusMeta("finding", action.status).label : "";
   const { targetIds, hiddenInTarget } = React.useMemo(
     () => resolveBulkTargetIds(selectedIds, visibleIds, effectiveScopeMode),
     [effectiveScopeMode, selectedIds, visibleIds],
+  );
+  const validation = React.useMemo(
+    () => validateBulkTriageForm(action, form, targetIds, targetStatusLabel),
+    [action, form, targetIds, targetStatusLabel],
   );
   const showScopeSelector =
     hiddenSelectedIds.length > 0 && (visibleSelectedIds.length > 0 || effectiveScopeMode === "visible");
@@ -146,13 +157,26 @@ export function BulkTriageConfirmDialog({
         if (!open && !submitting) onClose();
       }}
     >
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{isDelete ? "确认批量删除漏洞" : `确认批量修改状态为「${targetStatusLabel}」`}</DialogTitle>
+          <DialogTitle className="flex flex-wrap items-center gap-2">
+            <span>
+              {isDelete
+                ? "确认批量删除漏洞"
+                : isAssign
+                  ? "确认批量指派负责人与 SLA"
+                  : `确认批量修改状态为「${targetStatusLabel}」`}
+            </span>
+            {action.type === "status" ? <StatusBadge domain="finding" value={action.status} dot /> : null}
+          </DialogTitle>
           <DialogDescription>
             {isDelete
               ? "将在单个事务中永久删除所选漏洞及其来源探索节点，删除后无法恢复。提交前请确认实际删除范围。"
-              : "将在单个事务中更新所选漏洞的处置状态并同步登记通知事件。提交前请确认实际修改范围。"}
+              : isAssign
+                ? "将在单个事务中更新所选漏洞的负责人与 SLA 截止日期，不改变处置状态。提交前请确认实际修改范围。"
+                : validation.requiresRationale
+                  ? "将在单个事务中更新所选漏洞的处置状态并记录研判依据。提交前请确认实际修改范围。"
+                  : "将在单个事务中更新所选漏洞的处置状态并同步登记通知事件。提交前请确认实际修改范围。"}
           </DialogDescription>
         </DialogHeader>
 
@@ -218,7 +242,7 @@ export function BulkTriageConfirmDialog({
                   : "当前范围内没有待处理的记录"}
               </div>
             ) : (
-              <ul className="max-h-56 divide-y overflow-y-auto rounded-md border">
+              <ul className={`${isDelete ? "max-h-56" : "max-h-40"} divide-y overflow-y-auto rounded-md border`}>
                 {reviewItems.map(({ id, title, summary, visible }) => (
                   <li key={id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     <div className="flex min-w-0 items-center gap-2">
@@ -253,6 +277,18 @@ export function BulkTriageConfirmDialog({
             )}
           </div>
 
+          {!isDelete && (
+            <FindingTriageFields
+              mode={isAssign ? "assign" : "status"}
+              targetStatus={action.type === "status" ? action.status : undefined}
+              value={form}
+              assignees={assignees}
+              validation={validation}
+              disabled={submitting}
+              onChange={setForm}
+            />
+          )}
+
           {exceedsLimit && (
             <p className="text-xs text-destructive">
               单次最多支持 {MAX_BULK_MUTATION_SIZE} 条，当前范围共 {targetIds.length} 条，请缩小范围后再提交。
@@ -266,8 +302,8 @@ export function BulkTriageConfirmDialog({
           </Button>
           <Button
             variant={isDelete ? "destructive" : "default"}
-            disabled={submitting || visibilityChanged || targetIds.length === 0 || exceedsLimit}
-            onClick={() => onConfirm(targetIds)}
+            disabled={submitting || visibilityChanged || targetIds.length === 0 || exceedsLimit || !validation.valid}
+            onClick={() => onConfirm(targetIds, isDelete ? undefined : validation.payload)}
           >
             {submitting && <Spinner data-icon="inline-start" />}
             {confirmLabel}

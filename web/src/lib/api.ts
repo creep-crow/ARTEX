@@ -40,6 +40,7 @@ import type {
   BatchControlItem,
   BatchFindingDeleteResponse,
   BatchFindingStatusResponse,
+  BatchFindingTriageExtra,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -905,18 +906,12 @@ export const api = {
   updateFinding: (id: string, fields: FindingTriagePatch) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
-  // 批量修改漏洞状态（单事务 + 原子通知事件，单次最多 200 条）。
-  batchSetFindingStatus: (
-    ids: string[],
-    status: FindingStatus,
-    extra?: {
-      note?: string;
-      assignee_id?: string | null;
-      sla_due_at?: string | null;
-      risk_accepted_until?: string | null;
-      duplicate_of?: string | number | null;
-    },
-  ) => patch<BatchFindingStatusResponse>("/exploration/findings/batch/status", { ids, status, ...extra }),
+  // 批量修改漏洞状态或研判元数据（单事务 + 原子通知事件，单次最多 200 条）。
+  batchSetFindingStatus: (ids: string[], status?: FindingStatus, extra?: BatchFindingTriageExtra) =>
+    patch<BatchFindingStatusResponse>(
+      "/exploration/findings/batch/status",
+      status ? { ids, status, ...extra } : { ids, ...extra },
+    ),
   // 批量删除漏洞与来源探索节点（单事务，单次最多 200 条）。
   batchDeleteFindings: (ids: string[]) =>
     post<BatchFindingDeleteResponse>("/exploration/findings/batch/delete", { ids }),

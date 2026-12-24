@@ -1,6 +1,112 @@
-import type { FindingStatus, Severity } from "./types";
+import { RATIONALE_REQUIRED_STATUSES } from "./finding-sla";
+import type { BatchFindingTriageExtra, FindingStatus, Severity } from "./types";
 
 export type BulkScopeMode = "visible" | "all";
+
+export type BulkTriagePendingAction =
+  | { type: "status"; status: FindingStatus }
+  | { type: "assign" }
+  | { type: "delete" };
+
+export const BULK_ASSIGNEE_KEEP = "__keep__";
+export const BULK_ASSIGNEE_UNASSIGN = "__unassign__";
+
+export interface BulkTriageFormState {
+  note: string;
+  duplicateOf: string;
+  riskAcceptedUntil: string;
+  assigneeValue: string;
+  slaDueAt: string;
+}
+
+export interface BulkTriageValidationResult {
+  valid: boolean;
+  requiresRationale: boolean;
+  error: string;
+  fieldErrors: {
+    note?: string;
+    duplicateOf?: string;
+    metadata?: string;
+  };
+  payload: BatchFindingTriageExtra;
+}
+
+export function createInitialBulkTriageForm(): BulkTriageFormState {
+  return {
+    note: "",
+    duplicateOf: "",
+    riskAcceptedUntil: "",
+    assigneeValue: BULK_ASSIGNEE_KEEP,
+    slaDueAt: "",
+  };
+}
+
+export function validateBulkTriageForm(
+  action: BulkTriagePendingAction,
+  form: BulkTriageFormState,
+  targetIds: readonly string[],
+  statusLabel?: string,
+): BulkTriageValidationResult {
+  if (action.type === "delete") {
+    return { valid: true, requiresRationale: false, error: "", fieldErrors: {}, payload: {} };
+  }
+
+  const fieldErrors: BulkTriageValidationResult["fieldErrors"] = {};
+  const payload: BatchFindingTriageExtra = {};
+  const trimmedNote = form.note.trim();
+  const requiresRationale = action.type === "status" && RATIONALE_REQUIRED_STATUSES.has(action.status);
+
+  if (requiresRationale && !trimmedNote) {
+    fieldErrors.note = statusLabel ? `将状态改为「${statusLabel}」前请填写研判依据。` : "变更该状态前请填写研判依据。";
+  }
+  if (trimmedNote) {
+    payload.note = trimmedNote;
+  }
+
+  if (action.type === "status" && action.status === "duplicate") {
+    const cleanDup = form.duplicateOf.trim().replace(/^#/, "");
+    if (cleanDup) {
+      if (!/^\d+$/.test(cleanDup) || Number(cleanDup) <= 0) {
+        fieldErrors.duplicateOf = "规范漏洞 ID 必须为正整数。";
+      } else if (targetIds.includes(cleanDup)) {
+        fieldErrors.duplicateOf = `规范漏洞 #${cleanDup} 不能同时包含在本次批量修改列表中。`;
+      } else {
+        payload.duplicate_of = cleanDup;
+      }
+    }
+  }
+
+  if (action.type === "status" && action.status === "risk_accepted") {
+    const cleanRiskUntil = form.riskAcceptedUntil.trim();
+    if (cleanRiskUntil) {
+      payload.risk_accepted_until = cleanRiskUntil;
+    }
+  }
+
+  if (form.assigneeValue === BULK_ASSIGNEE_UNASSIGN) {
+    payload.assignee_id = null;
+  } else if (form.assigneeValue !== BULK_ASSIGNEE_KEEP && form.assigneeValue.trim() !== "") {
+    payload.assignee_id = form.assigneeValue.trim();
+  }
+
+  const cleanSla = form.slaDueAt.trim();
+  if (cleanSla) {
+    payload.sla_due_at = cleanSla;
+  }
+
+  if (action.type === "assign" && payload.assignee_id === undefined && payload.sla_due_at === undefined) {
+    fieldErrors.metadata = "请至少选择负责人（含取消指派）或设置 SLA 截止日期。";
+  }
+
+  const error = fieldErrors.note ?? fieldErrors.duplicateOf ?? fieldErrors.metadata ?? "";
+  return {
+    valid: !error,
+    requiresRationale,
+    error,
+    fieldErrors,
+    payload,
+  };
+}
 
 export interface SelectedFindingSummary {
   id: string;
@@ -195,10 +301,10 @@ export function pruneSelectionAfterBatchStatus(
     unchanged_ids: readonly string[];
   },
   activeStatusFilter: "all" | FindingStatus,
-  nextStatus: FindingStatus,
+  nextStatus?: FindingStatus,
 ): Set<string> {
   const dropFromSelection = new Set<string>(result.missing_ids);
-  if (activeStatusFilter !== "all" && nextStatus !== activeStatusFilter) {
+  if (nextStatus && activeStatusFilter !== "all" && nextStatus !== activeStatusFilter) {
     for (const id of result.updated_ids) dropFromSelection.add(id);
     for (const id of result.unchanged_ids) dropFromSelection.add(id);
   }

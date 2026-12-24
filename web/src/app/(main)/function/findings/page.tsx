@@ -60,6 +60,7 @@ import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.
 import { statusMeta } from "@/lib/status";
 import type {
   ActiveFindingRetest,
+  BatchFindingTriageExtra,
   Finding,
   FindingAssetNode,
   FindingAssignee,
@@ -673,14 +674,14 @@ export default function FindingsPage() {
   }, [loadAssetTree, loadFlat, loadGroup, refreshActiveRetestsNow, refreshGroups, refreshStats, view]);
 
   const handleBatchStatus = React.useCallback(
-    async (nextStatus: FindingStatus, ids: string[]) => {
+    async (nextStatus: FindingStatus, ids: string[], extra?: BatchFindingTriageExtra) => {
       if (ids.length === 0 || bulkUpdatingStatus) return;
       setBulkUpdatingStatus(true);
       try {
-        const result = await api.batchSetFindingStatus(ids, nextStatus);
+        const result = await api.batchSetFindingStatus(ids, nextStatus, extra);
         const label = statusMeta("finding", nextStatus).label;
         if (result.updated > 0 && result.unchanged > 0) {
-          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」（另有 ${result.unchanged} 条已为该状态）`);
+          toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」（另有 ${result.unchanged} 条未发生变化）`);
         } else if (result.updated > 0) {
           toast.success(`已将 ${result.updated} 条漏洞标记为「${label}」`);
         } else if (result.unchanged > 0) {
@@ -693,6 +694,33 @@ export default function FindingsPage() {
         refreshAfterBatchMutation();
       } catch (e) {
         toast.error(`批量更新状态失败：${(e as Error).message}`);
+      } finally {
+        setBulkUpdatingStatus(false);
+      }
+    },
+    [bulkUpdatingStatus, refreshAfterBatchMutation, status],
+  );
+
+  const handleBatchAssign = React.useCallback(
+    async (ids: string[], extra?: BatchFindingTriageExtra) => {
+      if (ids.length === 0 || bulkUpdatingStatus) return;
+      setBulkUpdatingStatus(true);
+      try {
+        const result = await api.batchSetFindingStatus(ids, undefined, extra);
+        if (result.updated > 0 && result.unchanged > 0) {
+          toast.success(`已更新 ${result.updated} 条漏洞的负责人 / SLA（另有 ${result.unchanged} 条未发生变化）`);
+        } else if (result.updated > 0) {
+          toast.success(`已更新 ${result.updated} 条漏洞的负责人 / SLA`);
+        } else if (result.unchanged > 0) {
+          toast.info(`所选 ${result.unchanged} 条漏洞的负责人 / SLA 未发生变化`);
+        } else {
+          toast.info("未找到可更新的漏洞");
+        }
+        setSelectedIds((prev) => pruneSelectionAfterBatchStatus(prev, result, status));
+        setPendingBulkAction(null);
+        refreshAfterBatchMutation();
+      } catch (e) {
+        toast.error(`批量指派 / 更新 SLA 失败：${(e as Error).message}`);
       } finally {
         setBulkUpdatingStatus(false);
       }
@@ -728,15 +756,17 @@ export default function FindingsPage() {
   );
 
   const handleConfirmBulkAction = React.useCallback(
-    (targetIds: string[]) => {
+    (targetIds: string[], extra?: BatchFindingTriageExtra) => {
       if (!pendingBulkAction) return;
       if (pendingBulkAction.type === "status") {
-        void handleBatchStatus(pendingBulkAction.status, targetIds);
+        void handleBatchStatus(pendingBulkAction.status, targetIds, extra);
+      } else if (pendingBulkAction.type === "assign") {
+        void handleBatchAssign(targetIds, extra);
       } else {
         void handleConfirmBatchDelete(targetIds);
       }
     },
-    [handleBatchStatus, handleConfirmBatchDelete, pendingBulkAction],
+    [handleBatchAssign, handleBatchStatus, handleConfirmBatchDelete, pendingBulkAction],
   );
 
   // Reset every view's pagination and expansion when a shared finding filter changes.
@@ -1456,6 +1486,7 @@ export default function FindingsPage() {
         updatingStatus={bulkUpdatingStatus}
         deleting={bulkDeleting}
         onStatusChange={(nextStatus) => setPendingBulkAction({ type: "status", status: nextStatus })}
+        onAssign={() => setPendingBulkAction({ type: "assign" })}
         onExport={openExport}
         onDelete={() => setPendingBulkAction({ type: "delete" })}
         onClear={() => setSelectedIds(new Set())}
@@ -1463,11 +1494,12 @@ export default function FindingsPage() {
 
       {pendingBulkAction ? (
         <BulkTriageConfirmDialog
-          key={pendingBulkAction.type === "status" ? `status:${pendingBulkAction.status}` : "delete"}
+          key={pendingBulkAction.type === "status" ? `status:${pendingBulkAction.status}` : pendingBulkAction.type}
           action={pendingBulkAction}
           selectedIds={selectedIdList}
           visibleIds={visibleIds}
           summaries={selectedSummaries}
+          assignees={assignees}
           submitting={bulkUpdatingStatus || bulkDeleting}
           onExcludeId={(id) => toggleSelected(id, false)}
           onConfirm={handleConfirmBulkAction}
