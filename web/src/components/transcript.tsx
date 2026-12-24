@@ -20,6 +20,13 @@ import { toast } from "sonner";
 
 import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
 import { ApprovalDetail } from "@/components/approval-records";
+import {
+  ApprovalReviewerAttribution,
+  ApprovalTimestamps,
+  MatchCell,
+  ResolutionBadge,
+  StatusBadge,
+} from "@/components/approval-summary";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,8 +34,13 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
+import {
+  applyInterceptDecisionResponse,
+  canActOnInterceptCard,
+  type InterceptCardFetchState,
+} from "@/lib/intercept-audit";
 import { statusTextClasses } from "@/lib/status";
-import type { Activity, InterceptPending } from "@/lib/types";
+import type { Activity, InterceptApprovalRow } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
 const workerColors = ["bg-sky-600", "bg-violet-600", "bg-teal-600", "bg-pink-600", "bg-orange-600"];
@@ -179,9 +191,9 @@ function toolInputText(tool: string, raw: string): string {
   return raw;
 }
 
-// InterceptCard renders an inline intercept_request approval card. The pending_id
-// is extracted from the summary (format: "工具 X 请求审批 (#N)") so buttons are
-// available immediately without waiting for the detail load.
+// InterceptCard renders an inline intercept_request approval card. Decision
+// buttons stay hidden until the backend confirms the record is still pending
+// (and the step is not an inherited historical transcript step).
 function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
   // extract pending_id from summary: "工具 Bash 请求审批 (#42)"
   const pendingId = React.useMemo(() => {
@@ -196,15 +208,15 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
 
   const { canDecideApprovals } = useGovernanceCapabilities();
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
-  const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
+  const [fetchState, setFetchState] = React.useState<InterceptCardFetchState>(pendingId ? "loading" : "error");
   const [deciding, setDeciding] = React.useState(false);
   const [expanded, setExpanded] = React.useState(false);
-  const [pending, setPending] = React.useState<InterceptPending | null>(null);
-  const [statusError, setStatusError] = React.useState("");
-  const [retry, setRetry] = React.useState(0);
+  const [record, setRecord] = React.useState<InterceptApprovalRow | null>(null);
+  const [statusError, setStatusError] = React.useState(pendingId ? "" : "缺少审批记录编号");
+  const [revision, setRevision] = React.useState(0);
+  const requestSeq = React.useRef(0);
 
-  // Load persisted detail JSON + check the real current status from the backend
-  // so that a page refresh shows the already-decided state instead of re-offering buttons.
+  // Load persisted detail JSON for the bounded input preview.
   React.useEffect(() => {
     let live = true;
     getDetail(step.seq)
@@ -224,25 +236,56 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     };
   }, [step.seq, getDetail]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly reloads the same approval after a failed request.
-  React.useEffect(() => {
-    if (!pendingId) return;
-    let live = true;
-    api
-      .interceptGetOne(pendingId)
-      .then((p) => {
-        if (!live) return;
-        setPending(p);
+  const loadRecord = React.useCallback(
+    async (silent = false) => {
+      if (!pendingId) {
+        setRecord(null);
+        setFetchState("error");
+        setStatusError("缺少审批记录编号");
+        return;
+      }
+      const seq = ++requestSeq.current;
+      if (!silent) {
+        setFetchState("loading");
         setStatusError("");
-        if (p.status !== "pending") setDecided(p.status as "allowed" | "denied" | "timeout");
-      })
-      .catch((error) => {
-        if (live) setStatusError((error as Error).message || "审批详情加载失败");
-      });
+      }
+      try {
+        const next = await api.interceptGetOne(pendingId);
+        if (seq !== requestSeq.current) return;
+        setRecord(next);
+        setFetchState("ready");
+        setStatusError("");
+      } catch (error) {
+        if (seq !== requestSeq.current) return;
+        if (!silent) {
+          setFetchState("error");
+          setStatusError((error as Error).message || "审批状态加载失败");
+        }
+      }
+    },
+    [pendingId],
+  );
+
+  React.useEffect(() => {
+    void loadRecord(false);
     return () => {
-      live = false;
+      requestSeq.current++;
     };
-  }, [pendingId, retry]);
+  }, [loadRecord]);
+
+  const handleRetry = React.useCallback(() => {
+    setRevision((value) => value + 1);
+    void loadRecord(false);
+  }, [loadRecord]);
+
+  const handleResolved = React.useCallback(
+    (status: "allowed" | "denied" | "timeout") => {
+      if (record?.status !== status) {
+        void loadRecord(true);
+      }
+    },
+    [record?.status, loadRecord],
+  );
 
   const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
 
@@ -250,21 +293,14 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     if (step.inherited || !canDecideApprovals || !pendingId || deciding) return;
     setDeciding(true);
     try {
-      await api.interceptDecide(pendingId, decision, rationale);
-      setDecided(decision);
-      setPending((prev) =>
-        prev
-          ? {
-              ...prev,
-              status: decision,
-              resolution_type: decision === "allowed" ? "human_approved" : "human_denied",
-              rationale,
-              decided_at: new Date().toISOString(),
-            }
-          : prev,
-      );
+      const res = await api.interceptDecide(pendingId, decision, rationale);
+      setRecord((prev) => (prev ? applyInterceptDecisionResponse(prev, decision, rationale, res) : prev));
+      setFetchState("ready");
+      setStatusError("");
       setConfirmDecision(null);
+      setRevision((value) => value + 1);
       toast.success(decision === "allowed" ? "已允许执行" : "已拒绝执行");
+      await loadRecord(true);
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -273,68 +309,83 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
   }
 
   const inputStr = detail?.input ? JSON.stringify(detail.input).slice(0, 200) : null;
-
-  const row = pending
-    ? { ...pending, status: decided || pending.status, conv_title: "", conv_agent_key: "", rule_name: "" }
-    : null;
+  const canAct = canActOnInterceptCard(fetchState, record, step.inherited);
 
   return (
     <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 dark:bg-amber-950/15 p-3 text-xs">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex items-start gap-2 min-w-0">
           <ShieldAlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex items-center gap-1.5 font-medium">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5 font-medium">
               <span className="text-amber-700 dark:text-amber-400">审批请求</span>
               <code className="rounded bg-amber-100 dark:bg-amber-900/50 px-1 font-mono text-amber-800 dark:text-amber-300">
                 {toolName}
               </code>
               {pendingId && <span className="text-muted-foreground">#{pendingId}</span>}
             </div>
+            {fetchState === "ready" && record ? (
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px]">
+                <MatchCell row={record} showReason={false} className="max-w-64 text-foreground" />
+                <ApprovalReviewerAttribution
+                  decidedBy={record.decided_by}
+                  decidedByRole={record.decided_by_role}
+                  showRole
+                />
+                <ApprovalTimestamps createdAt={record.created_at} decidedAt={record.decided_at} />
+              </div>
+            ) : null}
             {inputStr && <p className="font-mono text-muted-foreground truncate">{inputStr}</p>}
           </div>
         </div>
 
-        {step.inherited ? (
-          <Badge variant="outline">历史记录 · 只读</Badge>
-        ) : decided ? (
-          <span
-            className={
-              "shrink-0 rounded px-2 py-0.5 text-[11px] font-medium " +
-              (decided === "allowed"
-                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400"
-                : decided === "timeout"
-                  ? "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400"
-                  : "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-400")
-            }
-          >
-            {decided === "allowed" ? "已允许" : decided === "timeout" ? "已超时" : "已拒绝"}
-          </span>
-        ) : canDecideApprovals ? (
-          <div className="flex shrink-0 gap-1.5">
-            <Button
-              size="sm"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => setConfirmDecision("allowed")}
-            >
-              <CheckIcon className="h-3 w-3" />
-              允许
-            </Button>
-            <Button
-              size="sm"
-              variant="destructive"
-              className="h-6 px-2 text-xs"
-              disabled={deciding || !pendingId}
-              onClick={() => setConfirmDecision("denied")}
-            >
-              <XIcon className="h-3 w-3" />
-              拒绝
-            </Button>
-          </div>
-        ) : (
-          <Badge variant="outline">待审批 · 只读</Badge>
-        )}
+        <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+          {step.inherited ? <Badge variant="outline">历史记录 · 只读</Badge> : null}
+          {fetchState === "loading" ? (
+            <span className="text-[11px] text-muted-foreground">正在加载审批状态…</span>
+          ) : fetchState === "error" ? (
+            <div className="flex flex-wrap items-center gap-2" role="alert">
+              <span className="text-destructive text-[11px]">{statusError || "审批状态加载失败"}</span>
+              {pendingId ? (
+                <Button variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={handleRetry}>
+                  重试
+                </Button>
+              ) : null}
+            </div>
+          ) : record ? (
+            <>
+              <StatusBadge status={record.status} />
+              <ResolutionBadge type={record.resolution_type} />
+              {canAct ? (
+                canDecideApprovals ? (
+                  <div className="flex shrink-0 gap-1.5">
+                    <Button
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      disabled={deciding}
+                      onClick={() => setConfirmDecision("allowed")}
+                    >
+                      <CheckIcon className="h-3 w-3" />
+                      允许
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="h-6 px-2 text-xs"
+                      disabled={deciding}
+                      onClick={() => setConfirmDecision("denied")}
+                    >
+                      <XIcon className="h-3 w-3" />
+                      拒绝
+                    </Button>
+                  </div>
+                ) : (
+                  <Badge variant="outline">待审批 · 只读</Badge>
+                )
+              ) : null}
+            </>
+          ) : null}
+        </div>
       </div>
       {canDecideApprovals && pendingId && confirmDecision ? (
         <ApprovalDecisionDialog
@@ -346,12 +397,12 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
           approvalId={pendingId}
           toolName={toolName}
           toolInput={
-            (pending?.tool_input ??
+            (record?.tool_input ??
               (detail?.input && typeof detail.input === "object"
                 ? (detail.input as Record<string, unknown>)
                 : null)) as Record<string, unknown> | null
           }
-          reason={pending?.reason}
+          reason={record?.reason}
           busy={deciding}
           onConfirm={(rationale) => decide(confirmDecision, rationale)}
         />
@@ -365,20 +416,20 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
             </Button>
           </CollapsibleTrigger>
           <CollapsibleContent>
-            {expanded && row ? (
+            {expanded && record ? (
               <ApprovalDetail
-                row={row}
+                row={record}
                 busy={deciding}
                 decide={(_id, decision, rationale) => decide(decision, rationale)}
-                revision={retry}
+                revision={revision}
                 readOnly={Boolean(step.inherited) || !canDecideApprovals}
                 defaultExpanded
-                onResolved={setDecided}
+                onResolved={handleResolved}
               />
-            ) : statusError ? (
+            ) : fetchState === "error" ? (
               <div className="flex flex-wrap items-center gap-2 p-3" role="alert">
-                <span>{statusError}</span>
-                <Button variant="outline" size="sm" onClick={() => setRetry((value) => value + 1)}>
+                <span>{statusError || "审批详情加载失败"}</span>
+                <Button variant="outline" size="sm" onClick={handleRetry}>
                   重试详情
                 </Button>
               </div>
