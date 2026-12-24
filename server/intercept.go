@@ -573,11 +573,6 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	s.recordAudit(r, "approval."+req.Decision, "intercept_pending", strconv.FormatInt(id, 10), map[string]any{
-		"decision":      req.Decision,
-		"rationale":     rationale,
-		"justification": rationale,
-	})
 	redactedRationale := s.redactor().Redact(rationale)
 	writeJSON(w, 200, map[string]any{
 		"ok":                     true,

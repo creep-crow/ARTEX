@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
 func TestPauseCancelsWithNamedCause(t *testing.T) {
@@ -214,4 +215,132 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 	if e.IsPaused(task.ID) {
 		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
 	}
+}
+
+func TestControlWorkAuditedRetainsAuditAfterWaitCancellation(t *testing.T) {
+	e := NewEngine(nil)
+	workCtx, cancel := context.WithCancelCause(context.Background())
+	e.registerWork(42, cancel)
+
+	waitCtx, stop := context.WithCancel(context.Background())
+	firstAudit := &db.GovernanceAuditInput{
+		Actor:     "alice (alice@example.com)",
+		ActorRole: db.RoleOperator,
+		Reason:    "pause before scope change",
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- e.ControlWorkAudited(waitCtx, 42, "pause", firstAudit)
+	}()
+	<-workCtx.Done()
+	stop()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first ControlWorkAudited error=%v, want context.Canceled", err)
+	}
+
+	// Waiter reservation is released, while accepted action + audit stay attached.
+	e.workMu.Lock()
+	run := e.work[42]
+	if run == nil || run.action != "" || run.settledAction != "pause" || run.audit == nil {
+		e.workMu.Unlock()
+		t.Fatalf("unexpected workExecution after wait cancellation: %+v", run)
+	}
+	e.workMu.Unlock()
+
+	action, gotAudit, complete := e.detachWorkWithAudit(42)
+	if action != "pause" {
+		t.Fatalf("detached action=%q, want pause", action)
+	}
+	if gotAudit == nil || gotAudit.Actor != firstAudit.Actor || gotAudit.ActorRole != firstAudit.ActorRole || gotAudit.Reason != firstAudit.Reason {
+		t.Fatalf("detached audit=%+v, want %+v", gotAudit, firstAudit)
+	}
+	complete(nil)
+}
+
+func TestControlWorkAuditedPreservesOriginalOperatorOnRetry(t *testing.T) {
+	e := NewEngine(nil)
+	workCtx, cancel := context.WithCancelCause(context.Background())
+	e.registerWork(42, cancel)
+
+	waitCtx, stop := context.WithCancel(context.Background())
+	firstAudit := &db.GovernanceAuditInput{
+		Actor:     "alice (alice@example.com)",
+		ActorRole: db.RoleOperator,
+		Reason:    "original pause reason",
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- e.ControlWorkAudited(waitCtx, 42, "pause", firstAudit)
+	}()
+	<-workCtx.Done()
+	stop()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first ControlWorkAudited error=%v, want context.Canceled", err)
+	}
+
+	// Second operator retries pause while worker is still settling.
+	secondAudit := &db.GovernanceAuditInput{
+		Actor:     "bob (bob@example.com)",
+		ActorRole: db.RoleAdmin,
+		Reason:    "retry pause reason",
+	}
+	retryDone := make(chan error, 1)
+	go func() {
+		retryDone <- e.ControlWorkAudited(context.Background(), 42, "pause", secondAudit)
+	}()
+
+	// Wait until retry acquires the waiter reservation.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		e.workMu.Lock()
+		reserved := e.work[42] != nil && e.work[42].action == "pause"
+		e.workMu.Unlock()
+		if reserved {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	action, gotAudit, complete := e.detachWorkWithAudit(42)
+	if action != "pause" {
+		t.Fatalf("detached action=%q, want pause", action)
+	}
+	if gotAudit == nil || gotAudit.Actor != firstAudit.Actor || gotAudit.ActorRole != firstAudit.ActorRole || gotAudit.Reason != firstAudit.Reason {
+		t.Fatalf("retry overwrote original operator audit: got=%+v want=%+v", gotAudit, firstAudit)
+	}
+	complete(nil)
+	if err := <-retryDone; err != nil {
+		t.Fatalf("retry ControlWorkAudited error=%v, want nil", err)
+	}
+}
+
+func TestControlWorkAuditedRejectsMismatchedActionAfterTimeout(t *testing.T) {
+	e := NewEngine(nil)
+	workCtx, cancel := context.WithCancelCause(context.Background())
+	e.registerWork(42, cancel)
+
+	waitCtx, stop := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- e.ControlWork(waitCtx, 42, "cancel")
+	}()
+	<-workCtx.Done()
+	stop()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first ControlWork error=%v, want context.Canceled", err)
+	}
+
+	err := e.ControlWorkAudited(context.Background(), 42, "pause", &db.GovernanceAuditInput{
+		Actor:     "bob (bob@example.com)",
+		ActorRole: db.RoleOperator,
+		Reason:    "late pause on cancelling work",
+	})
+	if !errors.Is(err, errWorkControlConflict) {
+		t.Fatalf("mismatched pause after cancel timeout error=%v, want errWorkControlConflict", err)
+	}
+	action, _, complete := e.detachWorkWithAudit(42)
+	if action != "cancel" {
+		t.Fatalf("detached action=%q, want cancel", action)
+	}
+	complete(nil)
 }

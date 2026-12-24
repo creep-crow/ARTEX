@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
@@ -319,32 +322,243 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
 	return n, nil
 }
 
+func intentSummaryFromPayload(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p map[string]any
+	if json.Unmarshal(raw, &p) == nil {
+		if sm, ok := p["summary"].(string); ok {
+			return sm
+		}
+	}
+	return ""
+}
+
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
 // back to 'open' so a worker re-claims it (graph writes it already produced stay).
 // The worker resumes from its prior LLM transcript instead of restarting from scratch.
 // done/open/running are left untouched. Returns whether a row changed. Used by "重跑".
 func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes
+	return s.ReopenIntentAudited(context.Background(), id, "", nil)
+}
+
+// ReopenIntentAudited atomically reopens a blocked/exhausted/stopped intent and,
+// when audit is non-nil, writes an attributed governance_audit_events row inside
+// the same SQL transaction (fail-closed).
+func (s *ExplorationStore) ReopenIntentAudited(ctx context.Context, id int64, taskID string, audit *GovernanceAuditInput) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if audit == nil {
+		res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
+SET state='open', completed_at=NULL, blocked_reason=NULL
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
+		if err != nil {
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		return n > 0, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var beforeState, beforeBlocked string
+	var rawPayload []byte
+	err = tx.QueryRowContext(ctx, `SELECT state, payload, COALESCE(blocked_reason, '')
+FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+FOR UPDATE`, id, s.expID).Scan(&beforeState, &rawPayload, &beforeBlocked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if beforeState != "blocked" && beforeState != "exhausted" && beforeState != "stopped" {
+		return false, nil
+	}
+
+	res, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
 SET state='open', completed_at=NULL, blocked_reason=NULL
 WHERE id=$1 AND exploration_id=$2 AND kind='intent'
   AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n == 0 {
+		return false, nil
+	}
+
+	red := redact.Default()
+	auditSummary := red.Redact(intentSummaryFromPayload(rawPayload))
+	beforeSnap, err := marshalSnapshot(map[string]any{
+		"task_id":        taskID,
+		"intent_id":      id,
+		"state":          beforeState,
+		"blocked_reason": red.Redact(beforeBlocked),
+		"summary":        auditSummary,
+	})
+	if err != nil {
+		return false, err
+	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"task_id":        taskID,
+		"intent_id":      id,
+		"state":          "open",
+		"blocked_reason": "",
+		"summary":        auditSummary,
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.db.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "intent",
+		ResourceID:     strconv.FormatInt(id, 10),
+		Action:         "intent.rerun",
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ReopenBlockedIntents flips EVERY 'blocked' intent in this exploration back to 'open'
 // (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
+	return s.ReopenBlockedIntentsAudited(context.Background(), "", nil)
+}
+
+// ReopenBlockedIntentsAudited atomically reopens all blocked intents in this
+// exploration and, when audit is non-nil and at least one intent changed, writes
+// an attributed governance_audit_events row inside the same SQL transaction.
+func (s *ExplorationStore) ReopenBlockedIntentsAudited(ctx context.Context, taskID string, audit *GovernanceAuditInput) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if audit == nil {
+		res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+		if err != nil {
+			return 0, err
+		}
+		n, _ := res.RowsAffected()
+		return n, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, state, payload, COALESCE(blocked_reason, '')
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'
+ORDER BY id ASC
+FOR UPDATE`, s.expID)
+	if err != nil {
+		return 0, err
+	}
+	type blockedItem struct {
+		IntentID      int64  `json:"intent_id"`
+		State         string `json:"state"`
+		BlockedReason string `json:"blocked_reason,omitempty"`
+		Summary       string `json:"summary,omitempty"`
+	}
+	red := redact.Default()
+	beforeItems := make([]blockedItem, 0)
+	reopenedIDs := make([]int64, 0)
+	for rows.Next() {
+		var nid int64
+		var st, br string
+		var rawPayload []byte
+		if err := rows.Scan(&nid, &st, &rawPayload, &br); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		beforeItems = append(beforeItems, blockedItem{
+			IntentID:      nid,
+			State:         st,
+			BlockedReason: red.Redact(br),
+			Summary:       red.Redact(intentSummaryFromPayload(rawPayload)),
+		})
+		reopenedIDs = append(reopenedIDs, nid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(reopenedIDs) == 0 {
+		return 0, nil
+	}
+
+	res, err := tx.ExecContext(ctx, `UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
 WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, nil
+	}
+
+	beforeSnap, err := marshalSnapshot(map[string]any{
+		"task_id":       taskID,
+		"blocked_count": len(beforeItems),
+		"intents":       beforeItems,
+	})
+	if err != nil {
+		return 0, err
+	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"task_id":        taskID,
+		"reopened_count": n,
+		"intent_ids":     reopenedIDs,
+		"state":          "open",
+	})
+	if err != nil {
+		return 0, err
+	}
+	resourceID := taskID
+	if resourceID == "" {
+		resourceID = strconv.FormatInt(s.expID, 10)
+	}
+	if _, err := s.db.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "task",
+		ResourceID:     resourceID,
+		Action:         "intent.rerun_blocked",
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 
@@ -361,15 +575,99 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 // state still matches expected. It is the state boundary used by pause/resume and
 // worker settlement, so a stale API read cannot overwrite a concurrent finish.
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
+	return s.CompareAndSetIntentStateAudited(context.Background(), id, expected, state, "", "", nil)
+}
+
+// CompareAndSetIntentStateAudited transitions one local intent when its current
+// state matches expected and, when audit is non-nil, writes an attributed
+// governance_audit_events row inside the same SQL transaction (fail-closed).
+func (s *ExplorationStore) CompareAndSetIntentStateAudited(ctx context.Context, id int64, expected, state, taskID, action string, audit *GovernanceAuditInput) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
+	if audit == nil {
+		res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n == 1, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	var beforeState string
+	var rawPayload []byte
+	err = tx.QueryRowContext(ctx, `SELECT state, payload
+FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+FOR UPDATE`, id, s.expID).Scan(&beforeState, &rawPayload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if beforeState != expected {
+		return false, nil
+	}
+
+	res, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, nil
+	}
+
+	auditSummary := redact.Default().Redact(intentSummaryFromPayload(rawPayload))
+	beforeSnap, err := marshalSnapshot(map[string]any{
+		"task_id":   taskID,
+		"intent_id": id,
+		"state":     beforeState,
+		"summary":   auditSummary,
+	})
+	if err != nil {
+		return false, err
+	}
+	afterSnap, err := marshalSnapshot(map[string]any{
+		"task_id":   taskID,
+		"intent_id": id,
+		"state":     state,
+		"summary":   auditSummary,
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.db.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+		ResourceType:   "intent",
+		ResourceID:     strconv.FormatInt(id, 10),
+		Action:         action,
+		Actor:          audit.Actor,
+		ActorRole:      audit.ActorRole,
+		Reason:         audit.Reason,
+		BeforeSnapshot: beforeSnap,
+		AfterSnapshot:  afterSnap,
+	}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // IntentCleanup summarizes the blackboard records removed when a user cancels
@@ -387,15 +685,25 @@ type IntentCleanup struct {
 // 另挂一条 fact)。返回删除前意图的 summary,供 planner 通知使用。副会话随删除态一并清理。
 // 调用方须先停掉运行中的 worker,避免其后续写入。
 func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, error) {
-	tx, err := s.db.Begin()
+	return s.SoftDeleteIntentAudited(context.Background(), id, "", reason, nil)
+}
+
+// SoftDeleteIntentAudited atomically soft-deletes an intent and, when audit is
+// non-nil, writes an attributed governance_audit_events row inside the same SQL
+// transaction (fail-closed).
+func (s *ExplorationStore) SoftDeleteIntentAudited(ctx context.Context, id int64, taskID, reason string, audit *GovernanceAuditInput) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback()
+	defer tx.Rollback() //nolint:errcheck
 
 	var state string
 	var rawPayload []byte
-	if err := tx.QueryRow(`SELECT state, payload FROM exploration_nodes
+	if err := tx.QueryRowContext(ctx, `SELECT state, payload FROM exploration_nodes
 		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&state, &rawPayload); err != nil {
 		if err == sql.ErrNoRows {
 			return "", fmt.Errorf("intent not found")
@@ -405,21 +713,55 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 	if state != "running" && state != "paused" && state != "open" {
 		return "", fmt.Errorf("%w: intent state %s cannot be deleted", ErrIntentStateConflict, state)
 	}
-	if _, err := tx.Exec(`UPDATE exploration_nodes
+	if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
 		SET state='deleted', delete_reason=$3, blocked_reason=NULL,
 		    content_version=content_version+1, completed_at=now()
 		WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
 		return "", err
 	}
 	// 主意图审计轨迹保留,但副问答会话随删除态原子清理(延迟快照会拒绝它)。
-	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
 		return "", err
 	}
-	var summary string
-	var p map[string]any
-	if json.Unmarshal(rawPayload, &p) == nil {
-		if sm, ok := p["summary"].(string); ok {
-			summary = sm
+	summary := intentSummaryFromPayload(rawPayload)
+	if audit != nil {
+		red := redact.Default()
+		auditReason := audit.Reason
+		if strings.TrimSpace(auditReason) == "" {
+			auditReason = reason
+		}
+		auditSummary := red.Redact(summary)
+		beforeSnap, err := marshalSnapshot(map[string]any{
+			"task_id":   taskID,
+			"intent_id": id,
+			"state":     state,
+			"summary":   auditSummary,
+		})
+		if err != nil {
+			return "", err
+		}
+		afterSnap, err := marshalSnapshot(map[string]any{
+			"task_id":   taskID,
+			"intent_id": id,
+			"state":     StateIntentDeleted,
+			"summary":   auditSummary,
+			"mode":      "soft",
+			"reason":    red.Redact(reason),
+		})
+		if err != nil {
+			return "", err
+		}
+		if _, err := s.db.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+			ResourceType:   "intent",
+			ResourceID:     strconv.FormatInt(id, 10),
+			Action:         "intent.cancelled",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         auditReason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		}); err != nil {
+			return "", err
 		}
 	}
 	return summary, tx.Commit()
@@ -432,22 +774,36 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 // 与副会话;被删的 finding 先删 findings 表行(node_id FK 为 ON DELETE SET NULL,否则留孤儿)。
 // 边随节点 CASCADE 清理,整个清理保持在一个事务内。调用方须先停掉运行中的 worker 防止其后续写入。
 func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
+	return s.CancelIntentAudited(context.Background(), id, "", "", nil)
+}
+
+// CancelIntentAudited atomically hard-deletes an intent and its exclusive
+// descendants and, when audit is non-nil, writes an attributed
+// governance_audit_events row (including pre-deletion summary, mode, reason,
+// and IntentCleanup counts) inside the same SQL transaction (fail-closed).
+func (s *ExplorationStore) CancelIntentAudited(ctx context.Context, id int64, taskID, reason string, audit *GovernanceAuditInput) (IntentCleanup, error) {
 	var out IntentCleanup
-	tx, err := s.db.Begin()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return out, err
 	}
-	defer tx.Rollback()
+	defer tx.Rollback() //nolint:errcheck
 
 	// 锁定意图行确认存在(幂等:已删则 not found)。状态不校验——真删除对任何状态成立,
 	// running 的 worker 由调用方先停。
-	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
-		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
+	var beforeState string
+	var rawPayload []byte
+	if err := tx.QueryRowContext(ctx, `SELECT state, payload FROM exploration_nodes
+		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(&beforeState, &rawPayload); err != nil {
 		if err == sql.ErrNoRows {
 			return out, fmt.Errorf("intent not found")
 		}
 		return out, err
 	}
+	summary := intentSummaryFromPayload(rawPayload)
 
 	// 载入全图节点(判 protected)与边(算向下可达 + 父集)。图规模对真实任务很小。
 	kind := map[int64]string{}
@@ -592,6 +948,48 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	}
 	if removed != int64(len(ids)) {
 		return out, fmt.Errorf("intent cleanup changed concurrently")
+	}
+	if audit != nil {
+		red := redact.Default()
+		auditReason := audit.Reason
+		if strings.TrimSpace(auditReason) == "" {
+			auditReason = reason
+		}
+		auditSummary := red.Redact(summary)
+		beforeSnap, err := marshalSnapshot(map[string]any{
+			"task_id":   taskID,
+			"intent_id": id,
+			"state":     beforeState,
+			"summary":   auditSummary,
+		})
+		if err != nil {
+			return out, err
+		}
+		afterSnap, err := marshalSnapshot(map[string]any{
+			"task_id":   taskID,
+			"intent_id": id,
+			"state":     "hard_deleted",
+			"deleted":   true,
+			"summary":   auditSummary,
+			"mode":      "hard",
+			"reason":    red.Redact(reason),
+			"cleanup":   out,
+		})
+		if err != nil {
+			return out, err
+		}
+		if _, err := s.db.InsertGovernanceAuditEventTx(ctx, tx, GovernanceAuditEvent{
+			ResourceType:   "intent",
+			ResourceID:     strconv.FormatInt(id, 10),
+			Action:         "intent.hard_cancelled",
+			Actor:          audit.Actor,
+			ActorRole:      audit.ActorRole,
+			Reason:         auditReason,
+			BeforeSnapshot: beforeSnap,
+			AfterSnapshot:  afterSnap,
+		}); err != nil {
+			return out, err
+		}
 	}
 	return out, tx.Commit()
 }

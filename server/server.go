@@ -1206,6 +1206,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Action string `json:"action"`
+		Reason string `json:"reason"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1215,8 +1216,13 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "action must be pause|resume")
 		return
 	}
-	result, err := s.applyTaskControl(t, req.Action)
+	audit := s.auditInput(r, req.Reason)
+	result, err := s.applyTaskControlAudited(r.Context(), t, req.Action, agent.AbortPausedByUser, &audit, nil)
 	if err != nil {
+		if errors.Is(err, db.ErrAuditWriteFailed) {
+			writeErr(w, 500, err.Error())
+			return
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}
@@ -1257,8 +1263,13 @@ func (s *Server) controlIntent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.applyIntentControl(r.Context(), t, iid, req.Action, req.Reason, req.Mode)
+	audit := s.auditInput(r, req.Reason)
+	result, err := s.applyIntentControlAudited(r.Context(), t, iid, req.Action, req.Reason, req.Mode, &audit)
 	if err != nil {
+		if errors.Is(err, db.ErrAuditWriteFailed) {
+			writeErr(w, 500, err.Error())
+			return
+		}
 		writeErr(w, 409, err.Error())
 		return
 	}
@@ -1289,6 +1300,11 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad intent id")
 		return
 	}
+	bodyReason, err := decodeOptionalReason(r)
+	if err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
 	if !s.engine.beginTaskOperation(t.ID) {
 		writeErr(w, 409, "任务正在删除，无法重跑意图")
 		return
@@ -1299,7 +1315,8 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	reopened, err := t.Store.ReopenIntent(iid)
+	audit := s.auditInput(r, bodyReason)
+	reopened, err := t.Store.ReopenIntentAudited(r.Context(), iid, t.ID, &audit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1328,6 +1345,11 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
+	bodyReason, err := decodeOptionalReason(r)
+	if err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
 	if !s.engine.beginTaskOperation(t.ID) {
 		writeErr(w, 409, "任务正在删除，无法重跑意图")
 		return
@@ -1345,7 +1367,8 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 			before = append(before, &copy)
 		}
 	}
-	n, err := t.Store.ReopenBlockedIntents()
+	audit := s.auditInput(r, bodyReason)
+	n, err := t.Store.ReopenBlockedIntentsAudited(r.Context(), t.ID, &audit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

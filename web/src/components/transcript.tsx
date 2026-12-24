@@ -32,6 +32,7 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
@@ -207,6 +208,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
     return m ? m[1] : step.summary;
   }, [step.summary]);
 
+  const { canDecideApprovals } = useGovernanceCapabilities();
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
   const [fetchState, setFetchState] = React.useState<InterceptCardFetchState>(pendingId ? "loading" : "error");
   const [deciding, setDeciding] = React.useState(false);
@@ -290,7 +292,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
   const [confirmDecision, setConfirmDecision] = React.useState<"allowed" | "denied" | null>(null);
 
   async function decide(decision: "allowed" | "denied", rationale: string) {
-    if (step.inherited || !pendingId || deciding) return;
+    if (step.inherited || !canDecideApprovals || !pendingId || deciding) return;
     setDeciding(true);
     try {
       const res = await api.interceptDecide(pendingId, decision, rationale);
@@ -377,33 +379,37 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
               <StatusBadge status={record.status} />
               <ResolutionBadge type={record.resolution_type} />
               {canAct ? (
-                <div className="flex shrink-0 gap-1.5">
-                  <Button
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    disabled={deciding}
-                    onClick={() => setConfirmDecision("allowed")}
-                  >
-                    <CheckIcon className="h-3 w-3" />
-                    允许
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    className="h-6 px-2 text-xs"
-                    disabled={deciding}
-                    onClick={() => setConfirmDecision("denied")}
-                  >
-                    <XIcon className="h-3 w-3" />
-                    拒绝
-                  </Button>
-                </div>
+                canDecideApprovals ? (
+                  <div className="flex shrink-0 gap-1.5">
+                    <Button
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      disabled={deciding}
+                      onClick={() => setConfirmDecision("allowed")}
+                    >
+                      <CheckIcon className="h-3 w-3" />
+                      允许
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="h-6 px-2 text-xs"
+                      disabled={deciding}
+                      onClick={() => setConfirmDecision("denied")}
+                    >
+                      <XIcon className="h-3 w-3" />
+                      拒绝
+                    </Button>
+                  </div>
+                ) : (
+                  <Badge variant="outline">待审批 · 只读</Badge>
+                )
               ) : null}
             </>
           ) : null}
         </div>
       </div>
-      {pendingId && confirmDecision ? (
+      {canDecideApprovals && pendingId && confirmDecision ? (
         <ApprovalDecisionDialog
           open
           onOpenChange={(open) => {
@@ -438,7 +444,7 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
                 busy={deciding}
                 decide={(_id, decision, rationale) => decide(decision, rationale)}
                 revision={revision}
-                readOnly={Boolean(step.inherited)}
+                readOnly={Boolean(step.inherited) || !canDecideApprovals}
                 defaultExpanded
                 onResolved={handleResolved}
               />
