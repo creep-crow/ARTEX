@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/notify"
 	"github.com/Autumn-27/artex/traffic"
@@ -811,29 +812,12 @@ func resolveProxyURL(incoming, stored string) string {
 }
 
 // normalizedLLMBaseOrigin returns the canonical "scheme://host:port" origin
-// for an LLM provider base URL, resolving empty base URLs to the provider's
-// default endpoint and tolerating trailing slashes and standard endpoint
-// suffixes (/chat/completions, /responses, /v1/messages, /anthropic).
+// for an LLM provider base URL, resolving empty base URLs via the shared
+// agent.ResolveBaseURL helper (honoring OPENAI_BASE_URL / ANTHROPIC_BASE_URL
+// before falling back to official defaults) and tolerating trailing slashes
+// and standard endpoint suffixes.
 func normalizedLLMBaseOrigin(provider, baseURL string) (string, bool) {
-	raw := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	switch strings.TrimSpace(provider) {
-	case "openai":
-		if raw == "" {
-			raw = "https://api.openai.com/v1"
-		}
-		raw = strings.TrimRight(strings.TrimSuffix(raw, "/chat/completions"), "/")
-	case "openai-responses":
-		if raw == "" {
-			raw = "https://api.openai.com/v1"
-		}
-		raw = strings.TrimRight(strings.TrimSuffix(raw, "/responses"), "/")
-	default:
-		if raw == "" {
-			raw = "https://api.anthropic.com"
-		}
-		raw = strings.TrimRight(strings.TrimSuffix(raw, "/v1/messages"), "/")
-		raw = strings.TrimRight(strings.TrimSuffix(raw, "/anthropic"), "/")
-	}
+	raw := agent.ResolveBaseURL(provider, baseURL)
 	u, err := url.Parse(raw)
 	if err != nil || u.User != nil {
 		return "", false

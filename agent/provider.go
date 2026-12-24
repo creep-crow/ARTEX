@@ -249,6 +249,52 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
+// ResolveBaseURL resolves the effective LLM API base URL once for origin
+// comparison, provider client creation, and model listing.
+//
+// Precedence:
+//  1. Explicit non-empty baseURL from the profile/request.
+//  2. Provider environment override (OPENAI_BASE_URL for openai/openai-responses,
+//     ANTHROPIC_BASE_URL for anthropic), matching norma/llm.NewProvider.
+//  3. Official provider default (https://api.openai.com/v1 or https://api.anthropic.com).
+//
+// Trailing slashes and provider-specific endpoint suffixes (/chat/completions,
+// /responses, /v1/messages) are stripped so callers get a canonical API base.
+func ResolveBaseURL(provider, baseURL string) string {
+	raw := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	switch strings.TrimSpace(provider) {
+	case "openai":
+		if raw == "" {
+			raw = strings.TrimRight(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "/")
+		}
+		if raw == "" {
+			raw = "https://api.openai.com/v1"
+		}
+		return strings.TrimRight(strings.TrimSuffix(raw, "/chat/completions"), "/")
+	case "openai-responses":
+		if raw == "" {
+			raw = strings.TrimRight(strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")), "/")
+		}
+		if raw == "" {
+			raw = "https://api.openai.com/v1"
+		}
+		return strings.TrimRight(strings.TrimSuffix(raw, "/responses"), "/")
+	default:
+		if raw == "" {
+			raw = strings.TrimRight(strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")), "/")
+		}
+		if raw == "" {
+			raw = "https://api.anthropic.com"
+		}
+		return strings.TrimRight(strings.TrimSuffix(raw, "/v1/messages"), "/")
+	}
+}
+
+// EffectiveBaseURL returns the resolved API base URL for this Config.
+func (c Config) EffectiveBaseURL() string {
+	return ResolveBaseURL(c.Provider(), c.BaseURL)
+}
+
 // NewProvider builds an llm.Provider from the config. When a rate is set, the
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
@@ -259,7 +305,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	}
 	lc := llm.Config{
 		Format:     c.Format,
-		BaseURL:    c.BaseURL,
+		BaseURL:    c.EffectiveBaseURL(),
 		APIKey:     c.APIKey,
 		Model:      c.Model,
 		HTTPClient: client,
@@ -421,15 +467,16 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 // just the collapsed ok/err the UI shows. Bodies are clipped to keep a chatty
 // SSE stream from flooding the log.
 func logTestConnection(c Config, capt *llmrec.Capture) {
+	baseURL := c.EffectiveBaseURL()
 	attempts := capt.Attempts()
 	if len(attempts) == 0 {
 		log.Printf("[llm-test] %s / %s @ %s — 未发出任何 HTTP 请求(配置解析或建连即失败)",
-			c.Provider(), c.Model, c.BaseURL)
+			c.Provider(), c.Model, baseURL)
 		return
 	}
 	for i, a := range attempts {
 		log.Printf("[llm-test] %s / %s @ %s — 尝试 %d/%d HTTP %d\n响应体: %s",
-			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
+			c.Provider(), c.Model, baseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
 	}
 }
 

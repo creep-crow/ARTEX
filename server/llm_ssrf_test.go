@@ -15,6 +15,9 @@ import (
 )
 
 func TestSameLLMOriginAndProxyNormalization(t *testing.T) {
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+
 	cases := []struct {
 		name        string
 		reqProv     string
@@ -447,5 +450,231 @@ func TestTestWebSearchProxyBindingAndSSRFGuard(t *testing.T) {
 	}
 	if proxyHits.Load() != 0 {
 		t.Fatalf("proxy trap received %d hits for deepseek, want 0", proxyHits.Load())
+	}
+}
+
+// TestLLMEndpointConsistencyWithEnvOverrideAndExplicitPrecedence verifies that
+// origin comparison (sameLLMOriginAndProxy), Test Connection (testLLM), and
+// List Models (pgListModels) all agree on the effective endpoint both when a
+// blank profile inherits OPENAI_BASE_URL / ANTHROPIC_BASE_URL and when an
+// explicit profile BaseURL overrides the environment variable.
+func TestLLMEndpointConsistencyWithEnvOverrideAndExplicitPrecedence(t *testing.T) {
+	t.Setenv(agent.AllowLocalTargetsEnv, "1")
+
+	type providerSpec struct {
+		name         string
+		provider     string
+		format       llm.Format
+		envVar       string
+		officialBase string
+		envSuffix    string
+		explicitSuf  string
+		model        string
+		authHeader   string
+		expectedAuth string
+		apiKey       string
+		handler      func(hits *atomic.Int32, auths *[]string, mu *sync.Mutex) http.HandlerFunc
+	}
+
+	makeOpenAIHandler := func(hits *atomic.Int32, auths *[]string, mu *sync.Mutex) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			mu.Lock()
+			*auths = append(*auths, r.Header.Get("Authorization"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o-enterprise"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}`))
+		}
+	}
+
+	makeAnthropicHandler := func(hits *atomic.Int32, auths *[]string, mu *sync.Mutex) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			mu.Lock()
+			*auths = append(*auths, r.Header.Get("x-api-key"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/models") {
+				_, _ = w.Write([]byte(`{"data":[{"id":"claude-enterprise"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}`))
+		}
+	}
+
+	specs := []providerSpec{
+		{
+			name:         "openai",
+			provider:     "openai",
+			format:       llm.FormatOpenAI,
+			envVar:       "OPENAI_BASE_URL",
+			officialBase: "https://api.openai.com/v1",
+			envSuffix:    "/v1",
+			explicitSuf:  "/v1",
+			model:        "gpt-4o",
+			apiKey:       "sk-enterprise-openai-key",
+			expectedAuth: "Bearer sk-enterprise-openai-key",
+			handler:      makeOpenAIHandler,
+		},
+		{
+			name:         "anthropic",
+			provider:     "anthropic",
+			format:       llm.FormatAnthropic,
+			envVar:       "ANTHROPIC_BASE_URL",
+			officialBase: "https://api.anthropic.com",
+			envSuffix:    "",
+			explicitSuf:  "",
+			model:        "claude-sonnet-4-5",
+			apiKey:       "sk-ant-enterprise-key",
+			expectedAuth: "sk-ant-enterprise-key",
+			handler:      makeAnthropicHandler,
+		},
+	}
+
+	for _, sp := range specs {
+		t.Run(sp.name, func(t *testing.T) {
+			var (
+				envHits, explicitHits   atomic.Int32
+				envMu, explicitMu       sync.Mutex
+				envAuths, explicitAuths []string
+			)
+			envGateway := httptest.NewServer(sp.handler(&envHits, &envAuths, &envMu))
+			defer envGateway.Close()
+
+			explicitGateway := httptest.NewServer(sp.handler(&explicitHits, &explicitAuths, &explicitMu))
+			defer explicitGateway.Close()
+
+			envBase := envGateway.URL + sp.envSuffix
+			explicitBase := explicitGateway.URL + sp.explicitSuf
+			t.Setenv(sp.envVar, envBase)
+
+			// --- Scenario 1: Blank stored profile with environment override ---
+			// Origin comparison must bind blank BaseURL to the env gateway, not the official origin.
+			if !sameLLMOriginAndProxy(sp.provider, "", "", sp.provider, "", "") {
+				t.Fatalf("blank request should match blank stored profile under %s", sp.envVar)
+			}
+			if !sameLLMOriginAndProxy(sp.provider, envBase, "", sp.provider, "", "") {
+				t.Fatalf("explicit envBase request should match blank stored profile under %s", sp.envVar)
+			}
+			if sameLLMOriginAndProxy(sp.provider, sp.officialBase, "", sp.provider, "", "") {
+				t.Fatalf("official origin %s must NOT match blank stored profile when %s is set", sp.officialBase, sp.envVar)
+			}
+
+			sBlank := &Server{llmCfg: agent.Config{
+				Format:  sp.format,
+				BaseURL: "",
+				APIKey:  sp.apiKey,
+				Model:   sp.model,
+			}}
+
+			// Test Connection with blank base_url hits envGateway with stored key.
+			b, _ := json.Marshal(map[string]any{
+				"provider":  sp.provider,
+				"model":     sp.model,
+				"base_url":  "",
+				"streaming": false,
+			})
+			rec := httptest.NewRecorder()
+			sBlank.testLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(b)))
+			var testOut map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &testOut); err != nil {
+				t.Fatalf("decode testLLM: %v", err)
+			}
+			if testOut["ok"] != true {
+				t.Fatalf("blank profile testLLM failed: %v", testOut)
+			}
+
+			// List Models with blank base_url hits the same envGateway with stored key.
+			b, _ = json.Marshal(map[string]any{
+				"provider": sp.provider,
+				"base_url": "",
+			})
+			rec = httptest.NewRecorder()
+			sBlank.pgListModels(rec, httptest.NewRequest(http.MethodPost, "/api/llm/models", bytes.NewReader(b)))
+			var listOut map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &listOut); err != nil {
+				t.Fatalf("decode pgListModels: %v", err)
+			}
+			if listOut["ok"] != true {
+				t.Fatalf("blank profile pgListModels failed: %v", listOut)
+			}
+
+			if envHits.Load() != 2 || explicitHits.Load() != 0 {
+				t.Fatalf("blank profile hits env=%d explicit=%d, want 2/0", envHits.Load(), explicitHits.Load())
+			}
+			envMu.Lock()
+			if len(envAuths) != 2 || envAuths[0] != sp.expectedAuth || envAuths[1] != sp.expectedAuth {
+				envMu.Unlock()
+				t.Fatalf("envGateway auth headers = %v, want 2x %q", envAuths, sp.expectedAuth)
+			}
+			envMu.Unlock()
+
+			// --- Scenario 2: Explicit profile BaseURL precedence over env override ---
+			if sameLLMOriginAndProxy(sp.provider, "", "", sp.provider, explicitBase, "") {
+				t.Fatalf("blank request (resolving to %s) must NOT match explicit stored profile %s", envBase, explicitBase)
+			}
+
+			sExplicit := &Server{llmCfg: agent.Config{
+				Format:  sp.format,
+				BaseURL: explicitBase,
+				APIKey:  sp.apiKey,
+				Model:   sp.model,
+			}}
+
+			// Test Connection with explicit base_url hits explicitGateway, NOT envGateway.
+			b, _ = json.Marshal(map[string]any{
+				"provider":  sp.provider,
+				"model":     sp.model,
+				"base_url":  explicitBase,
+				"streaming": false,
+			})
+			rec = httptest.NewRecorder()
+			sExplicit.testLLM(rec, httptest.NewRequest(http.MethodPost, "/api/llm/test", bytes.NewReader(b)))
+			testOut = nil
+			_ = json.Unmarshal(rec.Body.Bytes(), &testOut)
+			if testOut["ok"] != true {
+				t.Fatalf("explicit profile testLLM failed: %v", testOut)
+			}
+
+			// List Models with explicit base_url hits explicitGateway, NOT envGateway.
+			b, _ = json.Marshal(map[string]any{
+				"provider": sp.provider,
+				"base_url": explicitBase,
+			})
+			rec = httptest.NewRecorder()
+			sExplicit.pgListModels(rec, httptest.NewRequest(http.MethodPost, "/api/llm/models", bytes.NewReader(b)))
+			listOut = nil
+			_ = json.Unmarshal(rec.Body.Bytes(), &listOut)
+			if listOut["ok"] != true {
+				t.Fatalf("explicit profile pgListModels failed: %v", listOut)
+			}
+
+			// Blank base_url request against explicit stored profile must be rejected (no key leak to envGateway).
+			b, _ = json.Marshal(map[string]any{
+				"provider": sp.provider,
+				"base_url": "",
+			})
+			rec = httptest.NewRecorder()
+			sExplicit.pgListModels(rec, httptest.NewRequest(http.MethodPost, "/api/llm/models", bytes.NewReader(b)))
+			listOut = nil
+			_ = json.Unmarshal(rec.Body.Bytes(), &listOut)
+			if listOut["ok"] != false {
+				t.Fatalf("blank request against explicit stored profile should fail, got %v", listOut)
+			}
+
+			if envHits.Load() != 2 || explicitHits.Load() != 2 {
+				t.Fatalf("explicit profile hits env=%d explicit=%d, want 2/2", envHits.Load(), explicitHits.Load())
+			}
+			explicitMu.Lock()
+			if len(explicitAuths) != 2 || explicitAuths[0] != sp.expectedAuth || explicitAuths[1] != sp.expectedAuth {
+				explicitMu.Unlock()
+				t.Fatalf("explicitGateway auth headers = %v, want 2x %q", explicitAuths, sp.expectedAuth)
+			}
+			explicitMu.Unlock()
+		})
 	}
 }
