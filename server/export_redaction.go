@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,10 @@ const (
 
 	exportAuditLogFilename = "export-redaction-audit.jsonl"
 )
+
+// removeLegacyExportAuditFile is overridable in tests to simulate source
+// removal failures after appending to an existing isolated audit log.
+var removeLegacyExportAuditFile = os.Remove
 
 // ExportRedactionAuditEntry is persisted as one JSON line in the durable
 // export redaction audit log whenever an administrator opts out of redaction.
@@ -215,27 +220,48 @@ func MigrateLegacyExportAuditLog(auditDir, dataDir string) error {
 		return fmt.Errorf("create isolated export audit dir %s: %w", realAuditDir, err)
 	}
 
+	normalizedLegacy := make([]byte, len(data))
+	copy(normalizedLegacy, data)
+	if len(normalizedLegacy) > 0 && normalizedLegacy[len(normalizedLegacy)-1] != '\n' {
+		normalizedLegacy = append(normalizedLegacy, '\n')
+	}
+
 	destPath := filepath.Join(realAuditDir, exportAuditLogFilename)
 	destExisted := false
+	destOrigSize := int64(0)
 	destNeedsLeadingNewline := false
+	alreadyMigrated := false
 	destInfo, err := os.Lstat(destPath)
 	if err == nil {
 		if !destInfo.Mode().IsRegular() {
 			return fmt.Errorf("isolated export audit log %s is not a regular file (mode %s)", destPath, destInfo.Mode())
 		}
 		destExisted = true
-		if destInfo.Size() > 0 && len(data) > 0 {
-			needsNL, err := fileNeedsTrailingNewline(destPath)
+		destOrigSize = destInfo.Size()
+		if destOrigSize > 0 && len(normalizedLegacy) > 0 {
+			matched, err := fileEndsWithLineBlock(destPath, normalizedLegacy)
 			if err != nil {
 				return fmt.Errorf("inspect isolated export audit log %s: %w", destPath, err)
 			}
-			destNeedsLeadingNewline = needsNL
+			if matched {
+				alreadyMigrated = true
+			} else {
+				needsNL, err := fileNeedsTrailingNewline(destPath)
+				if err != nil {
+					return fmt.Errorf("inspect isolated export audit log %s: %w", destPath, err)
+				}
+				destNeedsLeadingNewline = needsNL
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat isolated export audit log %s: %w", destPath, err)
 	}
 
-	if len(data) > 0 || !destExisted {
+	if alreadyMigrated {
+		if err := os.Chmod(destPath, 0o600); err != nil {
+			return fmt.Errorf("chmod isolated export audit log %s: %w", destPath, err)
+		}
+	} else if len(normalizedLegacy) > 0 || !destExisted {
 		f, err := os.OpenFile(destPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return fmt.Errorf("open isolated export audit log %s: %w", destPath, err)
@@ -244,10 +270,7 @@ func MigrateLegacyExportAuditLog(auditDir, dataDir string) error {
 		if destNeedsLeadingNewline {
 			payload = append(payload, '\n')
 		}
-		payload = append(payload, data...)
-		if len(payload) > 0 && payload[len(payload)-1] != '\n' {
-			payload = append(payload, '\n')
-		}
+		payload = append(payload, normalizedLegacy...)
 		var writeErr, syncErr, chmodErr error
 		if len(payload) > 0 {
 			_, writeErr = f.Write(payload)
@@ -262,12 +285,14 @@ func MigrateLegacyExportAuditLog(auditDir, dataDir string) error {
 		if err := errors.Join(writeErr, chmodErr, syncErr, closeErr); err != nil {
 			if !destExisted {
 				_ = os.Remove(destPath)
+			} else {
+				_ = os.Truncate(destPath, destOrigSize)
 			}
 			return fmt.Errorf("write migrated export audit log %s: %w", destPath, err)
 		}
 	}
 
-	if err := os.Remove(realLegacy); err != nil {
+	if err := removeLegacyExportAuditFile(realLegacy); err != nil {
 		if !destExisted {
 			_ = os.Remove(destPath)
 		}
@@ -276,6 +301,48 @@ func MigrateLegacyExportAuditLog(auditDir, dataDir string) error {
 	_ = os.Remove(filepath.Dir(realLegacy)) // tidy up empty workspace audit/ dir if nothing else remains
 	log.Printf("[audit] 历史导出脱敏审计日志已从 %s 迁移到 %s（移出可浏览工作区）", realLegacy, destPath)
 	return nil
+}
+
+// fileEndsWithLineBlock reports whether the regular file at path already ends
+// with block aligned on a line boundary (either the entire file equals block,
+// or the file ends with "\n" + block). Used to make legacy audit log migration
+// idempotent across retries when a prior attempt synced the append but failed
+// before removing the legacy source file.
+func fileEndsWithLineBlock(path string, block []byte) (bool, error) {
+	if len(block) == 0 {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	size := info.Size()
+	blockLen := int64(len(block))
+	if size < blockLen {
+		return false, nil
+	}
+	if size == blockLen {
+		buf := make([]byte, blockLen)
+		if _, err := io.ReadFull(f, buf); err != nil {
+			return false, err
+		}
+		return bytes.Equal(buf, block), nil
+	}
+	// File is larger than block: require a preceding newline so partial line
+	// suffixes cannot produce a false positive.
+	if _, err := f.Seek(-(blockLen + 1), io.SeekEnd); err != nil {
+		return false, err
+	}
+	buf := make([]byte, blockLen+1)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return false, err
+	}
+	return buf[0] == '\n' && bytes.Equal(buf[1:], block), nil
 }
 
 func fileNeedsTrailingNewline(path string) (bool, error) {

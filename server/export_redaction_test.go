@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1000,4 +1001,270 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 			t.Fatalf("expected legacy file to remain preserved on fail-closed error, stat err=%v", err)
 		}
 	})
+
+	t.Run("retry_after_remove_failure_when_target_exists_does_not_duplicate", func(t *testing.T) {
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		dataDir := t.TempDir()
+		if err := os.MkdirAll(auditDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		destPath := filepath.Join(auditDir, exportAuditLogFilename)
+		// Deliberately omit trailing newline on existing destination to exercise newline separation + retry.
+		existingLine := `{"timestamp":"2026-01-01T00:00:00Z","actor":"admin@example.invalid","operation":"report","redacted":false,"reason":"INC-EXISTING-BEFORE-RETRY"}`
+		if err := os.WriteFile(destPath, []byte(existingLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyDir := filepath.Join(dataDir, "audit")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+		legacyLine1 := `{"timestamp":"2026-01-02T00:00:00Z","actor":"admin@example.invalid","operation":"findings_export","redacted":false,"reason":"INC-LEGACY-RETRY-1"}`
+		legacyLine2 := `{"timestamp":"2026-01-03T00:00:00Z","actor":"admin@example.invalid","operation":"task_archive","redacted":false,"reason":"INC-LEGACY-RETRY-2"}`
+		if err := os.WriteFile(legacyPath, []byte(legacyLine1+"\n"+legacyLine2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origRemove := removeLegacyExportAuditFile
+		t.Cleanup(func() { removeLegacyExportAuditFile = origRemove })
+
+		removeAttempts := 0
+		removeLegacyExportAuditFile = func(path string) error {
+			removeAttempts++
+			if removeAttempts == 1 {
+				return errors.New("simulated legacy source remove failure")
+			}
+			return origRemove(path)
+		}
+
+		// First attempt appends to existing destination, then fails when removing the legacy source.
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err == nil {
+			t.Fatalf("first MigrateLegacyExportAuditLog() succeeded, want simulated remove error")
+		}
+		if _, err := os.Stat(legacyPath); err != nil {
+			t.Fatalf("expected legacy file to remain after failed remove, stat err=%v", err)
+		}
+
+		// Second attempt (next startup) must detect the already-appended rows, avoid duplicating them, and remove the source.
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
+			t.Fatalf("retry MigrateLegacyExportAuditLog() error = %v", err)
+		}
+		if removeAttempts != 2 {
+			t.Fatalf("remove attempts = %d, want 2", removeAttempts)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy file to be removed after retry, stat err=%v", err)
+		}
+
+		got, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("read destination audit log after retry: %v", err)
+		}
+		want := existingLine + "\n" + legacyLine1 + "\n" + legacyLine2 + "\n"
+		if string(got) != want {
+			t.Fatalf("destination after retry = %q, want %q", string(got), want)
+		}
+		info, err := os.Stat(destPath)
+		if err != nil {
+			t.Fatalf("stat destination audit log: %v", err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("destination mode after retry = %04o, want 0600", info.Mode().Perm())
+		}
+	})
+
+	t.Run("retry_after_crash_before_remove_when_target_matches_legacy_does_not_duplicate", func(t *testing.T) {
+		auditDir := filepath.Join(t.TempDir(), "audit")
+		dataDir := t.TempDir()
+		if err := os.MkdirAll(auditDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		legacyDir := filepath.Join(dataDir, "audit")
+		if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		legacyLine := `{"timestamp":"2026-01-04T00:00:00Z","actor":"admin@example.invalid","operation":"findings_export","redacted":false,"reason":"INC-CRASH-RECOVERY"}` + "\n"
+		destPath := filepath.Join(auditDir, exportAuditLogFilename)
+		legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+		// Simulate a crash after writing & syncing destPath (even with looser mode) but before removing legacyPath.
+		if err := os.WriteFile(destPath, []byte(legacyLine), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyPath, []byte(legacyLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
+			t.Fatalf("crash-recovery MigrateLegacyExportAuditLog() error = %v", err)
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy file to be removed on recovery, stat err=%v", err)
+		}
+		got, err := os.ReadFile(destPath)
+		if err != nil {
+			t.Fatalf("read destination audit log: %v", err)
+		}
+		if string(got) != legacyLine {
+			t.Fatalf("destination after crash recovery = %q, want %q", string(got), legacyLine)
+		}
+		info, err := os.Stat(destPath)
+		if err != nil {
+			t.Fatalf("stat destination audit log: %v", err)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("destination mode after crash recovery = %04o, want 0600", info.Mode().Perm())
+		}
+	})
+}
+
+func TestExportAuditLogPersistsAcrossContainerRecreate(t *testing.T) {
+	// 1. Verify Dockerfile and docker-compose.yml persist /app/audit with non-root permissions.
+	dockerfileRaw, err := os.ReadFile(filepath.Join("..", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	dockerfile := string(dockerfileRaw)
+	for _, want := range []string{
+		"mkdir -p /app/data /app/audit",
+		"chmod 700 /app/audit",
+		"chown -R artex:artex /app /app/data /app/audit",
+		`VOLUME ["/app/data", "/app/audit"]`,
+		"USER artex",
+	} {
+		if !strings.Contains(dockerfile, want) {
+			t.Fatalf("Dockerfile missing required isolated audit persistence/permission directive %q", want)
+		}
+	}
+
+	composeRaw, err := os.ReadFile(filepath.Join("..", "docker-compose.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.yml: %v", err)
+	}
+	compose := string(composeRaw)
+	for _, want := range []string{
+		"- ./data:/app/data",
+		"- auditdata:/app/audit",
+		"\n  auditdata:",
+	} {
+		if !strings.Contains(compose, want) {
+			t.Fatalf("docker-compose.yml missing required isolated audit volume configuration %q", want)
+		}
+	}
+
+	// 2. Simulate container 1 -> recreate -> container 2 with persistent dataDir & auditDir
+	// and ephemeral per-container state discarded between runs.
+	persistentDataDir := t.TempDir()
+	persistentAuditDir := t.TempDir()
+	if err := os.Chmod(persistentAuditDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyDir := filepath.Join(persistentDataDir, "audit")
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(legacyDir, exportAuditLogFilename)
+	legacyEntry := ExportRedactionAuditEntry{
+		Timestamp: "2026-01-01T00:00:00Z",
+		Actor:     "admin@example.invalid",
+		Operation: "findings_export",
+		Format:    "md-single",
+		Scope:     "selected",
+		Redacted:  false,
+		Reason:    "INC-RECREATE-LEGACY pre-upgrade history",
+	}
+	legacyRaw, err := json.Marshal(legacyEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, append(legacyRaw, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Container 1 boot: migrates legacy entry out of persistentDataDir into persistentAuditDir,
+	// then records a new unredacted export audit entry.
+	if err := MigrateLegacyExportAuditLog(persistentAuditDir, persistentDataDir); err != nil {
+		t.Fatalf("container 1 MigrateLegacyExportAuditLog: %v", err)
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected legacy workspace audit log to be removed on container 1 boot, stat err=%v", err)
+	}
+	srv1 := &Server{m: &Manager{dir: persistentDataDir}}
+	if err := srv1.SetAuditDir(persistentAuditDir); err != nil {
+		t.Fatalf("container 1 SetAuditDir: %v", err)
+	}
+	if err := srv1.recordUnredactedAudit(nil, exportRedactionDecision{
+		Redacted: false,
+		Actor:    "admin@example.invalid",
+		Reason:   "INC-RECREATE-NEW container-1 entry",
+	}, exportRedactionRequest{
+		Operation:  "findings_export",
+		Format:     "json",
+		Scope:      "selected",
+		FindingIDs: []int64{101},
+	}); err != nil {
+		t.Fatalf("container 1 recordUnredactedAudit: %v", err)
+	}
+
+	// Container 2 boot (recreated container reusing persistentDataDir and persistentAuditDir):
+	// migration is a no-op, both the migrated legacy entry and new entry survive, and new writes append cleanly.
+	if err := MigrateLegacyExportAuditLog(persistentAuditDir, persistentDataDir); err != nil {
+		t.Fatalf("container 2 MigrateLegacyExportAuditLog: %v", err)
+	}
+	srv2 := &Server{m: &Manager{dir: persistentDataDir}}
+	if err := srv2.SetAuditDir(persistentAuditDir); err != nil {
+		t.Fatalf("container 2 SetAuditDir: %v", err)
+	}
+	auditPath := srv2.exportAuditLogPath()
+	rawAfterRecreate, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log after recreate: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawAfterRecreate)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 entries (legacy + new) after recreate, got %d: %s", len(lines), string(rawAfterRecreate))
+	}
+	var gotEntries []ExportRedactionAuditEntry
+	for i, line := range lines {
+		var entry ExportRedactionAuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("line %d invalid JSON after recreate: %v (%s)", i, err, line)
+		}
+		gotEntries = append(gotEntries, entry)
+	}
+	if gotEntries[0].Reason != "INC-RECREATE-LEGACY pre-upgrade history" {
+		t.Fatalf("entry 0 reason = %q, want legacy entry", gotEntries[0].Reason)
+	}
+	if gotEntries[1].Reason != "INC-RECREATE-NEW container-1 entry" {
+		t.Fatalf("entry 1 reason = %q, want container-1 new entry", gotEntries[1].Reason)
+	}
+	info, err := os.Stat(auditPath)
+	if err != nil {
+		t.Fatalf("stat audit log after recreate: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("audit log mode after recreate = %04o, want 0600", info.Mode().Perm())
+	}
+
+	// Confirm container 2 can continue appending new entries cleanly.
+	if err := srv2.recordUnredactedAudit(nil, exportRedactionDecision{
+		Redacted: false,
+		Actor:    "admin@example.invalid",
+		Reason:   "INC-RECREATE-AFTER container-2 entry",
+	}, exportRedactionRequest{
+		Operation: "report",
+		Scope:     "task",
+	}); err != nil {
+		t.Fatalf("container 2 recordUnredactedAudit: %v", err)
+	}
+	rawFinal, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read final audit log: %v", err)
+	}
+	finalLines := strings.Split(strings.TrimSpace(string(rawFinal)), "\n")
+	if len(finalLines) != 3 {
+		t.Fatalf("expected 3 entries after container 2 write, got %d: %s", len(finalLines), string(rawFinal))
+	}
 }
