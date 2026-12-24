@@ -156,3 +156,29 @@ test("formatTimestamp handles empty, unit-s zero/negative, ms zero, and invalid 
   assert.equal(formatTimestamp("not-a-date", { style: "zh-full-24h", invalidFallback: "raw" }), "not-a-date");
   assert.equal(formatTimestamp(Number.NaN, { style: "zh-full-24h", invalidFallback: "raw" }), "NaN");
 });
+
+test("formatTimestamp audit-tz renders 4-digit year, numeric UTC offset, and matches equivalent instants", () => {
+  const plusEight = "2026-12-22T10:15:00+08:00";
+  const utc = "2026-12-22T02:15:00Z";
+  const formattedPlusEight = formatTimestamp(plusEight, { style: "audit-tz" });
+  const formattedUtc = formatTimestamp(utc, { style: "audit-tz" });
+
+  assert.match(formattedPlusEight, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}$/);
+  assert.equal(formattedPlusEight, formattedUtc);
+
+  const d = new Date(utc);
+  const p = (n) => String(n).padStart(2, "0");
+  const offsetMinutes = -d.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absMinutes = Math.abs(offsetMinutes);
+  const expectedOffset = `${sign}${p(Math.floor(absMinutes / 60))}:${p(absMinutes % 60)}`;
+  assert.equal(
+    formattedUtc,
+    `${String(d.getFullYear()).padStart(4, "0")}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())} ${expectedOffset}`,
+  );
+
+  // Fallbacks for pending/empty and invalid timestamps
+  assert.equal(formatTimestamp(null, { style: "audit-tz", emptyFallback: "—" }), "—");
+  assert.equal(formatTimestamp("", { style: "audit-tz", emptyFallback: "—" }), "—");
+  assert.equal(formatTimestamp("not-a-date", { style: "audit-tz", invalidFallback: "raw" }), "not-a-date");
+});

@@ -1,6 +1,7 @@
 import type { InterceptApprovalFilter, InterceptApprovalRow, InterceptDecideResponse } from "./types";
 
 export const MAX_RATIONALE_LENGTH = 1000;
+export const EMPTY_APPROVAL_REASON = "未记录审批理由";
 
 export type InterceptCardFetchState = "loading" | "ready" | "error";
 

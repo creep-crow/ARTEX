@@ -4,7 +4,7 @@ import { BotIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { formatTimestamp } from "@/lib/format";
-import { approvalStatusLabel, resolutionTypeLabel } from "@/lib/intercept-audit";
+import { approvalStatusLabel, EMPTY_APPROVAL_REASON, resolutionTypeLabel } from "@/lib/intercept-audit";
 import type { InterceptApprovalRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -15,7 +15,7 @@ export function approvalSource(row: Pick<InterceptApprovalRow, "decision_source"
 }
 
 export function formatApprovalTimestamp(value?: string | null): string {
-  return formatTimestamp(value, { style: "zh-short-sec", emptyFallback: "—" });
+  return formatTimestamp(value, { style: "audit-tz", emptyFallback: "—" });
 }
 
 export function StatusBadge({ status }: { status: string }) {
@@ -62,7 +62,7 @@ export function MatchCell({
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
-          {row.rationale ? `人工理由：${row.rationale}` : reason || "未记录理由"}
+          {row.rationale ? `人工理由：${row.rationale}` : reason || EMPTY_APPROVAL_REASON}
         </p>
       ) : null}
     </div>
