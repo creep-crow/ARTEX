@@ -148,13 +148,13 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 	prevPolicy := m.RetentionPolicy()
 	prevInterval := m.RetentionPruneIntervalMinutes()
 	defer func() {
-		_ = m.SetLLMRecordRedactPatterns(prevPatterns)
-		_ = m.SetLLMRecordMaxCaptureBytes(prevCap)
-		_ = m.SetArchiveIncludeLLMRecords(prevInclude)
-		_ = m.SetRetentionDays(settingLLMRecordsRetentionDays, prevPolicy.LLMRecordsTTLDays)
-		_ = m.SetRetentionDays(settingLLMUsageRetentionDays, prevPolicy.LLMUsageTTLDays)
-		_ = m.SetRetentionDays(settingServerLogsRetentionDays, prevPolicy.ServerLogsTTLDays)
-		_ = m.SetRetentionPruneIntervalMinutes(prevInterval)
+		_ = testSetLLMRecordRedactPatterns(m, prevPatterns)
+		_ = testSetLLMRecordMaxCaptureBytes(m, prevCap)
+		_ = testSetArchiveIncludeLLMRecords(m, prevInclude)
+		_ = testSetRetentionDays(m, settingLLMRecordsRetentionDays, prevPolicy.LLMRecordsTTLDays)
+		_ = testSetRetentionDays(m, settingLLMUsageRetentionDays, prevPolicy.LLMUsageTTLDays)
+		_ = testSetRetentionDays(m, settingServerLogsRetentionDays, prevPolicy.ServerLogsTTLDays)
+		_ = testSetRetentionPruneIntervalMinutes(m, prevInterval)
 	}()
 
 	ctx := t.Context()
@@ -221,7 +221,7 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 	if kept != 1 {
 		t.Fatalf("corrupted overflowing retention setting deleted current row: kept=%d, want 1", kept)
 	}
-	if err := m.SetRetentionDays(settingLLMRecordsRetentionDays, 0); err != nil {
+	if err := testSetRetentionDays(m, settingLLMRecordsRetentionDays, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -259,15 +259,15 @@ func TestRetentionSettingsValidationAndScheduledPrune(t *testing.T) {
 	origGlobalProxy := m.GlobalProxy()
 	origWSOn, origWSBackend, origWSBrave, origWSTavily, origWSProxy := m.WebSearch()
 	defer func() {
-		_ = m.SetGlobalProxy(origGlobalProxy)
-		_ = m.SetWebSearch(origWSOn, origWSBackend, &origWSBrave, &origWSTavily, &origWSProxy)
+		_ = testSetGlobalProxy(m, origGlobalProxy)
+		_ = testSetWebSearch(m, origWSOn, origWSBackend, &origWSBrave, &origWSTavily, &origWSProxy)
 	}()
 	credGlobal := "http://ret-user:ret-secret@proxy.example.invalid:8080"
 	credWS := "http://ws-user:ws-secret@ws-proxy.example.invalid:8081"
-	if err := m.SetGlobalProxy(credGlobal); err != nil {
+	if err := testSetGlobalProxy(m, credGlobal); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetWebSearch(origWSOn, origWSBackend, nil, nil, &credWS); err != nil {
+	if err := testSetWebSearch(m, origWSOn, origWSBackend, nil, nil, &credWS); err != nil {
 		t.Fatal(err)
 	}
 	getRes := req(http.MethodGet, "/api/settings", "")
