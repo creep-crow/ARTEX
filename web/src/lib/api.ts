@@ -49,7 +49,6 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
-  DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
@@ -71,7 +70,6 @@ import type {
   FindingTraffic,
   FindingTrafficDetail,
   FindingTriagePatch,
-  GovernanceAuditEntry,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -97,8 +95,6 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
-  PromptVar,
-  PromptVersion,
   ProxyRewriteRule,
   ProxyRewriteRuleDeleteResp,
   ProxyRewriteRuleInput,
@@ -116,7 +112,6 @@ import type {
   Task,
   TaskArchive,
   TaskArchivePage,
-  TaskAssetMutation,
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
@@ -292,7 +287,6 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<AuthStatusResponse>("/auth/status"),
-  authMe: () => get<{ user: UserAccount }>("/auth/me"),
   login: (username: string, password: string) => post<AuthSessionResponse>("/auth/login", { username, password }),
   logout: () => post<{ ok: boolean }>("/auth/logout", {}),
   initAdmin: (input: { username: string; email: string; display_name?: string; password: string }) =>
@@ -329,8 +323,6 @@ export const api = {
   ) => patch<{ user: UserAccount }>(`/users/${encodeURIComponent(id)}`, input).then((r) => r.user),
   deleteUser: (id: string) => del<{ deleted: string }>(`/users/${encodeURIComponent(id)}`),
   revokeUserSessions: (id: string) => post<{ ok: boolean }>(`/users/${encodeURIComponent(id)}/revoke-sessions`, {}),
-  governanceAuditLogs: (limit = 100) =>
-    get<{ entries: GovernanceAuditEntry[] }>(`/audit/governance?limit=${limit}`).then((r) => arr(r.entries)),
 
   // ---- tasks ----
   tasks: () =>
@@ -367,7 +359,6 @@ export const api = {
       rewrite_rules: input.rewriteRules ?? [], // 任务级代理 Match & Replace 规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -458,7 +449,6 @@ export const api = {
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   // 批量重跑本任务全部 blocked 意图（一次网络/LLM 断连导致多条 blocked 时一键全部重试）。
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
-  setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact 碰过的占比 + 按类型的 总数/已测。
@@ -529,8 +519,6 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/rewrite-rules/${ruleId}/toggle`, { enabled }),
   revealTaskRewriteRule: (id: string, ruleId: number) =>
     post<ProxyRewriteRuleRevealResp>(`/tasks/${id}/rewrite-rules/${ruleId}/reveal`),
-  reorderTaskRewriteRules: (id: string, ids: number[]) =>
-    post<{ ok: boolean; rules: ProxyRewriteRule[] }>(`/tasks/${id}/rewrite-rules/reorder`, { ids }),
 
   // 本任务测试范围列表（含继承自来源任务的范围）。
   taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
@@ -726,11 +714,6 @@ export const api = {
     get<{ count: number; total: number; assets: Asset[] }>(
       `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
-      asset_ids: assetIds,
-      source_summary: sourceSummary,
-    }),
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
@@ -941,7 +924,6 @@ export const api = {
       sessions: arr(r.sessions),
       total: r.total,
     })),
-  tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
   conversationTokens: () =>
     get<ConvTokenSummary[]>("/tokens/conversations")
       .then(arr)
@@ -1226,30 +1208,6 @@ export const api = {
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
 
   // ---- LLM ----
-  getLLM: () =>
-    get<{
-      configured: boolean;
-      provider: string;
-      model: string;
-      base_url: string;
-      proxy?: string;
-      key_set: boolean;
-      rate_per_second?: number;
-      rate_per_minute?: number;
-      context_window_k?: number;
-      thinking_type?: string;
-      reasoning_effort?: string;
-    }>("/llm"),
-  setLLM: (
-    provider: string,
-    model: string,
-    base_url: string,
-    api_key: string,
-    rate_per_second = 0,
-    rate_per_minute = 0,
-    proxy = "",
-    context_window_k = 0,
-  ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
   testLLM: (
     provider: string,
     model: string,
@@ -1323,16 +1281,12 @@ export const api = {
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
-  updateAgent: (key: string, name: string, description = "") =>
-    patch<{ ok: boolean }>(`/agents/${key}`, { name, description }),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
   createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
     post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
-  updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
-    patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
   updateConversationProfile: (id: number, llm_profile_id: number | null) =>
@@ -1397,13 +1351,8 @@ export const api = {
       trigger_max_parallel?: number;
     },
   ) => put<{ ok: boolean }>(`/agents/${key}/config`, patch),
-  agentPromptVersions: (key: string) =>
-    get<{ versions: PromptVersion[] }>(`/agents/${key}/prompts`).then((r) => arr(r.versions)),
-  agentVariables: (key: string) =>
-    get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
     post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
     put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
 
@@ -1492,7 +1441,6 @@ export const api = {
     meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
   ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
   createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
     get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
   writeSkillFile: (name: string, file: string, content: string) =>
@@ -1529,10 +1477,6 @@ export const api = {
       "id" | "created_at" | "updated_at" | "status" | "revoked_at" | "revoked_by" | "revocation_reason"
     > & { reason?: string },
   ) => put<InterceptRule>(`/intercept/rules/${id}`, rule),
-  deleteInterceptRule: (id: number, reason?: string) =>
-    reason
-      ? post<{ deleted: number; revoked?: boolean; rule?: InterceptRule }>(`/intercept/rules/${id}/revoke`, { reason })
-      : del<{ deleted: number; revoked?: boolean; rule?: InterceptRule }>(`/intercept/rules/${id}`),
   revokeInterceptRule: (id: number, reason: string) =>
     post<{ deleted: number; revoked: boolean; rule: InterceptRule }>(`/intercept/rules/${id}/revoke`, { reason }),
   toggleInterceptRule: (id: number, enabled: boolean, reason?: string) =>
@@ -1550,12 +1494,6 @@ export const api = {
     id: number,
     rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note"> & { reason?: string },
   ) => put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
-  deleteAssetInterceptRule: (id: number, reason?: string) =>
-    reason
-      ? post<{ deleted: number; revoked?: boolean; rule?: AssetInterceptRule }>(`/asset-intercept/rules/${id}/revoke`, {
-          reason,
-        })
-      : del<{ deleted: number; revoked?: boolean; rule?: AssetInterceptRule }>(`/asset-intercept/rules/${id}`),
   revokeAssetInterceptRule: (id: number, reason: string) =>
     post<{ deleted: number; revoked: boolean; rule: AssetInterceptRule }>(`/asset-intercept/rules/${id}/revoke`, {
       reason,
