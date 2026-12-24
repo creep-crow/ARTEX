@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -921,6 +922,13 @@ func marshalAuditDetail(detail any) (json.RawMessage, error) {
 }
 
 func (d *DB) recordGovernanceAuditTx(tx *sql.Tx, entry GovernanceAuditLogInput) error {
+	return d.recordGovernanceAuditTxContext(context.Background(), tx, entry)
+}
+
+func (d *DB) recordGovernanceAuditTxContext(ctx context.Context, tx *sql.Tx, entry GovernanceAuditLogInput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if d.governanceAuditLogWriteHook != nil {
 		if err := d.governanceAuditLogWriteHook(tx, entry); err != nil {
 			return err
@@ -930,7 +938,7 @@ func (d *DB) recordGovernanceAuditTx(tx *sql.Tx, entry GovernanceAuditLogInput) 
 	if err != nil {
 		return fmt.Errorf("marshal governance audit detail: %w", err)
 	}
-	_, err = tx.Exec(`
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO governance_audit_logs(actor_id, actor_email, actor_role, action, resource_type, resource_id, detail)
 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		entry.ActorID, entry.ActorEmail, entry.ActorRole, entry.Action, entry.ResourceType, entry.ResourceID, raw)
