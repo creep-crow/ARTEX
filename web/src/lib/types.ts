@@ -1117,6 +1117,9 @@ export interface Settings {
   llm_records_retention_days?: number; // llm_records 留存天数（0=不自动清理）
   llm_usage_retention_days?: number; // llm_usage 留存天数（0=不自动清理）
   server_logs_retention_days?: number; // server_logs 留存天数（0=不自动清理）
+  approval_archival_eligibility_days?: number; // intercept_pending 归档资格天数（PQ-2，默认 0=未启用，不自动删除）
+  approval_decision_revocation_mode?: string; // 单个审批裁决撤销模式（PQ-4，默认 immutable）
+  governance_policy?: GovernancePolicyStatus;
   retention_prune_interval_minutes?: number; // 后台留存清理周期（分钟）
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
@@ -1588,11 +1591,38 @@ export interface GovernanceAuditFilter {
   to_before?: string;
 }
 
+export interface ApprovalDecisionRevocationPolicy {
+  policy_id: string;
+  mode: string;
+  enabled: boolean;
+  policy_gated: boolean;
+  summary: string;
+}
+
+export interface AuditRetentionPolicy {
+  policy_id: string;
+  policy_gated: boolean;
+  approval_archival_eligibility_days: number;
+  approval_archival_enabled: boolean;
+  approval_auto_delete_enabled: boolean;
+  governance_audit_append_only: boolean;
+  llm_records_retention_days: number;
+  llm_usage_retention_days: number;
+  server_logs_retention_days: number;
+  summary: string;
+}
+
+export interface GovernancePolicyStatus {
+  approval_decision_revocation: ApprovalDecisionRevocationPolicy;
+  audit_retention: AuditRetentionPolicy;
+}
+
 export interface GovernanceAuditPage {
   events: GovernanceAuditEvent[];
   total: number;
   page: number;
   page_size: number;
+  policy_status?: GovernancePolicyStatus;
 }
 
 export type InterceptResolutionType =
@@ -1665,9 +1695,14 @@ export interface InterceptApprovalFilter {
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
 export interface InterceptApprovalRow extends InterceptPending {
+  effective_action?: "allow" | "deny" | string;
   conv_title: string; // "" if no linked conversation
   conv_agent_key: string; // "" if no linked conversation
   rule_name: string; // "" if rule was deleted
+  rule_status?: RuleLifecycleStatus | "";
+  rule_revoked_at?: string;
+  rule_revoked_by?: string;
+  rule_revocation_reason?: string;
 }
 
 export interface InterceptDecideResponse {
@@ -1820,6 +1855,10 @@ export interface InterceptAudit {
   effective_action?: "allow" | "deny";
   decision_reason?: string;
   decided_by?: string;
+  decided_by_id?: string;
+  decided_by_email?: string;
+  decided_by_role?: string;
+  decision_justification?: string;
   resolution_type?: InterceptResolutionType | "";
   rationale?: string;
   rule_name?: string;

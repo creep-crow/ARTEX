@@ -27,7 +27,7 @@ import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/format";
 import { createLatestRequestRunner, localDateRangeToUtcBounds } from "@/lib/policy-audit-log";
-import type { GovernanceAuditEvent, GovernanceAuditFilter } from "@/lib/types";
+import type { GovernanceAuditEvent, GovernanceAuditFilter, GovernancePolicyStatus } from "@/lib/types";
 
 const RESOURCE_TYPE_LABELS: Record<string, string> = {
   intercept_rule: "命令拦截规则",
@@ -114,6 +114,7 @@ export function PolicyAuditLogPanel({ defaultResourceType = "" }: { defaultResou
 function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceType?: string }) {
   const { canViewGovernanceAudit } = useGovernanceCapabilities();
   const [events, setEvents] = React.useState<GovernanceAuditEvent[]>([]);
+  const [policyStatus, setPolicyStatus] = React.useState<GovernancePolicyStatus | null>(null);
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);
   const pageSize = 20;
@@ -159,6 +160,7 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
       onSuccess: (res) => {
         setEvents(res.events);
         setTotal(res.total);
+        if (res.policy_status) setPolicyStatus(res.policy_status);
       },
       onError: (e) => {
         toast.error("加载策略审计日志失败: " + (e as Error).message);
@@ -201,6 +203,41 @@ function PolicyAuditLogContent({ defaultResourceType = "" }: { defaultResourceTy
         </div>
         <span className="shrink-0 font-mono text-muted-foreground">共 {total} 条记录</span>
       </div>
+
+      {/* 治理策略门控状态（PQ-4 决策不可撤销 / PQ-2 审批与审计留存） */}
+      {policyStatus ? (
+        <div className="grid gap-2 rounded-lg border bg-muted/20 px-4 py-3 text-xs sm:grid-cols-2">
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-foreground">
+                审批裁决撤销（{policyStatus.approval_decision_revocation.policy_id}）
+              </span>
+              <Badge variant="outline" className="text-[11px]">
+                {policyStatus.approval_decision_revocation.mode} ·{" "}
+                {policyStatus.approval_decision_revocation.enabled ? "已启用" : "策略门控默认关闭"}
+              </Badge>
+            </div>
+            <p className="text-muted-foreground">{policyStatus.approval_decision_revocation.summary}</p>
+          </div>
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-foreground">
+                审批与治理留存（{policyStatus.audit_retention.policy_id}）
+              </span>
+              <Badge variant="outline" className="text-[11px]">
+                归档资格：
+                {policyStatus.audit_retention.approval_archival_eligibility_days > 0
+                  ? `${policyStatus.audit_retention.approval_archival_eligibility_days} 天`
+                  : "未启用 (0)"}
+              </Badge>
+              <Badge variant="outline" className="text-[11px]">
+                自动删除：{policyStatus.audit_retention.approval_auto_delete_enabled ? "已开启" : "关闭"}
+              </Badge>
+            </div>
+            <p className="text-muted-foreground">{policyStatus.audit_retention.summary}</p>
+          </div>
+        </div>
+      ) : null}
 
       {/* 筛选栏 */}
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6">

@@ -538,6 +538,325 @@ func TestSanitizeCSVCell(t *testing.T) {
 	}
 }
 
+func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	adminToken, adminUser := testAuthToken(t, s, db.RoleAdmin)
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
+	operatorToken, _ := testAuthToken(t, s, db.RoleOperator)
+
+	scope := "synth-approval-export-policy-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	// Backing rule SYNTH-RULE-7001.
+	rule, err := d.CreateInterceptRuleAudited(
+		t.Context(), "SYNTH-RULE-7001", "tool_name", "string", "Bash", "ask", "SYNTH-RULE-7001 ask",
+		10, true, true, 30, "deny",
+		db.GovernanceAuditInput{Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "seed SYNTH-RULE-7001"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	// SYNTH-APR-9002: approved by reviewer, then backing rule revoked with a secret in revocation_reason
+	// and a fractional non-UTC revoked_at timestamp.
+	const toolInputSecret = "synth-tool-input-secret-111111"
+	const auditSecret = "synth-audit-secret-222222"
+	apr9002, err := d.CreateInterceptPending(
+		rule.ID, 0, scope, "worker", "Bash",
+		[]byte(`{"command":"curl -H 'Authorization: Bearer `+toolInputSecret+`' https://example.invalid","nested":["password=`+toolInputSecret+`"],"big_id":9007199254740993}`),
+		"SYNTH-APR-9002",
+		&db.InterceptAudit{
+			RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+			UserMessage: "run with Bearer " + auditSecret,
+			Context:     []db.InterceptContextEntry{{Kind: "tool_result", Tool: "Bash", Text: "api_key=" + auditSecret}},
+			ModelInput:  json.RawMessage(`{"arguments":{"command":"echo Bearer ` + auditSecret + `"}}`),
+			Output:      "stdout password=" + auditSecret,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := d.ResolveInterceptWithActorContext(t.Context(), apr9002, "allowed", "allow", "SYNTH-APR-9002 approved", db.InterceptDecisionActor{
+		ID: reviewerUser.ID, Email: reviewerUser.Email, Role: db.RoleReviewer,
+		DecidedBy: reviewerUser.Email, ResolutionType: db.ResolutionHumanApproved, Rationale: "SYNTH-APR-9002 approved",
+	})
+	if err != nil || !ok {
+		t.Fatalf("resolve SYNTH-APR-9002: ok=%v err=%v", ok, err)
+	}
+
+	const revokeSecret = "synth-revoke-secret-999999"
+	if _, err := d.RevokeInterceptRuleAudited(t.Context(), rule.ID, db.GovernanceAuditInput{
+		Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "Revoke SYNTH-RULE-7001 Bearer " + revokeSecret,
+	}); err != nil {
+		t.Fatalf("revoke SYNTH-RULE-7001: %v", err)
+	}
+	// Pin revoked_at to a fractional non-UTC timestamp to verify UTC RFC3339 second-precision parity in JSON & CSV.
+	fractionalRevokedAt := time.Date(2026, 12, 23, 10, 15, 30, 654321000, time.FixedZone("UTC+8", 8*3600))
+	const wantRevokedAtUTC = "2026-12-23T02:15:30Z"
+	if _, err := d.Exec(`UPDATE intercept_rules SET revoked_at=$1 WHERE id=$2`, fractionalRevokedAt, rule.ID); err != nil {
+		t.Fatalf("set fractional revoked_at: %v", err)
+	}
+
+	// SYNTH-APR-9004: timeout resolving to effective_action=deny.
+	apr9004, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9004"}`), "SYNTH-APR-9004", &db.InterceptAudit{
+		RunID: "run-9004", ToolUseID: "call-9004", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.ResolveInterceptContext(t.Context(), apr9004, "timeout", "deny", "Timeout expired"); err != nil || !ok {
+		t.Fatalf("resolve SYNTH-APR-9004: ok=%v err=%v", ok, err)
+	}
+
+	doReq := func(method, path string, body any, token string) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. JSON export must contain effective_action, rule_status, rule_revoked_at (UTC RFC3339 second precision), rule_revoked_by.
+	jsonRec := doReq(http.MethodGet, "/api/intercept/history/export?format=json&task_id="+scope, nil, reviewerToken)
+	if jsonRec.Code != 200 {
+		t.Fatalf("json export: got %d (%s)", jsonRec.Code, jsonRec.Body.String())
+	}
+	var exported []map[string]any
+	if err := json.Unmarshal(jsonRec.Body.Bytes(), &exported); err != nil {
+		t.Fatalf("decode json export: %v", err)
+	}
+	byID := map[int64]map[string]any{}
+	for _, item := range exported {
+		byID[int64(item["approval_id"].(float64))] = item
+	}
+	item9002 := byID[apr9002]
+	if item9002["status"] != "allowed" || item9002["effective_action"] != "allow" ||
+		item9002["decided_by_role"] != db.RoleReviewer || item9002["decided_by_id"] != reviewerUser.ID ||
+		item9002["rule_status"] != "revoked" || item9002["rule_revoked_by"] != adminUser.Email ||
+		item9002["rule_revoked_at"] != wantRevokedAtUTC {
+		t.Fatalf("JSON export SYNTH-APR-9002 mismatch (want rule_revoked_at=%q): %+v", wantRevokedAtUTC, item9002)
+	}
+	jsonCreatedAt, ok := item9002["created_at"].(string)
+	if !ok || !strings.HasSuffix(jsonCreatedAt, "Z") || strings.Contains(jsonCreatedAt, ".") {
+		t.Fatalf("JSON export created_at must be UTC RFC3339 second precision, got %#v", item9002["created_at"])
+	}
+	jsonDecidedAt, ok := item9002["decided_at"].(string)
+	if !ok || !strings.HasSuffix(jsonDecidedAt, "Z") || strings.Contains(jsonDecidedAt, ".") {
+		t.Fatalf("JSON export decided_at must be UTC RFC3339 second precision, got %#v", item9002["decided_at"])
+	}
+	item9004 := byID[apr9004]
+	if item9004["status"] != "timeout" || item9004["effective_action"] != "deny" {
+		t.Fatalf("JSON export SYNTH-APR-9004 mismatch: %+v", item9004)
+	}
+
+	// 2. CSV export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by columns
+	// and match JSON export's UTC RFC3339 second-precision timestamps.
+	csvRec := doReq(http.MethodGet, "/api/intercept/history/export?format=csv&task_id="+scope, nil, reviewerToken)
+	if csvRec.Code != 200 {
+		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
+	}
+	rows, err := csv.NewReader(bytes.NewReader(csvRec.Body.Bytes())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse csv: %v", err)
+	}
+	idx := map[string]int{}
+	for i, col := range rows[0] {
+		idx[col] = i
+	}
+	for _, col := range []string{"effective_action", "rule_status", "rule_revoked_at", "rule_revoked_by"} {
+		if _, ok := idx[col]; !ok {
+			t.Fatalf("CSV header missing %q: %v", col, rows[0])
+		}
+	}
+	var found9002, found9004 bool
+	for _, row := range rows[1:] {
+		if row[idx["approval_id"]] == fmt.Sprint(apr9002) {
+			found9002 = true
+			if row[idx["status"]] != "allowed" || row[idx["effective_action"]] != "allow" ||
+				row[idx["rule_status"]] != "revoked" || row[idx["rule_revoked_at"]] != wantRevokedAtUTC ||
+				row[idx["rule_revoked_by"]] != adminUser.Email ||
+				row[idx["created_at"]] != jsonCreatedAt || row[idx["decided_at"]] != jsonDecidedAt {
+				t.Fatalf("CSV row SYNTH-APR-9002 mismatch (want rule_revoked_at=%q created_at=%q decided_at=%q): %v", wantRevokedAtUTC, jsonCreatedAt, jsonDecidedAt, row)
+			}
+		}
+		if row[idx["approval_id"]] == fmt.Sprint(apr9004) {
+			found9004 = true
+			if row[idx["status"]] != "timeout" || row[idx["effective_action"]] != "deny" {
+				t.Fatalf("CSV row SYNTH-APR-9004 mismatch: %v", row)
+			}
+		}
+	}
+	if !found9002 || !found9004 {
+		t.Fatalf("expected both SYNTH-APR-9002 and SYNTH-APR-9004 in CSV, got found9002=%v found9004=%v", found9002, found9004)
+	}
+
+	// 2b. Default redaction must scrub free-text rule_revocation_reason, recursive ToolInput, and InterceptAudit
+	// across list, task-list, detail, and #97 enriched single-record endpoints.
+	assertRedactedRevocationReason := func(endpoint string, reason string) {
+		t.Helper()
+		if strings.Contains(reason, revokeSecret) || !strings.Contains(reason, "[REDACTED]") {
+			t.Fatalf("%s did not redact rule_revocation_reason: got %q", endpoint, reason)
+		}
+	}
+	assertRedactedToolInput := func(endpoint string, raw json.RawMessage) {
+		t.Helper()
+		s := string(raw)
+		if !json.Valid(raw) || strings.Contains(s, toolInputSecret) || !strings.Contains(s, "[REDACTED]") || !strings.Contains(s, "9007199254740993") {
+			t.Fatalf("%s did not recursively redact ToolInput while preserving JSON precision: got %s", endpoint, s)
+		}
+	}
+	histRec := doReq(http.MethodGet, "/api/intercept/history?page=1&size=50", nil, reviewerToken)
+	if histRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/history: got %d (%s)", histRec.Code, histRec.Body.String())
+	}
+	var histResp struct {
+		Items []db.InterceptApprovalRow `json:"items"`
+	}
+	if err := json.Unmarshal(histRec.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	foundHist := false
+	for _, it := range histResp.Items {
+		if it.ID == apr9002 {
+			foundHist = true
+			assertRedactedRevocationReason("GET /api/intercept/history", it.RuleRevocationReason)
+			assertRedactedToolInput("GET /api/intercept/history", it.ToolInput)
+		}
+	}
+	if !foundHist {
+		t.Fatalf("SYNTH-APR-9002 (%d) missing from GET /api/intercept/history", apr9002)
+	}
+
+	taskListRec := doReq(http.MethodGet, "/api/intercept/task/"+scope, nil, reviewerToken)
+	if taskListRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/task/%s: got %d (%s)", scope, taskListRec.Code, taskListRec.Body.String())
+	}
+	var taskListResp struct {
+		Items []db.InterceptApprovalRow `json:"items"`
+	}
+	if err := json.Unmarshal(taskListRec.Body.Bytes(), &taskListResp); err != nil {
+		t.Fatalf("decode task intercepts: %v", err)
+	}
+	foundTask := false
+	for _, it := range taskListResp.Items {
+		if it.ID == apr9002 {
+			foundTask = true
+			assertRedactedRevocationReason("GET /api/intercept/task/{id}", it.RuleRevocationReason)
+			assertRedactedToolInput("GET /api/intercept/task/{id}", it.ToolInput)
+		}
+	}
+	if !foundTask {
+		t.Fatalf("SYNTH-APR-9002 (%d) missing from GET /api/intercept/task/%s", apr9002, scope)
+	}
+
+	detailRec := doReq(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d", apr9002), nil, reviewerToken)
+	if detailRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/history/%d: got %d (%s)", apr9002, detailRec.Code, detailRec.Body.String())
+	}
+	var detailResp db.InterceptDetail
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailResp); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	assertRedactedRevocationReason("GET /api/intercept/history/{id}", detailResp.RuleRevocationReason)
+	assertRedactedToolInput("GET /api/intercept/history/{id}", detailResp.ToolInput)
+	if detailResp.Audit == nil {
+		t.Fatalf("GET /api/intercept/history/%d missing audit payload", apr9002)
+	}
+	if strings.Contains(detailRec.Body.String(), auditSecret) ||
+		!strings.Contains(detailResp.Audit.UserMessage, "[REDACTED]") ||
+		!strings.Contains(detailResp.Audit.Output, "[REDACTED]") ||
+		!strings.Contains(string(detailResp.Audit.ModelInput), "[REDACTED]") ||
+		len(detailResp.Audit.Context) == 0 || !strings.Contains(detailResp.Audit.Context[0].Text, "[REDACTED]") {
+		t.Fatalf("GET /api/intercept/history/%d did not redact audit payload: %+v", apr9002, detailResp.Audit)
+	}
+
+	singleRec := doReq(http.MethodGet, fmt.Sprintf("/api/intercept/pending/%d", apr9002), nil, reviewerToken)
+	if singleRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/pending/%d: got %d (%s)", apr9002, singleRec.Code, singleRec.Body.String())
+	}
+	var singleResp db.InterceptApprovalRow
+	if err := json.Unmarshal(singleRec.Body.Bytes(), &singleResp); err != nil {
+		t.Fatalf("decode single record: %v", err)
+	}
+	if singleResp.RuleName != "SYNTH-RULE-7001" || singleResp.EffectiveAction != "allow" || singleResp.RuleStatus != "revoked" || singleResp.RuleRevokedBy != adminUser.Email {
+		t.Fatalf("GET /api/intercept/pending/%d missing enriched #97/#101 fields: %+v", apr9002, singleResp)
+	}
+	assertRedactedRevocationReason("GET /api/intercept/pending/{id}", singleResp.RuleRevocationReason)
+	assertRedactedToolInput("GET /api/intercept/pending/{id}", singleResp.ToolInput)
+
+	// 3. PQ-4: attempting to re-decide/revoke SYNTH-APR-9002 (SYNTH-APR-9005 scenario) returns 409,
+	// and PUT /api/settings rejects unsupported approval_decision_revocation_mode with 400.
+	if rec := doReq(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", apr9002), map[string]any{
+		"decision": "denied", "rationale": "SYNTH-APR-9005 revoke attempt",
+	}, adminToken); rec.Code != 409 {
+		t.Fatalf("re-deciding resolved approval: got %d want 409 (%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPut, "/api/settings", map[string]any{
+		"approval_decision_revocation_mode": "revokable",
+	}, adminToken); rec.Code != 400 {
+		t.Fatalf("unsupported PQ-4 revocation mode: got %d want 400 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 4. Governance status endpoints surface PQ-4 and PQ-2 policy states and preserve shared RBAC checks.
+	if opPolRec := doReq(http.MethodGet, "/api/governance/policy-status", nil, operatorToken); opPolRec.Code != 403 {
+		t.Fatalf("operator GET /api/governance/policy-status: got %d want 403", opPolRec.Code)
+	}
+	polRec := doReq(http.MethodGet, "/api/governance/policy-status", nil, reviewerToken)
+	if polRec.Code != 200 {
+		t.Fatalf("GET /api/governance/policy-status: got %d (%s)", polRec.Code, polRec.Body.String())
+	}
+	var pol db.GovernancePolicyStatus
+	if err := json.Unmarshal(polRec.Body.Bytes(), &pol); err != nil {
+		t.Fatalf("decode policy-status: %v", err)
+	}
+	if pol.ApprovalDecisionRevocation.PolicyID != "PQ-4" || pol.ApprovalDecisionRevocation.Mode != "immutable" || pol.ApprovalDecisionRevocation.Enabled {
+		t.Fatalf("unexpected PQ-4 status: %+v", pol.ApprovalDecisionRevocation)
+	}
+	if pol.AuditRetention.PolicyID != "PQ-2" || pol.AuditRetention.ApprovalAutoDeleteEnabled || !pol.AuditRetention.GovernanceAuditAppendOnly {
+		t.Fatalf("unexpected PQ-2 status: %+v", pol.AuditRetention)
+	}
+
+	auditRec := doReq(http.MethodGet, "/api/governance/audit-events", nil, reviewerToken)
+	if auditRec.Code != 200 {
+		t.Fatalf("GET /api/governance/audit-events: got %d (%s)", auditRec.Code, auditRec.Body.String())
+	}
+	var auditResp struct {
+		PolicyStatus *db.GovernancePolicyStatus `json:"policy_status"`
+	}
+	if err := json.Unmarshal(auditRec.Body.Bytes(), &auditResp); err != nil {
+		t.Fatalf("decode audit-events: %v", err)
+	}
+	if auditResp.PolicyStatus == nil || auditResp.PolicyStatus.ApprovalDecisionRevocation.PolicyID != "PQ-4" || auditResp.PolicyStatus.AuditRetention.PolicyID != "PQ-2" {
+		t.Fatalf("audit-events missing policy_status: %+v", auditResp.PolicyStatus)
+	}
+}
+
 func TestInterceptReadAndExportDefaultRedactionHTTP(t *testing.T) {
 	_, tempDSN, drop := createDisposableTestDB(t, "intercept_redact")
 	t.Cleanup(func() {
@@ -814,9 +1133,10 @@ func TestRedactInterceptRecordSupportsPendingAndApprovalRow(t *testing.T) {
 			Rationale:             "rationale Bearer PRIVATE_SAMPLE_TOKEN_0001",
 			DecisionJustification: "just api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
 		},
-		RuleName:     "Rule Bearer PRIVATE_SAMPLE_TOKEN_0001",
-		ConvTitle:    "Conv api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
-		ConvAgentKey: "agent Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		RuleName:             "Rule Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		ConvTitle:            "Conv api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
+		ConvAgentKey:         "agent Bearer PRIVATE_SAMPLE_TOKEN_0001",
+		RuleRevocationReason: "revoked api_key=SYNTHETIC_PRIVATE_PLACEHOLDER",
 	}
 	redactInterceptRecord(nil, row)
 	for _, field := range []struct {
@@ -831,6 +1151,7 @@ func TestRedactInterceptRecordSupportsPendingAndApprovalRow(t *testing.T) {
 		{"rule_name", row.RuleName},
 		{"conv_title", row.ConvTitle},
 		{"conv_agent_key", row.ConvAgentKey},
+		{"rule_revocation_reason", row.RuleRevocationReason},
 	} {
 		for _, secret := range []string{"REVIEW_SYNTH_1", "REVIEW_SYNTH_2", "REVIEW_SYNTH_3", "PRIVATE_SAMPLE_TOKEN_0001", "SYNTHETIC_PRIVATE_PLACEHOLDER"} {
 			if strings.Contains(field.val, secret) {

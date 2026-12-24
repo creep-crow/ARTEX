@@ -72,7 +72,10 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
 		&out.DecisionSource, &out.DecidedByID, &out.DecidedByEmail, &out.DecidedByRole, &out.DecisionJustification,
 		&out.DecidedBy, &out.ResolutionType, &out.Rationale,
-		&out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
+		&out.EffectiveAction,
+		&out.ConvTitle, &out.ConvAgentKey, &out.RuleName,
+		&out.RuleStatus, &out.RuleRevokedAt, &out.RuleRevokedBy, &out.RuleRevocationReason,
+		&raw,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil

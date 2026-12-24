@@ -262,12 +262,14 @@ func redactInterceptApprovalRow(red *redact.Redactor, r *db.InterceptApprovalRow
 	r.RuleName = red.Redact(r.RuleName)
 	r.ConvTitle = red.Redact(r.ConvTitle)
 	r.ConvAgentKey = red.Redact(r.ConvAgentKey)
+	r.RuleRevocationReason = red.Redact(r.RuleRevocationReason)
 }
 
 // redactInterceptRecord redacts either a *db.InterceptPending or an enriched
 // *db.InterceptApprovalRow (including added display fields such as rule_name,
-// conv_title, and conv_agent_key). Supporting both concrete types keeps
-// interceptGetOne compatible with enriched GetInterceptPending rows.
+// conv_title, conv_agent_key, and rule_revocation_reason). Supporting both
+// concrete types keeps interceptGetOne compatible with enriched
+// GetInterceptPending rows.
 func redactInterceptRecord(red *redact.Redactor, rec any) {
 	switch v := rec.(type) {
 	case *db.InterceptApprovalRow:
@@ -307,6 +309,13 @@ func redactInterceptDetail(red *redact.Redactor, d *db.InterceptDetail) {
 	redactInterceptAudit(red, d.Audit)
 }
 
+func utcSecondPtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC().Truncate(time.Second)
+	return &u
+}
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -590,23 +599,27 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 // is intentionally omitted so credentials, tokens, or passwords inside tool
 // arguments are not exposed when audit files are shared.
 type interceptExportRecord struct {
-	ApprovalID     int64      `json:"approval_id"`
-	TaskID         string     `json:"task_id,omitempty"`
-	ConversationID *int64     `json:"conversation_id,omitempty"`
-	AgentName      string     `json:"agent_name"`
-	ToolName       string     `json:"tool_name"`
-	Status         string     `json:"status"`
-	DecisionSource string     `json:"decision_source"`
-	ResolutionType string     `json:"resolution_type"`
-	DecidedBy      string     `json:"decided_by"`
-	DecidedByID    string     `json:"decided_by_id,omitempty"`
-	DecidedByEmail string     `json:"decided_by_email,omitempty"`
-	DecidedByRole  string     `json:"decided_by_role,omitempty"`
-	DecidedAt      *time.Time `json:"decided_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	Reason         string     `json:"reason"`
-	Rationale      string     `json:"rationale"`
-	RuleName       string     `json:"rule_name,omitempty"`
+	ApprovalID      int64      `json:"approval_id"`
+	TaskID          string     `json:"task_id,omitempty"`
+	ConversationID  *int64     `json:"conversation_id,omitempty"`
+	AgentName       string     `json:"agent_name"`
+	ToolName        string     `json:"tool_name"`
+	Status          string     `json:"status"`
+	EffectiveAction string     `json:"effective_action,omitempty"`
+	DecisionSource  string     `json:"decision_source"`
+	ResolutionType  string     `json:"resolution_type"`
+	DecidedBy       string     `json:"decided_by"`
+	DecidedByID     string     `json:"decided_by_id,omitempty"`
+	DecidedByEmail  string     `json:"decided_by_email,omitempty"`
+	DecidedByRole   string     `json:"decided_by_role,omitempty"`
+	DecidedAt       *time.Time `json:"decided_at"`
+	CreatedAt       time.Time  `json:"created_at"`
+	Reason          string     `json:"reason"`
+	Rationale       string     `json:"rationale"`
+	RuleName        string     `json:"rule_name,omitempty"`
+	RuleStatus      string     `json:"rule_status,omitempty"`
+	RuleRevokedAt   *time.Time `json:"rule_revoked_at,omitempty"`
+	RuleRevokedBy   string     `json:"rule_revoked_by,omitempty"`
 }
 
 // sanitizeCSVCell neutralizes spreadsheet formula injection prefixes (=, +, -, @, tab, CR).
@@ -668,29 +681,28 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			if row.TaskID != nil {
 				task = *row.TaskID
 			}
-			var decidedAt *time.Time
-			if row.DecidedAt != nil {
-				decidedUTC := row.DecidedAt.UTC().Truncate(time.Second)
-				decidedAt = &decidedUTC
-			}
 			records = append(records, interceptExportRecord{
-				ApprovalID:     row.ID,
-				TaskID:         task,
-				ConversationID: row.ConversationID,
-				AgentName:      red.Redact(row.AgentName),
-				ToolName:       row.ToolName,
-				Status:         row.Status,
-				DecisionSource: row.DecisionSource,
-				ResolutionType: row.ResolutionType,
-				DecidedBy:      row.DecidedBy,
-				DecidedByID:    row.DecidedByID,
-				DecidedByEmail: row.DecidedByEmail,
-				DecidedByRole:  row.DecidedByRole,
-				DecidedAt:      decidedAt,
-				CreatedAt:      row.CreatedAt.UTC().Truncate(time.Second),
-				Reason:         red.Redact(row.Reason),
-				Rationale:      red.Redact(row.Rationale),
-				RuleName:       red.Redact(row.RuleName),
+				ApprovalID:      row.ID,
+				TaskID:          task,
+				ConversationID:  row.ConversationID,
+				AgentName:       red.Redact(row.AgentName),
+				ToolName:        row.ToolName,
+				Status:          row.Status,
+				EffectiveAction: row.EffectiveAction,
+				DecisionSource:  row.DecisionSource,
+				ResolutionType:  row.ResolutionType,
+				DecidedBy:       row.DecidedBy,
+				DecidedByID:     row.DecidedByID,
+				DecidedByEmail:  row.DecidedByEmail,
+				DecidedByRole:   row.DecidedByRole,
+				DecidedAt:       utcSecondPtr(row.DecidedAt),
+				CreatedAt:       row.CreatedAt.UTC().Truncate(time.Second),
+				Reason:          red.Redact(row.Reason),
+				Rationale:       red.Redact(row.Rationale),
+				RuleName:        red.Redact(row.RuleName),
+				RuleStatus:      row.RuleStatus,
+				RuleRevokedAt:   utcSecondPtr(row.RuleRevokedAt),
+				RuleRevokedBy:   row.RuleRevokedBy,
 			})
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -711,6 +723,7 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 		"status", "decision_source", "resolution_type",
 		"decided_by", "decided_by_id", "decided_by_email", "decided_by_role",
 		"decided_at", "created_at", "reason", "rationale", "rule_name",
+		"effective_action", "rule_status", "rule_revoked_at", "rule_revoked_by",
 	})
 	for _, row := range rows {
 		task := ""
@@ -724,6 +737,10 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 		decidedAt := ""
 		if row.DecidedAt != nil {
 			decidedAt = row.DecidedAt.UTC().Format(time.RFC3339)
+		}
+		ruleRevokedAt := ""
+		if row.RuleRevokedAt != nil {
+			ruleRevokedAt = row.RuleRevokedAt.UTC().Format(time.RFC3339)
 		}
 		_ = cw.Write([]string{
 			strconv.FormatInt(row.ID, 10),
@@ -743,6 +760,10 @@ func (s *Server) interceptHistoryExport(w http.ResponseWriter, r *http.Request) 
 			sanitizeCSVCell(red.Redact(row.Reason)),
 			sanitizeCSVCell(red.Redact(row.Rationale)),
 			sanitizeCSVCell(red.Redact(row.RuleName)),
+			sanitizeCSVCell(row.EffectiveAction),
+			sanitizeCSVCell(row.RuleStatus),
+			ruleRevokedAt,
+			sanitizeCSVCell(row.RuleRevokedBy),
 		})
 	}
 	cw.Flush()

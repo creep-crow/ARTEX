@@ -26,11 +26,17 @@ func ValidateRetentionDays(days int) error {
 
 // RetentionPolicy configures TTL windows (in days) for audit and log tables.
 // A zero value disables pruning for that table.
+//
+// ApprovalArchivalEligibilityDays (PQ-2) is optional, default-disabled (0)
+// archival-eligibility metadata for intercept_pending. It never triggers
+// automatic DELETE pruning on intercept_pending or append-only governance
+// audit tables (governance_audit_events, governance_audit_logs).
 type RetentionPolicy struct {
-	LLMRecordsTTLDays int
-	LLMUsageTTLDays   int
-	ServerLogsTTLDays int
-	BatchSize         int
+	LLMRecordsTTLDays               int
+	LLMUsageTTLDays                 int
+	ServerLogsTTLDays               int
+	ApprovalArchivalEligibilityDays int
+	BatchSize                       int
 }
 
 // Validate checks that all configured retention windows are within [0, MaxRetentionDays].
@@ -44,12 +50,78 @@ func (p RetentionPolicy) Validate() error {
 	if err := ValidateRetentionDays(p.ServerLogsTTLDays); err != nil {
 		return fmt.Errorf("server_logs_retention_days: %w", err)
 	}
+	if err := ValidateRetentionDays(p.ApprovalArchivalEligibilityDays); err != nil {
+		return fmt.Errorf("approval_archival_eligibility_days: %w", err)
+	}
 	return nil
 }
 
-// Enabled reports whether at least one table has a positive retention window.
+// Enabled reports whether at least one prunable table has a positive retention window.
+// ApprovalArchivalEligibilityDays is archival metadata only and does not enable pruning.
 func (p RetentionPolicy) Enabled() bool {
 	return p.LLMRecordsTTLDays > 0 || p.LLMUsageTTLDays > 0 || p.ServerLogsTTLDays > 0
+}
+
+// ApprovalDecisionRevocationPolicy describes the active PQ-4 policy gate posture.
+type ApprovalDecisionRevocationPolicy struct {
+	PolicyID    string `json:"policy_id"`
+	Mode        string `json:"mode"`
+	Enabled     bool   `json:"enabled"`
+	PolicyGated bool   `json:"policy_gated"`
+	Summary     string `json:"summary"`
+}
+
+// AuditRetentionPolicy describes the active PQ-2 retention and archival posture.
+type AuditRetentionPolicy struct {
+	PolicyID                        string `json:"policy_id"`
+	PolicyGated                     bool   `json:"policy_gated"`
+	ApprovalArchivalEligibilityDays int    `json:"approval_archival_eligibility_days"`
+	ApprovalArchivalEnabled         bool   `json:"approval_archival_enabled"`
+	ApprovalAutoDeleteEnabled       bool   `json:"approval_auto_delete_enabled"`
+	GovernanceAuditAppendOnly       bool   `json:"governance_audit_append_only"`
+	LLMRecordsRetentionDays         int    `json:"llm_records_retention_days"`
+	LLMUsageRetentionDays           int    `json:"llm_usage_retention_days"`
+	ServerLogsRetentionDays         int    `json:"server_logs_retention_days"`
+	Summary                         string `json:"summary"`
+}
+
+// GovernancePolicyStatus summarizes active PQ-4 and PQ-2 governance policy gates.
+type GovernancePolicyStatus struct {
+	ApprovalDecisionRevocation ApprovalDecisionRevocationPolicy `json:"approval_decision_revocation"`
+	AuditRetention             AuditRetentionPolicy             `json:"audit_retention"`
+}
+
+// BuildGovernancePolicyStatus constructs the read-only governance policy posture
+// from the active decision revocation mode and retention configuration.
+func BuildGovernancePolicyStatus(revocationMode string, retention RetentionPolicy) GovernancePolicyStatus {
+	if revocationMode == "" {
+		revocationMode = ApprovalDecisionRevocationModeImmutable
+	}
+	archivalSummary := "Approval records (intercept_pending) have no active TTL deletion or archival window (disabled by default); governance audit tables remain append-only."
+	if retention.ApprovalArchivalEligibilityDays > 0 {
+		archivalSummary = fmt.Sprintf("Approval records (intercept_pending) are marked eligible for administrator archival after %d days (no automatic DELETE); governance audit tables remain append-only.", retention.ApprovalArchivalEligibilityDays)
+	}
+	return GovernancePolicyStatus{
+		ApprovalDecisionRevocation: ApprovalDecisionRevocationPolicy{
+			PolicyID:    "PQ-4",
+			Mode:        revocationMode,
+			Enabled:     revocationMode != ApprovalDecisionRevocationModeImmutable,
+			PolicyGated: true,
+			Summary:     "Individual approval decisions remain immutable after resolution by default policy (PQ-4).",
+		},
+		AuditRetention: AuditRetentionPolicy{
+			PolicyID:                        "PQ-2",
+			PolicyGated:                     true,
+			ApprovalArchivalEligibilityDays: retention.ApprovalArchivalEligibilityDays,
+			ApprovalArchivalEnabled:         retention.ApprovalArchivalEligibilityDays > 0,
+			ApprovalAutoDeleteEnabled:       false,
+			GovernanceAuditAppendOnly:       true,
+			LLMRecordsRetentionDays:         retention.LLMRecordsTTLDays,
+			LLMUsageRetentionDays:           retention.LLMUsageTTLDays,
+			ServerLogsRetentionDays:         retention.ServerLogsTTLDays,
+			Summary:                         archivalSummary,
+		},
+	}
 }
 
 func retentionCutoff(now time.Time, days int) (time.Time, error) {

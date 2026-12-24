@@ -1587,6 +1587,7 @@ export const api = {
       total: r.total ?? 0,
       page: r.page ?? page,
       page_size: r.page_size ?? size,
+      ...(r.policy_status ? { policy_status: r.policy_status } : {}),
     }));
   },
 

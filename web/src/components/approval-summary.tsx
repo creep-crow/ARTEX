@@ -3,8 +3,14 @@
 import { BotIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatTimestamp } from "@/lib/format";
-import { approvalStatusLabel, EMPTY_APPROVAL_REASON, resolutionTypeLabel } from "@/lib/intercept-audit";
+import {
+  approvalStatusLabel,
+  EMPTY_APPROVAL_REASON,
+  resolutionTypeLabel,
+  resolveRuleRevocationInfo,
+} from "@/lib/intercept-audit";
 import type { InterceptApprovalRow } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -43,11 +49,23 @@ export function MatchCell({
   showReason = true,
   className,
 }: {
-  row: Pick<InterceptApprovalRow, "decision_source" | "rule_id" | "rule_name" | "reason" | "rationale">;
+  row: Pick<
+    InterceptApprovalRow,
+    | "decision_source"
+    | "rule_id"
+    | "rule_name"
+    | "reason"
+    | "rationale"
+    | "rule_status"
+    | "rule_revoked_at"
+    | "rule_revoked_by"
+    | "rule_revocation_reason"
+  >;
   showReason?: boolean;
   className?: string;
 }) {
   const reason = row.reason?.replace(/^\[模型\]\s*/, "");
+  const ruleRevocation = resolveRuleRevocationInfo(row);
   return (
     <div className={cn("flex min-w-0 flex-col gap-1", className)}>
       {approvalSource(row) === "model" ? (
@@ -56,9 +74,24 @@ export function MatchCell({
           模型判定
         </Badge>
       ) : (
-        <span className="truncate" title={row.rule_name || "规则未记录或已删除"}>
-          {row.rule_name || "规则未记录或已删除"}
-        </span>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <span className="truncate" title={row.rule_name || "规则未记录或已删除"}>
+            {row.rule_name || "规则未记录或已删除"}
+          </span>
+          {ruleRevocation.revoked ? (
+            <Badge
+              variant="outline"
+              className="shrink-0 border-destructive text-[11px] text-destructive"
+              title={
+                ruleRevocation.revokedBy
+                  ? `关联规则已由 ${ruleRevocation.revokedBy} 撤销（原审批裁决保持不变）`
+                  : "关联规则已撤销（原审批裁决保持不变）"
+              }
+            >
+              规则已撤销
+            </Badge>
+          ) : null}
+        </div>
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
@@ -80,18 +113,21 @@ export function ApprovalReviewerAttribution({
   showRole?: boolean;
   className?: string;
 }) {
-  if (!decidedBy) return null;
-  const roleLabel = showRole && decidedByRole ? decidedByRole : "";
-  const title = roleLabel ? `${decidedBy} (${roleLabel})` : decidedBy;
+  const roleLabel = showRole && decidedByRole ? formatRoleLabel(decidedByRole) : "";
+  if (!decidedBy && !roleLabel) return null;
+  let title = roleLabel;
+  if (decidedBy) {
+    title = roleLabel ? `${decidedBy} (${roleLabel})` : decidedBy;
+  }
   return (
     <span
       className={cn(
-        "inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] text-muted-foreground",
+        "inline-flex max-w-full flex-wrap items-center gap-1 truncate font-mono text-[11px] text-muted-foreground",
         className,
       )}
       title={title}
     >
-      <span className="truncate">{decidedBy}</span>
+      {decidedBy ? <span className="truncate">{decidedBy}</span> : null}
       {roleLabel ? (
         <Badge variant="outline" className="shrink-0 px-1 py-0 font-sans text-[10px] leading-4">
           {roleLabel}

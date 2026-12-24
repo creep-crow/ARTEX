@@ -183,6 +183,122 @@ func TestInterceptAuditAndFilters(t *testing.T) {
 			t.Fatalf("unexpected restored columns: status=%q resType=%q decidedBy=%q rationale=%q", status, resType, decidedBy, rationale)
 		}
 	})
+
+	t.Run("synthetic approval projection exposes effective_action, attribution, and revoked rule metadata", func(t *testing.T) {
+		ctx := t.Context()
+		synthRule, err := d.CreateInterceptRuleAudited(
+			ctx, "SYNTH-RULE-7001", "tool_name", "string", "Bash", "ask", "Synthetic rule requiring review",
+			10, true, true, 30, "deny",
+			GovernanceAuditInput{Actor: "admin-synth@example.invalid", ActorRole: RoleAdmin, Reason: "seed SYNTH-RULE-7001"},
+		)
+		if err != nil {
+			t.Fatalf("create SYNTH-RULE-7001: %v", err)
+		}
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, synthRule.ID) })
+
+		// SYNTH-APR-9002: human-approved under SYNTH-RULE-7001, then backing rule is revoked.
+		apr9002, err := d.CreateInterceptPending(synthRule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9002"}`), "SYNTH-APR-9002", &InterceptAudit{
+			RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := d.ResolveInterceptWithActorContext(ctx, apr9002, "allowed", "allow", "Approved synthetic fixture SYNTH-APR-9002", InterceptDecisionActor{
+			ID: "usr-synth-rev-01", Email: "reviewer-01@example.invalid", Role: RoleReviewer,
+			DecidedBy: "reviewer-01@example.invalid", ResolutionType: ResolutionHumanApproved,
+			Rationale: "Approved synthetic fixture SYNTH-APR-9002",
+		})
+		if err != nil || !ok {
+			t.Fatalf("resolve SYNTH-APR-9002: ok=%v err=%v", ok, err)
+		}
+
+		// Revoke backing rule SYNTH-RULE-7001 after approval.
+		revokedRule, err := d.RevokeInterceptRuleAudited(ctx, synthRule.ID, GovernanceAuditInput{
+			Actor: "admin-synth@example.invalid", ActorRole: RoleAdmin, Reason: "Retired synthetic rule SYNTH-RULE-7001",
+		})
+		if err != nil {
+			t.Fatalf("revoke SYNTH-RULE-7001: %v", err)
+		}
+
+		// SYNTH-APR-9004: timeout resolving to effective_action=deny.
+		apr9004, err := d.CreateInterceptPending(synthRule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9004"}`), "SYNTH-APR-9004", &InterceptAudit{
+			RunID: "run-9004", ToolUseID: "call-9004", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err = d.ResolveInterceptContext(ctx, apr9004, "timeout", "deny", "Approval window expired (SYNTH-APR-9004)")
+		if err != nil || !ok {
+			t.Fatalf("resolve SYNTH-APR-9004 timeout: ok=%v err=%v", ok, err)
+		}
+
+		// SYNTH-APR-9005: already decided record cannot be revoked/overwritten under default PQ-4 gate.
+		ok, err = d.ResolveInterceptWithActorContext(ctx, apr9002, "denied", "deny", "SYNTH-APR-9005 revocation attempt", InterceptDecisionActor{
+			ID: "usr-synth-adm-01", Email: "admin-synth@example.invalid", Role: RoleAdmin,
+			DecidedBy: "admin-synth@example.invalid", ResolutionType: ResolutionHumanDenied,
+			Rationale: "SYNTH-APR-9005 revocation attempt",
+		})
+		if err != nil || ok {
+			t.Fatalf("PQ-4 immutability violated for already decided record: ok=%v err=%v", ok, err)
+		}
+		if err := ValidateApprovalDecisionRevocationMode(ApprovalDecisionRevocationModeImmutable); err != nil {
+			t.Fatalf("expected immutable mode to be valid: %v", err)
+		}
+		if err := ValidateApprovalDecisionRevocationMode("enabled"); err == nil {
+			t.Fatal("expected non-immutable revocation mode to be rejected under PQ-4 gate")
+		}
+
+		// Verify list projection includes effective_action and backing-rule revocation metadata.
+		rows, err := d.ListTaskIntercepts(scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		byID := map[int64]InterceptApprovalRow{}
+		for _, r := range rows {
+			byID[r.ID] = r
+		}
+
+		r9002, found := byID[apr9002]
+		if !found {
+			t.Fatalf("SYNTH-APR-9002 (%d) missing from ListTaskIntercepts", apr9002)
+		}
+		if r9002.Status != "allowed" || r9002.EffectiveAction != "allow" ||
+			r9002.DecidedByRole != RoleReviewer || r9002.DecidedByID != "usr-synth-rev-01" ||
+			r9002.RuleStatus != "revoked" || r9002.RuleRevokedAt == nil ||
+			r9002.RuleRevokedBy != "admin-synth@example.invalid" ||
+			r9002.RuleRevocationReason != "Retired synthetic rule SYNTH-RULE-7001" {
+			t.Fatalf("SYNTH-APR-9002 projection mismatch: %+v (revokedRule=%+v)", r9002, revokedRule)
+		}
+
+		r9004, found := byID[apr9004]
+		if !found {
+			t.Fatalf("SYNTH-APR-9004 (%d) missing from ListTaskIntercepts", apr9004)
+		}
+		if r9004.Status != "timeout" || r9004.EffectiveAction != "deny" {
+			t.Fatalf("SYNTH-APR-9004 timeout projection mismatch: status=%q effective_action=%q", r9004.Status, r9004.EffectiveAction)
+		}
+
+		// Verify GetInterceptDetail returns identical enriched projection.
+		det9002, err := d.GetInterceptDetail(apr9002)
+		if err != nil || det9002 == nil {
+			t.Fatalf("GetInterceptDetail(SYNTH-APR-9002): %v", err)
+		}
+		if det9002.Status != "allowed" || det9002.RuleStatus != "revoked" || det9002.RuleRevokedAt == nil || det9002.RuleRevokedBy != "admin-synth@example.invalid" || det9002.EffectiveAction != "allow" {
+			t.Fatalf("GetInterceptDetail(SYNTH-APR-9002) mismatch: %+v", det9002.InterceptApprovalRow)
+		}
+
+		// Verify GetInterceptPending returns #97's enriched InterceptApprovalRow projection.
+		one9002, err := d.GetInterceptPending(apr9002)
+		if err != nil || one9002 == nil {
+			t.Fatalf("GetInterceptPending(SYNTH-APR-9002): %v", err)
+		}
+		if one9002.RuleName != "SYNTH-RULE-7001" || one9002.EffectiveAction != "allow" ||
+			one9002.RuleStatus != "revoked" || one9002.RuleRevokedAt == nil ||
+			one9002.RuleRevokedBy != "admin-synth@example.invalid" ||
+			one9002.RuleRevocationReason != "Retired synthetic rule SYNTH-RULE-7001" {
+			t.Fatalf("GetInterceptPending(SYNTH-APR-9002) mismatch: %+v", one9002)
+		}
+	})
 }
 
 func TestGetInterceptPendingReturnsApprovalRow(t *testing.T) {

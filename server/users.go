@@ -309,5 +309,8 @@ func (s *Server) getGovernanceAuditLogs(w http.ResponseWriter, r *http.Request) 
 	for i := range entries {
 		entries[i].Detail = redactRawJSON(red, entries[i].Detail)
 	}
-	writeJSON(w, 200, map[string]any{"entries": entries})
+	writeJSON(w, 200, map[string]any{
+		"entries":       entries,
+		"policy_status": s.governancePolicyStatus(),
+	})
 }

@@ -4,10 +4,15 @@ import {
   buildInterceptFilterParams,
   canActOnInterceptCard,
   containsRedactedPlaceholder,
+  effectiveActionLabel,
   localDateTimeToRfc3339,
   MAX_RATIONALE_LENGTH,
   REDACTED_PLACEHOLDER,
   resolutionTypeLabel,
+  resolveApprovalAttribution,
+  resolveEffectiveAction,
+  resolveRuleRevocationInfo,
+  resolveTimeoutEffectiveAction,
   sanitizeCsvCell,
   validateApprovalRationale,
 } from "./intercept-audit.ts";
@@ -76,6 +81,74 @@ test("resolutionTypeLabel and localDateTimeToRfc3339 handle known and empty valu
   assert.equal(localDateTimeToRfc3339("not-a-date"), undefined);
   const iso = localDateTimeToRfc3339("2026-07-26T08:00");
   assert.ok(iso?.endsWith("Z"));
+});
+
+test("synthetic fixture attribution exposes decided_by_role and decided_by_id for human decisions", () => {
+  const synthCases = [
+    {
+      id: "SYNTH-APR-9002",
+      row: {
+        decided_by: "reviewer-01@example.invalid",
+        decided_by_role: "reviewer",
+        decided_by_id: "usr-synth-rev-01",
+      },
+      wantRole: "reviewer",
+      wantId: "usr-synth-rev-01",
+    },
+    {
+      id: "SYNTH-APR-9003",
+      row: {
+        decided_by: "reviewer-02@example.invalid",
+        decided_by_role: "reviewer",
+        decided_by_id: "usr-synth-rev-02",
+      },
+      wantRole: "reviewer",
+      wantId: "usr-synth-rev-02",
+    },
+    {
+      id: "SYNTH-APR-9006",
+      row: { decided_by: "admin-01@example.invalid", decided_by_role: "admin", decided_by_id: "usr-synth-adm-01" },
+      wantRole: "admin",
+      wantId: "usr-synth-adm-01",
+    },
+  ];
+  for (const tc of synthCases) {
+    const attr = resolveApprovalAttribution(tc.row);
+    assert.equal(attr.decidedByRole, tc.wantRole, `${tc.id} role`);
+    assert.equal(attr.decidedById, tc.wantId, `${tc.id} id`);
+    assert.equal(attr.decidedBy, tc.row.decided_by, `${tc.id} decided_by`);
+  }
+});
+
+test("synthetic timeout case SYNTH-APR-9004 exposes effective_action for table and detail views", () => {
+  const synthTimeout = { status: "timeout", effective_action: "deny" };
+  assert.equal(resolveTimeoutEffectiveAction(synthTimeout), "deny");
+  assert.equal(resolveEffectiveAction(synthTimeout), "deny");
+  assert.equal(effectiveActionLabel("deny"), "拒绝");
+  assert.equal(effectiveActionLabel("allow"), "允许");
+
+  // Non-timeout records should not render a timeout-only badge.
+  assert.equal(resolveTimeoutEffectiveAction({ status: "allowed", effective_action: "allow" }), "");
+});
+
+test("synthetic revoked backing rule SYNTH-RULE-7001 is surfaced without altering SYNTH-APR-9002 outcome", () => {
+  const synthApr9002 = {
+    status: "allowed",
+    rule_status: "revoked",
+    rule_revoked_at: "2026-07-26T12:00:00Z",
+    rule_revoked_by: "admin-01@example.invalid",
+    rule_revocation_reason: "Retired SYNTH-RULE-7001",
+  };
+  const info = resolveRuleRevocationInfo(synthApr9002);
+  assert.equal(synthApr9002.status, "allowed");
+  assert.equal(info.revoked, true);
+  assert.equal(info.status, "revoked");
+  assert.equal(info.revokedAt, "2026-07-26T12:00:00Z");
+  assert.equal(info.revokedBy, "admin-01@example.invalid");
+  assert.equal(info.reason, "Retired SYNTH-RULE-7001");
+
+  const activeInfo = resolveRuleRevocationInfo({ rule_status: "active" });
+  assert.equal(activeInfo.revoked, false);
 });
 
 test("canActOnInterceptCard blocks buttons during loading, error, finalized, and inherited states", () => {

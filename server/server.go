@@ -990,8 +990,9 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("POST /api/asset-intercept/rules/{id}/revoke", rolesAdminOnly, s.assetInterceptRevokeRule)
 	rr.Handle("POST /api/asset-intercept/rules/{id}/toggle", rolesAdminOnly, s.assetInterceptToggleRule)
 
-	// 治理审计日志（只读，禁止任何写/删接口）— 审阅者与管理员可读
+	// 治理审计日志与策略门控状态（只读，禁止任何写/删接口）— 审阅者与管理员可读
 	rr.Handle("GET /api/governance/audit-events", rolesReviewerAdmin, s.governanceListAuditEvents)
+	rr.Handle("GET /api/governance/policy-status", rolesReviewerAdmin, s.governanceGetPolicyStatus)
 
 	// 审批队列与历史 — 审阅者与管理员可审批决策与导出审计历史，所有角色可读历史
 	rr.Handle("GET /api/intercept/pending", rolesAll, s.interceptListPending)
@@ -3809,28 +3810,31 @@ func (s *Server) settingsPayload() map[string]any {
 		slaPolicy = db.DefaultFindingSLAPolicy()
 	}
 	return map[string]any{
-		"finding_sla_days":                 slaPolicy,
-		"traffic_capture":                  s.m.TrafficEnabled(),
-		"active_rewrite_rules":             activeRewriteRules,
-		"agent_traffic_binding":            s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"llm_record":                       s.m.LLMRecordEnabled(),
-		"llm_record_redact_patterns":       s.m.LLMRecordRedactPatterns(),
-		"llm_record_max_capture_bytes":     s.m.LLMRecordMaxCaptureBytes(),
-		"archive_include_llm_records":      s.m.ArchiveIncludeLLMRecords(),
-		"llm_records_retention_days":       retPolicy.LLMRecordsTTLDays,
-		"llm_usage_retention_days":         retPolicy.LLMUsageTTLDays,
-		"server_logs_retention_days":       retPolicy.ServerLogsTTLDays,
-		"retention_prune_interval_minutes": s.m.RetentionPruneIntervalMinutes(),
-		"web_search_enabled":               on,
-		"web_search_backend":               backend,
-		"brave_key_set":                    strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":                   strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":                 maskProxyURL(proxy),             // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":                     maskProxyURL(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":               strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
-		"workers":                          s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"task_concurrency_enabled":         concOn,                          // 任务并发上限开关(默认关)
-		"task_concurrency_limit":           concLimit,                       // 同时运行任务上限(开启后默认5)
+		"finding_sla_days":                   slaPolicy,
+		"traffic_capture":                    s.m.TrafficEnabled(),
+		"active_rewrite_rules":               activeRewriteRules,
+		"agent_traffic_binding":              s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"llm_record":                         s.m.LLMRecordEnabled(),
+		"llm_record_redact_patterns":         s.m.LLMRecordRedactPatterns(),
+		"llm_record_max_capture_bytes":       s.m.LLMRecordMaxCaptureBytes(),
+		"archive_include_llm_records":        s.m.ArchiveIncludeLLMRecords(),
+		"llm_records_retention_days":         retPolicy.LLMRecordsTTLDays,
+		"llm_usage_retention_days":           retPolicy.LLMUsageTTLDays,
+		"server_logs_retention_days":         retPolicy.ServerLogsTTLDays,
+		"approval_archival_eligibility_days": retPolicy.ApprovalArchivalEligibilityDays,
+		"approval_decision_revocation_mode":  s.m.ApprovalDecisionRevocationMode(),
+		"governance_policy":                  s.governancePolicyStatus(),
+		"retention_prune_interval_minutes":   s.m.RetentionPruneIntervalMinutes(),
+		"web_search_enabled":                 on,
+		"web_search_backend":                 backend,
+		"brave_key_set":                      strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":                     strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":                   maskProxyURL(proxy),             // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                       maskProxyURL(s.m.GlobalProxy()), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"python_interpreter":                 strings.TrimSpace(pyStored),     // 用户/自动设的值(空=用运行时检测)
+		"workers":                            s.m.Workers(),                   // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"task_concurrency_enabled":           concOn,                          // 任务并发上限开关(默认关)
+		"task_concurrency_limit":             concLimit,                       // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -3888,16 +3892,18 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture            *bool   `json:"traffic_capture"`
-		AgentTrafficBinding       *bool   `json:"agent_traffic_binding"`
-		LLMRecord                 *bool   `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
-		LLMRecordRedactPatterns   *string `json:"llm_record_redact_patterns"`
-		LLMRecordMaxCaptureBytes  *int    `json:"llm_record_max_capture_bytes"`
-		ArchiveIncludeLLMRecords  *bool   `json:"archive_include_llm_records"`
-		LLMRecordsRetentionDays   *int    `json:"llm_records_retention_days"`
-		LLMUsageRetentionDays     *int    `json:"llm_usage_retention_days"`
-		ServerLogsRetentionDays   *int    `json:"server_logs_retention_days"`
-		RetentionPruneIntervalMin *int    `json:"retention_prune_interval_minutes"`
+		TrafficCapture                  *bool   `json:"traffic_capture"`
+		AgentTrafficBinding             *bool   `json:"agent_traffic_binding"`
+		LLMRecord                       *bool   `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		LLMRecordRedactPatterns         *string `json:"llm_record_redact_patterns"`
+		LLMRecordMaxCaptureBytes        *int    `json:"llm_record_max_capture_bytes"`
+		ArchiveIncludeLLMRecords        *bool   `json:"archive_include_llm_records"`
+		LLMRecordsRetentionDays         *int    `json:"llm_records_retention_days"`
+		LLMUsageRetentionDays           *int    `json:"llm_usage_retention_days"`
+		ServerLogsRetentionDays         *int    `json:"server_logs_retention_days"`
+		ApprovalArchivalEligibilityDays *int    `json:"approval_archival_eligibility_days"`
+		ApprovalDecisionRevocationMode  *string `json:"approval_decision_revocation_mode"`
+		RetentionPruneIntervalMin       *int    `json:"retention_prune_interval_minutes"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
@@ -4050,6 +4056,21 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		updates[settingServerLogsRetentionDays] = strconv.Itoa(*req.ServerLogsRetentionDays)
 		retentionUpdated = true
+	}
+	if req.ApprovalArchivalEligibilityDays != nil {
+		if err := db.ValidateRetentionDays(*req.ApprovalArchivalEligibilityDays); err != nil {
+			writeErr(w, 400, fmt.Sprintf("%s 需在 0 到 %d 天之间", settingApprovalArchivalEligibilityDays, db.MaxRetentionDays))
+			return
+		}
+		updates[settingApprovalArchivalEligibilityDays] = strconv.Itoa(*req.ApprovalArchivalEligibilityDays)
+	}
+	if req.ApprovalDecisionRevocationMode != nil {
+		mode := strings.TrimSpace(*req.ApprovalDecisionRevocationMode)
+		if err := db.ValidateApprovalDecisionRevocationMode(mode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		updates[settingApprovalDecisionRevocationMode] = mode
 	}
 	if req.RetentionPruneIntervalMin != nil {
 		if *req.RetentionPruneIntervalMin < 1 || *req.RetentionPruneIntervalMin > 24*60 {
