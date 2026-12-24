@@ -287,17 +287,18 @@ func (d *DB) ListPendingIntercepts() ([]InterceptPending, error) {
 	return out, rows.Err()
 }
 
-// GetInterceptPending returns one pending record (nil if absent).
-func (d *DB) GetInterceptPending(id int64) (*InterceptPending, error) {
-	var p InterceptPending
-	err := scanInterceptPending(
-		d.QueryRow(`SELECT `+interceptPendingCols+` FROM intercept_pending WHERE id=$1`, id),
-		&p,
+// GetInterceptPending returns one approval record enriched with rule and conversation
+// context (nil if absent), without loading the full audit JSONB blob.
+func (d *DB) GetInterceptPending(id int64) (*InterceptApprovalRow, error) {
+	var r InterceptApprovalRow
+	err := scanInterceptApprovalRow(
+		d.QueryRow(approvalRowSelect+` WHERE ip.id=$1`, id),
+		&r,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	return &p, err
+	return &r, err
 }
 
 // ApprovalDecisionRevocationModeImmutable is the default PQ-4 policy mode:

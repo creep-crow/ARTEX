@@ -286,5 +286,17 @@ func TestInterceptAuditAndFilters(t *testing.T) {
 		if det9002.Status != "allowed" || det9002.RuleStatus != "revoked" || det9002.RuleRevokedAt == nil || det9002.RuleRevokedBy != "admin-synth@example.invalid" || det9002.EffectiveAction != "allow" {
 			t.Fatalf("GetInterceptDetail(SYNTH-APR-9002) mismatch: %+v", det9002.InterceptApprovalRow)
 		}
+
+		// Verify GetInterceptPending returns #97's enriched InterceptApprovalRow projection.
+		one9002, err := d.GetInterceptPending(apr9002)
+		if err != nil || one9002 == nil {
+			t.Fatalf("GetInterceptPending(SYNTH-APR-9002): %v", err)
+		}
+		if one9002.RuleName != "SYNTH-RULE-7001" || one9002.EffectiveAction != "allow" ||
+			one9002.RuleStatus != "revoked" || one9002.RuleRevokedAt == nil ||
+			one9002.RuleRevokedBy != "admin-synth@example.invalid" ||
+			one9002.RuleRevocationReason != "Retired synthetic rule SYNTH-RULE-7001" {
+			t.Fatalf("GetInterceptPending(SYNTH-APR-9002) mismatch: %+v", one9002)
+		}
 	})
 }

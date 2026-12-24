@@ -495,6 +495,7 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 
 	adminToken, adminUser := testAuthToken(t, s, db.RoleAdmin)
 	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
+	operatorToken, _ := testAuthToken(t, s, db.RoleOperator)
 
 	scope := "synth-approval-export-policy-" + t.Name()
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
@@ -510,7 +511,8 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
 
-	// SYNTH-APR-9002: approved by reviewer, then backing rule revoked.
+	// SYNTH-APR-9002: approved by reviewer, then backing rule revoked with a secret in revocation_reason
+	// and a fractional non-UTC revoked_at timestamp.
 	apr9002, err := d.CreateInterceptPending(rule.ID, 0, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9002"}`), "SYNTH-APR-9002", &db.InterceptAudit{
 		RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
 	})
@@ -525,10 +527,17 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		t.Fatalf("resolve SYNTH-APR-9002: ok=%v err=%v", ok, err)
 	}
 
+	const revokeSecret = "synth-revoke-secret-999999"
 	if _, err := d.RevokeInterceptRuleAudited(t.Context(), rule.ID, db.GovernanceAuditInput{
-		Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "Revoke SYNTH-RULE-7001",
+		Actor: adminUser.Email, ActorRole: db.RoleAdmin, Reason: "Revoke SYNTH-RULE-7001 Bearer " + revokeSecret,
 	}); err != nil {
 		t.Fatalf("revoke SYNTH-RULE-7001: %v", err)
+	}
+	// Pin revoked_at to a fractional non-UTC timestamp to verify UTC RFC3339 second-precision parity in JSON & CSV.
+	fractionalRevokedAt := time.Date(2026, 12, 23, 10, 15, 30, 654321000, time.FixedZone("UTC+8", 8*3600))
+	const wantRevokedAtUTC = "2026-12-23T02:15:30Z"
+	if _, err := d.Exec(`UPDATE intercept_rules SET revoked_at=$1 WHERE id=$2`, fractionalRevokedAt, rule.ID); err != nil {
+		t.Fatalf("set fractional revoked_at: %v", err)
 	}
 
 	// SYNTH-APR-9004: timeout resolving to effective_action=deny.
@@ -562,7 +571,7 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		return rec
 	}
 
-	// 1. JSON export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by.
+	// 1. JSON export must contain effective_action, rule_status, rule_revoked_at (UTC RFC3339 second precision), rule_revoked_by.
 	jsonRec := doReq(http.MethodGet, "/api/intercept/history/export?format=json&task_id="+scope, nil, reviewerToken)
 	if jsonRec.Code != 200 {
 		t.Fatalf("json export: got %d (%s)", jsonRec.Code, jsonRec.Body.String())
@@ -579,15 +588,24 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 	if item9002["status"] != "allowed" || item9002["effective_action"] != "allow" ||
 		item9002["decided_by_role"] != db.RoleReviewer || item9002["decided_by_id"] != reviewerUser.ID ||
 		item9002["rule_status"] != "revoked" || item9002["rule_revoked_by"] != adminUser.Email ||
-		item9002["rule_revoked_at"] == nil || item9002["rule_revoked_at"] == "" {
-		t.Fatalf("JSON export SYNTH-APR-9002 mismatch: %+v", item9002)
+		item9002["rule_revoked_at"] != wantRevokedAtUTC {
+		t.Fatalf("JSON export SYNTH-APR-9002 mismatch (want rule_revoked_at=%q): %+v", wantRevokedAtUTC, item9002)
+	}
+	jsonCreatedAt, ok := item9002["created_at"].(string)
+	if !ok || !strings.HasSuffix(jsonCreatedAt, "Z") || strings.Contains(jsonCreatedAt, ".") {
+		t.Fatalf("JSON export created_at must be UTC RFC3339 second precision, got %#v", item9002["created_at"])
+	}
+	jsonDecidedAt, ok := item9002["decided_at"].(string)
+	if !ok || !strings.HasSuffix(jsonDecidedAt, "Z") || strings.Contains(jsonDecidedAt, ".") {
+		t.Fatalf("JSON export decided_at must be UTC RFC3339 second precision, got %#v", item9002["decided_at"])
 	}
 	item9004 := byID[apr9004]
 	if item9004["status"] != "timeout" || item9004["effective_action"] != "deny" {
 		t.Fatalf("JSON export SYNTH-APR-9004 mismatch: %+v", item9004)
 	}
 
-	// 2. CSV export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by columns.
+	// 2. CSV export must contain effective_action, rule_status, rule_revoked_at, rule_revoked_by columns
+	// and match JSON export's UTC RFC3339 second-precision timestamps.
 	csvRec := doReq(http.MethodGet, "/api/intercept/history/export?format=csv&task_id="+scope, nil, reviewerToken)
 	if csvRec.Code != 200 {
 		t.Fatalf("csv export: got %d (%s)", csvRec.Code, csvRec.Body.String())
@@ -610,9 +628,10 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		if row[idx["approval_id"]] == fmt.Sprint(apr9002) {
 			found9002 = true
 			if row[idx["status"]] != "allowed" || row[idx["effective_action"]] != "allow" ||
-				row[idx["rule_status"]] != "revoked" || row[idx["rule_revoked_at"]] == "" ||
-				row[idx["rule_revoked_by"]] != adminUser.Email {
-				t.Fatalf("CSV row SYNTH-APR-9002 mismatch: %v", row)
+				row[idx["rule_status"]] != "revoked" || row[idx["rule_revoked_at"]] != wantRevokedAtUTC ||
+				row[idx["rule_revoked_by"]] != adminUser.Email ||
+				row[idx["created_at"]] != jsonCreatedAt || row[idx["decided_at"]] != jsonDecidedAt {
+				t.Fatalf("CSV row SYNTH-APR-9002 mismatch (want rule_revoked_at=%q created_at=%q decided_at=%q): %v", wantRevokedAtUTC, jsonCreatedAt, jsonDecidedAt, row)
 			}
 		}
 		if row[idx["approval_id"]] == fmt.Sprint(apr9004) {
@@ -625,6 +644,78 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 	if !found9002 || !found9004 {
 		t.Fatalf("expected both SYNTH-APR-9002 and SYNTH-APR-9004 in CSV, got found9002=%v found9004=%v", found9002, found9004)
 	}
+
+	// 2b. Default redaction must scrub free-text rule_revocation_reason across list, task-list, detail, and #97 enriched single-record endpoints.
+	assertRedactedRevocationReason := func(endpoint string, reason string) {
+		t.Helper()
+		if strings.Contains(reason, revokeSecret) || !strings.Contains(reason, "[REDACTED]") {
+			t.Fatalf("%s did not redact rule_revocation_reason: got %q", endpoint, reason)
+		}
+	}
+	histRec := doReq(http.MethodGet, "/api/intercept/history?page=1&size=50", nil, reviewerToken)
+	if histRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/history: got %d (%s)", histRec.Code, histRec.Body.String())
+	}
+	var histResp struct {
+		Items []db.InterceptApprovalRow `json:"items"`
+	}
+	if err := json.Unmarshal(histRec.Body.Bytes(), &histResp); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	foundHist := false
+	for _, it := range histResp.Items {
+		if it.ID == apr9002 {
+			foundHist = true
+			assertRedactedRevocationReason("GET /api/intercept/history", it.RuleRevocationReason)
+		}
+	}
+	if !foundHist {
+		t.Fatalf("SYNTH-APR-9002 (%d) missing from GET /api/intercept/history", apr9002)
+	}
+
+	taskListRec := doReq(http.MethodGet, "/api/intercept/task/"+scope, nil, reviewerToken)
+	if taskListRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/task/%s: got %d (%s)", scope, taskListRec.Code, taskListRec.Body.String())
+	}
+	var taskListResp struct {
+		Items []db.InterceptApprovalRow `json:"items"`
+	}
+	if err := json.Unmarshal(taskListRec.Body.Bytes(), &taskListResp); err != nil {
+		t.Fatalf("decode task intercepts: %v", err)
+	}
+	foundTask := false
+	for _, it := range taskListResp.Items {
+		if it.ID == apr9002 {
+			foundTask = true
+			assertRedactedRevocationReason("GET /api/intercept/task/{id}", it.RuleRevocationReason)
+		}
+	}
+	if !foundTask {
+		t.Fatalf("SYNTH-APR-9002 (%d) missing from GET /api/intercept/task/%s", apr9002, scope)
+	}
+
+	detailRec := doReq(http.MethodGet, fmt.Sprintf("/api/intercept/history/%d", apr9002), nil, reviewerToken)
+	if detailRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/history/%d: got %d (%s)", apr9002, detailRec.Code, detailRec.Body.String())
+	}
+	var detailResp db.InterceptDetail
+	if err := json.Unmarshal(detailRec.Body.Bytes(), &detailResp); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	assertRedactedRevocationReason("GET /api/intercept/history/{id}", detailResp.RuleRevocationReason)
+
+	singleRec := doReq(http.MethodGet, fmt.Sprintf("/api/intercept/pending/%d", apr9002), nil, reviewerToken)
+	if singleRec.Code != 200 {
+		t.Fatalf("GET /api/intercept/pending/%d: got %d (%s)", apr9002, singleRec.Code, singleRec.Body.String())
+	}
+	var singleResp db.InterceptApprovalRow
+	if err := json.Unmarshal(singleRec.Body.Bytes(), &singleResp); err != nil {
+		t.Fatalf("decode single record: %v", err)
+	}
+	if singleResp.RuleName != "SYNTH-RULE-7001" || singleResp.EffectiveAction != "allow" || singleResp.RuleStatus != "revoked" || singleResp.RuleRevokedBy != adminUser.Email {
+		t.Fatalf("GET /api/intercept/pending/%d missing enriched #97/#101 fields: %+v", apr9002, singleResp)
+	}
+	assertRedactedRevocationReason("GET /api/intercept/pending/{id}", singleResp.RuleRevocationReason)
 
 	// 3. PQ-4: attempting to re-decide/revoke SYNTH-APR-9002 (SYNTH-APR-9005 scenario) returns 409,
 	// and PUT /api/settings rejects unsupported approval_decision_revocation_mode with 400.
@@ -639,7 +730,10 @@ func TestSyntheticApprovalExportsAndPolicyGatesHTTP(t *testing.T) {
 		t.Fatalf("unsupported PQ-4 revocation mode: got %d want 400 (%s)", rec.Code, rec.Body.String())
 	}
 
-	// 4. Governance status endpoints surface PQ-4 and PQ-2 policy states.
+	// 4. Governance status endpoints surface PQ-4 and PQ-2 policy states and preserve shared RBAC checks.
+	if opPolRec := doReq(http.MethodGet, "/api/governance/policy-status", nil, operatorToken); opPolRec.Code != 403 {
+		t.Fatalf("operator GET /api/governance/policy-status: got %d want 403", opPolRec.Code)
+	}
 	polRec := doReq(http.MethodGet, "/api/governance/policy-status", nil, reviewerToken)
 	if polRec.Code != 200 {
 		t.Fatalf("GET /api/governance/policy-status: got %d (%s)", polRec.Code, polRec.Body.String())

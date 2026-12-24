@@ -1586,12 +1586,13 @@ export const api = {
       total: r.total ?? 0,
       page: r.page ?? page,
       page_size: r.page_size ?? size,
+      ...(r.policy_status ? { policy_status: r.policy_status } : {}),
     }));
   },
 
   // ---- intercept pending (ask) ----
   interceptPending: () => get<{ pending: InterceptPending[] }>("/intercept/pending").then((r) => arr(r.pending)),
-  interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
+  interceptGetOne: (id: number) => get<InterceptApprovalRow>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied", rationale: string) =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision, rationale }),
   interceptExport: async (
