@@ -716,3 +716,102 @@ func TestRedactInterceptRecordSupportsPendingAndApprovalRow(t *testing.T) {
 		}
 	}
 }
+
+func TestInterceptGetOneEnrichedHTTP(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	m := &Manager{pg: d, interceptor: intercept.New(d)}
+	s := &Server{m: m}
+	h := s.Handler()
+
+	reviewerToken, reviewerUser := testAuthToken(t, s, db.RoleReviewer)
+
+	scope := "approval-get-one-http-" + t.Name()
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, scope) })
+
+	conv, err := d.CreateConversation("pentest", "SYNTH-APR-9002 Conv", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM conversations WHERE id=$1`, conv.ID) })
+
+	rule, err := d.CreateInterceptRule("SYNTH-APR High Risk Shell", "tool_name", "string", "Bash", "ask", "rule ask", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID) })
+
+	pendingID, err := d.CreateInterceptPending(rule.ID, conv.ID, scope, "worker", "Bash", []byte(`{"command":"echo SYNTH-APR-9002"}`), "rule ask", &db.InterceptAudit{
+		RunID: "run-9002", ToolUseID: "call-9002", Correlation: "exact", InitialAction: "ask", ExecutionStatus: "not_started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	getOne := func(id int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/intercept/pending/%d", id), nil)
+		req.Header.Set("Authorization", "Bearer "+reviewerToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unknown ID -> 404.
+	if rec := getOne(999999999); rec.Code != 404 {
+		t.Fatalf("unknown pending id: got %d want 404 (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Existing pending record -> 200 with enriched InterceptApprovalRow fields and without audit blob.
+	rec := getOne(pendingID)
+	if rec.Code != 200 {
+		t.Fatalf("get pending: got %d want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw response: %v", err)
+	}
+	if _, hasAudit := raw["audit"]; hasAudit {
+		t.Fatalf("GET /api/intercept/pending/{id} must omit full audit blob, got keys=%v", raw)
+	}
+	var row db.InterceptApprovalRow
+	if err := json.Unmarshal(rec.Body.Bytes(), &row); err != nil {
+		t.Fatalf("decode InterceptApprovalRow: %v", err)
+	}
+	if row.ID != pendingID || row.ToolName != "Bash" || row.Status != "pending" || row.RuleName != "SYNTH-APR High Risk Shell" || row.ConvTitle != "SYNTH-APR-9002 Conv" || row.ConvAgentKey != "pentest" {
+		t.Fatalf("unexpected enriched row before decide: %+v", row)
+	}
+
+	// Decide and re-fetch via GET /api/intercept/pending/{id}.
+	decideBody, _ := json.Marshal(map[string]any{
+		"decision":  "allowed",
+		"rationale": "Verified SYNTH-APR-9002",
+	})
+	decideReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/intercept/pending/%d/decide", pendingID), bytes.NewReader(decideBody))
+	decideReq.Header.Set("Content-Type", "application/json")
+	decideReq.Header.Set("Authorization", "Bearer "+reviewerToken)
+	decideRec := httptest.NewRecorder()
+	h.ServeHTTP(decideRec, decideReq)
+	if decideRec.Code != 200 {
+		t.Fatalf("decide: got %d want 200 (%s)", decideRec.Code, decideRec.Body.String())
+	}
+
+	recAfter := getOne(pendingID)
+	if recAfter.Code != 200 {
+		t.Fatalf("get pending after decide: got %d want 200 (%s)", recAfter.Code, recAfter.Body.String())
+	}
+	var rowAfter db.InterceptApprovalRow
+	if err := json.Unmarshal(recAfter.Body.Bytes(), &rowAfter); err != nil {
+		t.Fatalf("decode rowAfter: %v", err)
+	}
+	if rowAfter.Status != "allowed" || rowAfter.ResolutionType != db.ResolutionHumanApproved || rowAfter.DecidedBy != reviewerUser.Email || rowAfter.DecidedByRole != db.RoleReviewer || rowAfter.DecidedAt == nil || rowAfter.RuleName != "SYNTH-APR High Risk Shell" {
+		t.Fatalf("unexpected enriched row after decide: %+v", rowAfter)
+	}
+}

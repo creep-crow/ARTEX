@@ -182,6 +182,25 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	return FindingsCSVWithOptions(fs, DefaultExportOptions())
 }
 
+// sanitizeCSVCell neutralizes spreadsheet formula injection prefixes (=, +, -, @, tab, CR).
+func sanitizeCSVCell(value string) string {
+	if value == "" {
+		return value
+	}
+	first := value[0]
+	if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+		return "'" + value
+	}
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if trimmed != "" {
+		tf := trimmed[0]
+		if tf == '=' || tf == '+' || tf == '-' || tf == '@' {
+			return "'" + value
+		}
+	}
+	return value
+}
+
 // FindingsCSVWithOptions renders findings as CSV using the given export options.
 func FindingsCSVWithOptions(fs []*db.DBFinding, opts ExportOptions) []byte {
 	redactedFS, _ := redactorFor(opts).RedactFindings(fs, nil)
@@ -195,13 +214,13 @@ func FindingsCSVWithOptions(fs []*db.DBFinding, opts ExportOptions) []byte {
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
-			findingTitle(f),
-			f.VulnClass,
-			nz(f.Severity, "info"),
-			nz(f.Status, "pending"),
-			f.TaskDescription,
+			sanitizeCSVCell(findingTitle(f)),
+			sanitizeCSVCell(f.VulnClass),
+			sanitizeCSVCell(nz(f.Severity, "info")),
+			sanitizeCSVCell(nz(f.Status, "pending")),
+			sanitizeCSVCell(f.TaskDescription),
 			f.CreatedAt.Format("2006-01-02 15:04:05"),
-			strings.TrimSpace(f.Summary),
+			sanitizeCSVCell(strings.TrimSpace(f.Summary)),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 		})
 	}
