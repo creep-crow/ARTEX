@@ -117,8 +117,8 @@ export function ApprovalTimestamps({
         className,
       )}
     >
-      <span>申请 {formatApprovalTimestamp(createdAt)}</span>
-      {decidedAt ? <span>决定 {formatApprovalTimestamp(decidedAt)}</span> : null}
+      <span className="whitespace-nowrap">申请 {formatApprovalTimestamp(createdAt)}</span>
+      {decidedAt ? <span className="whitespace-nowrap">决定 {formatApprovalTimestamp(decidedAt)}</span> : null}
     </span>
   );
 }
