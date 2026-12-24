@@ -15,7 +15,7 @@ value: soft-pop
   --secondary-foreground: oklch(1 0 0);
   --muted: oklch(0.9551 0 0);
   --muted-foreground: oklch(0.3211 0 0);
-  --accent: oklch(0.7686 0.1647 70.0804);
+  --accent: oklch(0.93 0.055 75);
   --accent-foreground: oklch(0 0 0);
   --destructive: oklch(0.5 0.21 25.3313);
   --border: oklch(0 0 0);
@@ -30,7 +30,7 @@ value: soft-pop
   --sidebar-foreground: oklch(0 0 0);
   --sidebar-primary: oklch(0.5106 0.2301 276.9656);
   --sidebar-primary-foreground: oklch(1 0 0);
-  --sidebar-accent: oklch(0.7686 0.1647 70.0804);
+  --sidebar-accent: oklch(0.93 0.055 75);
   --sidebar-accent-foreground: oklch(0 0 0);
   --sidebar-border: oklch(0 0 0);
   --sidebar-ring: oklch(0.7853 0.1041 274.7134);
@@ -59,8 +59,8 @@ value: soft-pop
   --secondary-foreground: oklch(0 0 0);
   --muted: oklch(0.3211 0 0);
   --muted-foreground: oklch(0.8452 0 0);
-  --accent: oklch(0.879 0.1534 91.6054);
-  --accent-foreground: oklch(0 0 0);
+  --accent: oklch(0.32 0.06 85);
+  --accent-foreground: oklch(1 0 0);
   --destructive: oklch(0.7106 0.1661 22.2162);
   --border: oklch(0.4459 0 0);
   --input: oklch(1 0 0);
@@ -74,8 +74,8 @@ value: soft-pop
   --sidebar-foreground: oklch(1 0 0);
   --sidebar-primary: oklch(0.6801 0.1583 276.9349);
   --sidebar-primary-foreground: oklch(0 0 0);
-  --sidebar-accent: oklch(0.879 0.1534 91.6054);
-  --sidebar-accent-foreground: oklch(0 0 0);
+  --sidebar-accent: oklch(0.32 0.06 85);
+  --sidebar-accent-foreground: oklch(1 0 0);
   --sidebar-border: oklch(1 0 0);
   --sidebar-ring: oklch(0.6801 0.1583 276.9349);
   --shadow-2xs: 0px 0px 0px 0px hsl(0 0% 10.1961% / 0.03);

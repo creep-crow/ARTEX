@@ -250,7 +250,7 @@ function SplitDiffRows({ rows, wrapLines }: { rows: HttpDiffRow[]; wrapLines: bo
           >
             {/* Left pane (A) */}
             <div className={cn("flex min-w-0", leftBg)}>
-              <span className="w-11 shrink-0 border-r border-border/60 bg-muted/30 pr-2.5 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+              <span className="w-11 shrink-0 border-r border-border/60 bg-muted/30 pr-2.5 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
                 {row.leftLine ?? ""}
               </span>
               <pre className={cn(preClass, row.kind === "same" ? "text-muted-foreground" : "text-foreground")}>
@@ -264,7 +264,7 @@ function SplitDiffRows({ rows, wrapLines }: { rows: HttpDiffRow[]; wrapLines: bo
 
             {/* Right pane (B) */}
             <div className={cn("flex min-w-0", rightBg)}>
-              <span className="w-11 shrink-0 border-r border-border/60 bg-muted/30 pr-2.5 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+              <span className="w-11 shrink-0 border-r border-border/60 bg-muted/30 pr-2.5 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
                 {row.rightLine ?? ""}
               </span>
               <pre className={cn(preClass, row.kind === "same" ? "text-muted-foreground" : "text-foreground")}>
@@ -308,18 +308,18 @@ function UnifiedDiffRows({ rows, wrapLines }: { rows: HttpDiffRow[]; wrapLines: 
             // biome-ignore lint/suspicious/noArrayIndexKey: rows are positional outputs of computeHttpDiff.
             <React.Fragment key={idx}>
               <div className="flex min-w-0 bg-red-50/90 dark:bg-red-950/35">
-                <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+                <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
                   {row.leftLine ?? ""}
                 </span>
-                <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none" />
+                <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none" />
                 <span className="w-6 shrink-0 text-center leading-6 text-red-700 select-none dark:text-red-400">-</span>
                 <pre className={cn(preClass, "text-foreground")}>
                   {row.leftTokens ? <WordTokens tokens={row.leftTokens} side="left" /> : (row.leftText ?? "")}
                 </pre>
               </div>
               <div className="flex min-w-0 bg-green-50/90 dark:bg-green-950/35">
-                <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none" />
-                <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+                <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none" />
+                <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
                   {row.rightLine ?? ""}
                 </span>
                 <span className="w-6 shrink-0 text-center leading-6 text-green-700 select-none dark:text-green-400">
@@ -345,10 +345,10 @@ function UnifiedDiffRows({ rows, wrapLines }: { rows: HttpDiffRow[]; wrapLines: 
               isAdd && "bg-green-50/90 dark:bg-green-950/35",
             )}
           >
-            <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+            <span className="w-10 shrink-0 border-r border-border/50 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
               {row.leftLine ?? ""}
             </span>
-            <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground/75 tabular-nums select-none">
+            <span className="w-10 shrink-0 border-r border-border/60 bg-muted/30 pr-2 text-right text-xs leading-6 text-muted-foreground tabular-nums select-none">
               {row.rightLine ?? ""}
             </span>
             <span
@@ -356,7 +356,7 @@ function UnifiedDiffRows({ rows, wrapLines }: { rows: HttpDiffRow[]; wrapLines: 
                 "w-6 shrink-0 text-center leading-6 select-none",
                 isDel && "text-red-700 dark:text-red-400",
                 isAdd && "text-green-700 dark:text-green-400",
-                !isDel && !isAdd && "text-muted-foreground/50",
+                !isDel && !isAdd && "text-muted-foreground",
               )}
             >
               {isDel ? "-" : isAdd ? "+" : " "}

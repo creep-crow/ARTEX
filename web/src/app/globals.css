@@ -32,6 +32,9 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-status-critical: var(--status-critical);
+  --color-status-critical-foreground: var(--status-critical-foreground);
+  --color-status-critical-border: var(--status-critical-border);
   --color-status-destructive: var(--status-destructive);
   --color-status-destructive-foreground: var(--status-destructive-foreground);
   --color-status-destructive-border: var(--status-destructive-border);
@@ -81,6 +84,9 @@ These serve as the fallback; there is no separate default.css file. */
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
   --destructive: oklch(0.577 0.245 27.325);
+  --status-critical: oklch(0.955 0.03 355);
+  --status-critical-foreground: oklch(0.44 0.2 355);
+  --status-critical-border: oklch(0.75 0.14 355 / 45%);
   --status-destructive: oklch(0.955 0.025 25);
   --status-destructive-foreground: oklch(0.46 0.21 27);
   --status-destructive-border: oklch(0.75 0.12 27 / 45%);
@@ -133,6 +139,9 @@ These serve as the fallback; there is no separate default.css file. */
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
   --destructive: oklch(0.704 0.191 22.216);
+  --status-critical: oklch(0.26 0.08 355);
+  --status-critical-foreground: oklch(0.82 0.14 355);
+  --status-critical-border: oklch(0.65 0.17 355 / 40%);
   --status-destructive: oklch(0.26 0.075 25);
   --status-destructive-foreground: oklch(0.8 0.14 22);
   --status-destructive-border: oklch(0.65 0.17 22 / 40%);

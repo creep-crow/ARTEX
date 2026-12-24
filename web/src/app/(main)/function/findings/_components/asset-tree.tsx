@@ -362,7 +362,7 @@ function AssetTreeRow({
       </button>
       <span className="flex shrink-0 items-center gap-1 text-xs tabular-nums">
         {node.critical > 0 && (
-          <span className="text-rose-600" title={`严重 ${node.critical}`}>
+          <span className="text-status-critical-foreground" title={`严重 ${node.critical}`}>
             {node.critical}
           </span>
         )}
