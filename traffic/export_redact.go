@@ -202,71 +202,7 @@ func (r ExportRedactor) RedactJSON(raw []byte) ([]byte, error) {
 	if !r.Enabled || len(bytes.TrimSpace(raw)) == 0 {
 		return raw, nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var parsed any
-	if err := dec.Decode(&parsed); err != nil {
-		return nil, fmt.Errorf("parse JSON for redaction: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("trailing data in JSON for redaction")
-	}
-	redacted, changed := r.redactExportJSONValue(parsed)
-	if !changed {
-		return raw, nil
-	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(redacted); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
-func (r ExportRedactor) redactExportJSONValue(v any) (any, bool) {
-	switch x := v.(type) {
-	case map[string]any:
-		changed := false
-		for k, val := range x {
-			if isSensitiveKey(k) {
-				if isNumericTokenCounterKey(k) {
-					if _, isNum := val.(json.Number); isNum {
-						continue
-					}
-				}
-				if val != nil {
-					if s, ok := val.(string); !ok || s != "" {
-						x[k] = RedactedPlaceholder
-						changed = true
-					}
-				}
-				continue
-			}
-			nv, c := r.redactExportJSONValue(val)
-			if c {
-				x[k] = nv
-				changed = true
-			}
-		}
-		return x, changed
-	case []any:
-		changed := false
-		for i, elem := range x {
-			nv, c := r.redactExportJSONValue(elem)
-			if c {
-				x[i] = nv
-				changed = true
-			}
-		}
-		return x, changed
-	case string:
-		nv := r.RedactText(x)
-		return nv, nv != x
-	default:
-		return v, false
-	}
+	return redactJSONDocument(raw, r.RedactText)
 }
 
 // RedactJSONLStream redacts a newline-delimited JSON (JSONL / NDJSON) stream

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -23,6 +24,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import {
   type AssetImportInputSnapshot,
@@ -40,8 +42,10 @@ import {
   toAssetImportFileIdentity,
 } from "@/lib/asset-import-guard";
 import { summarizeAssetImportCommit } from "@/lib/asset-import-result";
+import { formatRoleLabel } from "@/lib/auth";
 import type { AssetImportFormat, Company } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveAssetsPermissions } from "@/lib/workflow-permissions";
 
 const STALE_FIELD_CLASS =
   "border-amber-400 ring-2 ring-amber-100 focus-visible:border-amber-500 focus-visible:ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60";
@@ -74,6 +78,9 @@ function formatFileSize(bytes: number): string {
 }
 
 export function FileImportPanel() {
+  const currentUser = useCurrentUser();
+  const { canWriteAssets, isReadOnly } = resolveAssetsPermissions(currentUser, currentUser.loading);
+
   const [sourceMode, setSourceMode] = React.useState<AssetImportSourceMode>("file");
   const [file, setFile] = React.useState<File | null>(null);
   const [fileSelectionId, setFileSelectionId] = React.useState(0);
@@ -126,6 +133,7 @@ export function FileImportPanel() {
         mode?: AssetImportSourceMode;
       },
     ) => {
+      if (!canWriteAssets) return;
       const mode = override?.mode ?? sourceMode;
       const activeFile = override?.file !== undefined ? override.file : file;
       const activeFileSelectionId =
@@ -229,6 +237,7 @@ export function FileImportPanel() {
       }
     },
     [
+      canWriteAssets,
       sourceMode,
       file,
       fileSelectionId,
@@ -243,7 +252,7 @@ export function FileImportPanel() {
   );
 
   const handleSelectFile = (nextFile: File | null) => {
-    if (!nextFile) return;
+    if (!canWriteAssets || !nextFile) return;
     if (nextFile.size > MAX_FILE_BYTES) {
       toast.error("文件超过 10 MB 大小限制");
       return;
@@ -306,251 +315,260 @@ export function FileImportPanel() {
 
   return (
     <div className="max-w-5xl space-y-5">
+      {isReadOnly ? (
+        <PermissionNotice
+          variant="banner"
+          description={`当前角色为${formatRoleLabel(currentUser.role)}，资产规范导入为只读，上传文件、粘贴解析与确认入库仅限运维或管理员操作。`}
+        />
+      ) : null}
+
       {/* Card 1: Source Input & Options */}
-      <Card>
-        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 pb-4">
-          <CardTitle className="text-base">导入 API 规范或 URL 列表</CardTitle>
-          <fieldset
-            aria-label="导入方式"
-            className={cn(
-              "inline-flex items-center rounded-lg border border-border/80 bg-muted/70 p-0.5 text-xs transition-colors",
-              changedFields?.sourceMode &&
-                "border-amber-400 ring-2 ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60",
-            )}
-          >
-            {(
-              [
-                { key: "file", label: "上传文件" },
-                { key: "paste", label: "粘贴文本" },
-                { key: "url", label: "远程 URL" },
-              ] as const
-            ).map((m) => (
-              <button
-                key={m.key}
-                type="button"
-                onClick={() => setSourceMode(m.key)}
-                className={cn(
-                  "rounded-md px-2.5 py-1 transition-all",
-                  sourceMode === m.key
-                    ? "bg-background font-medium text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {m.label}
-              </button>
-            ))}
-          </fieldset>
-        </CardHeader>
-
-        <CardContent className="space-y-4">
-          {/* Source Mode: File Upload */}
-          {sourceMode === "file" && (
-            <div>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".yaml,.yml,.json,.txt,.csv"
-                aria-label="选择要导入的资产文件"
-                className="hidden"
-                onChange={(e) => {
-                  handleSelectFile(e.target.files?.[0] ?? null);
-                  e.target.value = "";
-                }}
-              />
-              {file ? (
-                <section
-                  aria-label="已选文件拖拽替换区域"
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={handleDrop}
-                  className={cn(
-                    "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed bg-muted/30 px-4 py-4 transition-colors",
-                    dragActive ? "border-primary bg-primary/5" : "border-border",
-                  )}
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground shadow-2xs">
-                      <FileTextIcon className="size-4" />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="truncate font-medium text-sm">
-                          {file.name} ({formatFileSize(file.size)})
-                        </span>
-                        {preview?.detected_label && (
-                          <span className="inline-flex items-center rounded-md border border-emerald-200/80 bg-emerald-50 px-2 py-0.5 font-medium text-[11px] text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
-                            {format === "auto" ? `自动识别：${preview.detected_label}` : preview.detected_label}
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-muted-foreground text-xs">
-                        支持拖拽替换 OpenAPI / Swagger / Postman / URL 列表文件
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={busy}
-                    >
-                      替换文件
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      type="button"
-                      aria-label="清除文件"
-                      onClick={handleClearFile}
-                      disabled={busy}
-                    >
-                      <XIcon className="size-3.5" /> 清除
-                    </Button>
-                  </div>
-                </section>
-              ) : (
+      {canWriteAssets ? (
+        <Card>
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 pb-4">
+            <CardTitle className="text-base">导入 API 规范或 URL 列表</CardTitle>
+            <fieldset
+              aria-label="导入方式"
+              className={cn(
+                "inline-flex items-center rounded-lg border border-border/80 bg-muted/70 p-0.5 text-xs transition-colors",
+                changedFields?.sourceMode &&
+                  "border-amber-400 ring-2 ring-amber-100 dark:border-amber-500/80 dark:ring-amber-950/60",
+              )}
+            >
+              {(
+                [
+                  { key: "file", label: "上传文件" },
+                  { key: "paste", label: "粘贴文本" },
+                  { key: "url", label: "远程 URL" },
+                ] as const
+              ).map((m) => (
                 <button
+                  key={m.key}
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDragActive(true);
-                  }}
-                  onDragLeave={() => setDragActive(false)}
-                  onDrop={handleDrop}
+                  onClick={() => setSourceMode(m.key)}
                   className={cn(
-                    "flex w-full cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-6 py-7 text-center transition-colors",
-                    dragActive
-                      ? "border-primary bg-primary/5"
-                      : "border-border bg-muted/25 hover:border-foreground/30 hover:bg-muted/40",
+                    "rounded-md px-2.5 py-1 transition-all",
+                    sourceMode === m.key
+                      ? "bg-background font-medium text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  <div className="mb-2.5 flex size-10 items-center justify-center rounded-lg border bg-background text-muted-foreground shadow-2xs">
-                    <UploadIcon className="size-4" />
-                  </div>
-                  <p className="font-medium text-sm">点击选择或拖拽文件到此处</p>
-                  <p className="mt-1 text-muted-foreground text-xs">
-                    支持 OpenAPI 3.0/3.1 (YAML/JSON)、Swagger 2.0、Postman v2.1、URL 列表 / CSV（最大 10 MB）
-                  </p>
+                  {m.label}
                 </button>
-              )}
-            </div>
-          )}
+              ))}
+            </fieldset>
+          </CardHeader>
 
-          {/* Source Mode: Paste Text */}
-          {sourceMode === "paste" && (
-            <div className="space-y-1.5">
-              <Label htmlFor="import-paste-content">规范或 URL 列表内容</Label>
-              <Textarea
-                id="import-paste-content"
-                rows={7}
-                className={cn("font-mono text-xs", changedFields?.pasteText && STALE_FIELD_CLASS)}
-                placeholder={`粘贴 OpenAPI YAML/JSON、Swagger 2.0、Postman Collection JSON，或每行一个 URL：\nhttps://api.acme.com/v1/orders\nPOST https://api.acme.com/v1/orders`}
-                value={pasteText}
-                onChange={(e) => setPasteText(e.target.value)}
-              />
-            </div>
-          )}
+          <CardContent className="space-y-4">
+            {/* Source Mode: File Upload */}
+            {sourceMode === "file" && (
+              <div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".yaml,.yml,.json,.txt,.csv"
+                  aria-label="选择要导入的资产文件"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleSelectFile(e.target.files?.[0] ?? null);
+                    e.target.value = "";
+                  }}
+                />
+                {file ? (
+                  <section
+                    aria-label="已选文件拖拽替换区域"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={handleDrop}
+                    className={cn(
+                      "flex flex-wrap items-center justify-between gap-3 rounded-lg border border-dashed bg-muted/30 px-4 py-4 transition-colors",
+                      dragActive ? "border-primary bg-primary/5" : "border-border",
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-background text-muted-foreground shadow-2xs">
+                        <FileTextIcon className="size-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate font-medium text-sm">
+                            {file.name} ({formatFileSize(file.size)})
+                          </span>
+                          {preview?.detected_label && (
+                            <span className="inline-flex items-center rounded-md border border-emerald-200/80 bg-emerald-50 px-2 py-0.5 font-medium text-[11px] text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                              {format === "auto" ? `自动识别：${preview.detected_label}` : preview.detected_label}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-muted-foreground text-xs">
+                          支持拖拽替换 OpenAPI / Swagger / Postman / URL 列表文件
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={busy}
+                      >
+                        替换文件
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        aria-label="清除文件"
+                        onClick={handleClearFile}
+                        disabled={busy}
+                      >
+                        <XIcon className="size-3.5" /> 清除
+                      </Button>
+                    </div>
+                  </section>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={handleDrop}
+                    className={cn(
+                      "flex w-full cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-6 py-7 text-center transition-colors",
+                      dragActive
+                        ? "border-primary bg-primary/5"
+                        : "border-border bg-muted/25 hover:border-foreground/30 hover:bg-muted/40",
+                    )}
+                  >
+                    <div className="mb-2.5 flex size-10 items-center justify-center rounded-lg border bg-background text-muted-foreground shadow-2xs">
+                      <UploadIcon className="size-4" />
+                    </div>
+                    <p className="font-medium text-sm">点击选择或拖拽文件到此处</p>
+                    <p className="mt-1 text-muted-foreground text-xs">
+                      支持 OpenAPI 3.0/3.1 (YAML/JSON)、Swagger 2.0、Postman v2.1、URL 列表 / CSV（最大 10 MB）
+                    </p>
+                  </button>
+                )}
+              </div>
+            )}
 
-          {/* Source Mode: Remote URL */}
-          {sourceMode === "url" && (
-            <div className="space-y-1.5">
-              <Label htmlFor="import-remote-url">远程规范 URL</Label>
-              <Input
-                id="import-remote-url"
-                className={cn("font-mono text-sm", changedFields?.remoteUrl && STALE_FIELD_CLASS)}
-                placeholder="https://api.example.com/openapi.json"
-                value={remoteUrl}
-                onChange={(e) => setRemoteUrl(e.target.value)}
-              />
-              <p className="text-muted-foreground text-xs">
-                服务端将在 15 秒超时限制下拉取该规范，默认拦截回环地址、内网地址及云元数据 IP（SSRF 防护）。
-              </p>
-            </div>
-          )}
+            {/* Source Mode: Paste Text */}
+            {sourceMode === "paste" && (
+              <div className="space-y-1.5">
+                <Label htmlFor="import-paste-content">规范或 URL 列表内容</Label>
+                <Textarea
+                  id="import-paste-content"
+                  rows={7}
+                  className={cn("font-mono text-xs", changedFields?.pasteText && STALE_FIELD_CLASS)}
+                  placeholder={`粘贴 OpenAPI YAML/JSON、Swagger 2.0、Postman Collection JSON，或每行一个 URL：\nhttps://api.acme.com/v1/orders\nPOST https://api.acme.com/v1/orders`}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                />
+              </div>
+            )}
 
-          {/* Options Row */}
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="base-url-override">基础 URL 覆盖（可选）</Label>
-              <Input
-                id="base-url-override"
-                className={cn("font-mono text-sm", changedFields?.baseUrl && STALE_FIELD_CLASS)}
-                placeholder="https://api.acme.com"
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="related-company">关联企业（可选）</Label>
-              <Select value={companyId} onValueChange={setCompanyId}>
-                <SelectTrigger
-                  id="related-company"
-                  className={cn("w-full", changedFields?.companyId && STALE_FIELD_CLASS)}
-                >
-                  <SelectValue placeholder="不关联企业" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">不关联企业</SelectItem>
-                  {companies.map((c) => (
-                    <SelectItem key={c.id} value={String(c.id)}>
-                      {c.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="import-format-select">格式识别</Label>
-              <Select value={format} onValueChange={(v) => setFormat(v as AssetImportFormat)}>
-                <SelectTrigger
-                  id="import-format-select"
-                  className={cn("w-full", changedFields?.format && STALE_FIELD_CLASS)}
-                >
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {FORMAT_OPTIONS.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+            {/* Source Mode: Remote URL */}
+            {sourceMode === "url" && (
+              <div className="space-y-1.5">
+                <Label htmlFor="import-remote-url">远程规范 URL</Label>
+                <Input
+                  id="import-remote-url"
+                  className={cn("font-mono text-sm", changedFields?.remoteUrl && STALE_FIELD_CLASS)}
+                  placeholder="https://api.example.com/openapi.json"
+                  value={remoteUrl}
+                  onChange={(e) => setRemoteUrl(e.target.value)}
+                />
+                <p className="text-muted-foreground text-xs">
+                  服务端将在 15 秒超时限制下拉取该规范，默认拦截回环地址、内网地址及云元数据 IP（SSRF 防护）。
+                </p>
+              </div>
+            )}
 
-          {/* Right-Aligned Action Buttons */}
-          <div className="flex items-center justify-end gap-2.5 pt-1">
-            <Button
-              variant={isPreviewStale || hasInputChangedAfterCommit ? "default" : "outline"}
-              type="button"
-              onClick={() => void runImport(true)}
-              disabled={busy || !hasSourceInput}
-            >
-              {parsing && <Loader2Icon className="size-4 animate-spin" />}
-              {preview ? "重新解析" : "解析预览"}
-            </Button>
-            <Button
-              variant={isPreviewStale || isCommitted ? "outline" : "default"}
-              type="button"
-              onClick={() => void runImport(false)}
-              disabled={!canCommit}
-            >
-              {committing && <Loader2Icon className="size-4 animate-spin" />}
-              {!committing && showCommittedButtonState && commitSummary?.status !== "failed" && (
-                <CheckCircle2Icon className="size-4" />
-              )}
-              {commitButtonLabel}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
+            {/* Options Row */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="base-url-override">基础 URL 覆盖（可选）</Label>
+                <Input
+                  id="base-url-override"
+                  className={cn("font-mono text-sm", changedFields?.baseUrl && STALE_FIELD_CLASS)}
+                  placeholder="https://api.acme.com"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="related-company">关联企业（可选）</Label>
+                <Select value={companyId} onValueChange={setCompanyId}>
+                  <SelectTrigger
+                    id="related-company"
+                    className={cn("w-full", changedFields?.companyId && STALE_FIELD_CLASS)}
+                  >
+                    <SelectValue placeholder="不关联企业" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">不关联企业</SelectItem>
+                    {companies.map((c) => (
+                      <SelectItem key={c.id} value={String(c.id)}>
+                        {c.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="import-format-select">格式识别</Label>
+                <Select value={format} onValueChange={(v) => setFormat(v as AssetImportFormat)}>
+                  <SelectTrigger
+                    id="import-format-select"
+                    className={cn("w-full", changedFields?.format && STALE_FIELD_CLASS)}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FORMAT_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {/* Right-Aligned Action Buttons */}
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <Button
+                variant={isPreviewStale || hasInputChangedAfterCommit ? "default" : "outline"}
+                type="button"
+                onClick={() => void runImport(true)}
+                disabled={busy || !hasSourceInput}
+              >
+                {parsing && <Loader2Icon className="size-4 animate-spin" />}
+                {preview ? "重新解析" : "解析预览"}
+              </Button>
+              <Button
+                variant={isPreviewStale || isCommitted ? "outline" : "default"}
+                type="button"
+                onClick={() => void runImport(false)}
+                disabled={!canCommit}
+              >
+                {committing && <Loader2Icon className="size-4 animate-spin" />}
+                {!committing && showCommittedButtonState && commitSummary?.status !== "failed" && (
+                  <CheckCircle2Icon className="size-4" />
+                )}
+                {commitButtonLabel}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
 
       {/* Card 2: Parse Preview */}
       {preview && (

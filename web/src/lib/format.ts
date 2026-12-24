@@ -83,6 +83,7 @@ export type TimestampStyle =
   | "zh-full"
   | "zh-full-24h"
   | "iso-local-sec"
+  | "audit-tz"
   | "compact-local"
   | "locale";
 
@@ -102,6 +103,15 @@ export interface FormatTimestampOptions {
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
+}
+
+function formatUtcOffset(date: Date): string {
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const absMinutes = Math.abs(offsetMinutes);
+  const hours = Math.floor(absMinutes / 60);
+  const minutes = absMinutes % 60;
+  return `${sign}${pad2(hours)}:${pad2(minutes)}`;
 }
 
 export function formatTimestamp(
@@ -164,6 +174,8 @@ export function formatTimestamp(
       return date.toLocaleString("zh-CN", { hour12: false });
     case "iso-local-sec":
       return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+    case "audit-tz":
+      return `${String(date.getFullYear()).padStart(4, "0")}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())} ${formatUtcOffset(date)}`;
     case "compact-local":
       return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
     case "locale":

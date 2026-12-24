@@ -44,6 +44,7 @@ export interface CurrentUser {
   email: string;
   avatar: string;
   role: UserRole;
+  roleVerified?: boolean;
   capabilities?: CapabilityMap;
 }
 
@@ -86,25 +87,33 @@ export function normalizeCapabilities(raw: unknown): CapabilityMap | undefined {
 }
 
 export function hasCapability(
-  user: Pick<CurrentUser, "id" | "capabilities"> | null | undefined,
+  user: Pick<CurrentUser, "id" | "capabilities" | "roleVerified"> | null | undefined,
   capability: Capability | string,
 ): boolean {
-  if (!user || !user.id || !user.capabilities) return false;
-  return user.capabilities[capability] === true;
+  if (!user?.id?.trim() || user.roleVerified === false || !user.capabilities) return false;
+  return Object.hasOwn(user.capabilities, capability) && user.capabilities[capability] === true;
 }
 
 export function toCurrentUser(user: UserAccount | CurrentUser, capabilities?: CapabilityMap): CurrentUser {
   const displayName = "display_name" in user ? user.display_name : user.name;
-  const resolvedCapabilities =
-    capabilities ?? ("capabilities" in user ? normalizeCapabilities(user.capabilities) : undefined);
+  let resolvedCapabilities: CapabilityMap | undefined;
+  if (capabilities !== undefined) {
+    resolvedCapabilities = normalizeCapabilities(capabilities);
+  } else if ("capabilities" in user) {
+    resolvedCapabilities = normalizeCapabilities(user.capabilities);
+  }
+  const roleVerified = isValidRole(user.role) && !("roleVerified" in user && user.roleVerified === false);
   const normalized: CurrentUser = {
     id: user.id,
     name: displayName || user.username,
     username: user.username,
     email: user.email ?? "",
     avatar: "avatar" in user ? (user.avatar ?? "") : "",
-    role: isValidRole(user.role) ? user.role : "reviewer",
+    role: roleVerified ? user.role : "reviewer",
   };
+  if (!roleVerified) {
+    normalized.roleVerified = false;
+  }
   if (resolvedCapabilities !== undefined) {
     normalized.capabilities = resolvedCapabilities;
   }

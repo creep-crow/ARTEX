@@ -3,7 +3,6 @@
 import * as React from "react";
 
 import {
-  BotIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -17,6 +16,15 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalDecisionDialog } from "@/components/approval-decision-dialog";
+import {
+  ApprovalReviewerAttribution,
+  approvalSource,
+  formatApprovalTimestamp,
+  MatchCell,
+  ResolutionBadge,
+  StatusBadge,
+} from "@/components/approval-summary";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -28,10 +36,17 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useCurrentUser } from "@/hooks/use-current-user";
+import { useGovernanceCapabilities } from "@/hooks/use-governance-capabilities";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
-import { formatTimestamp } from "@/lib/format";
-import { localDateTimeToRfc3339, resolutionTypeLabel } from "@/lib/intercept-audit";
+import { formatRoleLabel } from "@/lib/auth";
+import {
+  applyInterceptDecisionResponse,
+  EMPTY_APPROVAL_REASON,
+  localDateTimeToRfc3339,
+  resolutionTypeLabel,
+} from "@/lib/intercept-audit";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -42,12 +57,6 @@ import type {
   InterceptReviewInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-function source(row: InterceptApprovalRow) {
-  if (row.decision_source) return row.decision_source;
-  if (row.rule_id) return "rule";
-  return row.reason?.startsWith("[模型]") ? "model" : "unknown";
-}
 
 function originLabel(row: InterceptApprovalRow) {
   if (row.task_id) return row.task_id;
@@ -92,48 +101,6 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
     </a>
   ) : (
     <span>{label}</span>
-  );
-}
-
-function StatusBadge({ status }: { status: string }) {
-  const labels: Record<string, string> = { pending: "待审批", allowed: "已允许", denied: "已拒绝", timeout: "已超时" };
-  let variant: "default" | "destructive" | "secondary" | "outline" = "outline";
-  if (status === "allowed") variant = "default";
-  if (status === "denied") variant = "destructive";
-  if (status === "pending") variant = "secondary";
-  return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
-}
-
-function ResolutionBadge({ type }: { type?: string }) {
-  const label = resolutionTypeLabel(type);
-  if (!label) return null;
-  const variant: "default" | "destructive" | "secondary" | "outline" =
-    type === "human_approved" || type === "human_denied" ? "secondary" : "outline";
-  return (
-    <Badge variant={variant} className="text-[11px]">
-      {label}
-    </Badge>
-  );
-}
-
-function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
-  const reason = row.reason?.replace(/^\[模型\]\s*/, "");
-  return (
-    <div className="flex min-w-0 flex-col gap-1">
-      {source(row) === "model" ? (
-        <Badge variant="outline">
-          <BotIcon />
-          模型判定
-        </Badge>
-      ) : (
-        <span className="truncate">{row.rule_name || "规则未记录或已删除"}</span>
-      )}
-      {showReason ? (
-        <p className="truncate text-muted-foreground text-xs" title={row.rationale || reason}>
-          {row.rationale ? `人工理由：${row.rationale}` : reason || "未记录理由"}
-        </p>
-      ) : null}
-    </div>
   );
 }
 
@@ -326,6 +293,8 @@ export function ApprovalDetail({
   defaultExpanded?: boolean;
   onResolved?: (status: "allowed" | "denied" | "timeout") => void;
 }) {
+  const { canDecideApprovals } = useGovernanceCapabilities();
+  const effectiveReadOnly = Boolean(readOnly) || !canDecideApprovals;
   const [detail, setDetail] = React.useState<InterceptDetail | null>(null);
   const [error, setError] = React.useState("");
   const [retry, setRetry] = React.useState(0);
@@ -362,7 +331,7 @@ export function ApprovalDetail({
   if (row.status === "pending") execution = "尚未执行";
   if (audit && audit.correlation !== "exact" && audit.effective_action === "allow") execution = "未关联执行结果";
   const command = typeof row.tool_input?.command === "string" ? row.tool_input.command : undefined;
-  let initialLabel = source(row) === "model" ? "模型初判" : "规则初判";
+  let initialLabel = approvalSource(row) === "model" ? "模型初判" : "规则初判";
   if (audit?.model_fallback) initialLabel = "模型异常回退";
 
   return (
@@ -400,7 +369,7 @@ export function ApprovalDetail({
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
-            {current.reason?.replace(/^\[模型\]\s*/, "") || "未记录审批理由"}
+            {current.reason?.replace(/^\[模型\]\s*/, "") || EMPTY_APPROVAL_REASON}
           </p>
           {current.rationale || audit?.rationale ? (
             <div className="rounded-lg border bg-background/60 p-3 text-xs">
@@ -427,13 +396,20 @@ export function ApprovalDetail({
             {current.decided_by || audit?.decided_by ? (
               <>
                 <dt className="text-muted-foreground">审批人</dt>
-                <dd className="font-mono">{current.decided_by || audit?.decided_by}</dd>
+                <dd>
+                  <ApprovalReviewerAttribution
+                    decidedBy={current.decided_by || audit?.decided_by}
+                    decidedByRole={current.decided_by_role}
+                    showRole
+                    className="text-foreground text-xs"
+                  />
+                </dd>
               </>
             ) : null}
             <dt className="text-muted-foreground">申请时间</dt>
-            <dd>{formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(row.created_at)}</dd>
             <dt className="text-muted-foreground">决定时间</dt>
-            <dd>{formatTimestamp(current.decided_at, { style: "zh-short-sec", emptyFallback: "—" })}</dd>
+            <dd className="tabular-nums">{formatApprovalTimestamp(current.decided_at)}</dd>
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">规则快照</dt>
@@ -447,7 +423,7 @@ export function ApprovalDetail({
               </>
             ) : null}
           </dl>
-          {!readOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
+          {!effectiveReadOnly ? <DecisionActions row={current} busy={busy} decide={decide} /> : null}
         </div>
       </div>
       {error ? (
@@ -511,7 +487,7 @@ export function ApprovalDetail({
                       <section className="flex min-w-0 flex-col gap-3">
                         <h3 className="font-medium text-muted-foreground text-xs">可见会话上下文</h3>
                         <p className="text-muted-foreground text-xs">
-                          保存于 {formatTimestamp(audit.captured_at, { style: "zh-short-sec", emptyFallback: "—" })}{" "}
+                          保存于 {formatApprovalTimestamp(audit.captured_at)}{" "}
                           的会话记录片段。模型实际使用的内容以“模型审查输入”为准。
                         </p>
                         {audit.context_truncated ? (
@@ -558,10 +534,7 @@ export function ApprovalDetail({
                 <div>审查配置指纹 SHA-256：{audit.config_digest || "未记录"}</div>
                 {audit.model_input_digest ? <div>模型审查输入 SHA-256：{audit.model_input_digest}</div> : null}
                 {audit.execution_ended_at ? (
-                  <div>
-                    结果记录时间：
-                    {formatTimestamp(audit.execution_ended_at, { style: "zh-short-sec", emptyFallback: "—" })}
-                  </div>
+                  <div>结果记录时间：{formatApprovalTimestamp(audit.execution_ended_at)}</div>
                 ) : null}
               </dl>
             </div>
@@ -596,12 +569,14 @@ function ApprovalTable({
   decide,
   revision,
   label,
+  readOnly = false,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
   revision: number;
   label: string;
+  readOnly?: boolean;
 }) {
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
   const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
@@ -627,8 +602,8 @@ function ApprovalTable({
           <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
           <TableHead className="hidden xl:table-cell">参数</TableHead>
           <TableHead className="w-36">状态 / 裁决</TableHead>
-          <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
-          <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
+          <TableHead className="hidden w-52 lg:table-cell">申请时间</TableHead>
+          <TableHead className="hidden w-52 xl:table-cell">决定时间</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -678,28 +653,21 @@ function ApprovalTable({
                       <StatusBadge status={row.status} />
                       <ResolutionBadge type={row.resolution_type} />
                     </div>
-                    {row.decided_by ? (
-                      <span
-                        className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
-                        title={row.decided_by}
-                      >
-                        {row.decided_by}
-                      </span>
-                    ) : null}
+                    <ApprovalReviewerAttribution decidedBy={row.decided_by} />
                   </div>
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
-                  {formatTimestamp(row.created_at, { style: "zh-short-sec", emptyFallback: "—" })}
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums lg:table-cell">
+                  {formatApprovalTimestamp(row.created_at)}
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs xl:table-cell">
-                  {formatTimestamp(row.decided_at, { style: "zh-short-sec", emptyFallback: "—" })}
+                <TableCell className="hidden text-muted-foreground text-xs tabular-nums xl:table-cell">
+                  {formatApprovalTimestamp(row.decided_at)}
                 </TableCell>
               </TableRow>
               {open ? (
                 <TableRow className="hover:bg-transparent has-aria-expanded:bg-transparent">
                   <TableCell colSpan={columns} className="whitespace-normal p-0">
                     <section id={panelID} aria-label={`审批详情 #${row.id}`}>
-                      <ApprovalDetail row={row} busy={busy} decide={decide} revision={revision} />
+                      <ApprovalDetail row={row} busy={busy} decide={decide} revision={revision} readOnly={readOnly} />
                     </section>
                   </TableCell>
                 </TableRow>
@@ -721,6 +689,8 @@ export function ApprovalRecords({
   pollingEnabled?: boolean;
   onMutated?: () => void;
 }) {
+  const { role } = useCurrentUser();
+  const { canDecideApprovals, canExportApprovals, loaded: capabilitiesLoaded } = useGovernanceCapabilities();
   const [rows, setRows] = React.useState<InterceptApprovalRow[]>([]);
   const [pendingRows, setPendingRows] = React.useState<InterceptPending[]>([]);
   const [page, setPage] = React.useState(1);
@@ -860,7 +830,7 @@ export function ApprovalRecords({
   };
 
   const handleExport = async (format: "csv" | "json") => {
-    if (exporting) return;
+    if (!canExportApprovals || exporting) return;
     setExporting(format);
     try {
       const blob = await api.interceptExport(format, filter, taskId);
@@ -881,28 +851,17 @@ export function ApprovalRecords({
   };
 
   const decide: Decide = async (id, decision, rationale) => {
-    if (decisionLock.current) return;
+    if (!canDecideApprovals || decisionLock.current) return;
     decisionLock.current = true;
     setDeciding(true);
     try {
-      await api.interceptDecide(id, decision, rationale);
+      const res = await api.interceptDecide(id, decision, rationale);
       // Invalidate a list request started before this decision.
       request.current++;
       // Optimistically drop the decided item from the independent pending queue
       // for instant feedback; the re-fetch below reconciles with server truth.
-      const resolutionType: InterceptResolutionType = decision === "allowed" ? "human_approved" : "human_denied";
       setRows((prev) =>
-        prev.map((row) =>
-          row.id === id
-            ? {
-                ...row,
-                status: decision,
-                resolution_type: resolutionType,
-                rationale,
-                decided_at: new Date().toISOString(),
-              }
-            : row,
-        ),
+        prev.map((row) => (row.id === id ? applyInterceptDecisionResponse(row, decision, rationale, res) : row)),
       );
       setPendingRows((prev) => prev.filter((row) => row.id !== id));
       setRevision((v) => v + 1);
@@ -945,6 +904,12 @@ export function ApprovalRecords({
         </Button>
       </div>
       <p className="text-muted-foreground text-sm">展开记录查看工具请求和审批裁决，以及当时的上下文与执行结果。</p>
+      {capabilitiesLoaded && !canDecideApprovals ? (
+        <PermissionNotice
+          title="审批记录只读视图"
+          description={`审批裁决与历史导出仅对审阅者 (reviewer) 和管理员 (admin) 开放，当前角色为${formatRoleLabel(role)}。`}
+        />
+      ) : null}
       <FieldGroup className="flex-row flex-wrap items-end gap-3" aria-label="审批记录筛选">
         <Field className="w-full sm:w-40">
           <FieldLabel htmlFor={`${filterID}-status`}>审批状态</FieldLabel>
@@ -1062,16 +1027,18 @@ export function ApprovalRecords({
             清除筛选
           </Button>
         ) : null}
-        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "csv" ? "导出中…" : "导出 CSV"}
-          </Button>
-          <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
-            <DownloadIcon data-icon="inline-start" />
-            {exporting === "json" ? "导出中…" : "导出 JSON"}
-          </Button>
-        </div>
+        {canExportApprovals ? (
+          <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("csv")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "csv" ? "导出中…" : "导出 CSV"}
+            </Button>
+            <Button variant="outline" size="sm" disabled={exporting !== null} onClick={() => void handleExport("json")}>
+              <DownloadIcon data-icon="inline-start" />
+              {exporting === "json" ? "导出中…" : "导出 JSON"}
+            </Button>
+          </div>
+        ) : null}
       </FieldGroup>
       {error ? (
         <Alert variant="destructive">
@@ -1087,9 +1054,19 @@ export function ApprovalRecords({
         <section className="overflow-hidden rounded-xl border">
           <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
             <ShieldAlertIcon className="size-4" />
-            待处理（{pending.length}）<span className="text-muted-foreground text-xs">展开后允许或拒绝</span>
+            待处理（{pending.length}）
+            <span className="text-muted-foreground text-xs">
+              {canDecideApprovals ? "展开后允许或拒绝" : "当前角色仅可查看，不可执行审批"}
+            </span>
           </div>
-          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="待处理审批" />
+          <ApprovalTable
+            rows={pending}
+            busy={deciding}
+            decide={decide}
+            revision={revision}
+            label="待处理审批"
+            readOnly={!canDecideApprovals}
+          />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">
@@ -1119,7 +1096,14 @@ export function ApprovalRecords({
           </Empty>
         ) : null}
         {rows.length ? (
-          <ApprovalTable rows={rows} busy={deciding} decide={decide} revision={revision} label="审批记录列表" />
+          <ApprovalTable
+            rows={rows}
+            busy={deciding}
+            decide={decide}
+            revision={revision}
+            label="审批记录列表"
+            readOnly={!canDecideApprovals}
+          />
         ) : null}
         {!loading && !error ? (
           <TablePagination

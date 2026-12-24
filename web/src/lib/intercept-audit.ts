@@ -1,6 +1,21 @@
-import type { InterceptApprovalFilter } from "./types";
+import type { InterceptApprovalFilter, InterceptApprovalRow, InterceptDecideResponse } from "./types";
 
 export const MAX_RATIONALE_LENGTH = 1000;
+export const EMPTY_APPROVAL_REASON = "未记录审批理由";
+
+export type InterceptCardFetchState = "loading" | "ready" | "error";
+
+export const APPROVAL_STATUS_LABELS: Record<string, string> = {
+  pending: "待审批",
+  allowed: "已允许",
+  denied: "已拒绝",
+  timeout: "已超时",
+};
+
+export function approvalStatusLabel(status?: string | null): string {
+  if (!status) return "";
+  return APPROVAL_STATUS_LABELS[status] ?? status;
+}
 
 export const RESOLUTION_TYPE_LABELS: Record<string, string> = {
   human_approved: "人工允许",
@@ -14,6 +29,37 @@ export const RESOLUTION_TYPE_LABELS: Record<string, string> = {
 export function resolutionTypeLabel(type?: string | null): string {
   if (!type) return "";
   return RESOLUTION_TYPE_LABELS[type] ?? type;
+}
+
+export function canActOnInterceptCard(
+  fetchState: InterceptCardFetchState,
+  record: Pick<InterceptApprovalRow, "status"> | null | undefined,
+  inherited?: boolean,
+): boolean {
+  return fetchState === "ready" && record?.status === "pending" && !inherited;
+}
+
+export function applyInterceptDecisionResponse<T extends InterceptApprovalRow>(
+  prev: T,
+  decision: "allowed" | "denied",
+  rationale: string,
+  response?: InterceptDecideResponse | null,
+  decidedAt = new Date().toISOString(),
+): T {
+  const resolutionType = decision === "allowed" ? "human_approved" : "human_denied";
+  const resolvedRationale = response?.rationale ?? rationale;
+  return {
+    ...prev,
+    status: decision,
+    resolution_type: resolutionType,
+    rationale: resolvedRationale,
+    decision_justification: response?.decision_justification ?? resolvedRationale,
+    decided_by: response?.decided_by || prev.decided_by,
+    decided_by_id: response?.decided_by_id || prev.decided_by_id,
+    decided_by_email: response?.decided_by_email || prev.decided_by_email,
+    decided_by_role: response?.decided_by_role || prev.decided_by_role,
+    decided_at: decidedAt,
+  };
 }
 
 export function validateApprovalRationale(raw: string): {

@@ -1670,6 +1670,17 @@ export interface InterceptApprovalRow extends InterceptPending {
   rule_name: string; // "" if rule was deleted
 }
 
+export interface InterceptDecideResponse {
+  ok: boolean;
+  decision?: "allowed" | "denied";
+  decided_by?: string;
+  decided_by_id?: string;
+  decided_by_email?: string;
+  decided_by_role?: string;
+  rationale?: string;
+  decision_justification?: string;
+}
+
 // ── 资产同步 (ScopeSentry 数据源) ──────────────────────────────────────────────
 export interface SSProject {
   id: string; // MongoDB ObjectID — used as filter.project

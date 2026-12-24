@@ -1508,31 +1508,51 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
-	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名与脱敏代理同理：从对应 profile 或全局配置兜底恢复。
-	var profileResolved bool
-	if req.ProfileID != nil {
+	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取；
+	// 但仅在 base_url origin 与 proxy 均与已存配置一致时才允许复用已存凭据，
+	// 防止修改目标地址或代理将只写凭据外泄。
+	var (
+		profileResolved bool
+		keyBlocked      bool
+	)
+	if req.ProfileID != nil && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			profileResolved = true
-			if cfg.APIKey == "" {
-				cfg.APIKey = p.APIKey
-			}
+			cfg.Proxy = resolveProxyURL(cfg.Proxy, p.Proxy)
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
 			}
-			cfg.Proxy = resolveProxyURL(cfg.Proxy, p.Proxy)
+			if cfg.APIKey == "" && p.APIKey != "" {
+				if sameLLMOriginAndProxy(req.Provider, req.BaseURL, cfg.Proxy, p.Format, p.BaseURL, p.Proxy) {
+					cfg.APIKey = p.APIKey
+				} else {
+					keyBlocked = true
+				}
+			}
 		}
 	}
-	s.cfgMu.Lock()
-	if cfg.APIKey == "" {
-		cfg.APIKey = s.llmCfg.APIKey
-	}
 	if !profileResolved {
-		cfg.Proxy = resolveProxyURL(cfg.Proxy, s.llmCfg.Proxy)
+		s.cfgMu.Lock()
+		storedProvider := s.llmCfg.Provider()
+		storedBaseURL := s.llmCfg.BaseURL
+		storedProxy := s.llmCfg.Proxy
+		storedAPIKey := s.llmCfg.APIKey
+		s.cfgMu.Unlock()
+		cfg.Proxy = resolveProxyURL(cfg.Proxy, storedProxy)
+		if cfg.APIKey == "" && storedAPIKey != "" {
+			if sameLLMOriginAndProxy(req.Provider, req.BaseURL, cfg.Proxy, storedProvider, storedBaseURL, storedProxy) {
+				cfg.APIKey = storedAPIKey
+			} else {
+				keyBlocked = true
+			}
+		}
 	}
-	s.cfgMu.Unlock()
 	if cfg.APIKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+		msg := "未提供 API Key"
+		if keyBlocked {
+			msg = "修改 Base URL 或代理后请重新输入 API Key"
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
@@ -4181,14 +4201,17 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// Proxy is taken from the form as-is (empty = direct), except an unchanged
 	// redacted placeholder restores the stored proxy credentials.
 	proxy := resolveProxyURL(req.Proxy, storedProxy)
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
+	proxyChanged := !sameProxyConfig(proxy, storedProxy)
+
+	// Only fall back to stored API keys when the proxy matches storedProxy, so a
+	// caller cannot exfiltrate stored search keys through an overridden proxy.
+	braveKey := strings.TrimSpace(req.BraveKey)
+	if braveKey == "" && !proxyChanged {
+		braveKey = storedBraveKey
 	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
+	tavilyKey := strings.TrimSpace(req.TavilyKey)
+	if tavilyKey == "" && !proxyChanged {
+		tavilyKey = storedTavilyKey
 	}
 	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
 	// Hard cap so a slow/blocked proxy can't hang the request.
@@ -4198,6 +4221,14 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// 本来就是给用户自己确认的手段，真跑不通时下面的报错比预判更有信息量。
 	probeQuery := "test"
 	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
+		if proxyChanged {
+			writeJSON(w, 200, map[string]any{
+				"ok":      false,
+				"error":   "修改代理后不能复用已保存的 DeepSeek 凭据，请先保存代理设置",
+				"backend": backend,
+			})
+			return
+		}
 		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
 		wall = 120 * time.Second
 		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
@@ -4205,6 +4236,18 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
+	if proxy != "" {
+		if err := agent.ValidateOutboundTarget(ctx, proxy, "http", "https", "socks5"); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
+			return
+		}
+	}
+	if strings.TrimSpace(backend) == deepSeekWebSearchBackend && strings.TrimSpace(cfg.DeepSeekBaseURL) != "" {
+		if err := agent.ValidateOutboundTarget(ctx, cfg.DeepSeekBaseURL, "http", "https"); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
+			return
+		}
+	}
 	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})

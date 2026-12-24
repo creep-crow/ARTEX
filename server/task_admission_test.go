@@ -36,7 +36,7 @@ func restoreConcurrencySetting(t *testing.T, m *Manager) func() {
 		limit = defaultConcurrencyLimit
 	}
 	return func() {
-		if err := m.SetConcurrency(enabled, limit); err != nil {
+		if err := testSetConcurrency(m, enabled, limit); err != nil {
 			t.Errorf("restore concurrency setting: %v", err)
 		}
 	}
@@ -53,8 +53,8 @@ func TestAdmitAlreadyRunningTaskDoesNotQueueAfterLimitDecrease(t *testing.T) {
 	if oldLimit < 1 {
 		oldLimit = defaultConcurrencyLimit
 	}
-	defer m.SetConcurrency(oldEnabled, oldLimit)
-	if err := m.SetConcurrency(true, 1); err != nil {
+	defer testSetConcurrency(m, oldEnabled, oldLimit)
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -91,7 +91,7 @@ func TestAdmissionDoesNotOverwriteConcurrentTerminalStatus(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(false, defaultConcurrencyLimit); err != nil {
+	if err := testSetConcurrency(m, false, defaultConcurrencyLimit); err != nil {
 		t.Fatal(err)
 	}
 
@@ -132,8 +132,8 @@ func TestAdmitKeepsQueuedBootstrapMode(t *testing.T) {
 	if oldLimit < 1 {
 		oldLimit = defaultConcurrencyLimit
 	}
-	defer m.SetConcurrency(oldEnabled, oldLimit)
-	if err := m.SetConcurrency(true, 1); err != nil {
+	defer testSetConcurrency(m, oldEnabled, oldLimit)
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -171,7 +171,7 @@ func TestTerminalTaskQueuedByAdmissionKeepsExecutionBarrier(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -219,7 +219,7 @@ func TestTimedOutTaskRevivalResetsClockAndSettlingAcrossFIFO(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -305,7 +305,7 @@ func TestQueuedTaskCanPauseAndResumeAtFIFOTail(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -355,7 +355,7 @@ func TestReadyFIFOIsAdmittedBeforeNewTask(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 2); err != nil {
+	if err := testSetConcurrency(m, true, 2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -402,7 +402,7 @@ func TestUnavailableTaskReleasesSlotForReadyQueue(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -441,7 +441,7 @@ func TestUnavailableTaskWaitsForActiveLLMCallBeforeParking(t *testing.T) {
 	}
 	defer m.Close()
 	defer restoreConcurrencySetting(t, m)()
-	if err := m.SetConcurrency(true, 1); err != nil {
+	if err := testSetConcurrency(m, true, 1); err != nil {
 		t.Fatal(err)
 	}
 

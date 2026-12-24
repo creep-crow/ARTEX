@@ -13,6 +13,9 @@ import (
 // agent test suite so cross-package DELETE cleanup races with db/server
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
+	// Existing agent unit tests dial httptest.NewServer on 127.0.0.1.
+	// SSRF regression tests explicitly unset AllowLocalTargetsEnv via t.Setenv.
+	_ = os.Setenv(AllowLocalTargetsEnv, "1")
 	dsn, _, err := db.DSN()
 	if err != nil {
 		os.Exit(m.Run())

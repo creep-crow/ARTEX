@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -2150,28 +2149,54 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// Resolve API key and redacted proxy: form input > profile stored value.
+	// Resolve API key and redacted proxy: form input > profile/global stored value
+	// (only when base_url origin and proxy match the stored config).
 	apiKey := strings.TrimSpace(req.APIKey)
 	proxy := strings.TrimSpace(req.Proxy)
-	if req.ProfileID != nil {
+	var (
+		profileResolved bool
+		keyBlocked      bool
+	)
+	if req.ProfileID != nil && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if apiKey == "" {
-				apiKey = p.APIKey
-			}
+			profileResolved = true
 			proxy = resolveProxyURL(proxy, p.Proxy)
+			if apiKey == "" && p.APIKey != "" {
+				if sameLLMOriginAndProxy(req.Provider, req.BaseURL, proxy, p.Format, p.BaseURL, p.Proxy) {
+					apiKey = p.APIKey
+				} else {
+					keyBlocked = true
+				}
+			}
 		}
-	} else {
+	}
+	if !profileResolved {
 		s.cfgMu.Lock()
-		proxy = resolveProxyURL(proxy, s.llmCfg.Proxy)
+		storedProvider := s.llmCfg.Provider()
+		storedBaseURL := s.llmCfg.BaseURL
+		storedProxy := s.llmCfg.Proxy
+		storedAPIKey := s.llmCfg.APIKey
 		s.cfgMu.Unlock()
+		proxy = resolveProxyURL(proxy, storedProxy)
+		if apiKey == "" && storedAPIKey != "" {
+			if sameLLMOriginAndProxy(req.Provider, req.BaseURL, proxy, storedProvider, storedBaseURL, storedProxy) {
+				apiKey = storedAPIKey
+			} else {
+				keyBlocked = true
+			}
+		}
 	}
 	if apiKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+		msg := "未提供 API Key"
+		if keyBlocked {
+			msg = "修改 Base URL 或代理后请重新输入 API Key"
+		}
+		writeJSON(w, 200, map[string]any{"ok": false, "error": msg})
 		return
 	}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	provider := strings.TrimSpace(req.Provider)
+	baseURL := agent.ResolveBaseURL(provider, req.BaseURL)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2198,16 +2223,10 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	case "openai", "openai-responses":
 		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
 		// endpoint URL of either format.
-		if baseURL == "" {
-			baseURL = "https://api.openai.com/v1"
-		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
 	default: // anthropic
-		if baseURL == "" {
-			baseURL = "https://api.anthropic.com"
-		}
-		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
+		b := baseURL
 		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
 		// Fallback for Anthropic-compatible third parties whose model list lives on
 		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
@@ -2219,14 +2238,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if proxy != "" {
-		if pu, err := url.Parse(proxy); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
+	// Build guarded HTTP client with dial-time SSRF filtering, cross-origin
+	// redirect rejection, and optional validated proxy.
+	client, err := agent.NewOutboundHTTPClient(proxy, 30*time.Second)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+		return
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
@@ -2246,7 +2264,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			lastErr = fmt.Sprintf("API 返回 HTTP %d", resp.StatusCode)
 			continue
 		}
 		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
