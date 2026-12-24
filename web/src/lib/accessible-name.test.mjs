@@ -23,8 +23,13 @@ registerHooks({
     if (specifier === "next/link") {
       return nextResolve("next/link.js", context);
     }
-    if (specifier.startsWith("@/")) {
-      const base = path.join(srcRoot, specifier.slice(2));
+    if (
+      specifier.startsWith("@/") ||
+      ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file://"))
+    ) {
+      const base = specifier.startsWith("@/")
+        ? path.join(srcRoot, specifier.slice(2))
+        : path.resolve(path.dirname(fileURLToPath(context.parentURL)), specifier);
       for (const candidate of [
         base,
         `${base}.tsx`,
@@ -67,6 +72,7 @@ const [
   { AssetInterceptRulesEditor },
   { TaskRewriteRulesEditor },
   { TaskLLMProfileChain },
+  { MentionTextarea },
 ] = await Promise.all([
   import("@/components/ui/field"),
   import("@/components/ui/input"),
@@ -78,6 +84,7 @@ const [
   import("@/components/asset-intercept-rules-editor"),
   import("@/components/task-rewrite-rules-editor"),
   import("@/components/task-llm-profile-chain"),
+  import("@/components/mention-textarea"),
 ]);
 
 function captureDevWarnings(fn, env = "development") {
@@ -600,4 +607,35 @@ test("TaskLLMProfileChain pairs active profile Label with SelectTrigger id", () 
   const triggerId = getAttr(findTagBySlot(html, "select-trigger"), "id");
   assert.ok(labelFor, "Active profile label should have a for attribute");
   assert.equal(triggerId, labelFor, "Active profile SelectTrigger id should match Label htmlFor");
+});
+
+test("MentionTextarea preserves native textarea semantics and renders polite live region", () => {
+  const { result: html, warnings } = captureDevWarnings(() =>
+    renderToStaticMarkup(
+      React.createElement(MentionTextarea, {
+        value: "",
+        onValueChange: noop,
+      }),
+    ),
+  );
+
+  assert.equal(warnings.length, 0, "MentionTextarea should not emit accessibility dev warnings");
+  const textareaTag = html.match(/<textarea\b[^>]*>/)?.[0];
+  assert.ok(textareaTag, "MentionTextarea should render a native <textarea>");
+  assert.equal(getAttr(textareaTag, "role"), null, "Native textarea must not override role with combobox");
+  assert.equal(getAttr(textareaTag, "aria-haspopup"), null, "Native textarea must not set aria-haspopup");
+  assert.equal(getAttr(textareaTag, "aria-expanded"), null, "Native textarea must not set aria-expanded");
+  assert.equal(
+    getAttr(textareaTag, "aria-activedescendant"),
+    null,
+    "Native textarea must not set aria-activedescendant",
+  );
+  assert.equal(getAttr(textareaTag, "aria-autocomplete"), "list");
+  assert.equal(getAttr(textareaTag, "aria-label"), "消息，输入 @ 引用记录");
+
+  const liveRegion = html.match(/<div\b[^>]*class="sr-only"[^>]*>/)?.[0];
+  assert.ok(liveRegion, "MentionTextarea should render a visually hidden live region");
+  assert.equal(getAttr(liveRegion, "role"), "status");
+  assert.equal(getAttr(liveRegion, "aria-live"), "polite");
+  assert.equal(getAttr(liveRegion, "aria-atomic"), "true");
 });

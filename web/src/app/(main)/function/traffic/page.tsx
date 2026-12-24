@@ -914,90 +914,78 @@ export default function TrafficPage() {
       </div>
 
       {/* Segmented Tabs + Primary Action (matching Stitch design) */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          className="inline-flex items-center rounded-lg border bg-muted/60 p-1"
-          role="tablist"
-          aria-label="流量工作区视图切换"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "captured"}
-            onClick={() => setActiveTab("captured")}
-            className={cn(
-              "rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors",
-              activeTab === "captured"
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            捕获流量
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "rules"}
-            onClick={() => setActiveTab("rules")}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors",
-              activeTab === "rules"
-                ? "bg-background text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            替换规则
-            {rewriteRules.length > 0 ? (
-              <span className="rounded-full bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {rewriteRules.length}
-              </span>
-            ) : null}
-          </button>
+      <Tabs
+        value={activeTab}
+        onValueChange={(next) => {
+          if (next === "captured" || next === "rules") setActiveTab(next);
+        }}
+        className="flex min-h-0 flex-1 flex-col gap-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList aria-label="流量工作区视图切换" className="h-auto rounded-lg border bg-muted/60 p-1">
+            <TabsTrigger
+              value="captured"
+              className="flex-none rounded-md border-0 px-3.5 py-1.5 text-xs font-medium text-muted-foreground shadow-none hover:text-foreground data-active:bg-background data-active:text-foreground data-active:shadow-xs dark:data-active:bg-background"
+            >
+              捕获流量
+            </TabsTrigger>
+            <TabsTrigger
+              value="rules"
+              className="flex-none gap-1.5 rounded-md border-0 px-3.5 py-1.5 text-xs font-medium text-muted-foreground shadow-none hover:text-foreground data-active:bg-background data-active:text-foreground data-active:shadow-xs dark:data-active:bg-background"
+            >
+              替换规则
+              {rewriteRules.length > 0 ? (
+                <span className="rounded-full bg-muted px-1.5 py-0.2 font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {rewriteRules.length}
+                </span>
+              ) : null}
+            </TabsTrigger>
+          </TabsList>
+
+          {activeTab === "rules" ? (
+            canManageRewriteRules ? (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setEditingRule(null);
+                  setRuleDrawerOpen(true);
+                }}
+              >
+                <PlusIcon className="size-3.5" />
+                新建规则
+              </Button>
+            ) : (
+              <Badge variant="outline" className="text-muted-foreground text-xs font-normal">
+                只读视图
+              </Badge>
+            )
+          ) : null}
         </div>
 
-        {activeTab === "rules" ? (
-          canManageRewriteRules ? (
-            <Button
-              size="sm"
-              onClick={() => {
-                setEditingRule(null);
-                setRuleDrawerOpen(true);
-              }}
-            >
-              <PlusIcon className="size-3.5" />
-              新建规则
-            </Button>
-          ) : (
-            <Badge variant="outline" className="text-muted-foreground text-xs font-normal">
-              只读视图
-            </Badge>
-          )
-        ) : null}
-      </div>
+        <TabsContent value="rules" className="flex min-h-0 flex-1 flex-col gap-4 data-[state=inactive]:hidden">
+          <MatchReplaceRulesPanel
+            rules={rewriteRules}
+            loading={rulesLoading}
+            error={rulesError}
+            refreshError={rulesRefreshError}
+            canManage={canManageRewriteRules}
+            canEnableCapture={canWriteSettings}
+            roleLabel={currentUser.role}
+            trafficCaptureEnabled={Boolean(traffic?.enabled)}
+            enablingCapture={enablingCapture}
+            onEnableCapture={() => void handleEnableCapture()}
+            drawerOpen={ruleDrawerOpen}
+            onDrawerOpenChange={setRuleDrawerOpen}
+            editingRule={editingRule}
+            onEditRule={(rule) => {
+              setEditingRule(rule);
+              setRuleDrawerOpen(true);
+            }}
+            onReload={loadRewriteRules}
+          />
+        </TabsContent>
 
-      {activeTab === "rules" ? (
-        <MatchReplaceRulesPanel
-          rules={rewriteRules}
-          loading={rulesLoading}
-          error={rulesError}
-          refreshError={rulesRefreshError}
-          canManage={canManageRewriteRules}
-          canEnableCapture={canWriteSettings}
-          roleLabel={currentUser.role}
-          trafficCaptureEnabled={Boolean(traffic?.enabled)}
-          enablingCapture={enablingCapture}
-          onEnableCapture={() => void handleEnableCapture()}
-          drawerOpen={ruleDrawerOpen}
-          onDrawerOpenChange={setRuleDrawerOpen}
-          editingRule={editingRule}
-          onEditRule={(rule) => {
-            setEditingRule(rule);
-            setRuleDrawerOpen(true);
-          }}
-          onReload={loadRewriteRules}
-        />
-      ) : (
-        <>
+        <TabsContent value="captured" className="flex min-h-0 flex-1 flex-col gap-4 data-[state=inactive]:hidden">
           {showTrafficPermissionNotice ? (
             <PermissionNotice
               variant="banner"
@@ -1510,8 +1498,8 @@ export default function TrafficPage() {
               </Card>
             )}
           </div>
-        </>
-      )}
+        </TabsContent>
+      </Tabs>
 
       {linking ? (
         <LinkTrafficDialog
