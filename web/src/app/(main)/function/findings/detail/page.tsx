@@ -26,6 +26,7 @@ import {
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
 import { FindingTriageTimeline } from "@/components/finding-triage-timeline";
 import { Markdown } from "@/components/markdown";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { DetailSkeleton, QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { SectionErrorBoundary } from "@/components/section-error-boundary";
 import { StatusBadge } from "@/components/status-badge";
@@ -41,6 +42,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useAsyncQuery } from "@/hooks/use-async-query";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api, isNotFoundError } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import {
   assigneeInitials,
   computeFindingSLASummary,
@@ -56,6 +58,7 @@ import { buildTabUrl, resolveTabParam } from "@/lib/navigation-utils";
 import { statusMeta } from "@/lib/status";
 import type { FindingAssignee, FindingSLAPolicy, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { canEditFindingRecord, resolveFindingsPermissions } from "@/lib/workflow-permissions";
 
 import { FindingLineageView } from "./lineage";
 
@@ -150,9 +153,8 @@ function FindingDetailInner() {
     };
   }, []);
 
-  const canEdit = Boolean(
-    finding && !finding.inherited && (currentUser.role === "operator" || currentUser.role === "admin"),
-  );
+  const { canWriteFindings, showReadOnlyNotice } = resolveFindingsPermissions(currentUser, currentUser.loading);
+  const canEdit = canEditFindingRecord(finding, canWriteFindings);
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
@@ -405,6 +407,13 @@ function FindingDetailInner() {
 
       {/* Tab content */}
       <div className="flex-1 p-4 lg:p-6">
+        {showReadOnlyNotice ? (
+          <PermissionNotice
+            variant="banner"
+            className="mb-4"
+            description={`当前角色为${formatRoleLabel(currentUser.role)}，漏洞详情为只读，严重等级、状态流转、指派、SLA 与复测操作仅限运维或管理员操作。`}
+          />
+        ) : null}
         {Boolean(findingQuery.refreshError) && (
           <StaleDataBanner
             title="漏洞详情刷新失败，当前显示的是上次获取的数据"

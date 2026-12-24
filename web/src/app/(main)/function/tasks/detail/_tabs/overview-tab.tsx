@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { RewriteRuleDrawer } from "@/components/rewrite-rule-drawer";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
@@ -33,8 +34,10 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatTokens } from "@/lib/format";
 import { partitionTaskInterceptRules } from "@/lib/policy-audit-log";
 import {
@@ -57,6 +60,7 @@ import type {
   TaskNode,
   TaskScopeRow,
 } from "@/lib/types";
+import { resolveTasksPermissions } from "@/lib/workflow-permissions";
 
 import { useTaskDetail } from "../task-detail-context";
 
@@ -1419,6 +1423,12 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
 // TaskRewriteRulesCard 在任务详情总览里管理「任务级代理 Match & Replace 规则」：
 // 仅在本任务处于运行状态时自动加载到内置代理；暂停或结束后自动停用，不污染全局规则。
 function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
+  const currentUser = useCurrentUser();
+  const { canWriteTaskRewriteRules, isRewriteRulesReadOnly: isReadOnly } = resolveTasksPermissions(
+    currentUser,
+    currentUser.loading,
+  );
+
   const [rules, setRules] = React.useState<ProxyRewriteRule[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -1539,24 +1549,32 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
             仅在本任务运行中自动热加载至内置代理，用于注入临时 Token、Cookie 或测试标头；暂停或结束后自动停用。
           </CardDescription>
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() => {
-            setEditingRule(null);
-            setDrawerOpen(true);
-          }}
-        >
-          <PlusIcon className="size-3.5" /> 新增规则
-        </Button>
+        {canWriteTaskRewriteRules ? (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => {
+              setEditingRule(null);
+              setDrawerOpen(true);
+            }}
+          >
+            <PlusIcon className="size-3.5" /> 新增规则
+          </Button>
+        ) : null}
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-3">
+        {isReadOnly ? (
+          <PermissionNotice
+            variant="banner"
+            description={`当前角色为${formatRoleLabel(currentUser.role)}，任务级代理替换规则为只读，如需新增、启停、编辑或查看敏感值请联系运维或管理员。`}
+          />
+        ) : null}
         {rules.length > 0 ? (
           <div className="flex flex-col gap-2">
             {rules.map((r) => {
               const sensitive = isSensitiveRewriteRule(r);
-              const revealedData = revealedSecrets[r.id];
+              const revealedData = canWriteTaskRewriteRules ? revealedSecrets[r.id] : undefined;
               const revealed = Boolean(revealedData);
               const displayRule = revealedData ? { ...r, ...revealedData } : r;
               const summary = formatRewriteMatchSummary(displayRule, revealed);
@@ -1567,6 +1585,7 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
                 >
                   <Switch
                     checked={r.enabled}
+                    disabled={!canWriteTaskRewriteRules}
                     onCheckedChange={(v) => void handleToggle(r, v)}
                     aria-label={`启用规则 ${r.name}`}
                   />
@@ -1581,58 +1600,66 @@ function TaskRewriteRulesCard({ taskId }: { taskId: string }) {
                     {REWRITE_ACTION_LABEL[r.action]}
                   </Badge>
                   <span className="text-muted-foreground min-w-0 flex-1 truncate font-mono text-xs">{summary}</span>
-                  {sensitive && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      disabled={revealingId === r.id}
-                      onClick={() => void toggleReveal(r.id)}
-                      title={revealed ? "隐藏敏感值" : "显示敏感值"}
-                    >
-                      {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy}
-                    onClick={() => {
-                      setEditingRule(r);
-                      setDrawerOpen(true);
-                    }}
-                  >
-                    <PencilIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-6 shrink-0 px-1.5"
-                    disabled={busy}
-                    onClick={() => void handleDelete(r)}
-                  >
-                    <Trash2Icon className="size-3.5 text-red-500" />
-                  </Button>
+                  {canWriteTaskRewriteRules ? (
+                    <>
+                      {sensitive && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5"
+                          disabled={revealingId === r.id}
+                          onClick={() => void toggleReveal(r.id)}
+                          title={revealed ? "隐藏敏感值" : "显示敏感值"}
+                        >
+                          {revealed ? <EyeOffIcon className="size-3.5" /> : <EyeIcon className="size-3.5" />}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy}
+                        onClick={() => {
+                          setEditingRule(r);
+                          setDrawerOpen(true);
+                        }}
+                      >
+                        <PencilIcon className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        disabled={busy}
+                        onClick={() => void handleDelete(r)}
+                      >
+                        <Trash2Icon className="size-3.5 text-red-500" />
+                      </Button>
+                    </>
+                  ) : null}
                 </div>
               );
             })}
           </div>
         ) : (
           <p className="text-muted-foreground text-sm">
-            暂无任务级代理替换规则。点击右上角「新增规则」可为当前任务注入专属认证 Header、Cookie 或改写请求参数。
+            {canWriteTaskRewriteRules
+              ? "暂无任务级代理替换规则。点击右上角「新增规则」可为当前任务注入专属认证 Header、Cookie 或改写请求参数。"
+              : "暂无任务级代理替换规则。"}
           </p>
         )}
       </CardContent>
-      <RewriteRuleDrawer
-        open={drawerOpen}
-        onOpenChange={setDrawerOpen}
-        editing={editingRule}
-        defaultPriority={(rules.length + 1) * 10}
-        titlePrefix="任务"
-        onReveal={(id) => api.revealTaskRewriteRule(taskId, id)}
-        onSubmit={handleSave}
-      />
+      {canWriteTaskRewriteRules ? (
+        <RewriteRuleDrawer
+          open={drawerOpen}
+          onOpenChange={setDrawerOpen}
+          editing={editingRule}
+          defaultPriority={(rules.length + 1) * 10}
+          titlePrefix="任务"
+          onReveal={(id) => api.revealTaskRewriteRule(taskId, id)}
+          onSubmit={handleSave}
+        />
+      ) : null}
     </Card>
   );
 }

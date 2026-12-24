@@ -48,6 +48,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { QueryErrorState, StaleDataBanner, TableSkeleton } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
@@ -126,9 +127,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import {
   appendTaskUploads,
   type CreateTaskFieldErrors,
@@ -158,6 +161,7 @@ import type {
   TaskStatus,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveTasksPermissions } from "@/lib/workflow-permissions";
 
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
@@ -280,6 +284,11 @@ function tasksPayloadEqual(prev: Task[], next: Task[]): boolean {
 }
 
 export default function TasksPage() {
+  const currentUser = useCurrentUser();
+  const { canWriteTasks, canWriteTaskRewriteRules, canWriteSettings, isReadOnly } = resolveTasksPermissions(
+    currentUser,
+    currentUser.loading,
+  );
   const [activeTab, setActiveTab] = React.useState("current");
   const [categories, setCategories] = React.useState<TaskCategory[]>([]);
   const [categoriesLoaded, setCategoriesLoaded] = React.useState(false);
@@ -760,6 +769,11 @@ export default function TasksPage() {
         <TabsTrigger value="current">当前任务</TabsTrigger>
         <TabsTrigger value="archived">已归档</TabsTrigger>
       </TabsList>
+      {isReadOnly && (
+        <PermissionNotice
+          description={`当前角色为${formatRoleLabel(currentUser.role)}，任务管理为只读，仅可查看任务列表、详情与归档记录，如需创建或控制任务请联系管理员。`}
+        />
+      )}
       <TabsContent value="current">
         <Card>
           <CardContent className="flex flex-col gap-4 px-0 pt-6">
@@ -818,7 +832,7 @@ export default function TasksPage() {
               <span className="text-muted-foreground text-xs tabular-nums">
                 {filtered.length}/{tasks.length} 条
               </span>
-              {selectedIds.size > 0 && (
+              {canWriteTasks && selectedIds.size > 0 && (
                 <>
                   <span className="text-xs tabular-nums">已选 {selectedIds.size} 个</span>
                   <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
@@ -875,14 +889,16 @@ export default function TasksPage() {
                   <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
                 </>
               )}
-              <ConcurrencySettingsDialog />
-              <CategoryManagementSheet
-                categories={categories}
-                tasks={tasks}
-                onChanged={refreshCategoriesAndTasks}
-                onTaskMoved={applyTaskCategoryMove}
-              />
-              {llmConfigured === false && (
+              {canWriteSettings && <ConcurrencySettingsDialog />}
+              {canWriteTasks && (
+                <CategoryManagementSheet
+                  categories={categories}
+                  tasks={tasks}
+                  onChanged={refreshCategoriesAndTasks}
+                  onTaskMoved={applyTaskCategoryMove}
+                />
+              )}
+              {canWriteTasks && llmConfigured === false && (
                 <Link
                   href="/system/llm"
                   className="inline-flex items-center gap-1.5 rounded-md bg-muted px-2.5 py-1 text-muted-foreground text-xs transition-colors hover:bg-muted/80 hover:text-foreground"
@@ -891,13 +907,16 @@ export default function TasksPage() {
                   <span>需先配置 LLM</span>
                 </Link>
               )}
-              <CreateTaskSheet
-                tasks={tasks}
-                categories={categories}
-                llmConfigured={llmConfigured}
-                onCreated={refreshCategoriesAndTasks}
-                onCategoriesChanged={refreshCategoriesAndTasks}
-              />
+              {canWriteTasks && (
+                <CreateTaskSheet
+                  tasks={tasks}
+                  categories={categories}
+                  llmConfigured={llmConfigured}
+                  canWriteRewriteRules={canWriteTaskRewriteRules}
+                  onCreated={refreshCategoriesAndTasks}
+                  onCategoriesChanged={refreshCategoriesAndTasks}
+                />
+              )}
             </div>
 
             {Boolean(tasksQuery.refreshError) && (
@@ -923,7 +942,7 @@ export default function TasksPage() {
                 />
               </div>
             ) : tasks.length === 0 ? (
-              llmConfigured === false ? (
+              llmConfigured === false && canWriteTasks ? (
                 <div className="mx-4 flex flex-col items-center justify-center rounded-xl border-2 border-dashed px-6 py-16 text-center lg:mx-6">
                   <div className="mb-4 flex size-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-400">
                     <AlertTriangleIcon className="size-6" />
@@ -947,7 +966,7 @@ export default function TasksPage() {
                 </div>
               ) : (
                 <div className="text-muted-foreground mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-sm lg:mx-6">
-                  暂无任务，点击右上角「新建任务」开始。
+                  {canWriteTasks ? "暂无任务，点击右上角「新建任务」开始。" : "暂无任务。"}
                 </div>
               )
             ) : filtered.length === 0 ? (
@@ -958,13 +977,15 @@ export default function TasksPage() {
               <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
                 <TableHeader className="[&_tr]:border-t">
                   <TableRow>
-                    <TableHead className="w-10">
-                      <Checkbox
-                        checked={headerChecked}
-                        onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
-                        aria-label="选择本页全部任务"
-                      />
-                    </TableHead>
+                    {canWriteTasks && (
+                      <TableHead className="w-10">
+                        <Checkbox
+                          checked={headerChecked}
+                          onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
+                          aria-label="选择本页全部任务"
+                        />
+                      </TableHead>
+                    )}
                     <SortableTaskHead
                       field="id"
                       label="ID"
@@ -1018,6 +1039,7 @@ export default function TasksPage() {
                       // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
                       // 带来的整表重渲染,只让在跑的那几行走时长。
                       nowSec={task.status === "running" ? nowSec : 0}
+                      canWrite={canWriteTasks}
                       onDelete={deleteTask}
                       onControl={controlTask}
                       onRename={renameTask}
@@ -1044,7 +1066,7 @@ export default function TasksPage() {
         </Card>
       </TabsContent>
       <TabsContent value="archived">
-        <TaskArchivesPanel onChanged={load} />
+        <TaskArchivesPanel canWrite={canWriteTasks} onChanged={load} />
       </TabsContent>
     </Tabs>
   );
@@ -1193,6 +1215,7 @@ function ConcurrencySettingsDialog() {
 const TaskRow = React.memo(function TaskRow({
   task,
   nowSec,
+  canWrite,
   onDelete,
   onControl,
   onRename,
@@ -1203,6 +1226,7 @@ const TaskRow = React.memo(function TaskRow({
 }: {
   task: Task;
   nowSec: number;
+  canWrite: boolean;
   onDelete: (id: string, options: DeleteTaskOptions) => Promise<void>;
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
   onRename: (task: Task, name: string) => Promise<void>;
@@ -1212,20 +1236,22 @@ const TaskRow = React.memo(function TaskRow({
   onSelectedChange: (id: string, checked: boolean) => void;
 }) {
   return (
-    <TableRow className="group border-border/60" data-state={selected ? "selected" : undefined}>
-      <TableCell>
-        <Checkbox
-          checked={selected}
-          onCheckedChange={(checked) => onSelectedChange(task.id, checked === true)}
-          aria-label={`选择任务 ${task.id}`}
-        />
-      </TableCell>
+    <TableRow className="group border-border/60" data-state={canWrite && selected ? "selected" : undefined}>
+      {canWrite && (
+        <TableCell>
+          <Checkbox
+            checked={selected}
+            onCheckedChange={(checked) => onSelectedChange(task.id, checked === true)}
+            aria-label={`选择任务 ${task.id}`}
+          />
+        </TableCell>
+      )}
       <TableCell>
         <code className="bg-muted rounded px-1.5 py-0.5 font-mono text-xs">{task.id}</code>
       </TableCell>
       <TableCell className="font-medium">
         <div className="flex max-w-xs items-center gap-2">
-          <TaskNameEditor task={task} onRename={onRename} />
+          <TaskNameEditor task={task} canWrite={canWrite} onRename={onRename} />
           {task.active && <StarIcon className="size-4 shrink-0 fill-amber-400 text-amber-400" />}
           {taskIsPinned(task) && <PinIcon className="text-primary size-4 shrink-0" aria-label="已置顶" />}
         </div>
@@ -1319,17 +1345,29 @@ const TaskRow = React.memo(function TaskRow({
               <EyeIcon />
             </Link>
           </Button>
-          <TaskControlButton task={task} onControl={onControl} />
-          <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
-          <TaskArchiveAction task={task} onArchive={onArchive} />
-          <DeleteTaskDialog task={task} onDelete={onDelete} />
+          {canWrite && (
+            <>
+              <TaskControlButton task={task} onControl={onControl} />
+              <TaskPinAction task={task} onTogglePinned={onTogglePinned} />
+              <TaskArchiveAction task={task} onArchive={onArchive} />
+              <DeleteTaskDialog task={task} onDelete={onDelete} />
+            </>
+          )}
         </div>
       </TableCell>
     </TableRow>
   );
 });
 
-function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task, name: string) => Promise<void> }) {
+function TaskNameEditor({
+  task,
+  canWrite,
+  onRename,
+}: {
+  task: Task;
+  canWrite: boolean;
+  onRename: (task: Task, name: string) => Promise<void>;
+}) {
   const [editing, setEditing] = React.useState(false);
   const [name, setName] = React.useState(task.name ?? "");
   const [saving, setSaving] = React.useState(false);
@@ -1405,20 +1443,22 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
       >
         {task.name?.trim() ? task.name : <span className="text-muted-foreground">未命名</span>}
       </Link>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon-xs"
-        className="shrink-0 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
-        aria-label={`重命名任务 #${task.id}`}
-        title="重命名"
-        onClick={() => {
-          setName(task.name ?? "");
-          setEditing(true);
-        }}
-      >
-        <PencilIcon />
-      </Button>
+      {canWrite && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="shrink-0 opacity-100 transition-opacity [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
+          aria-label={`重命名任务 #${task.id}`}
+          title="重命名"
+          onClick={() => {
+            setName(task.name ?? "");
+            setEditing(true);
+          }}
+        >
+          <PencilIcon />
+        </Button>
+      )}
     </div>
   );
 }
@@ -1649,7 +1689,7 @@ function ArchiveDeleteDialog({
   );
 }
 
-function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
+function TaskArchivesPanel({ canWrite, onChanged }: { canWrite: boolean; onChanged: () => void }) {
   const [archives, setArchives] = React.useState<TaskArchive[]>([]);
   const [query, setQuery] = React.useState("");
   const [stateFilter, setStateFilter] = React.useState("all");
@@ -1852,7 +1892,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
             </SelectContent>
           </Select>
           <span className="text-muted-foreground text-xs tabular-nums">{total} 个归档</span>
-          {selectedArchives.length > 0 && (
+          {canWrite && selectedArchives.length > 0 && (
             <>
               <span className="text-xs tabular-nums">已选 {selectedArchives.length} 个</span>
               {restorable.length > 0 && (
@@ -1891,15 +1931,17 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
           <Table className="**:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4">
             <TableHeader className="[&_tr]:border-t">
               <TableRow>
-                <TableHead className="w-10">
-                  <Checkbox
-                    checked={selectedAll || (selectedSome ? "indeterminate" : false)}
-                    onCheckedChange={(checked) =>
-                      setSelected(checked === true ? new Set(selectable.map((archive) => archive.id)) : new Set())
-                    }
-                    aria-label="选择当前页归档"
-                  />
-                </TableHead>
+                {canWrite && (
+                  <TableHead className="w-10">
+                    <Checkbox
+                      checked={selectedAll || (selectedSome ? "indeterminate" : false)}
+                      onCheckedChange={(checked) =>
+                        setSelected(checked === true ? new Set(selectable.map((archive) => archive.id)) : new Set())
+                      }
+                      aria-label="选择当前页归档"
+                    />
+                  </TableHead>
+                )}
                 <TableHead>任务</TableHead>
                 <TableHead>原状态</TableHead>
                 <TableHead>分类</TableHead>
@@ -1907,7 +1949,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                 <TableHead>压缩大小</TableHead>
                 <TableHead>数据量</TableHead>
                 <TableHead className="min-w-44">处理状态</TableHead>
-                <TableHead className="text-right">操作</TableHead>
+                {canWrite && <TableHead className="text-right">操作</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1916,22 +1958,24 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                 const canRestore = archive.state === "ready" || archive.state === "restore_failed";
                 const canDelete = archive.state === "ready" || archive.state === "delete_failed";
                 return (
-                  <TableRow key={archive.id} data-state={selected.has(archive.id) ? "selected" : undefined}>
-                    <TableCell>
-                      <Checkbox
-                        checked={selected.has(archive.id)}
-                        disabled={processing}
-                        onCheckedChange={(checked) =>
-                          setSelected((current) => {
-                            const next = new Set(current);
-                            if (checked === true) next.add(archive.id);
-                            else next.delete(archive.id);
-                            return next;
-                          })
-                        }
-                        aria-label={`选择任务归档 #${archive.task_id}`}
-                      />
-                    </TableCell>
+                  <TableRow key={archive.id} data-state={canWrite && selected.has(archive.id) ? "selected" : undefined}>
+                    {canWrite && (
+                      <TableCell>
+                        <Checkbox
+                          checked={selected.has(archive.id)}
+                          disabled={processing}
+                          onCheckedChange={(checked) =>
+                            setSelected((current) => {
+                              const next = new Set(current);
+                              if (checked === true) next.add(archive.id);
+                              else next.delete(archive.id);
+                              return next;
+                            })
+                          }
+                          aria-label={`选择任务归档 #${archive.task_id}`}
+                        />
+                      </TableCell>
+                    )}
                     <TableCell className="max-w-sm">
                       <div className="flex min-w-0 flex-col gap-0.5">
                         <span className="truncate font-medium">
@@ -1982,43 +2026,45 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                         </span>
                       </div>
                     </TableCell>
-                    <TableCell className="text-right">
-                      <div className="flex justify-end gap-0.5">
-                        {ARCHIVE_FAILED_STATES.has(archive.state) && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            onClick={() => void retry(archive)}
-                            aria-label="重试归档操作"
-                            title="重试"
-                          >
-                            <Undo2Icon />
-                          </Button>
-                        )}
-                        {canRestore && (
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            onClick={() => void restoreMany([archive])}
-                            aria-label="还原任务"
-                            title="还原任务"
-                          >
-                            <Undo2Icon />
-                          </Button>
-                        )}
-                        {canDelete && (
-                          <ArchiveDeleteDialog
-                            archives={[archive]}
-                            onConfirm={() => deleteMany([archive])}
-                            trigger={
-                              <Button size="icon" variant="ghost" aria-label="永久删除归档" title="永久删除">
-                                <Trash2Icon />
-                              </Button>
-                            }
-                          />
-                        )}
-                      </div>
-                    </TableCell>
+                    {canWrite && (
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-0.5">
+                          {ARCHIVE_FAILED_STATES.has(archive.state) && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => void retry(archive)}
+                              aria-label="重试归档操作"
+                              title="重试"
+                            >
+                              <Undo2Icon />
+                            </Button>
+                          )}
+                          {canRestore && (
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => void restoreMany([archive])}
+                              aria-label="还原任务"
+                              title="还原任务"
+                            >
+                              <Undo2Icon />
+                            </Button>
+                          )}
+                          {canDelete && (
+                            <ArchiveDeleteDialog
+                              archives={[archive]}
+                              onConfirm={() => deleteMany([archive])}
+                              trigger={
+                                <Button size="icon" variant="ghost" aria-label="永久删除归档" title="永久删除">
+                                  <Trash2Icon />
+                                </Button>
+                              }
+                            />
+                          )}
+                        </div>
+                      </TableCell>
+                    )}
                   </TableRow>
                 );
               })}
@@ -3093,12 +3139,14 @@ function CreateTaskSheet({
   tasks,
   categories,
   llmConfigured,
+  canWriteRewriteRules,
   onCreated,
   onCategoriesChanged,
 }: {
   tasks: Task[];
   categories: TaskCategory[];
   llmConfigured: boolean | null;
+  canWriteRewriteRules: boolean;
   onCreated: () => void;
   onCategoriesChanged: () => void;
 }) {
@@ -3166,7 +3214,7 @@ function CreateTaskSheet({
     companyIDs,
     sourceTaskIDs,
     interceptRules,
-    rewriteRules,
+    rewriteRules: canWriteRewriteRules ? rewriteRules : [],
   });
   const executionOverrideCount = countExecutionModelOverrides({
     llmProfileIDs,
@@ -3279,16 +3327,18 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
-        rewriteRules: rewriteRules
-          .map((r) =>
-            sanitizeRewriteRuleFields({
-              ...r,
-              name: r.name.trim(),
-              scope_pattern: r.scope_pattern.trim(),
-              match_key: r.match_key.trim(),
-            }),
-          )
-          .filter((r) => r.scope_pattern !== ""),
+        rewriteRules: canWriteRewriteRules
+          ? rewriteRules
+              .map((r) =>
+                sanitizeRewriteRuleFields({
+                  ...r,
+                  name: r.name.trim(),
+                  scope_pattern: r.scope_pattern.trim(),
+                  match_key: r.match_key.trim(),
+                }),
+              )
+              .filter((r) => r.scope_pattern !== "")
+          : [],
       });
       toast.success("任务已创建");
       onCreated();
@@ -3514,7 +3564,11 @@ function CreateTaskSheet({
                     <FieldLegend variant="label" className="mb-0">
                       任务级代理替换规则（Match &amp; Replace，可选）
                     </FieldLegend>
-                    <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
+                    {canWriteRewriteRules ? (
+                      <TaskRewriteRulesEditor value={rewriteRules} onChange={setRewriteRules} />
+                    ) : (
+                      <PermissionNotice description="当前角色无权配置任务级代理替换规则，如需修改请联系管理员。" />
+                    )}
                     <FieldDescription>
                       仅在本任务处于运行中时生效，暂停或结束后自动停用。规则将在代理层自动注入认证头、Cookie
                       或改写请求，所有测试请求流量均透明受益。

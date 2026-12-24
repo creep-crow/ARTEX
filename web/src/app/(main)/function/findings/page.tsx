@@ -22,6 +22,7 @@ import {
   FindingStatusTransitionDialog,
   type FindingStatusTransitionPayload,
 } from "@/components/finding-status-transition-dialog";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { StaleDataBanner } from "@/components/query-state";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
@@ -46,6 +47,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePollingQuery } from "@/hooks/use-polling-query";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
+import { formatRoleLabel } from "@/lib/auth";
 import { RATIONALE_REQUIRED_STATUSES, UNASSIGNED_ASSIGNEE } from "@/lib/finding-sla";
 import {
   partitionSelectedIds,
@@ -68,6 +70,7 @@ import type {
   Severity,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { resolveFindingsPermissions } from "@/lib/workflow-permissions";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
 import { BulkTriageBar } from "./_components/bulk-triage-bar";
@@ -152,7 +155,7 @@ const EMPTY_STATS: FindingStats = {
 
 export default function FindingsPage() {
   const currentUser = useCurrentUser();
-  const isReadOnly = currentUser.role === "reviewer";
+  const { isReadOnly, showReadOnlyNotice } = resolveFindingsPermissions(currentUser, currentUser.loading);
   const [view, setView] = React.useState<FindingView>("flat");
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
@@ -1097,6 +1100,12 @@ export default function FindingsPage() {
         </fieldset>
       </div>
       <div className="flex flex-1 flex-col gap-4 md:gap-6">
+        {showReadOnlyNotice ? (
+          <PermissionNotice
+            variant="banner"
+            description={`当前角色为${formatRoleLabel(currentUser.role)}，漏洞发现列表为只读，状态流转、深化验证、复测与删除仅限运维或管理员操作。`}
+          />
+        ) : null}
         {Boolean(statsQuery.error ?? statsQuery.refreshError) && (
           <StaleDataBanner
             title={statsLoaded ? "统计数据刷新失败，当前显示的是上次获取的数据" : "统计数据加载失败"}

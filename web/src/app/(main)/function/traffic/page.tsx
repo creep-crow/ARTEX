@@ -24,6 +24,7 @@ import { HttpCodeBlock } from "@/components/http-code-block";
 import { HttpDiffDialog } from "@/components/http-diff-dialog";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
+import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -54,6 +55,7 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatApiError } from "@/lib/api-error";
+import { formatRoleLabel } from "@/lib/auth";
 import { formatBytes, formatTimestamp } from "@/lib/format";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { httpStatusTone } from "@/lib/status";
@@ -89,6 +91,7 @@ import type {
   TrafficResp,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { canExecuteTrafficDelete, resolveTrafficPermissions } from "@/lib/workflow-permissions";
 
 function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
@@ -129,8 +132,15 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const currentUser = useCurrentUser();
-  const canManageRewriteRules = currentUser.can("traffic.rewrite_rules.write");
-  const canWriteSettings = currentUser.can("settings.write");
+  const trafficPerms = resolveTrafficPermissions(currentUser, currentUser.loading);
+  const {
+    canManageRewriteRules,
+    canWriteSettings,
+    canDeleteTraffic,
+    canDeleteAllTraffic,
+    canWritePresets,
+    showPermissionNotice: showTrafficPermissionNotice,
+  } = trafficPerms;
   const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
   const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
@@ -726,6 +736,7 @@ export default function TrafficPage() {
 
   const confirmDelete = () => {
     if (!deleteMode) return;
+    if (!canExecuteTrafficDelete(deleteMode, trafficPerms)) return;
     setDeleting(true);
     setDeleteError(null);
     const mode = deleteMode;
@@ -987,118 +998,131 @@ export default function TrafficPage() {
         />
       ) : (
         <>
+          {showTrafficPermissionNotice ? (
+            <PermissionNotice
+              variant="banner"
+              description={
+                !canDeleteTraffic
+                  ? `当前角色为${formatRoleLabel(currentUser.role)}，流量删除与筛选预设管理为只读，筛选、检索与 HAR 导出仍可正常使用；如需删除流量请联系运维或管理员。`
+                  : `当前角色为${formatRoleLabel(currentUser.role)}，可按目标删除流量，但「清空全部」仅限管理员操作。`
+              }
+            />
+          ) : null}
+
           {/* Toolbar */}
           <div className="flex flex-wrap items-center gap-2">
-            <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
-              <PopoverTrigger asChild>
-                <Button variant="outline" size="sm" className="h-8">
-                  <ListChecksIcon className="size-3.5" />
-                  {selectedHosts.length > 0 ? `选择目标（${selectedHosts.length}）` : "选择目标…"}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent
-                className="w-[calc(100vw-2rem)] p-0 data-open:animate-none data-closed:animate-none sm:w-80"
-                align="start"
-                collisionPadding={16}
-              >
-                <div className="flex items-center justify-between border-b px-3 py-2">
-                  <span className="text-xs font-medium text-muted-foreground">按目标批量删除</span>
-                  <div className="flex items-center gap-1">
-                    {hosts.length > 0 && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
+            {canDeleteTraffic ? (
+              <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="outline" size="sm" className="h-8">
+                    <ListChecksIcon className="size-3.5" />
+                    {selectedHosts.length > 0 ? `选择目标（${selectedHosts.length}）` : "选择目标…"}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent
+                  className="w-[calc(100vw-2rem)] p-0 data-open:animate-none data-closed:animate-none sm:w-80"
+                  align="start"
+                  collisionPadding={16}
+                >
+                  <div className="flex items-center justify-between border-b px-3 py-2">
+                    <span className="text-xs font-medium text-muted-foreground">按目标批量删除</span>
+                    <div className="flex items-center gap-1">
+                      {hosts.length > 0 && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="ghost"
+                              size="icon-xs"
+                              onClick={() =>
+                                setHostCountSortDirection((current) => (current === "desc" ? "asc" : "desc"))
+                              }
+                              aria-label={
+                                hostCountSortDirection === "desc"
+                                  ? "数据包数量当前倒序，点击切换为正序"
+                                  : "数据包数量当前正序，点击切换为倒序"
+                              }
+                            >
+                              {hostCountSortDirection === "desc" ? (
+                                <ArrowDownWideNarrowIcon />
+                              ) : (
+                                <ArrowUpNarrowWideIcon />
+                              )}
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            按数据包数量{hostCountSortDirection === "desc" ? "倒序" : "正序"}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                      {hosts.length > 0 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 px-2 text-xs"
+                          onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
+                        >
+                          {allSelected ? "取消全选" : "全选"}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="max-h-64 overflow-y-auto">
+                    {hosts.length === 0 ? (
+                      hostsError !== null ? (
+                        <div className="flex flex-col items-center gap-2 px-3 py-5 text-center text-xs text-destructive">
+                          <span>{formatApiError(hostsError, "目标列表加载失败")}</span>
                           <Button
-                            variant="ghost"
-                            size="icon-xs"
-                            onClick={() =>
-                              setHostCountSortDirection((current) => (current === "desc" ? "asc" : "desc"))
-                            }
-                            aria-label={
-                              hostCountSortDirection === "desc"
-                                ? "数据包数量当前倒序，点击切换为正序"
-                                : "数据包数量当前正序，点击切换为倒序"
-                            }
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            disabled={trafficRefreshing}
+                            onClick={() => void refreshTraffic()}
                           >
-                            {hostCountSortDirection === "desc" ? (
-                              <ArrowDownWideNarrowIcon />
-                            ) : (
-                              <ArrowUpNarrowWideIcon />
-                            )}
+                            重试
                           </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          按数据包数量{hostCountSortDirection === "desc" ? "倒序" : "正序"}
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
-                    {hosts.length > 0 && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 px-2 text-xs"
-                        onClick={() => setSelectedHosts(allSelected ? [] : hosts.map((h) => h.host))}
-                      >
-                        {allSelected ? "取消全选" : "全选"}
-                      </Button>
+                        </div>
+                      ) : (
+                        <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
+                      )
+                    ) : (
+                      sortedHosts.map((h, index) => (
+                        <label
+                          key={h.host}
+                          htmlFor={`traffic-host-${index}`}
+                          className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs hover:bg-accent"
+                        >
+                          <Checkbox
+                            id={`traffic-host-${index}`}
+                            checked={selectedHosts.includes(h.host)}
+                            onCheckedChange={() =>
+                              setSelectedHosts((prev) =>
+                                prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
+                              )
+                            }
+                          />
+                          <span className="truncate font-mono">{h.host}</span>
+                          <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{h.count}</span>
+                        </label>
+                      ))
                     )}
                   </div>
-                </div>
-                <div className="max-h-64 overflow-y-auto">
-                  {hosts.length === 0 ? (
-                    hostsError !== null ? (
-                      <div className="flex flex-col items-center gap-2 px-3 py-5 text-center text-xs text-destructive">
-                        <span>{formatApiError(hostsError, "目标列表加载失败")}</span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="xs"
-                          disabled={trafficRefreshing}
-                          onClick={() => void refreshTraffic()}
-                        >
-                          重试
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无流量记录</div>
-                    )
-                  ) : (
-                    sortedHosts.map((h, index) => (
-                      <label
-                        key={h.host}
-                        htmlFor={`traffic-host-${index}`}
-                        className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-xs hover:bg-accent"
-                      >
-                        <Checkbox
-                          id={`traffic-host-${index}`}
-                          checked={selectedHosts.includes(h.host)}
-                          onCheckedChange={() =>
-                            setSelectedHosts((prev) =>
-                              prev.includes(h.host) ? prev.filter((x) => x !== h.host) : [...prev, h.host],
-                            )
-                          }
-                        />
-                        <span className="truncate font-mono">{h.host}</span>
-                        <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">{h.count}</span>
-                      </label>
-                    ))
-                  )}
-                </div>
-                <div className="border-t p-2">
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    className="w-full"
-                    disabled={selectedHosts.length === 0}
-                    onClick={() => {
-                      openDeleteDialog("selected");
-                      setPickerOpen(false);
-                    }}
-                  >
-                    删除选中（{selectedHosts.length}）
-                  </Button>
-                </div>
-              </PopoverContent>
-            </Popover>
+                  <div className="border-t p-2">
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      className="w-full"
+                      disabled={selectedHosts.length === 0}
+                      onClick={() => {
+                        openDeleteDialog("selected");
+                        setPickerOpen(false);
+                      }}
+                    >
+                      删除选中（{selectedHosts.length}）
+                    </Button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            ) : null}
             <div className="relative w-48">
               <Input
                 aria-label="按 Host 筛选"
@@ -1108,30 +1132,34 @@ export default function TrafficPage() {
                 className="h-8"
               />
             </div>
-            <Button
-              variant="destructive"
-              size="sm"
-              className="h-8"
-              disabled={!hostQ || deleting}
-              title={hostQ ? undefined : "先在左侧选择目标或输入 host"}
-              onClick={() => openDeleteDialog("filter")}
-            >
-              <Trash2Icon className="size-3.5" />
-              删除该目标
-            </Button>
+            {canDeleteTraffic ? (
+              <Button
+                variant="destructive"
+                size="sm"
+                className="h-8"
+                disabled={!hostQ || deleting}
+                title={hostQ ? undefined : "先在左侧选择目标或输入 host"}
+                onClick={() => openDeleteDialog("filter")}
+              >
+                <Trash2Icon className="size-3.5" />
+                删除该目标
+              </Button>
+            ) : null}
             {/* Outline rather than a second destructive button: this one ignores every
             filter, so it must not look one mis-click away from "删除该目标". */}
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
-              disabled={!traffic?.count || deleting}
-              title={traffic?.count ? "删除全部流量并压实存储" : "当前没有流量记录"}
-              onClick={() => openDeleteDialog("all")}
-            >
-              <EraserIcon className="size-3.5" />
-              清空全部
-            </Button>
+            {canDeleteAllTraffic ? (
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                disabled={!traffic?.count || deleting}
+                title={traffic?.count ? "删除全部流量并压实存储" : "当前没有流量记录"}
+                onClick={() => openDeleteDialog("all")}
+              >
+                <EraserIcon className="size-3.5" />
+                清空全部
+              </Button>
+            ) : null}
             <div className="relative max-w-sm flex-1">
               <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -1175,6 +1203,7 @@ export default function TrafficPage() {
             activePreset={activePreset}
             currentUserId={currentUser.id}
             currentUserRole={currentUser.role}
+            canWritePresets={canWritePresets}
             tasks={tasks}
             onApplyPreset={handleApplyPreset}
             onClearPresetSelection={() => setActivePresetId(null)}
