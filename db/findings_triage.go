@@ -488,6 +488,7 @@ type PatchFindingResult struct {
 	StatusFrom string
 	StatusTo   string
 	Notified   bool
+	Changed    bool
 }
 
 // lockDuplicateGraphTx acquires the transaction-scoped advisory lock that
@@ -671,6 +672,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 		res.StatusTo = *patch.Status
 		res.Notified = notified
 		if changed {
+			res.Changed = true
 			if _, err := tx.ExecContext(ctx, `UPDATE findings
 				SET last_status_updated_at = now(),
 				    last_status_updated_by_id = $2,
@@ -694,6 +696,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 
 	// 2. Severity change (+ exploration_node sync + automatic SLA recompute unless manually overridden).
 	if patch.Severity != nil && *patch.Severity != curSeverity {
+		res.Changed = true
 		if _, err := tx.ExecContext(ctx, `UPDATE findings SET severity = $1 WHERE id = $2`, *patch.Severity, id); err != nil {
 			return err
 		}
@@ -734,6 +737,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 	if patch.Name != nil {
 		trimmed := strings.TrimSpace(*patch.Name)
 		if trimmed != curName {
+			res.Changed = true
 			if _, err := tx.ExecContext(ctx, `UPDATE findings SET name = $1 WHERE id = $2`, trimmed, id); err != nil {
 				return err
 			}
@@ -747,6 +751,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 	if patch.VulnClass != nil {
 		trimmed := strings.TrimSpace(*patch.VulnClass)
 		if trimmed != curVulnClass {
+			res.Changed = true
 			if _, err := tx.ExecContext(ctx, `UPDATE findings SET vulnclass = $1 WHERE id = $2`, trimmed, id); err != nil {
 				return err
 			}
@@ -766,6 +771,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 			prevID = curAssigneeID.String
 		}
 		if nextID != prevID {
+			res.Changed = true
 			if _, err := tx.ExecContext(ctx, `UPDATE findings SET assignee_id = $2 WHERE id = $1`, id, nullableText(nextID)); err != nil {
 				return err
 			}
@@ -794,6 +800,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 			nextDue = patch.SLADueAt.UTC().Format(time.RFC3339)
 		}
 		if prevDue != nextDue {
+			res.Changed = true
 			if patch.SLADueAt != nil {
 				baseStart := curCreatedAt
 				if curSLAStartedAt.Valid {
@@ -830,6 +837,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 			nextUntil = patch.RiskAcceptedUntil.UTC().Format(time.RFC3339)
 		}
 		if prevUntil != nextUntil {
+			res.Changed = true
 			var arg any
 			if patch.RiskAcceptedUntil != nil {
 				arg = patch.RiskAcceptedUntil.UTC()
@@ -859,6 +867,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 			nextDup = *patch.DuplicateOf
 		}
 		if prevDup != nextDup {
+			res.Changed = true
 			var arg any
 			if nextDup > 0 {
 				arg = nextDup
@@ -890,6 +899,7 @@ func patchFindingTriageTx(ctx context.Context, tx *sql.Tx, id int64, patch Findi
 		if _, err := insertFindingNoteTx(ctx, tx, id, FindingNoteTypeComment, noteText, "", noteMeta, actor); err != nil {
 			return err
 		}
+		res.Changed = true
 	}
 
 	return nil
@@ -914,7 +924,12 @@ type BatchFindingTriageInput struct {
 // assignee, SLA, risk acceptance expiration, duplicate link, and rationale note)
 // atomically in a single evidence-locked transaction.
 func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input BatchFindingTriageInput, actor TriageActor) (BatchFindingStatusResult, error) {
-	if !ValidFindingStatus(input.Status) {
+	status := strings.TrimSpace(input.Status)
+	if status != "" {
+		if !ValidFindingStatus(status) {
+			return BatchFindingStatusResult{}, fmt.Errorf("invalid finding status: %s", input.Status)
+		}
+	} else if !input.SetAssignee && !input.SetSLADueAt {
 		return BatchFindingStatusResult{}, fmt.Errorf("invalid finding status: %s", input.Status)
 	}
 	noteText := strings.TrimSpace(input.Note)
@@ -939,9 +954,7 @@ func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input Bat
 				return err
 			}
 		}
-		status := input.Status
 		patch := FindingTriagePatch{
-			Status:               &status,
 			Note:                 noteText,
 			SetAssignee:          input.SetAssignee,
 			AssigneeID:           input.AssigneeID,
@@ -951,6 +964,9 @@ func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input Bat
 			RiskAcceptedUntil:    input.RiskAcceptedUntil,
 			SetDuplicateOf:       input.SetDuplicateOf,
 			DuplicateOf:          input.DuplicateOf,
+		}
+		if status != "" {
+			patch.Status = &status
 		}
 		for _, id := range sorted {
 			var itemRes PatchFindingResult
@@ -962,9 +978,9 @@ func (d *DB) BatchPatchFindingTriage(ctx context.Context, ids []int64, input Bat
 			if txErr != nil {
 				return txErr
 			}
-			if itemRes.StatusFrom != itemRes.StatusTo {
+			if itemRes.Changed {
 				res.UpdatedIDs = append(res.UpdatedIDs, id)
-				if !itemRes.Notified {
+				if itemRes.StatusFrom != itemRes.StatusTo && !itemRes.Notified {
 					res.NotifyFailedIDs = append(res.NotifyFailedIDs, id)
 				}
 			} else {

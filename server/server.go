@@ -2670,8 +2670,14 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if !db.ValidFindingStatus(body.Status) {
-		writeErr(w, 400, "bad status: "+body.Status)
+	status := strings.TrimSpace(body.Status)
+	if status != "" {
+		if !db.ValidFindingStatus(status) {
+			writeErr(w, 400, "bad status: "+body.Status)
+			return
+		}
+	} else if body.AssigneeID == nil && body.SLADueAt == nil {
+		writeErr(w, 400, "status, assignee_id, or sla_due_at is required")
 		return
 	}
 	ids, err := parseBatchFindingIDs(body.IDs, db.MaxFindingBatchSize)
@@ -2680,7 +2686,7 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	input := db.BatchFindingTriageInput{
-		Status: body.Status,
+		Status: status,
 	}
 	if body.Note != nil {
 		input.Note = *body.Note
@@ -2727,10 +2733,10 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for _, id := range res.NotifyFailedIDs {
-		log.Printf("[notify] 状态变更事件未登记 finding=%d →%s（状态已更新）", id, body.Status)
+		log.Printf("[notify] 状态变更事件未登记 finding=%d →%s（状态已更新）", id, status)
 	}
 	writeJSON(w, 200, map[string]any{
-		"status":        body.Status,
+		"status":        status,
 		"updated":       len(res.UpdatedIDs),
 		"unchanged":     len(res.UnchangedIDs),
 		"updated_ids":   formatFindingIDs(res.UpdatedIDs),

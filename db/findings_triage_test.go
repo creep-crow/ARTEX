@@ -647,3 +647,127 @@ func TestFindingDuplicateConcurrentCyclePrevention(t *testing.T) {
 	}
 	assertNoDuplicateCycle(t, d, []int64{a, b, c, fD, fChild})
 }
+
+func TestBatchPatchFindingTriageOptionalStatusAndMetadata(t *testing.T) {
+	d, _, _ := openIsolatedAuthTestDB(t)
+
+	alice, err := d.CreateUser("", "batch-alice", "batch-alice@example.invalid", "Alice", RoleOperator, "hash", true)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	canonical, err := d.AddFinding(0, 0, "sqli", "Canonical", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := d.AddFinding(0, 0, "sqli", "Target #1", SeverityHigh, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := d.AddFinding(0, 0, "xss", "Target #2", SeverityMedium, "s", "e", "w", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := TriageActor{ID: alice.ID, Name: alice.DisplayName, Role: alice.Role}
+
+	// Empty status without assignee_id or sla_due_at is rejected.
+	if _, err := d.BatchPatchFindingTriage(t.Context(), []int64{f1}, BatchFindingTriageInput{}, actor); err == nil {
+		t.Fatalf("expected error when status, assignee, and SLA are all omitted")
+	}
+
+	// Metadata-only batch assign + SLA update without changing status.
+	due := time.Date(2026, 6, 30, 23, 59, 59, 0, time.UTC)
+	res, err := d.BatchPatchFindingTriage(t.Context(), []int64{f1, f2}, BatchFindingTriageInput{
+		SetAssignee: true,
+		AssigneeID:  alice.ID,
+		SetSLADueAt: true,
+		SLADueAt:    &due,
+	}, actor)
+	if err != nil {
+		t.Fatalf("metadata-only BatchPatchFindingTriage: %v", err)
+	}
+	if len(res.UpdatedIDs) != 2 || len(res.UnchangedIDs) != 0 || len(res.NotifyFailedIDs) != 0 {
+		t.Fatalf("unexpected metadata-only result: %+v", res)
+	}
+	for _, id := range []int64{f1, f2} {
+		got, err := d.GetFinding(id)
+		if err != nil || got == nil {
+			t.Fatalf("GetFinding(%d): %v", id, err)
+		}
+		if got.Status != FindingPending {
+			t.Fatalf("finding %d status = %q, want %q", id, got.Status, FindingPending)
+		}
+		if got.AssigneeID != alice.ID {
+			t.Fatalf("finding %d assignee = %q, want %q", id, got.AssigneeID, alice.ID)
+		}
+		if got.SLADueAt == nil || !got.SLADueAt.UTC().Equal(due) {
+			t.Fatalf("finding %d sla_due_at = %v, want %v", id, got.SLADueAt, due)
+		}
+	}
+
+	// Repeating the exact same metadata-only update reports all rows as unchanged.
+	repeatRes, err := d.BatchPatchFindingTriage(t.Context(), []int64{f1, f2}, BatchFindingTriageInput{
+		SetAssignee: true,
+		AssigneeID:  alice.ID,
+		SetSLADueAt: true,
+		SLADueAt:    &due,
+	}, actor)
+	if err != nil {
+		t.Fatalf("idempotent metadata-only BatchPatchFindingTriage: %v", err)
+	}
+	if len(repeatRes.UpdatedIDs) != 0 || len(repeatRes.UnchangedIDs) != 2 {
+		t.Fatalf("expected 0 updated and 2 unchanged on repeat, got %+v", repeatRes)
+	}
+
+	// Unassigning owner without changing status counts as updated.
+	unassignRes, err := d.BatchPatchFindingTriage(t.Context(), []int64{f1}, BatchFindingTriageInput{
+		SetAssignee: true,
+		AssigneeID:  "",
+	}, actor)
+	if err != nil {
+		t.Fatalf("unassign BatchPatchFindingTriage: %v", err)
+	}
+	if len(unassignRes.UpdatedIDs) != 1 || unassignRes.UpdatedIDs[0] != f1 {
+		t.Fatalf("expected f1 updated on unassign, got %+v", unassignRes)
+	}
+	got1, err := d.GetFinding(f1)
+	if err != nil || got1 == nil || got1.AssigneeID != "" {
+		t.Fatalf("finding f1 should be unassigned, got %+v err=%v", got1, err)
+	}
+
+	// Bulk duplicate transition with rationale note and canonical duplicate_of.
+	dupRes, err := d.BatchPatchFindingTriage(t.Context(), []int64{f1, f2}, BatchFindingTriageInput{
+		Status:         FindingDuplicate,
+		Note:           "Same root cause as canonical finding",
+		SetDuplicateOf: true,
+		DuplicateOf:    &canonical,
+	}, actor)
+	if err != nil {
+		t.Fatalf("bulk duplicate BatchPatchFindingTriage: %v", err)
+	}
+	if len(dupRes.UpdatedIDs) != 2 {
+		t.Fatalf("expected 2 updated on bulk duplicate, got %+v", dupRes)
+	}
+	for _, id := range []int64{f1, f2} {
+		got, err := d.GetFinding(id)
+		if err != nil || got == nil {
+			t.Fatalf("GetFinding(%d): %v", id, err)
+		}
+		if got.Status != FindingDuplicate || got.DuplicateOf == nil || *got.DuplicateOf != canonical {
+			t.Fatalf("finding %d = status:%s dup:%v, want duplicate -> %d", id, got.Status, got.DuplicateOf, canonical)
+		}
+		notes, err := d.ListFindingNotes(id)
+		if err != nil {
+			t.Fatalf("ListFindingNotes(%d): %v", id, err)
+		}
+		foundNote := false
+		for _, n := range notes {
+			if n.EntryType == FindingNoteTypeComment && n.Body == "Same root cause as canonical finding" {
+				foundNote = true
+				break
+			}
+		}
+		if !foundNote {
+			t.Fatalf("expected rationale note recorded for finding %d", id)
+		}
+	}
+}

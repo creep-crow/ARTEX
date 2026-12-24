@@ -96,6 +96,38 @@ func TestBatchPatchFindingStatusValidationAndAtomicity(t *testing.T) {
 	if evCount != 2 {
 		t.Fatalf("notification events count=%d, want 2", evCount)
 	}
+
+	// Empty status without assignee_id or sla_due_at -> 400
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids": []string{strconv.FormatInt(fid1, 10)},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing status and metadata: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Metadata-only update (sla_due_at without status) -> 200, status preserved, updated=2
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":        []any{strconv.FormatInt(fid1, 10), fid2},
+		"sla_due_at": "2026-06-30",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("metadata-only batch: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var metaResp struct {
+		Status     string   `json:"status"`
+		Updated    int      `json:"updated"`
+		Unchanged  int      `json:"unchanged"`
+		UpdatedIDs []string `json:"updated_ids"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &metaResp); err != nil {
+		t.Fatal(err)
+	}
+	if metaResp.Status != "" || metaResp.Updated != 2 || metaResp.Unchanged != 0 {
+		t.Fatalf("unexpected metadata-only response: %+v", metaResp)
+	}
+	if f, _ := s.m.pg.GetFinding(fid1); f == nil || f.Status != db.FindingFalsePositive || f.SLADueAt == nil {
+		t.Fatalf("fid1 should keep false_positive status with updated SLA, got %+v", f)
+	}
 }
 
 func TestBatchDeleteFindingsValidationAndTransaction(t *testing.T) {

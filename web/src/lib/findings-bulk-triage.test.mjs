@@ -1,5 +1,21 @@
-import {
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("./") && !specifier.endsWith(".ts") && !specifier.endsWith(".mjs")) {
+      return nextResolve(`${specifier}.ts`, context);
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  BULK_ASSIGNEE_KEEP,
+  BULK_ASSIGNEE_UNASSIGN,
   buildBulkReviewChecklist,
+  createInitialBulkTriageForm,
   defaultBulkScopeMode,
   hasSelectionVisibilityChanged,
   partitionSelectedIds,
@@ -8,9 +24,8 @@ import {
   resolveBulkTargetIds,
   snapshotSelectionVisibility,
   syncSelectedSummaries,
-} from "./findings-bulk-triage.ts";
-import assert from "node:assert/strict";
-import test from "node:test";
+  validateBulkTriageForm,
+} = await import("./findings-bulk-triage.ts");
 
 const finding = (id, overrides = {}) => ({
   finding_id: id,
@@ -246,4 +261,139 @@ test("user-initiated exclusion does not trigger visibility drift, while polling 
 
   // Polling hiding #201 when both #201 and #202 are selected -> drift is detected.
   assert.equal(hasSelectionVisibilityChanged(initialSelected, new Set(), acknowledged), true);
+});
+
+test("validateBulkTriageForm requires non-empty rationale for false_positive, risk_accepted, and duplicate", () => {
+  for (const status of ["false_positive", "risk_accepted", "duplicate"]) {
+    const emptyForm = createInitialBulkTriageForm();
+    const blankRes = validateBulkTriageForm({ type: "status", status }, emptyForm, ["10", "11"]);
+    assert.equal(blankRes.valid, false);
+    assert.equal(blankRes.requiresRationale, true);
+    assert.ok(blankRes.fieldErrors.note);
+
+    const whitespaceRes = validateBulkTriageForm({ type: "status", status }, { ...emptyForm, note: "   \n\t  " }, [
+      "10",
+      "11",
+    ]);
+    assert.equal(whitespaceRes.valid, false);
+    assert.ok(whitespaceRes.fieldErrors.note);
+
+    const validRes = validateBulkTriageForm(
+      { type: "status", status },
+      { ...emptyForm, note: "  Verified in staging  " },
+      ["10", "11"],
+    );
+    assert.equal(validRes.valid, true);
+    assert.equal(validRes.payload.note, "Verified in staging");
+  }
+
+  // Non-rationale statuses allow empty note.
+  const confirmedRes = validateBulkTriageForm({ type: "status", status: "confirmed" }, createInitialBulkTriageForm(), [
+    "10",
+  ]);
+  assert.equal(confirmedRes.valid, true);
+  assert.equal(confirmedRes.requiresRationale, false);
+  assert.deepEqual(confirmedRes.payload, {});
+});
+
+test("validateBulkTriageForm validates duplicate_of as positive integer not in targetIds and strips leading #", () => {
+  const base = { ...createInitialBulkTriageForm(), note: "Duplicate of canonical" };
+
+  const nonNumeric = validateBulkTriageForm({ type: "status", status: "duplicate" }, { ...base, duplicateOf: "abc" }, [
+    "10",
+    "42",
+  ]);
+  assert.equal(nonNumeric.valid, false);
+  assert.ok(nonNumeric.fieldErrors.duplicateOf);
+
+  const zero = validateBulkTriageForm({ type: "status", status: "duplicate" }, { ...base, duplicateOf: "0" }, [
+    "10",
+    "42",
+  ]);
+  assert.equal(zero.valid, false);
+  assert.ok(zero.fieldErrors.duplicateOf);
+
+  const inTarget = validateBulkTriageForm({ type: "status", status: "duplicate" }, { ...base, duplicateOf: "#42" }, [
+    "10",
+    "42",
+  ]);
+  assert.equal(inTarget.valid, false);
+  assert.ok(inTarget.fieldErrors.duplicateOf);
+
+  // Removing #42 from targetIds makes the same canonical ID valid.
+  const outsideTarget = validateBulkTriageForm(
+    { type: "status", status: "duplicate" },
+    { ...base, duplicateOf: "#42" },
+    ["10"],
+  );
+  assert.equal(outsideTarget.valid, true);
+  assert.equal(outsideTarget.payload.duplicate_of, "42");
+  assert.equal(outsideTarget.payload.note, "Duplicate of canonical");
+});
+
+test("validateBulkTriageForm collects risk_accepted_until, assignee_id, and sla_due_at in status and assign modes", () => {
+  const riskRes = validateBulkTriageForm(
+    { type: "status", status: "risk_accepted" },
+    {
+      ...createInitialBulkTriageForm(),
+      note: "WAF mitigates risk this quarter",
+      riskAcceptedUntil: "2026-06-30",
+      assigneeValue: "user-1",
+      slaDueAt: "2026-07-15",
+    },
+    ["1", "2"],
+  );
+  assert.equal(riskRes.valid, true);
+  assert.deepEqual(riskRes.payload, {
+    note: "WAF mitigates risk this quarter",
+    risk_accepted_until: "2026-06-30",
+    assignee_id: "user-1",
+    sla_due_at: "2026-07-15",
+  });
+
+  // Assign mode blocks empty submission when both owner and SLA are unchanged.
+  const emptyAssign = validateBulkTriageForm({ type: "assign" }, createInitialBulkTriageForm(), ["1", "2"]);
+  assert.equal(emptyAssign.valid, false);
+  assert.ok(emptyAssign.fieldErrors.metadata);
+
+  // Assign mode supports unassigning owner and setting SLA without status.
+  const unassignRes = validateBulkTriageForm(
+    { type: "assign" },
+    {
+      ...createInitialBulkTriageForm(),
+      assigneeValue: BULK_ASSIGNEE_UNASSIGN,
+      slaDueAt: "2026-05-01",
+      note: "Reassigning sprint queue",
+    },
+    ["1", "2"],
+  );
+  assert.equal(unassignRes.valid, true);
+  assert.deepEqual(unassignRes.payload, {
+    assignee_id: null,
+    sla_due_at: "2026-05-01",
+    note: "Reassigning sprint queue",
+  });
+
+  // Keep assignee + set SLA only omits assignee_id.
+  const slaOnlyRes = validateBulkTriageForm(
+    { type: "assign" },
+    {
+      ...createInitialBulkTriageForm(),
+      assigneeValue: BULK_ASSIGNEE_KEEP,
+      slaDueAt: "2026-05-01",
+    },
+    ["1"],
+  );
+  assert.equal(slaOnlyRes.valid, true);
+  assert.deepEqual(slaOnlyRes.payload, { sla_due_at: "2026-05-01" });
+});
+
+test("pruneSelectionAfterBatchStatus keeps updated items when nextStatus is omitted (metadata-only assign)", () => {
+  const selected = new Set(["1", "2", "3"]);
+  const afterAssign = pruneSelectionAfterBatchStatus(
+    selected,
+    { updated_ids: ["1"], unchanged_ids: ["2"], missing_ids: ["3"] },
+    "pending",
+  );
+  assert.deepEqual([...afterAssign], ["1", "2"]);
 });
