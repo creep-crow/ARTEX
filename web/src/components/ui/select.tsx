@@ -38,14 +38,20 @@ function SelectTrigger({
   size = "default",
   id,
   "aria-describedby": ariaDescribedBy,
+  "aria-invalid": ariaInvalid,
   children,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Trigger> & {
   size?: "sm" | "default"
 }) {
-  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+  const {
+    id: resolvedId,
+    "aria-describedby": resolvedDescribedBy,
+    "aria-invalid": resolvedInvalid,
+  } = useFieldControl({
     id,
     "aria-describedby": ariaDescribedBy,
+    "aria-invalid": ariaInvalid,
     "aria-label": props["aria-label"],
     "aria-labelledby": props["aria-labelledby"],
   })
@@ -64,6 +70,7 @@ function SelectTrigger({
     <SelectPrimitive.Trigger
       id={resolvedId}
       aria-describedby={resolvedDescribedBy}
+      aria-invalid={resolvedInvalid}
       data-slot="select-trigger"
       data-size={size}
       className={cn(

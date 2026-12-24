@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { LiveStatus } from "@/components/ui/live-status";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
@@ -147,6 +148,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [goalVuln, setGoalVuln] = React.useState("");
   const [goalBusy, setGoalBusy] = React.useState(false);
   const [goalErr, setGoalErr] = React.useState("");
+  const goalErrorId = React.useId();
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
@@ -156,6 +158,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [conKind, setConKind] = React.useState<TaskConstraint["kind"]>("deny");
   const [conBusy, setConBusy] = React.useState(false);
   const [conErr, setConErr] = React.useState("");
+  const conErrorId = React.useId();
   const [editingConId, setEditingConId] = React.useState<string | null>(null);
   const [editConText, setEditConText] = React.useState("");
   const [editConKind, setEditConKind] = React.useState<TaskConstraint["kind"]>("deny");
@@ -482,10 +485,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-2">
             <Input
               aria-label="新增测试目标"
+              aria-invalid={goalErr ? true : undefined}
+              aria-describedby={goalErr ? goalErrorId : undefined}
               className="h-7 min-w-56 flex-1 text-sm"
               placeholder="新增目标，如『拿到管理员账号的越权访问』"
               value={goalText}
-              onChange={(e) => setGoalText(e.target.value)}
+              onChange={(e) => {
+                setGoalText(e.target.value);
+                if (goalErr) setGoalErr("");
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addGoal();
               }}
@@ -505,7 +513,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
               <PlusIcon className="size-3.5" /> 添加
             </Button>
-            {goalErr && <span className="text-xs text-status-destructive-foreground">{goalErr}</span>}
+            <LiveStatus
+              id={goalErrorId}
+              as="span"
+              tone="assertive"
+              className="text-xs text-status-destructive-foreground"
+            >
+              {goalErr}
+            </LiveStatus>
           </div>
           {/* 目标列表 */}
           {goals.length > 0 ? (
@@ -618,10 +633,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             </NativeSelect>
             <Input
               aria-label="新增操作约束内容"
+              aria-invalid={conErr ? true : undefined}
+              aria-describedby={conErr ? conErrorId : undefined}
               className="h-7 min-w-56 flex-1 text-sm"
               placeholder="一条操作约束，如『仅测当前端口，不扫其他端口』"
               value={conText}
-              onChange={(e) => setConText(e.target.value)}
+              onChange={(e) => {
+                setConText(e.target.value);
+                if (conErr) setConErr("");
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void addConstraint();
               }}
@@ -635,7 +655,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               <PlusIcon className="size-3.5" /> 添加
             </Button>
-            {conErr && <span className="text-xs text-status-destructive-foreground">{conErr}</span>}
+            <LiveStatus
+              id={conErrorId}
+              as="span"
+              tone="assertive"
+              className="text-xs text-status-destructive-foreground"
+            >
+              {conErr}
+            </LiveStatus>
           </div>
           {/* 约束列表 */}
           {constraints.length > 0 ? (
@@ -1105,6 +1132,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
+  const ruleErrorId = React.useId();
   const [newAction, setNewAction] = React.useState<"block" | "allow">("block");
   const [newKind, setNewKind] = React.useState<AssetInterceptKind>("fuzzy_domain");
   const [newPattern, setNewPattern] = React.useState("");
@@ -1250,10 +1278,15 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           </NativeSelect>
           <Input
             aria-label="新增资产规则匹配内容"
+            aria-invalid={err ? true : undefined}
+            aria-describedby={err ? ruleErrorId : undefined}
             className="h-7 min-w-56 flex-1 text-sm"
             placeholder={placeholder}
             value={newPattern}
-            onChange={(e) => setNewPattern(e.target.value)}
+            onChange={(e) => {
+              setNewPattern(e.target.value);
+              if (err) setErr("");
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") void add();
             }}
@@ -1270,7 +1303,14 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           <Button size="sm" variant="outline" disabled={busy || !newPattern.trim()} onClick={() => void add()}>
             <PlusIcon className="size-3.5" /> 添加
           </Button>
-          {err && <span className="text-xs text-status-destructive-foreground">{err}</span>}
+          <LiveStatus
+            id={ruleErrorId}
+            as="span"
+            tone="assertive"
+            className="text-xs text-status-destructive-foreground"
+          >
+            {err}
+          </LiveStatus>
         </div>
         {/* 规则列表 */}
         {activeRules.length > 0 ? (
