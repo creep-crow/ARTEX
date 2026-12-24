@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
@@ -397,13 +399,14 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 		return false, nil
 	}
 
-	summary := intentSummaryFromPayload(rawPayload)
+	red := redact.Default()
+	auditSummary := red.Redact(intentSummaryFromPayload(rawPayload))
 	beforeSnap, err := marshalSnapshot(map[string]any{
 		"task_id":        taskID,
 		"intent_id":      id,
 		"state":          beforeState,
-		"blocked_reason": beforeBlocked,
-		"summary":        summary,
+		"blocked_reason": red.Redact(beforeBlocked),
+		"summary":        auditSummary,
 	})
 	if err != nil {
 		return false, err
@@ -413,7 +416,7 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 		"intent_id":      id,
 		"state":          "open",
 		"blocked_reason": "",
-		"summary":        summary,
+		"summary":        auditSummary,
 	})
 	if err != nil {
 		return false, err
@@ -480,6 +483,7 @@ FOR UPDATE`, s.expID)
 		BlockedReason string `json:"blocked_reason,omitempty"`
 		Summary       string `json:"summary,omitempty"`
 	}
+	red := redact.Default()
 	beforeItems := make([]blockedItem, 0)
 	reopenedIDs := make([]int64, 0)
 	for rows.Next() {
@@ -493,8 +497,8 @@ FOR UPDATE`, s.expID)
 		beforeItems = append(beforeItems, blockedItem{
 			IntentID:      nid,
 			State:         st,
-			BlockedReason: br,
-			Summary:       intentSummaryFromPayload(rawPayload),
+			BlockedReason: red.Redact(br),
+			Summary:       red.Redact(intentSummaryFromPayload(rawPayload)),
 		})
 		reopenedIDs = append(reopenedIDs, nid)
 	}
@@ -629,12 +633,12 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 		return false, nil
 	}
 
-	summary := intentSummaryFromPayload(rawPayload)
+	auditSummary := redact.Default().Redact(intentSummaryFromPayload(rawPayload))
 	beforeSnap, err := marshalSnapshot(map[string]any{
 		"task_id":   taskID,
 		"intent_id": id,
 		"state":     beforeState,
-		"summary":   summary,
+		"summary":   auditSummary,
 	})
 	if err != nil {
 		return false, err
@@ -643,7 +647,7 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 		"task_id":   taskID,
 		"intent_id": id,
 		"state":     state,
-		"summary":   summary,
+		"summary":   auditSummary,
 	})
 	if err != nil {
 		return false, err
@@ -721,15 +725,17 @@ func (s *ExplorationStore) SoftDeleteIntentAudited(ctx context.Context, id int64
 	}
 	summary := intentSummaryFromPayload(rawPayload)
 	if audit != nil {
+		red := redact.Default()
 		auditReason := audit.Reason
 		if strings.TrimSpace(auditReason) == "" {
 			auditReason = reason
 		}
+		auditSummary := red.Redact(summary)
 		beforeSnap, err := marshalSnapshot(map[string]any{
 			"task_id":   taskID,
 			"intent_id": id,
 			"state":     state,
-			"summary":   summary,
+			"summary":   auditSummary,
 		})
 		if err != nil {
 			return "", err
@@ -738,9 +744,9 @@ func (s *ExplorationStore) SoftDeleteIntentAudited(ctx context.Context, id int64
 			"task_id":   taskID,
 			"intent_id": id,
 			"state":     StateIntentDeleted,
-			"summary":   summary,
+			"summary":   auditSummary,
 			"mode":      "soft",
-			"reason":    reason,
+			"reason":    red.Redact(reason),
 		})
 		if err != nil {
 			return "", err
@@ -944,15 +950,17 @@ func (s *ExplorationStore) CancelIntentAudited(ctx context.Context, id int64, ta
 		return out, fmt.Errorf("intent cleanup changed concurrently")
 	}
 	if audit != nil {
+		red := redact.Default()
 		auditReason := audit.Reason
 		if strings.TrimSpace(auditReason) == "" {
 			auditReason = reason
 		}
+		auditSummary := red.Redact(summary)
 		beforeSnap, err := marshalSnapshot(map[string]any{
 			"task_id":   taskID,
 			"intent_id": id,
 			"state":     beforeState,
-			"summary":   summary,
+			"summary":   auditSummary,
 		})
 		if err != nil {
 			return out, err
@@ -962,9 +970,9 @@ func (s *ExplorationStore) CancelIntentAudited(ctx context.Context, id int64, ta
 			"intent_id": id,
 			"state":     "hard_deleted",
 			"deleted":   true,
-			"summary":   summary,
+			"summary":   auditSummary,
 			"mode":      "hard",
-			"reason":    reason,
+			"reason":    red.Redact(reason),
 			"cleanup":   out,
 		})
 		if err != nil {

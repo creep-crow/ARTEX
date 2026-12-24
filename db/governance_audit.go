@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/redact"
 )
 
 // Rule status values for soft-delete revocation.
@@ -158,7 +160,7 @@ func (d *DB) InsertGovernanceAuditEventTx(ctx context.Context, tx *sql.Tx, ev Go
 	})
 	ev.Actor = in.Actor
 	ev.ActorRole = in.ActorRole
-	ev.Reason = in.Reason
+	ev.Reason = redact.Default().Redact(in.Reason)
 
 	if d.auditWriteHook != nil {
 		if err := d.auditWriteHook(tx, ev); err != nil {

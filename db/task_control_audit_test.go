@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -228,5 +229,221 @@ func TestResolveInterceptWithActorContextTransactionalAuditRollback(t *testing.T
 	}
 	if count != 1 {
 		t.Fatalf("expected 1 governance_audit_logs row for approval.allowed, got %d", count)
+	}
+}
+
+func TestExplorationIntentAuditRedactsFreeTextAndPreservesMetadata(t *testing.T) {
+	d := openGovernanceTestDB(t)
+	ctx := context.Background()
+
+	expID, err := d.CreateExploration("audit redaction", "verify write-time redaction for intent audit events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(expID)
+	taskID := "task-redact-42"
+
+	const (
+		syntheticSummary       = "probe endpoint api_key=REVIEW_SYNTHETIC_01"
+		syntheticReason        = "operator override Bearer REVIEW_SYNTHETIC_02"
+		syntheticBlockedReason = "upstream failed password=REVIEW_SYNTHETIC_03"
+		actorName              = "op.alice@example.invalid"
+	)
+	secrets := []string{"REVIEW_SYNTHETIC_01", "REVIEW_SYNTHETIC_02", "REVIEW_SYNTHETIC_03"}
+
+	audit := GovernanceAuditInput{
+		Actor:     actorName,
+		ActorRole: RoleOperator,
+		Reason:    syntheticReason,
+	}
+
+	assertEventRedacted := func(t *testing.T, ev GovernanceAuditEvent) {
+		t.Helper()
+		if ev.Actor != actorName || ev.ActorRole != RoleOperator {
+			t.Fatalf("event %s: actor/role altered: actor=%q role=%q", ev.Action, ev.Actor, ev.ActorRole)
+		}
+		for _, sec := range secrets {
+			if strings.Contains(ev.Reason, sec) {
+				t.Errorf("event %s leaked %q in reason: %q", ev.Action, sec, ev.Reason)
+			}
+			if strings.Contains(string(ev.BeforeSnapshot), sec) {
+				t.Errorf("event %s leaked %q in before_snapshot: %s", ev.Action, sec, string(ev.BeforeSnapshot))
+			}
+			if strings.Contains(string(ev.AfterSnapshot), sec) {
+				t.Errorf("event %s leaked %q in after_snapshot: %s", ev.Action, sec, string(ev.AfterSnapshot))
+			}
+		}
+		if !strings.Contains(ev.Reason, RedactedValue) {
+			t.Errorf("event %s expected %q in reason, got %q", ev.Action, RedactedValue, ev.Reason)
+		}
+		if !json.Valid(ev.BeforeSnapshot) || !json.Valid(ev.AfterSnapshot) {
+			t.Errorf("event %s produced invalid JSON snapshots: before=%s after=%s", ev.Action, string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+		}
+	}
+
+	// 1. CompareAndSetIntentStateAudited (pause/resume) + SoftDeleteIntentAudited.
+	softID := mustIntent(t, es, syntheticSummary)
+	if err := es.SetIntentState(softID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.CompareAndSetIntentStateAudited(ctx, softID, "running", "paused", taskID, "intent.paused", &audit); err != nil || !ok {
+		t.Fatalf("pause intent: ok=%v err=%v", ok, err)
+	}
+	if ok, err := es.CompareAndSetIntentStateAudited(ctx, softID, "paused", "open", taskID, "intent.resumed", &audit); err != nil || !ok {
+		t.Fatalf("resume intent: ok=%v err=%v", ok, err)
+	}
+
+	// Soft-delete with empty audit.Reason so fallback to delete reason is also covered.
+	softAudit := GovernanceAuditInput{Actor: actorName, ActorRole: RoleOperator}
+	gotSummary, err := es.SoftDeleteIntentAudited(ctx, softID, taskID, syntheticReason, &softAudit)
+	if err != nil {
+		t.Fatalf("SoftDeleteIntentAudited: %v", err)
+	}
+	if gotSummary != syntheticSummary {
+		t.Fatalf("SoftDeleteIntentAudited returned altered summary %q, want %q", gotSummary, syntheticSummary)
+	}
+	softNode, err := es.GetNode(softID)
+	if err != nil || softNode == nil {
+		t.Fatalf("GetNode(softID): node=%+v err=%v", softNode, err)
+	}
+	if got := intentSummaryFromPayload(softNode.Payload); got != syntheticSummary {
+		t.Fatalf("original intent payload summary altered: got %q want %q", got, syntheticSummary)
+	}
+	if softNode.DeleteReason != syntheticReason {
+		t.Fatalf("original intent delete_reason altered: got %q want %q", softNode.DeleteReason, syntheticReason)
+	}
+
+	softEvents, total, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "intent",
+		ResourceID:   strconv.FormatInt(softID, 10),
+	})
+	if err != nil || total != 3 || len(softEvents) != 3 {
+		t.Fatalf("expected 3 audit events for softID, got total=%d len=%d err=%v", total, len(softEvents), err)
+	}
+	for _, ev := range softEvents {
+		assertEventRedacted(t, ev)
+		if !strings.Contains(string(ev.BeforeSnapshot), RedactedValue) || !strings.Contains(string(ev.AfterSnapshot), RedactedValue) {
+			t.Errorf("event %s missing %q in snapshots: before=%s after=%s", ev.Action, RedactedValue, string(ev.BeforeSnapshot), string(ev.AfterSnapshot))
+		}
+	}
+
+	// 2. CancelIntentAudited (hard delete): redact free text, preserve cleanup counters & actor.
+	hardID := mustIntent(t, es, syntheticSummary)
+	factID := mustNode(t, es, KindFact, "exclusive fact")
+	mustLink(t, es, hardID, RelYields, factID)
+
+	cleanup, err := es.CancelIntentAudited(ctx, hardID, taskID, syntheticReason, &audit)
+	if err != nil {
+		t.Fatalf("CancelIntentAudited: %v", err)
+	}
+	if cleanup.Intents != 1 || cleanup.Facts != 1 {
+		t.Fatalf("unexpected cleanup counts: %+v", cleanup)
+	}
+	hardEvents, _, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "intent",
+		ResourceID:   strconv.FormatInt(hardID, 10),
+		Action:       "intent.hard_cancelled",
+	})
+	if err != nil || len(hardEvents) != 1 {
+		t.Fatalf("expected 1 hard_cancelled event, got len=%d err=%v", len(hardEvents), err)
+	}
+	assertEventRedacted(t, hardEvents[0])
+	var afterHard struct {
+		Summary string        `json:"summary"`
+		Mode    string        `json:"mode"`
+		Reason  string        `json:"reason"`
+		Cleanup IntentCleanup `json:"cleanup"`
+	}
+	if err := json.Unmarshal(hardEvents[0].AfterSnapshot, &afterHard); err != nil {
+		t.Fatalf("unmarshal hard after_snapshot: %v", err)
+	}
+	if afterHard.Mode != "hard" || afterHard.Cleanup.Intents != 1 || afterHard.Cleanup.Facts != 1 {
+		t.Fatalf("hard_cancelled lost mode/cleanup counters: %+v", afterHard)
+	}
+	if !strings.Contains(afterHard.Summary, RedactedValue) || !strings.Contains(afterHard.Reason, RedactedValue) {
+		t.Fatalf("hard_cancelled expected redacted summary/reason: %+v", afterHard)
+	}
+
+	// 3. ReopenIntentAudited (single rerun): redact summary, blocked_reason, and reason; preserve original intent payload.
+	rerunID := mustIntent(t, es, syntheticSummary)
+	if err := es.SetIntentBlockedReason(rerunID, syntheticBlockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := es.ReopenIntentAudited(ctx, rerunID, taskID, &audit); err != nil || !reopened {
+		t.Fatalf("ReopenIntentAudited: reopened=%v err=%v", reopened, err)
+	}
+	rerunNode, err := es.GetNode(rerunID)
+	if err != nil || rerunNode == nil || intentSummaryFromPayload(rerunNode.Payload) != syntheticSummary {
+		t.Fatalf("original rerun intent payload altered: node=%+v err=%v", rerunNode, err)
+	}
+	rerunEvents, _, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "intent",
+		ResourceID:   strconv.FormatInt(rerunID, 10),
+		Action:       "intent.rerun",
+	})
+	if err != nil || len(rerunEvents) != 1 {
+		t.Fatalf("expected 1 intent.rerun event, got len=%d err=%v", len(rerunEvents), err)
+	}
+	assertEventRedacted(t, rerunEvents[0])
+	if !strings.Contains(string(rerunEvents[0].BeforeSnapshot), RedactedValue) || !strings.Contains(string(rerunEvents[0].AfterSnapshot), RedactedValue) {
+		t.Fatalf("intent.rerun missing %q in snapshots: before=%s after=%s", RedactedValue, string(rerunEvents[0].BeforeSnapshot), string(rerunEvents[0].AfterSnapshot))
+	}
+
+	// 4. ReopenBlockedIntentsAudited (batch rerun): redact summary/blocked_reason/reason, preserve counts & original payload.
+	blk1 := mustIntent(t, es, syntheticSummary)
+	blk2 := mustIntent(t, es, syntheticSummary)
+	if err := es.SetIntentBlockedReason(blk1, syntheticBlockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := es.SetIntentBlockedReason(blk2, syntheticBlockedReason); err != nil {
+		t.Fatal(err)
+	}
+	reopenedCount, err := es.ReopenBlockedIntentsAudited(ctx, taskID, &audit)
+	if err != nil || reopenedCount != 2 {
+		t.Fatalf("ReopenBlockedIntentsAudited: count=%d err=%v", reopenedCount, err)
+	}
+	for _, id := range []int64{blk1, blk2} {
+		n, err := es.GetNode(id)
+		if err != nil || n == nil || intentSummaryFromPayload(n.Payload) != syntheticSummary {
+			t.Fatalf("original blocked intent %d payload altered: node=%+v err=%v", id, n, err)
+		}
+	}
+	batchEvents, _, err := d.ListGovernanceAuditEvents(ctx, 1, 10, GovernanceAuditFilter{
+		ResourceType: "task",
+		ResourceID:   taskID,
+		Action:       "intent.rerun_blocked",
+	})
+	if err != nil || len(batchEvents) != 1 {
+		t.Fatalf("expected 1 intent.rerun_blocked event, got len=%d err=%v", len(batchEvents), err)
+	}
+	assertEventRedacted(t, batchEvents[0])
+	var beforeBatch struct {
+		BlockedCount int `json:"blocked_count"`
+		Intents      []struct {
+			IntentID      int64  `json:"intent_id"`
+			BlockedReason string `json:"blocked_reason"`
+			Summary       string `json:"summary"`
+		} `json:"intents"`
+	}
+	if err := json.Unmarshal(batchEvents[0].BeforeSnapshot, &beforeBatch); err != nil {
+		t.Fatalf("unmarshal batch before_snapshot: %v", err)
+	}
+	if beforeBatch.BlockedCount != 2 || len(beforeBatch.Intents) != 2 {
+		t.Fatalf("batch before_snapshot lost counts: %+v", beforeBatch)
+	}
+	for _, item := range beforeBatch.Intents {
+		if !strings.Contains(item.Summary, RedactedValue) || !strings.Contains(item.BlockedReason, RedactedValue) {
+			t.Errorf("batch item missing %q: %+v", RedactedValue, item)
+		}
+	}
+	var afterBatch struct {
+		ReopenedCount int64   `json:"reopened_count"`
+		IntentIDs     []int64 `json:"intent_ids"`
+	}
+	if err := json.Unmarshal(batchEvents[0].AfterSnapshot, &afterBatch); err != nil {
+		t.Fatalf("unmarshal batch after_snapshot: %v", err)
+	}
+	if afterBatch.ReopenedCount != 2 || len(afterBatch.IntentIDs) != 2 {
+		t.Fatalf("batch after_snapshot lost counts/ids: %+v", afterBatch)
 	}
 }
