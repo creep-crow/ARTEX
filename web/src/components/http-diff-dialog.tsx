@@ -11,6 +11,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
 import {
@@ -687,190 +689,187 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
           )}
         </div>
 
-        {/* Control Strip */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-background px-5 py-2">
-          {/* Left: Request / Response tabs */}
-          <div className="flex items-center gap-1" role="tablist" aria-label="对比报文类型">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "request"}
-              data-testid="diff-tab-request"
-              onClick={() => setTab("request")}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                tab === "request"
-                  ? "border border-border bg-muted/60 font-semibold text-foreground"
-                  : "border border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground",
-              )}
-            >
-              <span>请求 Request</span>
-              {reqDiff && reqDiff.stats.totalChanges > 0 ? (
-                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
-                  {reqDiff.stats.totalChanges}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "response"}
-              data-testid="diff-tab-response"
-              onClick={() => setTab("response")}
-              className={cn(
-                "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                tab === "response"
-                  ? "border border-border bg-muted/60 font-semibold text-foreground"
-                  : "border border-transparent text-muted-foreground hover:bg-muted/40 hover:text-foreground",
-              )}
-            >
-              <span>响应 Response</span>
-              {respDiff && respDiff.stats.totalChanges > 0 ? (
-                <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
-                  {respDiff.stats.totalChanges}
-                </span>
-              ) : null}
-            </button>
-          </div>
-
-          {/* Right: View controls */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <fieldset className="inline-flex rounded-md border bg-background p-0.5" aria-label="对比视图模式">
-              <button
-                type="button"
-                data-testid="diff-mode-split"
-                onClick={() => setViewMode("split")}
-                className={cn(
-                  "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                  viewMode === "split"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
+        {/* Tabs: Control Strip + Notices + Main Diff Body */}
+        <Tabs
+          value={tab}
+          onValueChange={(next) => {
+            if (next === "request" || next === "response") setTab(next);
+          }}
+          className="flex min-h-0 flex-1 flex-col gap-0"
+        >
+          {/* Control Strip */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-background px-5 py-2">
+            {/* Left: Request / Response tabs */}
+            <TabsList aria-label="对比报文类型" className="h-auto gap-1 bg-transparent p-0">
+              <TabsTrigger
+                value="request"
+                data-testid="diff-tab-request"
+                className="flex-none gap-1.5 rounded-md border border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-muted/40 hover:text-foreground data-active:border-border data-active:bg-muted/60 data-active:font-semibold data-active:text-foreground data-active:shadow-none dark:data-active:border-border dark:data-active:bg-muted/60"
               >
-                并排对比
-              </button>
-              <button
-                type="button"
-                data-testid="diff-mode-unified"
-                onClick={() => setViewMode("unified")}
-                className={cn(
-                  "rounded-sm px-2.5 py-1 text-xs font-medium transition-colors",
-                  viewMode === "unified"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
+                <span>请求 Request</span>
+                {reqDiff && reqDiff.stats.totalChanges > 0 ? (
+                  <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                    {reqDiff.stats.totalChanges}
+                  </span>
+                ) : null}
+              </TabsTrigger>
+              <TabsTrigger
+                value="response"
+                data-testid="diff-tab-response"
+                className="flex-none gap-1.5 rounded-md border border-transparent px-3 py-1.5 text-xs font-medium text-muted-foreground shadow-none hover:bg-muted/40 hover:text-foreground data-active:border-border data-active:bg-muted/60 data-active:font-semibold data-active:text-foreground data-active:shadow-none dark:data-active:border-border dark:data-active:bg-muted/60"
               >
-                统一视图
-              </button>
-            </fieldset>
+                <span>响应 Response</span>
+                {respDiff && respDiff.stats.totalChanges > 0 ? (
+                  <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                    {respDiff.stats.totalChanges}
+                  </span>
+                ) : null}
+              </TabsTrigger>
+            </TabsList>
 
-            <Button
-              type="button"
-              variant={onlyChanges ? "secondary" : "outline"}
-              size="sm"
-              className={cn("h-7 px-2.5 text-xs", onlyChanges && "border-primary/40 font-semibold")}
-              aria-pressed={onlyChanges}
-              onClick={() => setOnlyChanges((prev) => !prev)}
-              data-testid="diff-only-changes-btn"
-            >
-              仅看差异
-            </Button>
+            {/* Right: View controls */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <ToggleGroup
+                type="single"
+                size="sm"
+                spacing={0}
+                value={viewMode}
+                onValueChange={(next) => {
+                  if (next === "split" || next === "unified") setViewMode(next);
+                }}
+                aria-label="对比视图模式"
+                className="rounded-md border bg-background p-0.5"
+              >
+                <ToggleGroupItem
+                  value="split"
+                  data-testid="diff-mode-split"
+                  className="h-auto rounded-sm! px-2.5! py-1 text-xs font-medium text-muted-foreground hover:bg-transparent hover:text-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground data-[state=on]:hover:bg-primary data-[state=on]:hover:text-primary-foreground"
+                >
+                  并排对比
+                </ToggleGroupItem>
+                <ToggleGroupItem
+                  value="unified"
+                  data-testid="diff-mode-unified"
+                  className="h-auto rounded-sm! px-2.5! py-1 text-xs font-medium text-muted-foreground hover:bg-transparent hover:text-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground data-[state=on]:hover:bg-primary data-[state=on]:hover:text-primary-foreground"
+                >
+                  统一视图
+                </ToggleGroupItem>
+              </ToggleGroup>
 
-            <Button
-              type="button"
-              variant={wrapLines ? "secondary" : "outline"}
-              size="sm"
-              className={cn("h-7 gap-1 px-2.5 text-xs", wrapLines && "border-primary/40 font-semibold")}
-              aria-pressed={wrapLines}
-              onClick={() => setWrapLines((prev) => !prev)}
-              data-testid="diff-wrap-btn"
-            >
-              <WrapTextIcon className="size-3.5" />
-              自动换行
-            </Button>
+              <Button
+                type="button"
+                variant={onlyChanges ? "secondary" : "outline"}
+                size="sm"
+                className={cn("h-7 px-2.5 text-xs", onlyChanges && "border-primary/40 font-semibold")}
+                aria-pressed={onlyChanges}
+                onClick={() => setOnlyChanges((prev) => !prev)}
+                data-testid="diff-only-changes-btn"
+              >
+                仅看差异
+              </Button>
 
-            <Button
-              type="button"
-              variant={formatJson ? "secondary" : "outline"}
-              size="sm"
-              className={cn("h-7 px-2.5 text-xs", formatJson && "border-primary/40 font-semibold")}
-              aria-pressed={formatJson}
-              onClick={() => setFormatJson((prev) => !prev)}
-              data-testid="diff-format-json-btn"
-            >
-              格式化 JSON
-            </Button>
+              <Button
+                type="button"
+                variant={wrapLines ? "secondary" : "outline"}
+                size="sm"
+                className={cn("h-7 gap-1 px-2.5 text-xs", wrapLines && "border-primary/40 font-semibold")}
+                aria-pressed={wrapLines}
+                onClick={() => setWrapLines((prev) => !prev)}
+                data-testid="diff-wrap-btn"
+              >
+                <WrapTextIcon className="size-3.5" />
+                自动换行
+              </Button>
 
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 gap-1 px-2.5 text-xs"
-              disabled={!activeDiff || loading}
-              onClick={() => void handleCopyRedacted()}
-              data-testid="diff-copy-redacted-btn"
-            >
-              {copied ? <CheckIcon className="size-3.5 text-green-600" /> : <CopyIcon className="size-3.5" />}
-              复制脱敏差异
-            </Button>
-          </div>
-        </div>
+              <Button
+                type="button"
+                variant={formatJson ? "secondary" : "outline"}
+                size="sm"
+                className={cn("h-7 px-2.5 text-xs", formatJson && "border-primary/40 font-semibold")}
+                aria-pressed={formatJson}
+                onClick={() => setFormatJson((prev) => !prev)}
+                data-testid="diff-format-json-btn"
+              >
+                格式化 JSON
+              </Button>
 
-        {/* Non-blocking Notices (binary / oversized / truncated) */}
-        {activeDiff && activeDiff.notices.length > 0 ? (
-          <div
-            className="flex shrink-0 items-start gap-2 border-b bg-amber-50/80 px-5 py-2 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200"
-            role="status"
-            data-testid="http-diff-notice"
-          >
-            <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
-            <div className="flex flex-col gap-0.5">
-              {activeDiff.notices.map((n, idx) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: notices are short immutable lists per diff run.
-                <span key={idx}>{n.message}</span>
-              ))}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 gap-1 px-2.5 text-xs"
+                disabled={!activeDiff || loading}
+                onClick={() => void handleCopyRedacted()}
+                data-testid="diff-copy-redacted-btn"
+              >
+                {copied ? <CheckIcon className="size-3.5 text-green-600" /> : <CopyIcon className="size-3.5" />}
+                复制脱敏差异
+              </Button>
             </div>
           </div>
-        ) : null}
 
-        {/* Main Diff Body */}
-        <div className="min-h-0 flex-1 overflow-auto bg-background font-mono text-[13px]">
-          {error ? (
-            <div className="p-5">
-              <Alert variant="destructive">
-                <AlertDescription className="flex items-center justify-between gap-3">
-                  <span>{error}</span>
-                  <Button variant="outline" size="sm" onClick={() => setRetryToken((n) => n + 1)}>
-                    重试
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            </div>
-          ) : loading && (!packetA || !packetB) ? (
-            <div className="flex flex-col gap-3 p-5">
-              <div className="flex items-center gap-2 font-sans text-xs text-muted-foreground">
-                <Loader2Icon className="size-3.5 animate-spin" />
-                正在加载两条流量报文…
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <Skeleton className="h-64 w-full" />
-                <Skeleton className="h-64 w-full" />
+          {/* Non-blocking Notices (binary / oversized / truncated) */}
+          {activeDiff && activeDiff.notices.length > 0 ? (
+            <div
+              className="flex shrink-0 items-start gap-2 border-b bg-amber-50/80 px-5 py-2 text-xs text-amber-900 dark:bg-amber-950/35 dark:text-amber-200"
+              role="status"
+              data-testid="http-diff-notice"
+            >
+              <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
+              <div className="flex flex-col gap-0.5">
+                {activeDiff.notices.map((n, idx) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: notices are short immutable lists per diff run.
+                  <span key={idx}>{n.message}</span>
+                ))}
               </div>
             </div>
-          ) : !activeDiff ? (
-            <div className="flex h-full items-center justify-center p-8 font-sans text-sm text-muted-foreground">
-              暂无可对比的报文内容。
-            </div>
-          ) : visibleRows.length === 0 ? (
-            <div className="flex h-full items-center justify-center p-8 font-sans text-sm text-muted-foreground">
-              当前{tab === "request" ? "请求" : "响应"}报文完全一致，无差异。
-            </div>
-          ) : viewMode === "split" ? (
-            <SplitDiffRows rows={visibleRows} wrapLines={wrapLines} />
-          ) : (
-            <UnifiedDiffRows rows={visibleRows} wrapLines={wrapLines} />
-          )}
-        </div>
+          ) : null}
+
+          {/* Main Diff Body */}
+          {(["request", "response"] as const).map((panelTab) => (
+            <TabsContent
+              key={panelTab}
+              value={panelTab}
+              className="min-h-0 flex-1 overflow-auto bg-background font-mono text-[13px] data-[state=inactive]:hidden"
+            >
+              {error ? (
+                <div className="p-5">
+                  <Alert variant="destructive">
+                    <AlertDescription className="flex items-center justify-between gap-3">
+                      <span>{error}</span>
+                      <Button variant="outline" size="sm" onClick={() => setRetryToken((n) => n + 1)}>
+                        重试
+                      </Button>
+                    </AlertDescription>
+                  </Alert>
+                </div>
+              ) : loading && (!packetA || !packetB) ? (
+                <div className="flex flex-col gap-3 p-5">
+                  <div className="flex items-center gap-2 font-sans text-xs text-muted-foreground">
+                    <Loader2Icon className="size-3.5 animate-spin" />
+                    正在加载两条流量报文…
+                  </div>
+                  <div className="grid grid-cols-2 gap-4">
+                    <Skeleton className="h-64 w-full" />
+                    <Skeleton className="h-64 w-full" />
+                  </div>
+                </div>
+              ) : !activeDiff ? (
+                <div className="flex h-full items-center justify-center p-8 font-sans text-sm text-muted-foreground">
+                  暂无可对比的报文内容。
+                </div>
+              ) : visibleRows.length === 0 ? (
+                <div className="flex h-full items-center justify-center p-8 font-sans text-sm text-muted-foreground">
+                  当前{panelTab === "request" ? "请求" : "响应"}报文完全一致，无差异。
+                </div>
+              ) : viewMode === "split" ? (
+                <SplitDiffRows rows={visibleRows} wrapLines={wrapLines} />
+              ) : (
+                <UnifiedDiffRows rows={visibleRows} wrapLines={wrapLines} />
+              )}
+            </TabsContent>
+          ))}
+        </Tabs>
       </DialogContent>
     </Dialog>
   );
