@@ -60,3 +60,27 @@ export function selectedMentions(value: string) {
     }),
   );
 }
+
+export function formatMentionAnnouncement(params: {
+  open: boolean;
+  categories: readonly { kind: MentionKind; label: string }[];
+  items: readonly ChatMention[];
+  activeIndex: number;
+  loading: boolean;
+  error?: string;
+  hasMore?: boolean;
+}): string {
+  const { open, categories, items, activeIndex, loading, error, hasMore } = params;
+  if (!open) return "";
+  if (categories.length > 0) {
+    const index = Math.min(Math.max(activeIndex, 0), categories.length - 1);
+    const active = categories[index];
+    return `共 ${categories.length} 个引用类型，当前选中 ${active.label}，第 ${index + 1} 项`;
+  }
+  if (loading || error || items.length === 0) return "";
+  const index = Math.min(Math.max(activeIndex, 0), items.length - 1);
+  const active = items[index];
+  const kindLabel = mentionKinds.find((kind) => kind.kind === active.kind)?.label;
+  const optionLabel = kindLabel ? `${kindLabel} ${active.label} #${active.id}` : `${active.label} #${active.id}`;
+  return `共 ${items.length} 条匹配记录${hasMore ? "，可继续加载更多" : ""}，当前选中 ${optionLabel}，第 ${index + 1} 项`;
+}

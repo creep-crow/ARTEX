@@ -12,11 +12,17 @@ function Checkbox({
   className,
   id,
   "aria-describedby": ariaDescribedBy,
+  "aria-invalid": ariaInvalid,
   ...props
 }: React.ComponentProps<typeof CheckboxPrimitive.Root>) {
-  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+  const {
+    id: resolvedId,
+    "aria-describedby": resolvedDescribedBy,
+    "aria-invalid": resolvedInvalid,
+  } = useFieldControl({
     id,
     "aria-describedby": ariaDescribedBy,
+    "aria-invalid": ariaInvalid,
     "aria-label": props["aria-label"],
     "aria-labelledby": props["aria-labelledby"],
   })
@@ -35,6 +41,7 @@ function Checkbox({
     <CheckboxPrimitive.Root
       id={resolvedId}
       aria-describedby={resolvedDescribedBy}
+      aria-invalid={resolvedInvalid}
       data-slot="checkbox"
       className={cn(
         "peer group/checkbox relative inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-[4px] outline-none group-has-disabled/field:opacity-50 disabled:cursor-not-allowed disabled:opacity-50",

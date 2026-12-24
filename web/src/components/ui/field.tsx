@@ -42,6 +42,7 @@ interface FieldContextValue {
   descriptionId: string
   errorId: string
   describedBy?: string
+  invalid: boolean
   isMultiControl: boolean
   claimControlId: (ownerId: string) => string | undefined
   registerExplicitControlId: (id: string) => () => void
@@ -58,11 +59,13 @@ function useFieldContext(): FieldContextValue | null {
 function useFieldControl(options: {
   id?: string
   "aria-describedby"?: string
+  "aria-invalid"?: React.AriaAttributes["aria-invalid"]
   "aria-label"?: string
   "aria-labelledby"?: string
 }): {
   id: string | undefined
   "aria-describedby": string | undefined
+  "aria-invalid": React.AriaAttributes["aria-invalid"]
 } {
   const field = useFieldContext()
   const instanceId = React.useId()
@@ -93,9 +96,17 @@ function useFieldControl(options: {
       ? field.describedBy
       : undefined)
 
+  const resolvedInvalid =
+    options["aria-invalid"] !== undefined
+      ? options["aria-invalid"]
+      : field && !field.isMultiControl && !hasOwnAriaName && field.invalid
+        ? true
+        : undefined
+
   return {
     id: resolvedId,
     "aria-describedby": resolvedDescribedBy,
+    "aria-invalid": resolvedInvalid,
   }
 }
 
@@ -348,6 +359,13 @@ function Field({
   const describedByIds = [...activeDescriptionIds, ...activeErrorIds]
   const describedBy =
     describedByIds.length > 0 ? describedByIds.join(" ") : undefined
+  const rawDataInvalid = (
+    props as { "data-invalid"?: boolean | "true" | "false" | string }
+  )["data-invalid"]
+  const invalid =
+    rawDataInvalid === true ||
+    rawDataInvalid === "true" ||
+    activeErrorIds.length > 0
 
   const contextValue = useMemo<FieldContextValue>(
     () => ({
@@ -355,6 +373,7 @@ function Field({
       descriptionId,
       errorId,
       describedBy,
+      invalid,
       isMultiControl,
       claimControlId,
       registerExplicitControlId,
@@ -366,6 +385,7 @@ function Field({
       descriptionId,
       errorId,
       describedBy,
+      invalid,
       isMultiControl,
       claimControlId,
       registerExplicitControlId,

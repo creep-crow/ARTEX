@@ -458,7 +458,7 @@ function NavItemBadge({ badge }: { badge?: NavBadge }) {
       className={cn(
         "rounded-sm border capitalize",
         badge === "new" &&
-          "border-green-600 text-green-600 peer-hover/menu-button:text-green-600 peer-data-active/menu-button:text-green-600",
+          "border-status-success-border text-status-success-foreground peer-hover/menu-button:text-status-success-foreground peer-data-active/menu-button:text-status-success-foreground",
         badge === "soon" && "border-muted-foreground text-muted-foreground",
       )}
     >

@@ -5,6 +5,7 @@ import * as React from "react";
 import { SearchIcon } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
+import { LiveStatus } from "@/components/ui/live-status";
 import { statusTextClasses } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
@@ -335,6 +336,9 @@ export function AssetDslSearch({
   };
 
   const cursorPos = () => inputRef.current?.selectionStart ?? query.length;
+  const showStatus = Boolean(query.trim()) && !open;
+  const politeMessage = showStatus ? (loading ? "搜索中…" : error ? "" : `找到 ${count ?? 0} 条`) : "";
+  const errorMessage = showStatus && !loading && error ? error : "";
 
   return (
     <div className="flex flex-col gap-1">
@@ -375,11 +379,12 @@ export function AssetDslSearch({
           </div>
         )}
       </div>
-      {query.trim() && !open && (
-        <p className="pl-1 text-[11px] text-muted-foreground">
-          {loading ? "搜索中…" : error ? <span className="text-destructive">{error}</span> : `找到 ${count ?? 0} 条`}
-        </p>
-      )}
+      <LiveStatus as="p" tone="polite" className="pl-1 text-[11px] text-muted-foreground">
+        {politeMessage}
+      </LiveStatus>
+      <LiveStatus as="p" tone="assertive" className="pl-1 text-[11px] text-destructive">
+        {errorMessage}
+      </LiveStatus>
     </div>
   );
 }

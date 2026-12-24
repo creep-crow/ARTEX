@@ -1049,7 +1049,7 @@ export function TrafficRepeaterPanel({
               <div className="flex min-h-0 flex-1 overflow-auto bg-background">
                 <div
                   aria-hidden="true"
-                  className="w-11 shrink-0 border-r bg-muted/35 py-3 pr-2 text-right font-mono text-xs leading-5 text-muted-foreground/75 tabular-nums select-none"
+                  className="w-11 shrink-0 border-r bg-muted/35 py-3 pr-2 text-right font-mono text-xs leading-5 text-muted-foreground tabular-nums select-none"
                 >
                   {Array.from({ length: lineCount }, (_, idx) => (
                     <div key={idx + 1}>{idx + 1}</div>

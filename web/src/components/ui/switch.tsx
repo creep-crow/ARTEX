@@ -12,13 +12,19 @@ function Switch({
   size = "default",
   id,
   "aria-describedby": ariaDescribedBy,
+  "aria-invalid": ariaInvalid,
   ...props
 }: React.ComponentProps<typeof SwitchPrimitive.Root> & {
   size?: "sm" | "default"
 }) {
-  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+  const {
+    id: resolvedId,
+    "aria-describedby": resolvedDescribedBy,
+    "aria-invalid": resolvedInvalid,
+  } = useFieldControl({
     id,
     "aria-describedby": ariaDescribedBy,
+    "aria-invalid": ariaInvalid,
     "aria-label": props["aria-label"],
     "aria-labelledby": props["aria-labelledby"],
   })
@@ -37,6 +43,7 @@ function Switch({
     <SwitchPrimitive.Root
       id={resolvedId}
       aria-describedby={resolvedDescribedBy}
+      aria-invalid={resolvedInvalid}
       data-slot="switch"
       data-size={size}
       className={cn(

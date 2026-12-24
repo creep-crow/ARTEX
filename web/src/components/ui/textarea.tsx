@@ -10,11 +10,17 @@ function Textarea({
   className,
   id,
   "aria-describedby": ariaDescribedBy,
+  "aria-invalid": ariaInvalid,
   ...props
 }: React.ComponentProps<"textarea">) {
-  const { id: resolvedId, "aria-describedby": resolvedDescribedBy } = useFieldControl({
+  const {
+    id: resolvedId,
+    "aria-describedby": resolvedDescribedBy,
+    "aria-invalid": resolvedInvalid,
+  } = useFieldControl({
     id,
     "aria-describedby": ariaDescribedBy,
+    "aria-invalid": ariaInvalid,
     "aria-label": props["aria-label"],
     "aria-labelledby": props["aria-labelledby"],
   })
@@ -33,6 +39,7 @@ function Textarea({
     <textarea
       id={resolvedId}
       aria-describedby={resolvedDescribedBy}
+      aria-invalid={resolvedInvalid}
       data-slot="textarea"
       className={cn(
         // field-sizing-content auto-grows the textarea to its content; cap the

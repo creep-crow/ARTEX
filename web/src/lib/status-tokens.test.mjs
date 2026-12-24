@@ -13,7 +13,7 @@ const PRESETS_DIR = path.join(WEB_ROOT, "src/styles/presets");
 const BADGE_TSX = path.join(WEB_ROOT, "src/components/ui/badge.tsx");
 
 const BANNED_LOW_CONTRAST_TEXT_RE =
-  /(?<![:\w-])(?:text-(?:amber-500|emerald-500|emerald-600|blue-500|red-500|neutral-400)|dark:text-neutral-500)(?![/\w-])/g;
+  /(?<![:\w-])(?:text-(?:amber-500|emerald-500|emerald-600|blue-500|red-500|red-600|rose-600|green-600|sky-600|neutral-400)|dark:text-neutral-500|(?:before:)?text-muted-foreground\/\d+)(?![/\w-])/g;
 
 const DECORATIVE_ICON_TAG_RE = /<(?:[A-Z][A-Za-z0-9]*Icon|svg|path|circle|rect|line|polyline|polygon|Background)\b/g;
 
@@ -160,14 +160,15 @@ test("semantic status tokens and theme presets meet WCAG 2.2 SC 1.4.3 (4.5:1) in
       }),
   ];
 
-  const statuses = ["destructive", "success", "warning", "info"];
+  const statuses = ["critical", "destructive", "success", "warning", "info"];
+  const surfaces = ["--background", "--card", "--muted", "--accent", "--sidebar"];
   for (const preset of presets) {
     for (const [mode, vars] of [
       ["light", preset.light],
       ["dark", preset.dark],
     ]) {
       const label = `${preset.name} (${mode})`;
-      for (const surface of ["--background", "--card", "--muted"]) {
+      for (const surface of surfaces) {
         const mutedContrast = contrastRatio(vars["--muted-foreground"], vars[surface]);
         assert.ok(
           mutedContrast >= 4.5,
@@ -194,7 +195,7 @@ test("semantic status tokens and theme presets meet WCAG 2.2 SC 1.4.3 (4.5:1) in
           `${label}: --status-${status}-foreground on --status-${status} contrast ${badgeContrast.toFixed(2)}:1 < 4.5:1`,
         );
 
-        for (const surface of ["--background", "--card", "--muted"]) {
+        for (const surface of surfaces) {
           const textContrast = contrastRatio(fg, vars[surface]);
           assert.ok(
             textContrast >= 4.5,
@@ -225,6 +226,7 @@ test("badge.tsx exposes destructive, success, warning, and info semantic variant
 
 test("status.ts exports semantic status text helpers backed by WCAG-compliant tokens", () => {
   assert.deepEqual(statusTextClasses, {
+    critical: "text-status-critical-foreground",
     destructive: "text-status-destructive-foreground",
     success: "text-status-success-foreground",
     warning: "text-status-warning-foreground",
@@ -232,6 +234,7 @@ test("status.ts exports semantic status text helpers backed by WCAG-compliant to
     muted: "text-muted-foreground",
   });
 
+  assert.equal(statusTextTone("critical"), "text-status-critical-foreground");
   assert.equal(statusTextTone("destructive"), "text-status-destructive-foreground");
   assert.equal(statusTextTone("success"), "text-status-success-foreground");
   assert.equal(statusTextTone("warning"), "text-status-warning-foreground");
@@ -257,6 +260,12 @@ test("static contrast guardrail flags raw low-contrast text utilities and ignore
     '<span className="text-[10px] text-neutral-400 dark:text-neutral-500">#42</span>',
     'const tone = "text-emerald-600";',
     'const helper = () => "text-blue-500";',
+    '<span className="text-rose-600">3</span>',
+    '<span className="text-green-600">new</span>',
+    '<span className="text-red-600">- 删除</span>',
+    '<span className="text-sky-600 dark:text-sky-400">Bash</span>',
+    '<span className="text-muted-foreground/75">12</span>',
+    '<div className="before:text-muted-foreground/60">code</div>',
   ].join("\n");
   const failing = findLowContrastTextViolations(failingFixture, "fixture.tsx");
   assert.deepEqual(
@@ -268,14 +277,23 @@ test("static contrast guardrail flags raw low-contrast text utilities and ignore
       "dark:text-neutral-500",
       "text-emerald-600",
       "text-blue-500",
+      "text-rose-600",
+      "text-green-600",
+      "text-red-600",
+      "text-sky-600",
+      "text-muted-foreground/75",
+      "before:text-muted-foreground/60",
     ],
   );
 
   const allowedFixture = [
     '<AlertTriangleIcon className="size-4 text-amber-500" />',
     '<ShieldCheckIcon\n  aria-hidden="true"\n  className="size-4 text-emerald-500"\n/>',
+    '<CheckIcon className="size-3.5 text-green-600" />',
+    '<LockIcon className="h-7 w-7 text-muted-foreground/40" />',
     '<Background className="text-neutral-400/50 dark:text-neutral-700/60" />',
     '<div className="text-neutral-500 dark:text-neutral-400">Readable</div>',
+    '<span className="text-muted-foreground">Opaque muted text</span>',
     "// text-red-500 in a comment is ignored",
   ].join("\n");
   assert.deepEqual(findLowContrastTextViolations(allowedFixture, "allowed.tsx"), []);

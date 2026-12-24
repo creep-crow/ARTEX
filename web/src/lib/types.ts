@@ -1375,18 +1375,6 @@ export interface AuthSessionResponse {
   user: UserAccount;
 }
 
-export interface GovernanceAuditEntry {
-  id: number;
-  actor_id: string;
-  actor_email: string;
-  actor_role: UserRole;
-  action: string;
-  resource_type: string;
-  resource_id: string;
-  detail: Record<string, unknown>;
-  created_at: string;
-}
-
 export interface PromptVersion {
   version: number;
   ts: string;

@@ -497,7 +497,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   )}
                   <span className="text-muted-foreground truncate flex-1">{ver.note}</span>
                   {ver.ts && (
-                    <span className="text-muted-foreground/60 shrink-0 tabular-nums">
+                    <span className="text-muted-foreground shrink-0 tabular-nums">
                       {new Date(ver.ts).toLocaleDateString("zh-CN", {
                         month: "2-digit",
                         day: "2-digit",
@@ -554,9 +554,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 <DialogDescription>
                   {viewVer?.note || "（无备注）"}
                   {viewVer?.ts && (
-                    <span className="ml-2 text-muted-foreground/60">
-                      {new Date(viewVer.ts).toLocaleString("zh-CN")}
-                    </span>
+                    <span className="ml-2 text-muted-foreground">{new Date(viewVer.ts).toLocaleString("zh-CN")}</span>
                   )}
                 </DialogDescription>
               </DialogHeader>
@@ -608,8 +606,10 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 </DialogTitle>
                 <DialogDescription>
                   <span className="inline-flex items-center gap-3 text-xs">
-                    <span className="rounded bg-red-500/15 px-1.5 py-0.5 text-red-600 dark:text-red-400">- 删除</span>
-                    <span className="rounded bg-green-500/15 px-1.5 py-0.5 text-green-600 dark:text-green-400">
+                    <span className="rounded bg-status-destructive px-1.5 py-0.5 text-status-destructive-foreground">
+                      - 删除
+                    </span>
+                    <span className="rounded bg-status-success px-1.5 py-0.5 text-status-success-foreground">
                       + 新增
                     </span>
                   </span>
