@@ -173,8 +173,8 @@ export function buildTrafficPageUrl(
   opts?: { tab?: string; hash?: string },
 ): string {
   const params = new URLSearchParams(serializeTrafficFiltersToSearch(filters, presetId));
-  if (opts?.tab === "rules") {
-    params.set("tab", "rules");
+  if (opts?.tab === "rules" || opts?.tab === "repeater") {
+    params.set("tab", opts.tab);
   }
   const qs = params.toString();
   const hash = opts?.hash ?? "";

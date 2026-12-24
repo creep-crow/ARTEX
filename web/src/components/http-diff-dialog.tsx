@@ -27,6 +27,7 @@ import { redactRawHttpPacket } from "@/lib/traffic-utils";
 import type {
   FindingTrafficBinding,
   FindingTrafficDetail,
+  RepeaterHistoryEntry,
   TrafficDetail,
   TrafficEvidenceRole,
   TrafficExchange,
@@ -74,6 +75,13 @@ export type HttpDiffDialogProps =
       contextTask?: string;
       bindings: FindingTrafficBinding[];
       onClose: () => void;
+    }
+  | {
+      mode: "repeater";
+      open: boolean;
+      entries: RepeaterHistoryEntry[];
+      initialPair?: [number, number];
+      onClose: () => void;
     };
 
 function extractPath(rawUrl: string): string {
@@ -120,6 +128,18 @@ function summarizeBinding(binding: FindingTrafficBinding): SideSummary {
     status: binding.snapshot.status,
     respLen: binding.snapshot.resp_len,
     roleLabel: ROLE_LABELS[binding.role],
+  };
+}
+
+function summarizeRepeaterEntry(entry: RepeaterHistoryEntry): SideSummary {
+  return {
+    id: String(entry.id),
+    method: entry.method,
+    url: entry.url,
+    path: extractPath(entry.url),
+    status: entry.status,
+    respLen: entry.resp_bytes,
+    roleLabel: `#${entry.seq}`,
   };
 }
 
@@ -382,10 +402,18 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
   const [copied, setCopied] = React.useState(false);
   const [swappedTraffic, setSwappedTraffic] = React.useState(false);
 
-  // Finding mode selected binding IDs (Side A / Side B)
+  // Finding / Repeater mode selected IDs (Side A / Side B)
   const defaultBindingPair = React.useMemo(() => {
     if (props.mode !== "finding") return null;
     return selectDefaultFindingBindings(props.bindings);
+  }, [props]);
+
+  const defaultRepeaterPair = React.useMemo<[string, string] | null>(() => {
+    if (props.mode !== "repeater" || props.entries.length < 2) return null;
+    if (props.initialPair) {
+      return [String(props.initialPair[0]), String(props.initialPair[1])];
+    }
+    return [String(props.entries[1].id), String(props.entries[0].id)];
   }, [props]);
 
   const [findingSideA, setFindingSideA] = React.useState<string>("");
@@ -405,8 +433,11 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
     if (props.mode === "finding" && defaultBindingPair) {
       setFindingSideA(defaultBindingPair[0]);
       setFindingSideB(defaultBindingPair[1]);
+    } else if (props.mode === "repeater" && defaultRepeaterPair) {
+      setFindingSideA(defaultRepeaterPair[0]);
+      setFindingSideB(defaultRepeaterPair[1]);
     }
-  }, [open, props.mode, defaultBindingPair]);
+  }, [open, props.mode, defaultBindingPair, defaultRepeaterPair]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -419,27 +450,48 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
       ? swappedTraffic
         ? props.exchanges[1].id
         : props.exchanges[0].id
-      : findingSideA || defaultBindingPair?.[0] || "";
+      : props.mode === "repeater"
+        ? findingSideA || defaultRepeaterPair?.[0] || ""
+        : findingSideA || defaultBindingPair?.[0] || "";
 
   const activeIdB =
     props.mode === "traffic"
       ? swappedTraffic
         ? props.exchanges[0].id
         : props.exchanges[1].id
-      : findingSideB || defaultBindingPair?.[1] || "";
+      : props.mode === "repeater"
+        ? findingSideB || defaultRepeaterPair?.[1] || ""
+        : findingSideB || defaultBindingPair?.[1] || "";
 
   const cacheKeyPrefix =
-    props.mode === "traffic" ? "traffic:" : `finding:${props.findingId}:${props.contextTask ?? ""}:`;
+    props.mode === "traffic"
+      ? "traffic:"
+      : props.mode === "repeater"
+        ? "repeater:"
+        : `finding:${props.findingId}:${props.contextTask ?? ""}:`;
   const keyA = activeIdA ? `${cacheKeyPrefix}${activeIdA}` : "";
   const keyB = activeIdB ? `${cacheKeyPrefix}${activeIdB}` : "";
 
-  const packetA = keyA ? packetCache[keyA] : undefined;
-  const packetB = keyB ? packetCache[keyB] : undefined;
+  const packetA = React.useMemo<NormalizedPacketSide | undefined>(() => {
+    if (props.mode === "repeater") {
+      const entry = props.entries.find((e) => String(e.id) === activeIdA);
+      return entry ? { reqRaw: entry.raw_request, respRaw: entry.raw_response } : undefined;
+    }
+    return keyA ? packetCache[keyA] : undefined;
+  }, [props, activeIdA, keyA, packetCache]);
+
+  const packetB = React.useMemo<NormalizedPacketSide | undefined>(() => {
+    if (props.mode === "repeater") {
+      const entry = props.entries.find((e) => String(e.id) === activeIdB);
+      return entry ? { reqRaw: entry.raw_request, respRaw: entry.raw_response } : undefined;
+    }
+    return keyB ? packetCache[keyB] : undefined;
+  }, [props, activeIdB, keyB, packetCache]);
 
   // Fetch missing side(s) using existing endpoints (api.trafficExchange / api.findingTrafficDetail).
   // biome-ignore lint/correctness/useExhaustiveDependencies: retryToken intentionally re-triggers failed fetches.
   React.useEffect(() => {
-    if (!open || !activeIdA || !activeIdB) return;
+    if (!open || props.mode === "repeater" || !activeIdA || !activeIdB) return;
     const missingA = !packetCache[keyA];
     const missingB = !packetCache[keyB];
     if (!missingA && !missingB) return;
@@ -454,8 +506,11 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
         const detail = await api.trafficExchange(id);
         return normalizeTrafficDetail(detail, exchange);
       }
-      const detail = await api.findingTrafficDetail(props.findingId, id, props.contextTask);
-      return normalizeFindingDetail(detail);
+      if (props.mode === "finding") {
+        const detail = await api.findingTrafficDetail(props.findingId, id, props.contextTask);
+        return normalizeFindingDetail(detail);
+      }
+      return { reqRaw: "", respRaw: "" };
     };
 
     const tasks: Array<Promise<[string, NormalizedPacketSide]>> = [];
@@ -487,6 +542,10 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
     if (props.mode === "traffic") {
       return summarizeExchange(swappedTraffic ? props.exchanges[1] : props.exchanges[0]);
     }
+    if (props.mode === "repeater") {
+      const entry = props.entries.find((e) => String(e.id) === activeIdA);
+      return entry ? summarizeRepeaterEntry(entry) : null;
+    }
     const binding = props.bindings.find((b) => b.id === activeIdA);
     return binding ? summarizeBinding(binding) : null;
   }, [props, swappedTraffic, activeIdA]);
@@ -494,6 +553,10 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
   const summaryB = React.useMemo<SideSummary | null>(() => {
     if (props.mode === "traffic") {
       return summarizeExchange(swappedTraffic ? props.exchanges[0] : props.exchanges[1]);
+    }
+    if (props.mode === "repeater") {
+      const entry = props.entries.find((e) => String(e.id) === activeIdB);
+      return entry ? summarizeRepeaterEntry(entry) : null;
     }
     const binding = props.bindings.find((b) => b.id === activeIdB);
     return binding ? summarizeBinding(binding) : null;
@@ -635,6 +698,25 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
                 </SelectContent>
               </Select>
             </div>
+          ) : props.mode === "repeater" ? (
+            <div className="min-w-0 flex-1">
+              <Select value={activeIdA} onValueChange={setFindingSideA}>
+                <SelectTrigger
+                  aria-label="选择 A 侧重放记录"
+                  className="h-8 w-full bg-background font-mono text-xs tabular-nums"
+                  data-testid="diff-side-a-select"
+                >
+                  <SelectValue placeholder="选择 A 侧重放记录" />
+                </SelectTrigger>
+                <SelectContent>
+                  {props.entries.map((entry) => (
+                    <SelectItem key={entry.id} value={String(entry.id)} className="font-mono text-xs">
+                      {formatSideCaption("A", summarizeRepeaterEntry(entry))}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           ) : (
             <div
               className="min-w-0 flex-1 truncate rounded-md border bg-background px-3 py-1.5 font-mono text-xs text-foreground tabular-nums"
@@ -671,6 +753,25 @@ export function HttpDiffDialog(props: HttpDiffDialogProps) {
                   {props.bindings.map((b, idx) => (
                     <SelectItem key={b.id} value={b.id} className="font-mono text-xs">
                       {idx + 1}. {formatSideCaption("B", summarizeBinding(b))}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : props.mode === "repeater" ? (
+            <div className="min-w-0 flex-1">
+              <Select value={activeIdB} onValueChange={setFindingSideB}>
+                <SelectTrigger
+                  aria-label="选择 B 侧重放记录"
+                  className="h-8 w-full bg-background font-mono text-xs tabular-nums"
+                  data-testid="diff-side-b-select"
+                >
+                  <SelectValue placeholder="选择 B 侧重放记录" />
+                </SelectTrigger>
+                <SelectContent>
+                  {props.entries.map((entry) => (
+                    <SelectItem key={entry.id} value={String(entry.id)} className="font-mono text-xs">
+                      {formatSideCaption("B", summarizeRepeaterEntry(entry))}
                     </SelectItem>
                   ))}
                 </SelectContent>

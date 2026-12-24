@@ -25,6 +25,7 @@ export interface TrafficPermissions {
   canDeleteTraffic: boolean;
   canDeleteAllTraffic: boolean;
   canWritePresets: boolean;
+  canUseRepeater: boolean;
   showPermissionNotice: boolean;
 }
 
@@ -34,12 +35,14 @@ export function resolveTrafficPermissions(user: CapabilitySubject, loading: bool
   const canDeleteTraffic = canWhenReady(user, loading, "traffic.delete");
   const canDeleteAllTraffic = canWhenReady(user, loading, "traffic.delete_all");
   const canWritePresets = canWhenReady(user, loading, "traffic.presets.write");
+  const canUseRepeater = canWhenReady(user, loading, "traffic.repeater.write");
   return {
     canManageRewriteRules,
     canWriteSettings,
     canDeleteTraffic,
     canDeleteAllTraffic,
     canWritePresets,
+    canUseRepeater,
     showPermissionNotice: !loading && (!canDeleteTraffic || !canDeleteAllTraffic),
   };
 }

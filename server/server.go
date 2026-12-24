@@ -850,6 +850,17 @@ func (s *Server) buildAPIRouter() *rbacRouter {
 	rr.Handle("POST /api/traffic/presets", rolesOperatorAdmin, s.pgCreateTrafficPreset)
 	rr.Handle("PATCH /api/traffic/presets/{id}", rolesOperatorAdmin, s.pgUpdateTrafficPreset)
 	rr.Handle("DELETE /api/traffic/presets/{id}", rolesOperatorAdmin, s.pgDeleteTrafficPreset)
+	// 流量重放器（全角色可读，运维与管理员可写与发送）
+	rr.Handle("GET /api/traffic/repeater/tabs", rolesAll, s.listRepeaterTabs)
+	rr.Handle("POST /api/traffic/repeater/tabs", rolesOperatorAdmin, s.createRepeaterTab)
+	rr.Handle("PATCH /api/traffic/repeater/tabs/{id}", rolesOperatorAdmin, s.updateRepeaterTab)
+	rr.Handle("DELETE /api/traffic/repeater/tabs/{id}", rolesOperatorAdmin, s.deleteRepeaterTab)
+	rr.Handle("POST /api/traffic/repeater/tabs/{id}/duplicate", rolesOperatorAdmin, s.duplicateRepeaterTab)
+	rr.Handle("GET /api/traffic/repeater/tabs/{id}/history", rolesAll, s.listRepeaterHistory)
+	rr.Handle("POST /api/traffic/repeater/tabs/{id}/send", rolesOperatorAdmin, s.sendRepeaterTab)
+	rr.Handle("POST /api/traffic/repeater/from-traffic", rolesOperatorAdmin, s.createRepeaterTabFromTraffic)
+	rr.Handle("POST /api/traffic/repeater/from-evidence", rolesOperatorAdmin, s.createRepeaterTabFromEvidence)
+	rr.Handle("POST /api/traffic/repeater/history/{id}/bind-finding", rolesOperatorAdmin, s.bindRepeaterHistoryToFinding)
 	// 全局代理 Match & Replace 规则 — 全局代理改写策略写入、显式查看敏感值与删除仅限管理员
 	rr.Handle("GET /api/traffic/rewrite-rules", rolesAll, s.trafficListRewriteRules)
 	rr.Handle("POST /api/traffic/rewrite-rules", rolesAdminOnly, s.trafficCreateRewriteRule)

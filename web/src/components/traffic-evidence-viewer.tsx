@@ -2,6 +2,9 @@
 
 import * as React from "react";
 
+import { useRouter } from "next/navigation";
+
+import { Repeat2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
@@ -10,7 +13,9 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { hasCapability } from "@/lib/auth";
 import type { FindingTrafficDetail, TrafficDetail } from "@/lib/types";
 
 export function TrafficEvidenceViewer({
@@ -24,9 +29,13 @@ export function TrafficEvidenceViewer({
   contextTask?: string;
   onClose: () => void;
 }) {
+  const router = useRouter();
+  const currentUser = useCurrentUser();
+  const canUseRepeater = !currentUser.loading && hasCapability(currentUser, "traffic.repeater.write");
   const [detail, setDetail] = React.useState<FindingTrafficDetail | null>(null);
   const [error, setError] = React.useState("");
   const [busy, setBusy] = React.useState(false);
+  const [sendingRepeater, setSendingRepeater] = React.useState(false);
   React.useEffect(() => {
     if (!bindingId) return;
     let active = true;
@@ -62,6 +71,21 @@ export function TrafficEvidenceViewer({
     }
   }
 
+  async function handleSendToRepeater() {
+    if (!detail || !bindingId || !canUseRepeater || sendingRepeater) return;
+    setSendingRepeater(true);
+    try {
+      const res = await api.createTrafficRepeaterFromEvidence(findingId, detail.binding.id);
+      toast.success(`已发送到重放器：${res.tab.name}`);
+      onClose();
+      router.push(`/function/traffic?tab=repeater&repeater_tab=${res.tab.id}`);
+    } catch (e) {
+      toast.error(`发送到重放器失败：${(e as Error).message}`);
+    } finally {
+      setSendingRepeater(false);
+    }
+  }
+
   return (
     <Dialog
       open={bindingId !== null}
@@ -71,7 +95,21 @@ export function TrafficEvidenceViewer({
     >
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader>
-          <DialogTitle>流量证据 #{bindingId}</DialogTitle>
+          <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
+            <DialogTitle>流量证据 #{bindingId}</DialogTitle>
+            {detail && canUseRepeater ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={sendingRepeater}
+                onClick={() => void handleSendToRepeater()}
+                data-testid="evidence-viewer-send-repeater-btn"
+              >
+                <Repeat2Icon data-icon="inline-start" />
+                {sendingRepeater ? "发送中…" : "发送到重放器"}
+              </Button>
+            ) : null}
+          </div>
           <DialogDescription className="break-all">
             {detail?.binding.snapshot.url ?? "查看绑定时保存的请求与响应"}
           </DialogDescription>
