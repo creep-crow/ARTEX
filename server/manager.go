@@ -1838,14 +1838,14 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, taskDir)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 
 	transcriptDir := filepath.Join(dataDir, "transcripts")
 	entries, err := os.ReadDir(transcriptDir)
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 		entries = nil
@@ -1905,7 +1905,7 @@ func (s *taskFileDeleteStage) rollback() error {
 		if _, err := os.Lstat(move.source); err == nil {
 			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.source, err))
 			continue
 		}

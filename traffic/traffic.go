@@ -1079,7 +1079,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
-	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+	if _, err := os.Stat(blobPath); errors.Is(err, os.ErrNotExist) {
 		if err := writeBlobFile(blobDir, blobPath, body); err != nil {
 			log.Printf("[traffic] 写 blob %s 失败：%v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
@@ -2049,7 +2049,7 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 		}
 		seen[source] = struct{}{}
 		if _, err := os.Lstat(source); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return stageDir, moves, fmt.Errorf("检查历史流量目录 %s: %w", source, err)
@@ -2119,7 +2119,7 @@ func restoreTrees(stageDir string, moves []stagedTrafficPath) error {
 		if _, err := os.Lstat(move.source); err == nil {
 			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("inspect restore destination %s: %w", move.source, err))
 			continue
 		}
@@ -2274,7 +2274,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
 	entries, err := os.ReadDir(parent)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -2288,7 +2288,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		stageDir := filepath.Join(parent, entry.Name())
 		raw, err := os.ReadFile(filepath.Join(stageDir, hostDeleteStageJournalName))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			// Older versions did not persist enough information for lossless
 			// recovery. Keep the directory for manual inspection.
 			continue
@@ -2315,7 +2315,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 			}
 			if _, err := os.Lstat(move.Staged); err == nil {
 				moves = append(moves, stagedTrafficPath{source: move.Source, staged: move.Staged})
-			} else if !os.IsNotExist(err) {
+			} else if !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 				moves = nil
 				break

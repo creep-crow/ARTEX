@@ -305,7 +305,7 @@ func TestEvidenceGCGraceAndActiveRestore(t *testing.T) {
 	if err = s.Collect(ctx, now.Add(25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = os.Stat(path); !os.IsNotExist(err) {
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("orphan was not collected", err)
 	}
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)

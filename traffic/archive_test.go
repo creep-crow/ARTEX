@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,7 +132,7 @@ func TestRecoverArchiveHostDeleteStageCompletesAfterPostgresCommit(t *testing.T)
 	if err := tr.RecoverHostDeleteStages(func(id, taskID int64) (bool, error) { return id == 18 && taskID == 43, nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("committed legacy traffic tree remains: %v", err)
 	}
 	var count int

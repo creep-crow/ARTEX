@@ -1683,7 +1683,7 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dirPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(dirPath); os.IsNotExist(err) {
+	if _, err := os.Stat(dirPath); errors.Is(err, os.ErrNotExist) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
@@ -1710,7 +1710,7 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		writeErr(w, 404, "file not found")
 		return
 	}
@@ -1740,7 +1740,7 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+	if _, err := os.Stat(skillPath); errors.Is(err, os.ErrNotExist) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
@@ -1776,7 +1776,7 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+	if _, err := os.Stat(skillPath); errors.Is(err, os.ErrNotExist) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
@@ -1799,7 +1799,7 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+	if _, err := os.Stat(fullPath); errors.Is(err, os.ErrNotExist) {
 		writeErr(w, 404, "not found")
 		return
 	}

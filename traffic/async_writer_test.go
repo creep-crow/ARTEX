@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -450,7 +451,7 @@ VALUES('legacy-2', 'GET /blob HTTP/1.1', X'', NULL, 'HTTP 200', ?, ?)`, legacyBl
 	if _, err := os.Stat(tmpPath); err != nil {
 		t.Fatalf("gcBlobs removed in-flight .tmp-* file: %v", err)
 	}
-	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(orphanPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("gcBlobs did not remove unreferenced orphan blob (err=%v)", err)
 	}
 }

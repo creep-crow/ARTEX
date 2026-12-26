@@ -98,7 +98,7 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 		// Refresh the grace period for a restored but not-yet-committed body.
 		now := time.Now()
 		return hash, os.Chtimes(path, now, now)
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -393,7 +393,7 @@ func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest strin
 					return err
 				}
 				out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-				if os.IsExist(err) {
+				if errors.Is(err, os.ErrExist) {
 					return verifyFile(target, hash, length)
 				}
 				if err != nil {
@@ -478,7 +478,7 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		}
 		for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
 			err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-				if os.IsNotExist(err) {
+				if errors.Is(err, os.ErrNotExist) {
 					return nil
 				}
 				if err != nil {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -87,11 +88,11 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`) ORDER BY e.ts,e.id`, args.
 			}
 			if !hasBody && strings.TrimSpace(legacyPath) != "" {
 				req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-				if readErr != nil && !os.IsNotExist(readErr) {
+				if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 					return readErr
 				}
 				resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-				if readErr != nil && !os.IsNotExist(readErr) {
+				if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
 					return readErr
 				}
 				item.ReqHead, item.RespHead = string(req), string(resp)
@@ -143,7 +144,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		return 0, nil
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "traffic.json"))
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
@@ -172,7 +173,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		}
 		blobDir := filepath.Join(t.dir, "_blobs", "sha256", hash[:2])
 		destination := filepath.Join(blobDir, hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
+		if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
 			if err := os.MkdirAll(blobDir, 0o755); err != nil {
 				return 0, err
 			}
@@ -189,7 +190,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	for _, hash := range snapshot.Blobs {
 		blobDir := filepath.Join(t.dir, "_blobs", "sha256", hash[:2])
 		destination := filepath.Join(blobDir, hash+".bin")
-		if _, err := os.Stat(destination); os.IsNotExist(err) {
+		if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
 			data, err := os.ReadFile(filepath.Join(dir, "blobs", hash+".bin"))
 			if err != nil {
 				return 0, err

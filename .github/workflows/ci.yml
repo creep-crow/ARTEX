@@ -53,6 +53,9 @@ jobs:
             exit 1
           fi
 
+      - name: Check for legacy os.Is* error helpers
+        run: go run ./scripts/check-legacy-os-errors .
+
       - name: Vet Go packages
         run: go vet ./...
 

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -162,7 +163,7 @@ func TestMigrateLegacyJWTKeyLegacyUpgrade(t *testing.T) {
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("migrated key mode = %04o, want 0600", info.Mode().Perm())
 	}
-	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected legacy key %s to be removed from workspace, stat err=%v", legacyPath, err)
 	}
 	assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
@@ -209,7 +210,7 @@ func TestMigrateLegacyJWTKeyTargetExists(t *testing.T) {
 		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 			t.Fatalf("quarantined key mode = %04o, want 0600", info.Mode().Perm())
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy key %s to be removed from workspace, stat err=%v", legacyPath, err)
 		}
 		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
@@ -230,7 +231,7 @@ func TestMigrateLegacyJWTKeyTargetExists(t *testing.T) {
 		if string(gotSecond) != secondWorkspaceKey {
 			t.Fatalf("second quarantined key = %q, want %q", string(gotSecond), secondWorkspaceKey)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected second legacy key %s to be removed from workspace", legacyPath)
 		}
 		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
@@ -256,7 +257,7 @@ func TestMigrateLegacyJWTKeyTargetExists(t *testing.T) {
 		if string(gotTarget) != existingKey {
 			t.Fatalf("existing target key modified: got %q, want %q", string(gotTarget), existingKey)
 		}
-		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not create quarantine file when workspace has no legacy key")
 		}
 		assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
@@ -271,10 +272,10 @@ func TestMigrateLegacyJWTKeyFreshInstall(t *testing.T) {
 		t.Fatalf("MigrateLegacyJWTKey() error = %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fresh install must not generate %s", filepath.Join(keyDir, legacyJWTKeyFilename))
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dataDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("fresh install must not create %s", filepath.Join(dataDir, legacyJWTKeyFilename))
 	}
 	assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDir)
@@ -299,7 +300,7 @@ func TestMigrateLegacyJWTKeyFailsClosed(t *testing.T) {
 		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
 			t.Fatalf("expected error when legacy %s is unreadable, got nil", legacyPath)
 		}
-		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not create target key when legacy key is unreadable")
 		}
 	})
@@ -322,7 +323,7 @@ func TestMigrateLegacyJWTKeyFailsClosed(t *testing.T) {
 		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
 			t.Fatalf("expected error for symlink %s, got nil", legacyPath)
 		}
-		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not copy symlink target into keyDir")
 		}
 	})
@@ -345,7 +346,7 @@ func TestMigrateLegacyJWTKeyFailsClosed(t *testing.T) {
 		if err := MigrateLegacyJWTKey(keyDir, dataDir); err == nil {
 			t.Fatalf("expected error when legacy %s cannot be removed from read-only dataDir", legacyPath)
 		}
-		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected target copy %s to be rolled back when removing legacy file fails", filepath.Join(keyDir, legacyJWTKeyFilename))
 		}
 	})
@@ -363,7 +364,7 @@ func TestMigrateLegacyJWTKeyRejectsExposedTargetDirs(t *testing.T) {
 		if string(got) != origKey {
 			t.Fatalf("source legacy key modified: got %q, want %q", string(got), origKey)
 		}
-		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(keyDir, legacyJWTKeyFilename+".legacy")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not create quarantine file in exposed target dir %s", keyDir)
 		}
 	}
@@ -398,7 +399,7 @@ func TestMigrateLegacyJWTKeyRejectsExposedTargetDirs(t *testing.T) {
 			t.Fatalf("expected error when keyDir (%s) is nested inside dataDir (%s), got nil", nestedKeyDir, dataDir)
 		}
 		assertPreserved(t, legacyPath, nestedKeyDir)
-		if _, err := os.Stat(filepath.Join(nestedKeyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(nestedKeyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not write migrated key into nested workspace dir %s", nestedKeyDir)
 		}
 	})
@@ -467,7 +468,7 @@ func TestMigrateLegacyJWTKeyRejectsExposedTargetDirs(t *testing.T) {
 			t.Fatalf("expected error when keyDir symlink (%s -> %s) resolves inside dataDir, got nil", keyDirLink, nested)
 		}
 		assertPreserved(t, legacyPath, nested)
-		if _, err := os.Stat(filepath.Join(nested, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(nested, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not write migrated key into symlinked nested workspace dir %s", nested)
 		}
 	})
@@ -518,7 +519,7 @@ func TestMigrateLegacyJWTKeyRejectsExposedTargetDirs(t *testing.T) {
 			t.Fatalf("expected error when dataDir symlink (%s -> %s) contains keyDir (%s), got nil", dataDirLink, realDataDir, nestedKeyDir)
 		}
 		assertPreserved(t, legacyPath, nestedKeyDir)
-		if _, err := os.Stat(filepath.Join(nestedKeyDir, legacyJWTKeyFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(nestedKeyDir, legacyJWTKeyFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("must not write migrated key into nested keyDir %s under symlinked workspace", nestedKeyDir)
 		}
 	})
@@ -556,7 +557,7 @@ func TestMigrateLegacyJWTKeySymlinkedIsolatedDirs(t *testing.T) {
 	if string(got) != origKey {
 		t.Fatalf("migrated key = %q, want %q", string(got), origKey)
 	}
-	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected legacy key %s to be removed from real workspace, stat err=%v", legacyPath, err)
 	}
 	assertWorkspaceDoesNotExposeLegacyJWTKey(t, dataDirLink)
@@ -585,7 +586,7 @@ func TestMigrateLegacyJWTKeyEmptyDataDirUsesActualWorkspace(t *testing.T) {
 		if string(got) != origKey {
 			t.Fatalf("migrated key = %q, want %q", string(got), origKey)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy key %s to be removed from CWD workspace, stat err=%v", legacyPath, err)
 		}
 		assertWorkspaceDoesNotExposeLegacyJWTKey(t, workDir)
@@ -613,7 +614,7 @@ func TestMigrateLegacyJWTKeyEmptyDataDirUsesActualWorkspace(t *testing.T) {
 		if string(got) != origKey {
 			t.Fatalf("migrated key = %q, want %q", string(got), origKey)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy key %s to be removed from CWD workspace, stat err=%v", legacyPath, err)
 		}
 		assertWorkspaceDoesNotExposeLegacyJWTKey(t, workDir)
