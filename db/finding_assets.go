@@ -1,8 +1,9 @@
 package db
 
 import (
+	"cmp"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -580,15 +581,17 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 // sortFindingAssetNodes 排序:发现多的在前,同数按标签;「未关联资产」恒在最后。
 // 前端按数组顺序挂子节点,所以只要同一父节点下的相对顺序正确即可。
 func sortFindingAssetNodes(nodes []FindingAssetNode) {
-	sort.SliceStable(nodes, func(i, j int) bool {
-		a, b := nodes[i], nodes[j]
+	slices.SortStableFunc(nodes, func(a, b FindingAssetNode) int {
 		if (a.Kind == "none") != (b.Kind == "none") {
-			return b.Kind == "none"
+			if b.Kind == "none" {
+				return -1
+			}
+			return 1
 		}
-		if a.Total != b.Total {
-			return a.Total > b.Total
-		}
-		return a.Label < b.Label
+		return cmp.Or(
+			cmp.Compare(b.Total, a.Total),
+			cmp.Compare(a.Label, b.Label),
+		)
 	})
 }
 

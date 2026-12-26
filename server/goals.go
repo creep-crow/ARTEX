@@ -1,10 +1,11 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -293,26 +294,26 @@ func (s *Server) reconcileConcurrency() {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
-	sort.SliceStable(queued, func(i, j int) bool {
-		left, right := queued[i].lifecycle.QueuedAt, queued[j].lifecycle.QueuedAt
+	slices.SortStableFunc(queued, func(a, b queuedTask) int {
+		left, right := a.lifecycle.QueuedAt, b.lifecycle.QueuedAt
 		if left == 0 {
-			left = queued[i].task.CreatedAt * int64(1e9)
+			left = a.task.CreatedAt * int64(1e9)
 		}
 		if right == 0 {
-			right = queued[j].task.CreatedAt * int64(1e9)
+			right = b.task.CreatedAt * int64(1e9)
 		}
-		if left != right {
-			return left < right
+		if c := cmp.Compare(left, right); c != 0 {
+			return c
 		}
 		// Old rows may not have queued_at and task creation timestamps are only
 		// kept to second precision in memory. Task ids are monotonic, providing a
 		// deterministic oldest-first fallback for those ties.
-		leftID, leftErr := strconv.ParseInt(queued[i].task.ID, 10, 64)
-		rightID, rightErr := strconv.ParseInt(queued[j].task.ID, 10, 64)
+		leftID, leftErr := strconv.ParseInt(a.task.ID, 10, 64)
+		rightID, rightErr := strconv.ParseInt(b.task.ID, 10, 64)
 		if leftErr == nil && rightErr == nil {
-			return leftID < rightID
+			return cmp.Compare(leftID, rightID)
 		}
-		return queued[i].task.ID < queued[j].task.ID
+		return cmp.Compare(a.task.ID, b.task.ID)
 	})
 	slots := len(queued)
 	if enabled {

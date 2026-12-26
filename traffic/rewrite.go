@@ -2,12 +2,13 @@ package traffic
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"mime"
 	"net"
 	"net/http"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -265,14 +266,17 @@ func CompileRewriteRules(rules []RewriteRule) (*compiledRuleSet, error) {
 
 	// Deterministic priority order: lower priority runs first; at equal priority,
 	// global rules run before task-scoped rules so task rules can override globals.
-	sort.SliceStable(compiled, func(i, j int) bool {
-		if compiled[i].rule.Priority != compiled[j].rule.Priority {
-			return compiled[i].rule.Priority < compiled[j].rule.Priority
+	slices.SortStableFunc(compiled, func(a, b *compiledRewriteRule) int {
+		if c := cmp.Compare(a.rule.Priority, b.rule.Priority); c != 0 {
+			return c
 		}
-		if compiled[i].isTaskRule != compiled[j].isTaskRule {
-			return !compiled[i].isTaskRule
+		if a.isTaskRule != b.isTaskRule {
+			if !a.isTaskRule {
+				return -1
+			}
+			return 1
 		}
-		return compiled[i].rule.ID < compiled[j].rule.ID
+		return cmp.Compare(a.rule.ID, b.rule.ID)
 	})
 
 	set := &compiledRuleSet{}
@@ -401,7 +405,7 @@ func applyHeaderRule(h http.Header, c *compiledRewriteRule) {
 			for k := range h {
 				keys = append(keys, k)
 			}
-			sort.Strings(keys)
+			slices.Sort(keys)
 			for _, k := range keys {
 				vals := h[k]
 				changed := false

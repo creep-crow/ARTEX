@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -878,7 +878,7 @@ AND NOT EXISTS (
 	for host := range allHosts {
 		hosts = append(hosts, host)
 	}
-	sort.Strings(hosts)
+	slices.Sort(hosts)
 	return assetIDs, exclusiveIDs, hosts, exclusiveHosts, nil
 }
 

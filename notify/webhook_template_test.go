@@ -3,7 +3,7 @@ package notify
 import (
 	"context"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -46,7 +46,7 @@ func TestTemplateFuncsAreMinimal(t *testing.T) {
 	for name := range webhookTemplateFuncs {
 		got = append(got, name)
 	}
-	sort.Strings(got)
+	slices.Sort(got)
 	want := []string{"json", "jsons"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("模板函数集合变了：得到 %v，期望 %v。新增函数前请确认它不会扩大能力面"+

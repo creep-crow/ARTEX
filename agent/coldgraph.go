@@ -14,11 +14,11 @@ package agent
 // parent→child). "Downstream" therefore follows From→To.
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"slices"
-	"sort"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -174,7 +174,7 @@ func computeStampOps(structCold map[int64]bool, coldSince map[int64]*int64, roun
 			ops = append(ops, stampOp{ID: id, Set: false})
 		}
 	}
-	sort.Slice(ops, func(i, j int) bool { return ops[i].ID < ops[j].ID })
+	slices.SortFunc(ops, func(a, b stampOp) int { return cmp.Compare(a.ID, b.ID) })
 	return ops
 }
 
@@ -274,7 +274,7 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		blocks = append(blocks, block{Members: ids, Anchors: anchors})
 	}
 	// Deterministic order: by smallest member id.
-	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Members[0] < blocks[j].Members[0] })
+	slices.SortFunc(blocks, func(a, b block) int { return cmp.Compare(a.Members[0], b.Members[0]) })
 	return blocks
 }
 

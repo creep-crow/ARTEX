@@ -1,8 +1,9 @@
 package db
 
 import (
+	"cmp"
 	"encoding/json"
-	"sort"
+	"slices"
 	"sync/atomic"
 )
 
@@ -92,11 +93,11 @@ func mergeArchivedSkillStats(live []SkillStat, archived []taskArchiveAggregate, 
 	for _, current := range byName {
 		out = append(out, current)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Calls != out[j].Calls {
-			return out[i].Calls > out[j].Calls
-		}
-		return out[i].Skill < out[j].Skill
+	slices.SortFunc(out, func(a, b SkillStat) int {
+		return cmp.Or(
+			cmp.Compare(b.Calls, a.Calls),
+			cmp.Compare(a.Skill, b.Skill),
+		)
 	})
 	return out
 }

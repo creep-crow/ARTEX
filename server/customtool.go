@@ -14,7 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -504,7 +504,7 @@ func renderTemplate(tmpl string, params map[string]any, quote func(string) strin
 	for k := range params {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	oldnew := make([]string, 0, len(keys)*2)
 	for _, k := range keys {
 		oldnew = append(oldnew, "{"+k+"}", quote(valToStr(params[k])))
