@@ -21,7 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -517,7 +517,7 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	}
 	if len(edgeLines) > 0 {
 		sb.WriteString("\n【成员之间的血缘边（父→子）】：\n")
-		sort.Strings(edgeLines)
+		slices.Sort(edgeLines)
 		sb.WriteString(strings.Join(edgeLines, "\n"))
 		sb.WriteByte('\n')
 	}

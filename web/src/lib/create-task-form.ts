@@ -93,3 +93,39 @@ export function countExecutionModelOverrides(params: {
   }
   return count;
 }
+
+export function isCreateTaskDraftDirty(draft: {
+  name: string;
+  categoryID: number | undefined;
+  description: string;
+  goal: string;
+  sourceTaskIDs: readonly string[];
+  companyIDs: readonly number[];
+  llmProfileIDs: readonly string[];
+  timeoutMin: string;
+  heartbeatMin: string;
+  seedFirstIntent: boolean;
+  coverageEnabled: boolean;
+  interceptRules: readonly AssetInterceptRuleInput[];
+  rewriteRules: readonly ProxyRewriteRuleInput[];
+  uploadCount: number;
+  uploading?: boolean;
+}): boolean {
+  return (
+    draft.name !== "" ||
+    draft.categoryID !== undefined ||
+    draft.description !== "" ||
+    draft.goal !== "" ||
+    draft.sourceTaskIDs.length > 0 ||
+    draft.companyIDs.length > 0 ||
+    draft.llmProfileIDs.length > 0 ||
+    draft.timeoutMin !== "" ||
+    draft.heartbeatMin !== String(DEFAULT_PLAN_HEARTBEAT_MINUTES) ||
+    draft.seedFirstIntent ||
+    !draft.coverageEnabled ||
+    draft.interceptRules.length > 0 ||
+    draft.rewriteRules.length > 0 ||
+    draft.uploadCount > 0 ||
+    Boolean(draft.uploading)
+  );
+}

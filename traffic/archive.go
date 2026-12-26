@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -126,7 +126,7 @@ WHERE e.host IN (`+strings.Join(placeholders, ",")+`) ORDER BY e.ts,e.id`, args.
 	}(); err != nil {
 		return 0, err
 	}
-	sort.Strings(snapshot.Blobs)
+	slices.Sort(snapshot.Blobs)
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return 0, err
@@ -264,6 +264,6 @@ func uniqueArchiveHosts(hosts []string) []string {
 		seen[host] = struct{}{}
 		out = append(out, host)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

@@ -1,6 +1,8 @@
 // Pure TypeScript client-side HTTP packet diff utility.
-// Kept free of local .ts imports so it runs directly under both Next.js/tsc
-// and Node 22 native type-stripping (`node --test src/lib/*.test.mjs`).
+// Kept free of local .ts imports (only importing shared .mjs helpers) so it runs
+// directly under both Next.js/tsc and Node 22 native type-stripping (`node --test src/lib/*.test.mjs`).
+
+import { BLOB_MARKER_RE, MAX_JSON_DEPTH, tokenizeJsonSpans } from "./json-tokenizer.mjs";
 
 // Matches MAX_CURL_INLINE_BYTES in traffic-utils.ts and traffic/traffic.go (256 KiB).
 export const MAX_DIFF_BYTES = 256 * 1024;
@@ -8,8 +10,6 @@ export const MAX_DIFF_LINES = 4000;
 const MAX_LCS_CELLS = 1_500_000;
 const MAX_WORD_DIFF_LINE_CHARS = 2000;
 const MAX_WORD_LCS_CELLS = 100_000;
-
-const BLOB_MARKER_RE = /\n?…\[truncated\] @blob sha256:([0-9a-f]{64}) \(len=(\d+)\)\s*$/;
 
 export type HttpPacketSection = "start-line" | "header" | "separator" | "body";
 
@@ -182,187 +182,8 @@ export function parseHttpPacket(raw: string): ParsedHttpPacket {
   };
 }
 
-const MAX_JSON_DEPTH = 512;
-
-type JsonTokenKind =
-  | "lbrace"
-  | "rbrace"
-  | "lbracket"
-  | "rbracket"
-  | "colon"
-  | "comma"
-  | "string"
-  | "number"
-  | "literal";
-
-interface JsonToken {
-  kind: JsonTokenKind;
-  raw: string;
-}
-
-function isHexDigit(code: number): boolean {
-  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
-}
-
-function tokenizeJson(input: string): JsonToken[] | null {
-  const tokens: JsonToken[] = [];
-  const len = input.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = input.charCodeAt(i);
-
-    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
-      i += 1;
-      continue;
-    }
-
-    if (ch === 0x7b) {
-      tokens.push({ kind: "lbrace", raw: "{" });
-      i += 1;
-      continue;
-    }
-    if (ch === 0x7d) {
-      tokens.push({ kind: "rbrace", raw: "}" });
-      i += 1;
-      continue;
-    }
-    if (ch === 0x5b) {
-      tokens.push({ kind: "lbracket", raw: "[" });
-      i += 1;
-      continue;
-    }
-    if (ch === 0x5d) {
-      tokens.push({ kind: "rbracket", raw: "]" });
-      i += 1;
-      continue;
-    }
-    if (ch === 0x3a) {
-      tokens.push({ kind: "colon", raw: ":" });
-      i += 1;
-      continue;
-    }
-    if (ch === 0x2c) {
-      tokens.push({ kind: "comma", raw: "," });
-      i += 1;
-      continue;
-    }
-
-    if (ch === 0x22) {
-      const start = i;
-      i += 1;
-      let closed = false;
-      while (i < len) {
-        const c = input.charCodeAt(i);
-        if (c === 0x22) {
-          i += 1;
-          closed = true;
-          break;
-        }
-        if (c === 0x5c) {
-          i += 1;
-          if (i >= len) return null;
-          const esc = input.charCodeAt(i);
-          if (
-            esc === 0x22 ||
-            esc === 0x5c ||
-            esc === 0x2f ||
-            esc === 0x62 ||
-            esc === 0x66 ||
-            esc === 0x6e ||
-            esc === 0x72 ||
-            esc === 0x74
-          ) {
-            i += 1;
-          } else if (esc === 0x75) {
-            if (i + 4 >= len) return null;
-            for (let k = 1; k <= 4; k += 1) {
-              if (!isHexDigit(input.charCodeAt(i + k))) return null;
-            }
-            i += 5;
-          } else {
-            return null;
-          }
-          continue;
-        }
-        if (c < 0x20) return null;
-        i += 1;
-      }
-      if (!closed) return null;
-      tokens.push({ kind: "string", raw: input.slice(start, i) });
-      continue;
-    }
-
-    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
-      const start = i;
-      if (ch === 0x2d) {
-        i += 1;
-        if (i >= len) return null;
-      }
-      const firstDigit = input.charCodeAt(i);
-      if (firstDigit === 0x30) {
-        i += 1;
-        if (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
-          return null;
-        }
-      } else if (firstDigit >= 0x31 && firstDigit <= 0x39) {
-        i += 1;
-        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
-          i += 1;
-        }
-      } else {
-        return null;
-      }
-
-      if (i < len && input.charCodeAt(i) === 0x2e) {
-        i += 1;
-        const fracStart = i;
-        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
-          i += 1;
-        }
-        if (i === fracStart) return null;
-      }
-
-      if (i < len && (input.charCodeAt(i) === 0x65 || input.charCodeAt(i) === 0x45)) {
-        i += 1;
-        if (i < len && (input.charCodeAt(i) === 0x2b || input.charCodeAt(i) === 0x2d)) {
-          i += 1;
-        }
-        const expStart = i;
-        while (i < len && input.charCodeAt(i) >= 0x30 && input.charCodeAt(i) <= 0x39) {
-          i += 1;
-        }
-        if (i === expStart) return null;
-      }
-
-      tokens.push({ kind: "number", raw: input.slice(start, i) });
-      continue;
-    }
-
-    if (input.startsWith("true", i)) {
-      tokens.push({ kind: "literal", raw: "true" });
-      i += 4;
-      continue;
-    }
-    if (input.startsWith("false", i)) {
-      tokens.push({ kind: "literal", raw: "false" });
-      i += 5;
-      continue;
-    }
-    if (input.startsWith("null", i)) {
-      tokens.push({ kind: "literal", raw: "null" });
-      i += 4;
-      continue;
-    }
-
-    return null;
-  }
-
-  return tokens;
-}
-
 function formatJsonLossless(input: string): string | null {
-  const tokens = tokenizeJson(input);
+  const tokens = tokenizeJsonSpans(input);
   if (!tokens || tokens.length === 0) return null;
 
   const out: string[] = [];
@@ -383,7 +204,7 @@ function formatJsonLossless(input: string): string | null {
       const childIndent = "  ".repeat(depth + 1);
       while (true) {
         if (pos >= tokens.length || tokens[pos].kind !== "string") return false;
-        out.push(childIndent, tokens[pos].raw);
+        out.push(childIndent, input.slice(tokens[pos].start, tokens[pos].end));
         pos += 1;
 
         if (pos >= tokens.length || tokens[pos].kind !== "colon") return false;
@@ -432,7 +253,7 @@ function formatJsonLossless(input: string): string | null {
     }
 
     if (tok.kind === "string" || tok.kind === "number" || tok.kind === "literal") {
-      out.push(tok.raw);
+      out.push(input.slice(tok.start, tok.end));
       pos += 1;
       return true;
     }

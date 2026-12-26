@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
 // 本文件覆盖两条相关的加固：
@@ -77,7 +79,7 @@ func TestIsBlockedDialIP(t *testing.T) {
 		"",
 	}
 	for _, s := range blocked {
-		if !isBlockedDialIP(net.ParseIP(s)) {
+		if !netguard.IsBlockedDialIP(net.ParseIP(s), false) {
 			t.Errorf("%s 应被拒绝", s)
 		}
 	}
@@ -86,7 +88,7 @@ func TestIsBlockedDialIP(t *testing.T) {
 	// 从而逼出一次有意识的决定（而不是静默废掉一批部署）。
 	allowed := []string{"10.0.0.5", "172.16.3.4", "192.168.1.10", "8.8.8.8", "2606:4700::1111"}
 	for _, s := range allowed {
-		if isBlockedDialIP(net.ParseIP(s)) {
+		if netguard.IsBlockedDialIP(net.ParseIP(s), false) {
 			t.Errorf("%s 应被放行（私网是常见的合法投递目标）", s)
 		}
 	}
@@ -189,5 +191,101 @@ func TestEmailDialGuardAllowsLoopbackWhenOptedIn(t *testing.T) {
 	}
 	if !f.sawCommand("EHLO") {
 		t.Fatal("未看到 EHLO——会话没真正建立")
+	}
+}
+
+// TestNotifyAllowLocalStillBlocksNonLoopbackTargets verifies that enabling
+// ARTEX_NOTIFY_ALLOW_LOCAL=1 only permits loopback (127.0.0.1, ::1) while
+// keeping link-local, metadata, IPv6 %zone, unspecified, and multicast targets
+// unconditionally blocked in both dial control and literal URL validation.
+func TestNotifyAllowLocalStillBlocksNonLoopbackTargets(t *testing.T) {
+	t.Setenv(AllowLocalTargetsEnv, "1")
+
+	// Loopback targets remain allowed when opted in.
+	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
+		if err := blockInternalDial("tcp", addr, nil); err != nil {
+			t.Fatalf("expected loopback %s allowed when %s=1, got %v", addr, AllowLocalTargetsEnv, err)
+		}
+	}
+	for _, raw := range []string{"http://127.0.0.1:8080/hook", "http://[::1]:8080/hook"} {
+		if err := validateHTTPURL(raw); err != nil {
+			t.Fatalf("expected loopback URL %s allowed when %s=1, got %v", raw, AllowLocalTargetsEnv, err)
+		}
+	}
+
+	// Link-local, metadata, IPv6 %zone, unspecified, and multicast stay blocked.
+	blockedDialAddrs := []string{
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		"[fe80::1]:80",
+		"[fe80::1%eth0]:80",
+		"0.0.0.0:80",
+		"[::]:80",
+		"224.0.0.1:80",
+		"[ff02::1]:80",
+	}
+	for _, addr := range blockedDialAddrs {
+		if err := blockInternalDial("tcp", addr, nil); err == nil {
+			t.Errorf("expected blockInternalDial(%q) to remain blocked when %s=1", addr, AllowLocalTargetsEnv)
+		}
+	}
+
+	blockedURLs := []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[fe80::1]/hook",
+		"http://[fe80::1%25eth0]/hook",
+		"http://0.0.0.0/hook",
+		"http://[::]/hook",
+		"http://224.0.0.1/hook",
+		"http://[ff02::1]/hook",
+	}
+	for _, raw := range blockedURLs {
+		if err := validateHTTPURL(raw); err == nil {
+			t.Errorf("expected validateHTTPURL(%q) to remain blocked when %s=1", raw, AllowLocalTargetsEnv)
+		}
+	}
+}
+
+// TestNotifyRedirectCanonicalOrigin verifies that httpClient.CheckRedirect
+// enforces canonical scheme/host/default-port origin checks and the 5-hop cap.
+func TestNotifyRedirectCanonicalOrigin(t *testing.T) {
+	req := func(raw string) *http.Request {
+		r, err := http.NewRequest(http.MethodPost, raw, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", raw, err)
+		}
+		return r
+	}
+
+	origHTTPS := req("https://example.com/robot/send?access_token=" + leakProbeToken)
+	origHTTP := req("http://example.com/robot/send?access_token=" + leakProbeToken)
+
+	// Equivalent default-port origins must be accepted.
+	if err := httpClient.CheckRedirect(req("https://example.com:443/robot/send/"), []*http.Request{origHTTPS}); err != nil {
+		t.Fatalf("expected https://example.com -> https://example.com:443 to be allowed, got %v", err)
+	}
+	if err := httpClient.CheckRedirect(req("http://EXAMPLE.COM:80/robot/send/"), []*http.Request{origHTTP}); err != nil {
+		t.Fatalf("expected http://example.com -> http://EXAMPLE.COM:80 to be allowed, got %v", err)
+	}
+
+	// Cross-scheme and cross-port redirects must be rejected without leaking credentials.
+	for _, nextURL := range []string{
+		"http://example.com/robot/send?access_token=" + leakProbeToken,
+		"https://example.com:8443/robot/send?access_token=" + leakProbeToken,
+		"https://evil.example.com/robot/send?access_token=" + leakProbeToken,
+	} {
+		err := httpClient.CheckRedirect(req(nextURL), []*http.Request{origHTTPS})
+		if err == nil {
+			t.Errorf("expected redirect to %q to be rejected", nextURL)
+			continue
+		}
+		assertNoSecret(t, err.Error(), leakProbeToken)
+	}
+
+	// 5-hop redirect cap.
+	via5 := []*http.Request{origHTTPS, origHTTPS, origHTTPS, origHTTPS, origHTTPS}
+	if err := httpClient.CheckRedirect(req("https://example.com/hop5"), via5); err == nil {
+		t.Fatal("expected 5th redirect hop to be rejected")
 	}
 }

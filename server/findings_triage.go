@@ -45,6 +45,21 @@ func actorToTriageActor(a Actor) db.TriageActor {
 	}
 }
 
+// optionalRawJSON distinguishes an omitted JSON object key (Present == false)
+// from an explicit JSON null or value (Present == true). Unlike *json.RawMessage,
+// encoding/json invokes UnmarshalJSON on a non-pointer value even for JSON null,
+// allowing PATCH handlers to treat explicit null as "clear field".
+type optionalRawJSON struct {
+	Present bool
+	Raw     json.RawMessage
+}
+
+func (o *optionalRawJSON) UnmarshalJSON(data []byte) error {
+	o.Present = true
+	o.Raw = append(o.Raw[:0], data...)
+	return nil
+}
+
 func parseOptionalTriageTimestamp(raw json.RawMessage) (*time.Time, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {

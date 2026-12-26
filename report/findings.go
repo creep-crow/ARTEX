@@ -2,11 +2,12 @@ package report
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/csv"
 	"fmt"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,12 +36,11 @@ func filterNonNilFindings(fs []*db.DBFinding) []*db.DBFinding {
 
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
-	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
-		if ri != rj {
-			return ri < rj // sevRank 越小越严重
+	slices.SortStableFunc(fs, func(a, b *db.DBFinding) int {
+		if c := cmp.Compare(severityRank(a.Severity), severityRank(b.Severity)); c != 0 {
+			return c // sevRank 越小越严重
 		}
-		return fs[i].CreatedAt.After(fs[j].CreatedAt)
+		return b.CreatedAt.Compare(a.CreatedAt)
 	})
 }
 

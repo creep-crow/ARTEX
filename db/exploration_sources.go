@@ -1,9 +1,10 @@
 package db
 
 import (
+	"cmp"
 	"database/sql"
 	"maps"
-	"sort"
+	"slices"
 )
 
 // DirectSourceStore binds one directly related task to its exploration store.
@@ -148,7 +149,7 @@ func (s *ExplorationStore) ListByKindPageWithSources(kind string, before int64, 
 		total += cnt
 	}
 
-	sort.Slice(merged, func(i, j int) bool { return merged[i].ID > merged[j].ID })
+	slices.SortFunc(merged, func(a, b *Node) int { return cmp.Compare(b.ID, a.ID) })
 	hasMore = len(merged) > limit
 	if hasMore {
 		merged = merged[:limit]
@@ -335,7 +336,7 @@ func (s *ExplorationStore) ActivityTraceSearchAllWithSources(excludeNodeID int64
 		}
 		out = append(out, markInheritedActivities(acts, source.Task.TaskID)...)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	slices.SortFunc(out, func(a, b Activity) int { return cmp.Compare(a.ID, b.ID) })
 	if len(out) > limit {
 		out = out[:limit]
 	}
@@ -361,7 +362,7 @@ func (s *ExplorationStore) ActivityByIDsWithSources(ids []int64) ([]Activity, er
 		}
 		out = append(out, markInheritedActivities(acts, source.Task.TaskID)...)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	slices.SortFunc(out, func(a, b Activity) int { return cmp.Compare(a.ID, b.ID) })
 	return out, nil
 }
 
@@ -391,6 +392,6 @@ func (s *ExplorationStore) AssetRefsWithSources(assetID int64) ([]AssetRef, erro
 			out = append(out, refs[i])
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	slices.SortFunc(out, func(a, b AssetRef) int { return cmp.Compare(b.ID, a.ID) })
 	return out, nil
 }

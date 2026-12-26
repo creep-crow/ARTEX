@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -787,7 +786,7 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	for vulnclass := range vulnclasses {
 		st.VulnClasses = append(st.VulnClasses, vulnclass)
 	}
-	sort.Strings(st.VulnClasses)
+	slices.Sort(st.VulnClasses)
 	return st, nil
 }
 

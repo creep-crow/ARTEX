@@ -55,7 +55,15 @@ const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
 // AgentEditor is the tabbed editor for one agent, used inside the agents-page
 // drawer (and reused full-page for deep links). Tabs: 配置与提示词 / MCP / Skill /
 // Tools. Config + prompt save as before; visibility + tool bindings toggle live.
-export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?: () => void }) {
+export function AgentEditor({
+  agentKey,
+  onSaved,
+  onDirtyChange,
+}: {
+  agentKey: string;
+  onSaved?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const [detail, setDetail] = React.useState<AgentDetail | null>(null);
   const [versions, setVersions] = React.useState<PromptVersion[]>([]);
   const [variables, setVariables] = React.useState<PromptVar[]>([]);
@@ -143,6 +151,66 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   React.useEffect(() => {
     reload();
   }, [reload]);
+
+  // config is meaningless for the conversational main agent and the fixed-budget
+  // goals decomposer; every other agent (workers, custom assistants) honors it.
+  const showConfig = agentKey !== "mainagent" && agentKey !== "goals";
+  // web search applies to every conversational/executing agent except the one-shot
+  // goals decomposer; it's gated by the global master switch.
+  const showWebSearch = agentKey !== "goals";
+  // interactive shell (持久 PTY 会话工具族) 同样对除 goals 外的 agent 开放;无全局门控。
+  const showInteractiveShell = agentKey !== "goals";
+
+  const isDirty = React.useMemo(() => {
+    if (!detail) return false;
+    const savedLlmProfileId = detail.agent?.llm_profile_id != null ? String(detail.agent.llm_profile_id) : "";
+    if (prompt !== (detail.prompt ?? "")) return true;
+    if (llmProfileId !== savedLlmProfileId) return true;
+    if (
+      showConfig &&
+      (maxTurns !== String(detail.agent?.max_turns ?? 0) || runSecs !== String(detail.agent?.run_seconds ?? 600))
+    ) {
+      return true;
+    }
+    if (showWebSearch && webSearch !== Boolean(detail.agent?.web_search)) return true;
+    if (showInteractiveShell && interactiveShell !== Boolean(detail.agent?.interactive_shell)) return true;
+    if (wrapup !== (detail.wrapup_prompt ?? "")) return true;
+    if (wrapupTurns !== String(detail.wrapup_max_turns ?? 0)) return true;
+    if (
+      ttSupported &&
+      (ttWrapup !== (detail.task_timeout_wrapup_prompt ?? "") ||
+        ttTurns !== String(detail.task_timeout_wrapup_max_turns ?? 0))
+    ) {
+      return true;
+    }
+    return false;
+  }, [
+    detail,
+    prompt,
+    llmProfileId,
+    showConfig,
+    maxTurns,
+    runSecs,
+    showWebSearch,
+    webSearch,
+    showInteractiveShell,
+    interactiveShell,
+    wrapup,
+    wrapupTurns,
+    ttSupported,
+    ttWrapup,
+    ttTurns,
+  ]);
+
+  React.useEffect(() => {
+    onDirtyChange?.(isDirty);
+  }, [isDirty, onDirtyChange]);
+
+  React.useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
 
   async function doPreview() {
     try {
@@ -289,14 +357,6 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   if (loaded && !detail) {
     return <div className="text-muted-foreground p-6 text-center text-sm">未找到 Agent：{agentKey}</div>;
   }
-  // config is meaningless for the conversational main agent and the fixed-budget
-  // goals decomposer; every other agent (workers, custom assistants) honors it.
-  const showConfig = agentKey !== "mainagent" && agentKey !== "goals";
-  // web search applies to every conversational/executing agent except the one-shot
-  // goals decomposer; it's gated by the global master switch.
-  const showWebSearch = agentKey !== "goals";
-  // interactive shell (持久 PTY 会话工具族) 同样对除 goals 外的 agent 开放;无全局门控。
-  const showInteractiveShell = agentKey !== "goals";
   // 每个 agent(含 goals/mainagent)都跑在某个 LLM 上,故「默认模型」绑定对所有 agent 开放。
   const showLLM = true;
   // triggers (P3) only attach to custom agents.

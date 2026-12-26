@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
 func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
@@ -428,7 +430,7 @@ func TestDialGuardBlocksMetadataAndLoopbackPolicy(t *testing.T) {
 	}
 	for _, s := range alwaysBlocked {
 		ip := net.ParseIP(s)
-		if !isBlockedDialIP(ip, false) || !isBlockedDialIP(ip, true) {
+		if !netguard.IsBlockedDialIP(ip, false) || !netguard.IsBlockedDialIP(ip, true) {
 			t.Errorf("expected %q to always be blocked", s)
 		}
 	}
@@ -436,10 +438,10 @@ func TestDialGuardBlocksMetadataAndLoopbackPolicy(t *testing.T) {
 	loopback := []string{"127.0.0.1", "127.1.2.3", "::1", "::ffff:127.0.0.1"}
 	for _, s := range loopback {
 		ip := net.ParseIP(s)
-		if !isBlockedDialIP(ip, false) {
+		if !netguard.IsBlockedDialIP(ip, false) {
 			t.Errorf("expected loopback %q to be blocked when allowLoopback=false", s)
 		}
-		if isBlockedDialIP(ip, true) {
+		if netguard.IsBlockedDialIP(ip, true) {
 			t.Errorf("expected loopback %q to be allowed when allowLoopback=true", s)
 		}
 	}
@@ -447,7 +449,7 @@ func TestDialGuardBlocksMetadataAndLoopbackPolicy(t *testing.T) {
 	allowed := []string{"10.0.0.5", "172.16.3.4", "192.168.1.10", "8.8.8.8", "2606:4700::1111"}
 	for _, s := range allowed {
 		ip := net.ParseIP(s)
-		if isBlockedDialIP(ip, false) {
+		if netguard.IsBlockedDialIP(ip, false) {
 			t.Errorf("expected %q to be allowed", s)
 		}
 	}

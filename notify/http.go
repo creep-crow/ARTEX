@@ -10,15 +10,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
-// allowLocalTargets 决定是否允许把消息投递到环回 / 链路本地地址。
+// AllowLocalTargetsEnv 决定是否允许把消息投递到环回地址（127.0.0.0/8、::1）。
 //
-// 默认拒绝。这几段地址不是 IM 机器人或公网邮件服务器会出现的地方，而它们能
+// 默认拒绝。环回与链路本地地址不是 IM 机器人或公网邮件服务器会出现的地方，而它们能
 // 打到的东西很敏感：同机另一个服务的管理端口、以及云环境的元数据端点
 // （169.254.169.254，可读出实例凭据）。投递地址是管理员配的，但一个被 XSS/CSRF
 // 借用的管理会话、或共用同一 JWT 的第二个人，都能靠改配置把响应内容读回来
@@ -27,59 +27,43 @@ import (
 //
 // 但「本机 SMTP 中继」（127.0.0.1:25 上的 postfix）是自建邮件的常见配置，
 // 一刀切会把人卡住。所以留一个显式逃生口而不是硬编码放行：
-// 设置 ARTEX_NOTIFY_ALLOW_LOCAL=1 即允许。
+// 设置 ARTEX_NOTIFY_ALLOW_LOCAL=1 即允许环回地址；链路本地（含 169.254.169.254
+// 与 fe80::/10）、未指定与组播地址即使设置该变量也始终拒绝。
 //
 // 导出为 AllowLocalTargetsEnv 是为了让测试能明确地打开它——本包与 server 包的
 // 用例大量使用 127.0.0.1 上的 httptest 假接收端，不打开就全部被守卫拦下。
 const AllowLocalTargetsEnv = "ARTEX_NOTIFY_ALLOW_LOCAL"
 
-func allowLocalTargets() bool {
-	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
-	return v == "1" || strings.EqualFold(v, "true")
+func formatNotifyBlockedIP(ip net.IP) error {
+	if ip != nil && ip.IsLoopback() {
+		return fmt.Errorf("拒绝投递到本机地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+	}
+	return fmt.Errorf("拒绝投递到链路本地/保留地址 %s", ip)
 }
 
-// isBlockedDialIP 报告目标 IP 是否属于「默认不允许投递」的地址段。
-//
-// 只拒绝环回、链路本地（含云元数据 169.254.169.254）、未指定与组播。
-// **不拒绝** RFC1918 私网：内网自建 Mattermost / SMTP 中继是很常见的合法用法，
-// 把它们一并挡掉会让功能在真实环境里直接不可用。这条取舍是刻意的——
-// 防护要挡住真正敏感的目标，同时不能把正常部署一起废掉。
-func isBlockedDialIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	// IPv4-mapped IPv6（::ffff:127.0.0.1）要还原成 IPv4 再判，否则绕过检查。
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
-}
-
-// blockInternalDial 是 http.Transport 拨号器的 Control 钩子，在**连接建立时**
-// 检查目标地址。
-//
-// 为什么设在拨号阶段而不是只在保存配置时校验：这里才是最终生效点。
-// 它同时覆盖两种绕过配置校验的情形——DNS 重绑定（校验时解析到公网 IP、
-// 真正连接时解析到内网）与重定向（虽然我们已拒绝跨主机跳转，但同主机跳转
-// 仍可能把路径指到别处）。
-func blockInternalDial(_, address string, _ syscall.RawConn) error {
-	if allowLocalTargets() {
-		return nil
-	}
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return fmt.Errorf("无法解析目标地址 %q", host)
-	}
-	if isBlockedDialIP(ip) {
-		return fmt.Errorf("拒绝投递到本机/链路本地地址 %s（如确需投递到本机服务，设置 %s=1）", ip, AllowLocalTargetsEnv)
+func checkNotifyDialIP(ip net.IP) error {
+	if netguard.IsBlockedDialIP(ip, netguard.AllowLocalTargets(AllowLocalTargetsEnv)) {
+		return formatNotifyBlockedIP(ip)
 	}
 	return nil
 }
+
+// blockInternalDial 是 http.Transport 与 SMTP 拨号器共用的 Control 钩子，
+// 在**连接建立时**通过 internal/netguard 检查目标地址。
+//
+// 为什么设在拨号阶段而不是只在保存配置时校验：这里才是最终生效点。
+// 它同时覆盖两种绕过配置校验的情形——DNS 重绑定（校验时解析到公网 IP、
+// 真正连接时解析到内网）与重定向（虽然我们已拒绝跨源跳转，但同源跳转
+// 仍可能把路径指到别处）。
+var blockInternalDial = netguard.DialControl(netguard.DialControlOptions{
+	AllowLoopback: func() bool {
+		return netguard.AllowLocalTargets(AllowLocalTargetsEnv)
+	},
+	FormatInvalidAddress: func(host string) error {
+		return fmt.Errorf("无法解析目标地址 %q", host)
+	},
+	FormatBlockedIP: formatNotifyBlockedIP,
+})
 
 // notifyTransport 在默认 Transport 的基础上只加一个拨号守卫。
 // 用 Clone 保留默认的全部调优（连接池、HTTP/2、超时、proxy 等），
@@ -107,15 +91,21 @@ var notifyTransport = func() *http.Transport {
 var httpClient = &http.Client{
 	Timeout:   15 * time.Second,
 	Transport: notifyTransport,
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
+	CheckRedirect: netguard.CheckSameOriginRedirect(netguard.RedirectOptions{
+		FormatTooManyRedirects: func(int) error {
 			return errors.New("重定向次数过多")
-		}
-		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-			return fmt.Errorf("拒绝跨主机重定向（%s → %s）", via[0].URL.Host, req.URL.Host)
-		}
-		return nil
-	},
+		},
+		FormatCrossOrigin: func(origURL, nextURL *url.URL) error {
+			origOrigin, nextOrigin := "", ""
+			if origURL != nil {
+				origOrigin = strings.ToLower(origURL.Scheme) + "://" + origURL.Host
+			}
+			if nextURL != nil {
+				nextOrigin = strings.ToLower(nextURL.Scheme) + "://" + nextURL.Host
+			}
+			return fmt.Errorf("拒绝跨主机重定向（%s → %s）", origOrigin, nextOrigin)
+		},
+	}),
 }
 
 // respBodyLimit 限制读取响应体的大小。对端异常时可能吐回超大内容，而我们只需要

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
 func TestIsBlockedDialIP(t *testing.T) {
@@ -45,8 +47,8 @@ func TestIsBlockedDialIP(t *testing.T) {
 			if ip == nil {
 				t.Fatalf("failed to parse IP %q", tc.ip)
 			}
-			if got := isBlockedDialIP(ip, tc.allowLoopback); got != tc.wantBlocked {
-				t.Fatalf("isBlockedDialIP(%s, %v) = %v, want %v", tc.ip, tc.allowLoopback, got, tc.wantBlocked)
+			if got := netguard.IsBlockedDialIP(ip, tc.allowLoopback); got != tc.wantBlocked {
+				t.Fatalf("netguard.IsBlockedDialIP(%s, %v) = %v, want %v", tc.ip, tc.allowLoopback, got, tc.wantBlocked)
 			}
 		})
 	}
