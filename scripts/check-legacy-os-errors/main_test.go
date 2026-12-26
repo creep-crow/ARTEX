@@ -68,6 +68,106 @@ func TestCheckFileDetectsLegacyHelpers(t *testing.T) {
 	}
 }
 
+func TestCheckFileDistinguishesShadowedFromRealCalls(t *testing.T) {
+	tests := []struct {
+		name        string
+		src         string
+		wantHelpers []string
+	}{
+		{
+			name: "default os import with shadowed params, locals, control flow, and real calls in same fixture",
+			src: "package sample\n" +
+				"import \"os\"\n" +
+				"var Stdout = os.Stdout\n" +
+				"type fake struct{}\n" +
+				"func (fake) IsExist(error) bool { return false }\n" +
+				"func shadowedParam(os fake, err error) bool { return os." + "IsExist(err) }\n" +
+				"func (os fake) shadowedRecv(err error) bool { return os." + "IsExist(err) }\n" +
+				"func shadowedResult(err error) (os fake) { _ = os." + "IsExist(err); return }\n" +
+				"func shadowedLocalAndRealBefore(err error) bool {\n" +
+				"\trealBefore := os." + "IsNotExist(err)\n" +
+				"\tos := fake{}\n" +
+				"\tshadowedAfter := os." + "IsExist(err)\n" +
+				"\treturn realBefore || shadowedAfter\n" +
+				"}\n" +
+				"func shadowedVarRHS(err error) bool {\n" +
+				"\tvar os = func(bool) fake { return fake{} }(os." + "IsPermission(err))\n" +
+				"\treturn os." + "IsExist(err)\n" +
+				"}\n" +
+				"func shadowedControlFlow(err error) bool {\n" +
+				"\tif os := (fake{}); os." + "IsExist(err) {\n" +
+				"\t\treturn true\n" +
+				"\t}\n" +
+				"\tfor _, os := range ([]fake{{}}) {\n" +
+				"\t\t_ = os." + "IsExist(err)\n" +
+				"\t}\n" +
+				"\tswitch os := any(fake{}).(type) {\n" +
+				"\tcase fake:\n" +
+				"\t\treturn os." + "IsExist(err)\n" +
+				"\t}\n" +
+				"\treturn false\n" +
+				"}\n" +
+				"func shadowedFuncLit(err error) bool {\n" +
+				"\tfn := func(os fake) bool { return os." + "IsExist(err) }\n" +
+				"\treturn fn(fake{})\n" +
+				"}\n" +
+				"func realCall(err error) bool { return os." + "IsTimeout(err) }\n",
+			wantHelpers: []string{"os." + "IsNotExist", "os." + "IsPermission", "os." + "IsTimeout"},
+		},
+		{
+			name: "aliased os import with shadowed and real calls in same fixture",
+			src: "package sample\n" +
+				"import stdos \"os\"\n" +
+				"var Stdout = stdos.Stdout\n" +
+				"type fake struct{}\n" +
+				"func (fake) IsExist(error) bool { return false }\n" +
+				"func shadowedParam(stdos fake, err error) bool { return stdos." + "IsExist(err) }\n" +
+				"func shadowedLocal(err error) bool {\n" +
+				"\tvar stdos fake\n" +
+				"\treturn stdos." + "IsExist(err)\n" +
+				"}\n" +
+				"func realCall(err error) bool { return stdos." + "IsExist(err) }\n",
+			wantHelpers: []string{"stdos." + "IsExist"},
+		},
+		{
+			name: "dot os import with shadowed and real calls in same fixture",
+			src: "package sample\n" +
+				"import . \"os\"\n" +
+				"var _ = Stdout\n" +
+				"func shadowedParam(" + "IsExist func(error) bool, err error) bool { return " + "IsExist(err) }\n" +
+				"func shadowedLocalAndRealBefore(err error) bool {\n" +
+				"\trealBefore := " + "IsNotExist(err)\n" +
+				"\t" + "IsNotExist := func(error) bool { return false }\n" +
+				"\treturn realBefore || " + "IsNotExist(err)\n" +
+				"}\n" +
+				"func shadowedVar(err error) bool {\n" +
+				"\tvar " + "IsPermission = func(error) bool { return false }\n" +
+				"\treturn " + "IsPermission(err)\n" +
+				"}\n" +
+				"func realDotCall(err error) bool { return " + "IsExist(err) }\n",
+			wantHelpers: []string{"IsNotExist", "IsExist"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			got, err := checkFile(fset, "sample.go", tc.src)
+			if err != nil {
+				t.Fatalf("checkFile returned error: %v", err)
+			}
+			if len(got) != len(tc.wantHelpers) {
+				t.Fatalf("got %d violations (%+v), want %d (%v)", len(got), got, len(tc.wantHelpers), tc.wantHelpers)
+			}
+			for i, want := range tc.wantHelpers {
+				if got[i].Helper != want {
+					t.Errorf("violation[%d]: got helper %q at line %d, want %q", i, got[i].Helper, got[i].Pos.Line, want)
+				}
+			}
+		})
+	}
+}
+
 func TestCheckDirSkipsIgnoredDirs(t *testing.T) {
 	dir := t.TempDir()
 	ignored := filepath.Join(dir, "web")
