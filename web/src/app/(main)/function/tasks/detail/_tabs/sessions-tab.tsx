@@ -2438,7 +2438,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               active.intent_id &&
               (active.status === "running" || active.status === "paused") ? (
               <WorkerComposer
-                key={active.intent_id}
+                key={`${taskId}:${active.intent_id}`}
                 taskId={taskId}
                 sessionId={active.id}
                 intentId={active.intent_id}

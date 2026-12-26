@@ -8,6 +8,11 @@ import {
   taskWorkerDraftKey,
   uploadDraftAttachments,
 } from "./composer-drafts.ts";
+import {
+  evaluatePendingWorkerSend,
+  shouldShowBlockedSubmitNotice,
+  shouldTriggerBlockedSubmit,
+} from "./composer-feedback.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -309,6 +314,73 @@ test("worker draft send retains text and idempotency requestId on failure and cl
   assert.equal(store.get(workerKey), EMPTY_COMPOSER_DRAFT);
 });
 
+test("reconciled #116 + #118 flow: blocked submit, pause-and-send cancellation on switch, and draft preservation work together", async () => {
+  const store = createComposerDraftStore();
+  const workerKey = taskWorkerDraftKey("task-42", "intent-7");
+  const mainKey = taskMainDraftKey("task-42", "main:0");
+
+  // 1. User types a steering draft while Worker #7 is running and triggers a blocked submit.
+  const workerMount1 = harness.mount(() => useComposerDraft(workerKey, store));
+  store.setInput(workerKey, "改测 /api/v2/admin", { resetRequestId: true });
+  assert.equal(
+    shouldTriggerBlockedSubmit({ running: true, value: workerMount1.current.input, isBtw: false, sending: false }),
+    true,
+  );
+  assert.equal(
+    shouldShowBlockedSubmitNotice({ blocked: true, running: true, value: workerMount1.current.input, isBtw: false }),
+    true,
+  );
+
+  // 2. User triggers pause-and-send, then switches away to main before pause finishes.
+  const pending = {
+    taskId: "task-42",
+    sessionId: "intent-7",
+    intentId: "intent-7",
+    message: workerMount1.current.input,
+    requestId: "req-pause-1",
+  };
+  assert.equal(
+    evaluatePendingWorkerSend(pending, {
+      taskId: "task-42",
+      sessionId: "s-main-0",
+      intentId: undefined,
+      status: "running",
+      inherited: false,
+    }),
+    "cancel",
+  );
+  workerMount1.unmount();
+
+  // Main composer mounts with its own isolated draft.
+  const mainMount = harness.mount(() => useComposerDraft(mainKey, store));
+  assert.equal(mainMount.current.input, "");
+  mainMount.unmount();
+
+  // 3. Returning to Worker #7 retains the typed draft; once paused, pause-and-send delivers it.
+  const workerMount2 = harness.mount(() => useComposerDraft(workerKey, store));
+  assert.equal(workerMount2.current.input, "改测 /api/v2/admin");
+  assert.equal(
+    evaluatePendingWorkerSend(pending, {
+      taskId: "task-42",
+      sessionId: "intent-7",
+      intentId: "intent-7",
+      status: "paused",
+      inherited: false,
+    }),
+    "send",
+  );
+
+  const sendDeferred = deferred();
+  const pSend = submitWorkerDraft(store, workerKey, pending.requestId, () => sendDeferred.promise);
+  assert.equal(workerMount2.current.sendingCount, 1);
+  assert.equal(workerMount2.current.requestId, "req-pause-1");
+
+  sendDeferred.resolve({ state: "running" });
+  assert.deepEqual(await pSend, { state: "running" });
+  assert.equal(store.get(workerKey), EMPTY_COMPOSER_DRAFT);
+  workerMount2.unmount();
+});
+
 test("source guardrails: composers subscribe to external draft store and retain blocked-submit feedback", () => {
   const sessionsTabSrc = readFileSync(
     new URL("../app/(main)/function/tasks/detail/_tabs/sessions-tab.tsx", import.meta.url),
@@ -326,7 +398,23 @@ test("source guardrails: composers subscribe to external draft store and retain 
   assert.match(chatPageSrc, /uploadDraftAttachments\(composerDraftStore, draftKey/);
   assert.match(chatPageSrc, /submitDraftWithRestore\(composerDraftStore, draftKey/);
 
-  // Blocked-submit feedback preserved
+  // Reconciled #116 inline blocked-submit feedback, /btw conversion, and worker pause-and-send
+  assert.match(chatPageSrc, /<ComposerBlockedNotice/);
+  assert.match(chatPageSrc, /shouldTriggerBlockedSubmit\(/);
+  assert.match(chatPageSrc, /shouldShowBlockedSubmitNotice\(/);
+  assert.match(chatPageSrc, /onAskBtw=\{askAsBtw\}/);
+
+  assert.match(sessionsTabSrc, /<ComposerBlockedNotice/);
+  assert.match(sessionsTabSrc, /shouldTriggerBlockedSubmit\(/);
+  assert.match(sessionsTabSrc, /shouldShowBlockedSubmitNotice\(/);
+  assert.match(sessionsTabSrc, /evaluatePendingWorkerSend\(/);
+  assert.match(sessionsTabSrc, /async function pauseAndSendWorkerChat\(\)/);
+  assert.match(sessionsTabSrc, /onPauseAndSend=\{\(\) => void pauseAndSendWorkerChat\(\)\}/);
+  assert.match(sessionsTabSrc, /onAskBtw=\{askMainAsBtw\}/);
+  assert.match(sessionsTabSrc, /onAskBtw=\{askWorkerAsBtw\}/);
+  assert.match(sessionsTabSrc, /正在运行，需先暂停再调整方向，或输入 \/btw 提问…/);
+
+  // Existing validation & error toasts preserved
   assert.match(sessionsTabSrc, /toast\.error\(`消息不能超过 \$\{MAX_WORKER_MESSAGE_CHARS\} 个字符`\)/);
   assert.match(sessionsTabSrc, /aria-invalid=\{workerMessageCharCount\(workerMessage\) > MAX_WORKER_MESSAGE_CHARS\}/);
   assert.match(sessionsTabSrc, /toast\.error\(`上传失败：\$\{\(e as Error\)\.message\}`\)/);
