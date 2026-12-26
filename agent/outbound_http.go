@@ -7,10 +7,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/Autumn-27/artex/internal/netguard"
 )
 
 // AllowLocalTargetsEnv opts in to allowing loopback (127.0.0.0/8, ::1) targets
@@ -20,39 +20,16 @@ import (
 // blocked even when this variable is set.
 const AllowLocalTargetsEnv = "ARTEX_LLM_ALLOW_LOCAL"
 
-func allowLocalTargets() bool {
-	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
-	return v == "1" || strings.EqualFold(v, "true")
-}
-
-// isBlockedDialIP reports whether ip is blocked for outbound LLM/web-search
-// connections. Link-local (169.254.0.0/16, fe80::/10, including IPv4-mapped
-// IPv6), unspecified, and multicast addresses are always blocked. Loopback is
-// blocked unless allowLoopback is true. RFC 1918 private networks remain
-// allowed for self-hosted internal gateways.
-func isBlockedDialIP(ip net.IP, allowLoopback bool) bool {
-	if ip == nil {
-		return true
+func formatBlockedDialIP(ip net.IP) error {
+	if ip != nil && ip.IsLoopback() {
+		return fmt.Errorf("outbound: blocked loopback target %s (set %s=1 to allow local targets)", ip, AllowLocalTargetsEnv)
 	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return true
-	}
-	if ip.IsLoopback() {
-		return !allowLoopback
-	}
-	return false
+	return fmt.Errorf("outbound: blocked dial target IP %s", ip)
 }
 
 func checkDialIP(ip net.IP) error {
-	if isBlockedDialIP(ip, allowLocalTargets()) {
-		if ip != nil && ip.IsLoopback() {
-			return fmt.Errorf("outbound: blocked loopback target %s (set %s=1 to allow local targets)", ip, AllowLocalTargetsEnv)
-		}
-		return fmt.Errorf("outbound: blocked dial target IP %s", ip)
+	if netguard.IsBlockedDialIP(ip, netguard.AllowLocalTargets(AllowLocalTargetsEnv)) {
+		return formatBlockedDialIP(ip)
 	}
 	return nil
 }
@@ -61,20 +38,15 @@ func checkDialIP(ip net.IP) error {
 // destination IP right before the socket connects. This enforces the IP policy
 // on direct targets, HTTP(S) proxies, and SOCKS5 proxies alike, and defends
 // against DNS rebinding.
-func outboundDialControl(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	if idx := strings.IndexByte(host, '%'); idx >= 0 {
-		host = host[:idx]
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+var outboundDialControl = netguard.DialControl(netguard.DialControlOptions{
+	AllowLoopback: func() bool {
+		return netguard.AllowLocalTargets(AllowLocalTargetsEnv)
+	},
+	FormatInvalidAddress: func(host string) error {
 		return fmt.Errorf("outbound: invalid dial target address %q", host)
-	}
-	return checkDialIP(ip)
-}
+	},
+	FormatBlockedIP: formatBlockedDialIP,
+})
 
 // ParseProxyURL parses and validates an outbound proxy URL, restricting the
 // scheme to http, https, or socks5 and requiring a non-empty hostname.
@@ -97,46 +69,27 @@ func ParseProxyURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// normalizedURLOrigin returns a canonical "scheme://host:port" origin for u
-// using effective default ports (80 for http, 443 for https).
-func normalizedURLOrigin(u *url.URL) (string, bool) {
-	if u == nil {
-		return "", false
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if scheme == "" || host == "" {
-		return "", false
-	}
-	port := u.Port()
-	if port == "" {
-		switch scheme {
-		case "http":
-			port = "80"
-		case "https":
-			port = "443"
-		default:
-			return "", false
+var outboundCheckRedirect = netguard.CheckSameOriginRedirect(netguard.RedirectOptions{
+	FormatTooManyRedirects: func(int) error {
+		return errors.New("outbound: too many redirects")
+	},
+	FormatCrossOrigin: func(origURL, nextURL *url.URL) error {
+		origHost, nextHost := "", ""
+		if origURL != nil {
+			origHost = origURL.Host
 		}
-	}
-	return scheme + "://" + net.JoinHostPort(host, port), true
-}
+		if nextURL != nil {
+			nextHost = nextURL.Host
+		}
+		return fmt.Errorf("outbound: blocked cross-origin redirect (%s -> %s)", origHost, nextHost)
+	},
+})
 
 // OutboundCheckRedirect rejects redirect loops (>5 hops) and any cross-origin
 // redirect (different scheme, host, or effective port) so credentials such as
 // Authorization or x-api-key headers are never forwarded to another origin.
 func OutboundCheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return errors.New("outbound: too many redirects")
-	}
-	if len(via) > 0 {
-		origOrigin, origOK := normalizedURLOrigin(via[0].URL)
-		nextOrigin, nextOK := normalizedURLOrigin(req.URL)
-		if !origOK || !nextOK || origOrigin != nextOrigin {
-			return fmt.Errorf("outbound: blocked cross-origin redirect (%s -> %s)", via[0].URL.Host, req.URL.Host)
-		}
-	}
-	return nil
+	return outboundCheckRedirect(req, via)
 }
 
 // NewOutboundTransport builds a cloned http.Transport with dial-time SSRF IP
@@ -213,11 +166,8 @@ func ValidateOutboundTarget(ctx context.Context, rawURL string, allowedSchemes .
 	if host == "" {
 		return fmt.Errorf("outbound: URL %q missing host", rawURL)
 	}
-	cleanHost := host
-	if idx := strings.IndexByte(cleanHost, '%'); idx >= 0 {
-		cleanHost = cleanHost[:idx]
-	}
-	if ip := net.ParseIP(cleanHost); ip != nil {
+	cleanHost := netguard.StripIPZone(host)
+	if ip := netguard.ParseIP(cleanHost); ip != nil {
 		return checkDialIP(ip)
 	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, cleanHost)
