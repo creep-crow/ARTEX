@@ -56,10 +56,17 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { useComposerDraft } from "@/hooks/use-composer-draft";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import {
+  composerDraftStore,
+  conversationDraftKey,
+  submitDraftWithRestore,
+  uploadDraftAttachments,
+} from "@/lib/composer-drafts";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -151,7 +158,7 @@ function Composer({
   onStop?: () => void;
   stopDisabled?: boolean;
   // 方式1 文件上传:传了 onPickFiles 才显示回形针按钮 + 附件 chip 预览。
-  attachments?: ChatAttachment[];
+  attachments?: readonly ChatAttachment[];
   onPickFiles?: (files: File[]) => void;
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
@@ -489,10 +496,10 @@ function DraftChat({
 }
 
 // ConversationComposer isolates composer input, attachment, and upload state
-// from ChatView so keystrokes never re-render Transcript or historical rows.
+// from ChatView so keystrokes never re-render Transcript or historical rows,
+// while retaining drafts per conversation across switches and unmounts.
 const ConversationComposer = React.memo(function ConversationComposer({
   convId,
-  initial,
   running,
   sending,
   stopping,
@@ -501,7 +508,6 @@ const ConversationComposer = React.memo(function ConversationComposer({
   onStop,
 }: {
   convId: number;
-  initial?: { input?: string; attachments?: ChatAttachment[] };
   running: boolean;
   sending: boolean;
   stopping: boolean;
@@ -509,44 +515,39 @@ const ConversationComposer = React.memo(function ConversationComposer({
   onSend: (msg: string, atts: ChatAttachment[]) => Promise<boolean>;
   onStop: () => void;
 }) {
-  const [input, setInput] = React.useState(initial?.input ?? "");
+  const draftKey = conversationDraftKey(convId);
+  const draft = useComposerDraft(draftKey);
+  const input = draft.input;
   // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
-  const [uploading, setUploading] = React.useState(false);
+  const attachments = draft.attachments;
+  const uploading = draft.uploadingCount > 0;
 
   // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
   // uploads/) and queues the returned metadata to send with the next message.
   async function pickFiles(files: File[]) {
     if (files.length === 0) return;
-    setUploading(true);
     try {
-      const r = await api.chatUpload("session", `conv-${convId}`, files);
-      setAttachments((prev) => [...prev, ...r.attachments]);
+      await uploadDraftAttachments(composerDraftStore, draftKey, async () => {
+        const r = await api.chatUpload("session", `conv-${convId}`, files);
+        return r.attachments;
+      });
     } catch (e) {
       toast.error("上传失败：" + (e as Error).message);
-    } finally {
-      setUploading(false);
     }
   }
 
   async function send() {
     const msg = input.trim();
     const atts = attachments;
-    if (onSideCommand(msg, () => setInput(""))) return;
+    if (onSideCommand(msg, () => composerDraftStore.setInput(draftKey, ""))) return;
     if ((!msg && atts.length === 0) || sending || running) return;
-    setInput("");
-    setAttachments([]);
-    const ok = await onSend(msg, atts);
-    if (!ok) {
-      setInput(msg); // restore so the user doesn't lose their text
-      setAttachments(atts); // and their attachments
-    }
+    await submitDraftWithRestore(composerDraftStore, draftKey, msg, atts, onSend);
   }
 
   return (
     <Composer
       value={input}
-      onChange={setInput}
+      onChange={(value) => composerDraftStore.setInput(draftKey, value)}
       onSend={() => void send()}
       disabled={running || sending}
       allowBtw
@@ -556,7 +557,7 @@ const ConversationComposer = React.memo(function ConversationComposer({
       stopDisabled={stopping}
       attachments={attachments}
       onPickFiles={pickFiles}
-      onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
+      onRemoveAttachment={(path) => composerDraftStore.removeAttachment(draftKey, path)}
       uploading={uploading}
     />
   );
@@ -569,16 +570,12 @@ function ChatView({
   conv,
   agents,
   profiles,
-  initial,
   onTitleMaybeChanged,
   onConvUpdated,
 }: {
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
-  // pending text + already-uploaded attachments handed off from a draft that
-  // created this conversation via the paperclip (consumed once, on mount).
-  initial?: { input?: string; attachments?: ChatAttachment[] };
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
 }) {
@@ -896,7 +893,6 @@ function ChatView({
 
       <ConversationComposer
         convId={conv.id}
-        initial={initial}
         running={running}
         sending={sending}
         stopping={stopping}
@@ -1157,12 +1153,6 @@ export default function ChatPage() {
   // Collapsed agent groups. Hydrated from localStorage after mount (not a lazy
   // useState init) so the server and client render the same first pass.
   const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => new Set());
-  // Pending text + uploaded attachments handed off from a draft that created a
-  // conversation via the paperclip, keyed by the new conversation id (consumed once
-  // by ChatView on mount; ids never repeat, so leftover entries are harmless).
-  const [pendingByConv, setPendingByConv] = React.useState<
-    Record<number, { input?: string; attachments?: ChatAttachment[] }>
-  >({});
 
   const conversationListSeq = React.useRef(0);
   const reloadConvs = React.useCallback(async () => {
@@ -1602,7 +1592,6 @@ export default function ChatPage() {
               conv={selected}
               agents={agents}
               profiles={profiles}
-              initial={pendingByConv[selected.id]}
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
             />
@@ -1620,7 +1609,14 @@ export default function ChatPage() {
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the
                 // async reloadConvs lands); reloadConvs then reconciles titles etc.
-                if (pending) setPendingByConv((p) => ({ ...p, [c.id]: pending }));
+                // Seed the per-conversation draft store before switching to ChatView so
+                // DraftChat's typed text / uploaded attachments survive into the real view.
+                if (pending) {
+                  composerDraftStore.setDraft(conversationDraftKey(c.id), {
+                    input: pending.input ?? "",
+                    attachments: pending.attachments ?? [],
+                  });
+                }
                 setConvs((prev) => {
                   if (prev.some((item) => item.id === c.id)) return prev;
                   const firstUnpinned = prev.findIndex((item) => !conversationIsPinned(item));

@@ -50,10 +50,19 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useComposerDraft } from "@/hooks/use-composer-draft";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import {
+  composerDraftStore,
+  submitDraftWithRestore,
+  submitWorkerDraft,
+  taskMainDraftKey,
+  taskWorkerDraftKey,
+  uploadDraftAttachments,
+} from "@/lib/composer-drafts";
 import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -510,65 +519,57 @@ function SessionElapsedDuration({ minTs, maxTs, live }: { minTs: number; maxTs: 
 }
 
 // MainAgentComposer isolates main-agent composer input, attachment, and upload
-// state from SessionsTab so typing never re-renders Transcript or historical rows.
+// state from SessionsTab so typing never re-renders Transcript or historical rows,
+// while persisting drafts per task/session across conditional unmounts.
 const MainAgentComposer = React.memo(function MainAgentComposer({
   taskId,
+  sessionKey,
   mainBusy,
   sending,
   stopping,
-  resetKey,
   onSideCommand,
   onSend,
   onStop,
 }: {
   taskId: string;
+  sessionKey: string;
   mainBusy: boolean;
   sending: boolean;
   stopping: boolean;
-  resetKey: number;
   onSideCommand: (text: string, clear: () => void) => boolean;
   onSend: (text: string, atts: ChatAttachment[]) => Promise<boolean>;
   onStop: () => void;
 }) {
-  const [input, setInput] = React.useState("");
+  const draftKey = taskMainDraftKey(taskId, sessionKey);
+  const draft = useComposerDraft(draftKey);
+  const input = draft.input;
   // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
-  const [uploading, setUploading] = React.useState(false);
+  const attachments = draft.attachments;
+  const uploading = draft.uploadingCount > 0;
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   // 发送键位由系统设置决定（localStorage），默认 Enter 发送。
   const sendMode = useChatSendMode();
 
-  React.useEffect(() => {
-    if (resetKey > 0) setInput("");
-  }, [resetKey]);
-
-  async function pickFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    setUploading(true);
+  async function pickFiles(files: File[]) {
+    if (files.length === 0) return;
     try {
-      const r = await api.chatUpload("task", taskId, Array.from(files));
-      setAttachments((prev) => [...prev, ...r.attachments]);
+      await uploadDraftAttachments(composerDraftStore, draftKey, async () => {
+        const r = await api.chatUpload("task", taskId, files);
+        return r.attachments;
+      });
     } catch (e) {
       toast.error(`上传失败：${(e as Error).message}`);
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
 
   async function send() {
     const text = input.trim();
     const atts = attachments;
-    if (onSideCommand(text, () => setInput(""))) return;
+    if (onSideCommand(text, () => composerDraftStore.setInput(draftKey, ""))) return;
     if ((!text && atts.length === 0) || sending || mainBusy) return;
-    // Clear the composer eagerly for responsiveness; restore it if the send fails.
-    setInput("");
-    setAttachments([]);
-    const ok = await onSend(text, atts);
-    if (!ok) {
-      setInput(text); // restore so the user doesn't lose their text / attachments
-      setAttachments(atts);
-    }
+    // Clear the composer eagerly for responsiveness; restore it to draftKey if the send fails,
+    // even if MainAgentComposer unmounts while the request is in flight.
+    await submitDraftWithRestore(composerDraftStore, draftKey, text, atts, onSend);
   }
 
   return (
@@ -587,7 +588,7 @@ const MainAgentComposer = React.memo(function MainAgentComposer({
               <button
                 type="button"
                 className="ml-0.5 text-muted-foreground hover:text-foreground"
-                onClick={() => setAttachments((p) => p.filter((x) => x.path !== a.path))}
+                onClick={() => composerDraftStore.removeAttachment(draftKey, a.path)}
                 title="移除"
               >
                 <XIcon className="size-3" />
@@ -602,7 +603,11 @@ const MainAgentComposer = React.memo(function MainAgentComposer({
         multiple
         aria-label="上传会话附件"
         className="hidden"
-        onChange={(e) => void pickFiles(e.target.files)}
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          void pickFiles(picked);
+        }}
       />
       <InputGroup className="min-h-9 has-disabled:opacity-100">
         <MentionTextarea
@@ -612,7 +617,7 @@ const MainAgentComposer = React.memo(function MainAgentComposer({
           placeholder={mainBusy ? "主 Agent 正在运行，可输入 /btw 提问…" : "给主 Agent 发消息，@ 引用漏洞、资产等…"}
           value={input}
           disabled={sending}
-          onValueChange={setInput}
+          onValueChange={(value) => composerDraftStore.setInput(draftKey, value)}
           onKeyDown={(e) => {
             if (!shouldSubmitOnKey(e, sendMode)) return;
             e.preventDefault();
@@ -668,7 +673,8 @@ const MainAgentComposer = React.memo(function MainAgentComposer({
 });
 
 // WorkerComposer isolates worker guidance message state from SessionsTab so
-// typing does not re-render Transcript or historical rows.
+// typing does not re-render Transcript or historical rows, while preserving
+// drafts and idempotency request IDs per task/worker across session switches.
 const WorkerComposer = React.memo(function WorkerComposer({
   taskId,
   intentId,
@@ -690,36 +696,34 @@ const WorkerComposer = React.memo(function WorkerComposer({
   onResume: () => void;
   onStatePatched: (intentId: string, state?: string) => void;
 }) {
-  const [workerMessage, setWorkerMessage] = React.useState("");
-  const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
-  const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
+  const draftKey = taskWorkerDraftKey(taskId, intentId);
+  const draft = useComposerDraft(draftKey);
+  const workerMessage = draft.input;
+  const workerMessageRequestId = draft.requestId;
+  const workerMessageSending = draft.sendingCount > 0;
   const sendMode = useChatSendMode();
 
   function sendWorkerChat() {
     const message = workerMessage.trim();
-    if (onSideCommand(message, () => setWorkerMessage(""))) return;
+    if (onSideCommand(message, () => composerDraftStore.setInput(draftKey, "", { resetRequestId: true }))) return;
     if (!intentId || inherited || status !== "paused" || workerMessageSending || !message) return;
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
       return;
     }
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
-    if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
-    setWorkerMessageSending(true);
-    api
-      .sendWorkerMessage(taskId, intentId, message, requestId)
+    void submitWorkerDraft(composerDraftStore, draftKey, requestId, (rid) =>
+      api.sendWorkerMessage(taskId, intentId, message, rid),
+    )
       .then((result) => {
         // The server records the user turn and streams the run over SSE, so there is
         // no optimistic insert: the message and the continuation arrive live.
         onStatePatched(intentId, result.state);
-        setWorkerMessage("");
-        setWorkerMessageRequestId("");
         toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
       })
       .catch((error) => {
         toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
-      })
-      .finally(() => setWorkerMessageSending(false));
+      });
   }
 
   return (
@@ -731,10 +735,7 @@ const WorkerComposer = React.memo(function WorkerComposer({
           aria-label={`给 Worker #${intentId} 发消息`}
           placeholder={`给 Worker #${intentId} 发消息，@ 引用记录，调整执行方向…`}
           value={workerMessage}
-          onValueChange={(value) => {
-            setWorkerMessage(value);
-            setWorkerMessageRequestId("");
-          }}
+          onValueChange={(value) => composerDraftStore.setInput(draftKey, value, { resetRequestId: true })}
           onKeyDown={(event) => {
             if (!shouldSubmitOnKey(event, sendMode)) return;
             event.preventDefault();
@@ -857,7 +858,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
   const [hasLoadedOlderIntentsPage, setHasLoadedOlderIntentsPage] = React.useState(false);
   const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
-  const [mainComposerResetKey, setMainComposerResetKey] = React.useState(0);
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
@@ -881,7 +881,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       setStore((prev) => ({ ...prev, [mainSessionKey(r.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(r.seq));
       setListOpen(false);
-      setMainComposerResetKey((k) => k + 1);
+      composerDraftStore.clearAll(taskMainDraftKey(taskId, mainSessionKey(r.seq)));
     } catch (e) {
       toast.error(`新建会话失败：${(e as Error).message}`);
     } finally {
@@ -2198,10 +2198,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             {isMain ? (
               <MainAgentComposer
                 taskId={taskId}
+                sessionKey={activeKey}
                 mainBusy={mainBusy}
                 sending={sending}
                 stopping={stopping}
-                resetKey={mainComposerResetKey}
                 onSideCommand={handleSideCommand}
                 onSend={sendMainMessage}
                 onStop={stop}
