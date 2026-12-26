@@ -488,6 +488,80 @@ function DraftChat({
   );
 }
 
+// ConversationComposer isolates composer input, attachment, and upload state
+// from ChatView so keystrokes never re-render Transcript or historical rows.
+const ConversationComposer = React.memo(function ConversationComposer({
+  convId,
+  initial,
+  running,
+  sending,
+  stopping,
+  onSideCommand,
+  onSend,
+  onStop,
+}: {
+  convId: number;
+  initial?: { input?: string; attachments?: ChatAttachment[] };
+  running: boolean;
+  sending: boolean;
+  stopping: boolean;
+  onSideCommand: (msg: string, clear: () => void) => boolean;
+  onSend: (msg: string, atts: ChatAttachment[]) => Promise<boolean>;
+  onStop: () => void;
+}) {
+  const [input, setInput] = React.useState(initial?.input ?? "");
+  // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
+  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
+  const [uploading, setUploading] = React.useState(false);
+
+  // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
+  // uploads/) and queues the returned metadata to send with the next message.
+  async function pickFiles(files: File[]) {
+    if (files.length === 0) return;
+    setUploading(true);
+    try {
+      const r = await api.chatUpload("session", `conv-${convId}`, files);
+      setAttachments((prev) => [...prev, ...r.attachments]);
+    } catch (e) {
+      toast.error("上传失败：" + (e as Error).message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function send() {
+    const msg = input.trim();
+    const atts = attachments;
+    if (onSideCommand(msg, () => setInput(""))) return;
+    if ((!msg && atts.length === 0) || sending || running) return;
+    setInput("");
+    setAttachments([]);
+    const ok = await onSend(msg, atts);
+    if (!ok) {
+      setInput(msg); // restore so the user doesn't lose their text
+      setAttachments(atts); // and their attachments
+    }
+  }
+
+  return (
+    <Composer
+      value={input}
+      onChange={setInput}
+      onSend={() => void send()}
+      disabled={running || sending}
+      allowBtw
+      placeholder={running ? "Agent 正在回复，可输入 /btw 提问…" : "输入消息，@ 引用记录，Enter 发送"}
+      running={running}
+      onStop={onStop}
+      stopDisabled={stopping}
+      attachments={attachments}
+      onPickFiles={pickFiles}
+      onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
+      uploading={uploading}
+    />
+  );
+});
+
 // ChatView is the right pane for one conversation — mirrors the task detail's
 // main-agent console: header with agent + live badge + token/duration meta, a
 // scroll-stick transcript (chat mode), and the composer.
@@ -511,12 +585,8 @@ function ChatView({
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
-  const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
-  // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
-  const [uploading, setUploading] = React.useState(false);
   const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
@@ -730,47 +800,31 @@ function ChatView({
     return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0 };
   }, [messages]);
 
-  // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
-  // uploads/) and queues the returned metadata to send with the next message.
-  async function pickFiles(files: File[]) {
-    if (files.length === 0) return;
-    setUploading(true);
-    try {
-      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
-      setAttachments((prev) => [...prev, ...r.attachments]);
-    } catch (e) {
-      toast.error("上传失败：" + (e as Error).message);
-    } finally {
-      setUploading(false);
-    }
-  }
+  const handleSideCommand = side.handleCommand;
 
-  async function send() {
-    const msg = input.trim();
-    const atts = attachments;
-    if (side.handleCommand(msg, () => setInput(""))) return;
-    if ((!msg && atts.length === 0) || sending || running) return;
-    setSending(true);
-    setInput("");
-    setAttachments([]);
-    try {
-      await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
-      // The live loop pulls the persisted human turn immediately. Sharing that
-      // fetch avoids racing a separate post-send request against the poller.
-      setRunning(true);
-    } catch (e) {
-      toast.error("发送失败：" + (e as Error).message);
-      setInput(msg); // restore so the user doesn't lose their text
-      setAttachments(atts); // and their attachments
-    } finally {
-      setSending(false);
-    }
-  }
+  const sendMessage = React.useCallback(
+    async (msg: string, atts: ChatAttachment[]): Promise<boolean> => {
+      setSending(true);
+      try {
+        await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+        // The live loop pulls the persisted human turn immediately. Sharing that
+        // fetch avoids racing a separate post-send request against the poller.
+        setRunning(true);
+        return true;
+      } catch (e) {
+        toast.error("发送失败：" + (e as Error).message);
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [conv.id],
+  );
 
   // stop aborts the in-flight run for this conversation. running flips to false on
   // the next 1s poll once the backend unwinds the agent; the trigger queue is not
   // affected — the agent's next queued fire still starts.
-  async function stop() {
+  const stop = React.useCallback(async () => {
     if (stopping) return;
     setStopping(true);
     try {
@@ -780,7 +834,7 @@ function ChatView({
     } finally {
       setStopping(false);
     }
-  }
+  }, [conv.id, stopping]);
 
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
@@ -840,20 +894,15 @@ function ChatView({
         </div>
       </ScrollArea>
 
-      <Composer
-        value={input}
-        onChange={setInput}
-        onSend={send}
-        disabled={running || sending}
-        allowBtw
-        placeholder={running ? "Agent 正在回复，可输入 /btw 提问…" : "输入消息，@ 引用记录，Enter 发送"}
+      <ConversationComposer
+        convId={conv.id}
+        initial={initial}
         running={running}
-        onStop={stop}
-        stopDisabled={stopping}
-        attachments={attachments}
-        onPickFiles={pickFiles}
-        onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
-        uploading={uploading}
+        sending={sending}
+        stopping={stopping}
+        onSideCommand={handleSideCommand}
+        onSend={sendMessage}
+        onStop={() => void stop()}
       />
       <LLMProfileRow
         profiles={profiles}
