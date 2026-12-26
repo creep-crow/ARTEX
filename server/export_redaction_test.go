@@ -823,6 +823,32 @@ func TestExportAuditDirValidationFailsClosed(t *testing.T) {
 		if err := s.SetAuditDir(linkToWork); err == nil {
 			t.Fatalf("SetAuditDir(symlink into workDir) succeeded, want error")
 		}
+
+		// Relative dangling symlink inside a symlinked parent directory must
+		// resolve relative to the real parent directory, not lexically.
+		root := t.TempDir()
+		realWork := filepath.Join(root, "work")
+		realNested := filepath.Join(root, "deep", "nested")
+		if err := os.MkdirAll(realWork, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(realNested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// From root/deep/nested, ../../work/audit resolves to root/work/audit (inside realWork).
+		if err := os.Symlink(filepath.Join("..", "..", "work", "audit"), filepath.Join(realNested, "rel-dangling")); err != nil {
+			t.Fatal(err)
+		}
+		// Alias at root/alias -> root/deep/nested so lexical Join(root/alias, ../../work/audit)
+		// would erroneously escape above root instead of landing inside root/work/audit.
+		aliasDir := filepath.Join(root, "alias")
+		if err := os.Symlink(realNested, aliasDir); err != nil {
+			t.Fatal(err)
+		}
+		sRel := &Server{m: &Manager{dir: realWork}}
+		if err := sRel.SetAuditDir(filepath.Join(aliasDir, "rel-dangling")); err == nil {
+			t.Fatalf("SetAuditDir(relative dangling symlink under symlinked parent into workDir) succeeded, want error")
+		}
 	}
 
 	// Direct misconfiguration on Server.auditDir must also fail closed at write time.

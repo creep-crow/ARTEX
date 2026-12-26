@@ -318,7 +318,11 @@ func resolveRealDir(dir string) (string, error) {
 					return "", rerr
 				}
 				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(cur), target)
+					linkDir := filepath.Dir(cur)
+					if realLinkDir, derr := filepath.EvalSymlinks(linkDir); derr == nil {
+						linkDir = realLinkDir
+					}
+					target = filepath.Join(linkDir, target)
 				}
 				parts := make([]string, 0, len(tail)+1)
 				parts = append(parts, target)
