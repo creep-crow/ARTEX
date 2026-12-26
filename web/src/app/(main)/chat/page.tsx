@@ -27,6 +27,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { ComposerBlockedNotice } from "@/components/composer-blocked-notice";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -60,6 +61,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { shouldShowBlockedSubmitNotice, shouldTriggerBlockedSubmit } from "@/lib/composer-feedback";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -140,6 +142,7 @@ function Composer({
   onRemoveAttachment,
   uploading,
   allowBtw,
+  notice,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -156,6 +159,7 @@ function Composer({
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
   allowBtw?: boolean;
+  notice?: React.ReactNode;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
@@ -168,6 +172,7 @@ function Composer({
   }
   return (
     <div className="border-t p-3">
+      {notice}
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -514,6 +519,7 @@ function ChatView({
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
+  const [submitBlocked, setSubmitBlocked] = React.useState(false);
   // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
@@ -745,11 +751,31 @@ function ChatView({
     }
   }
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changing conversations intentionally resets blocked-submit feedback.
+  React.useEffect(() => {
+    setSubmitBlocked(false);
+  }, [conv.id]);
+
+  React.useEffect(() => {
+    if (!submitBlocked) return;
+    if (!shouldShowBlockedSubmitNotice({ blocked: true, running, value: input, isBtw: isBtwCommand(input) })) {
+      setSubmitBlocked(false);
+    }
+  }, [submitBlocked, running, input]);
+
   async function send() {
     const msg = input.trim();
     const atts = attachments;
-    if (side.handleCommand(msg, () => setInput(""))) return;
+    if (side.handleCommand(msg, () => setInput(""))) {
+      setSubmitBlocked(false);
+      return;
+    }
+    if (shouldTriggerBlockedSubmit({ running, value: input, isBtw: isBtwCommand(input), sending })) {
+      setSubmitBlocked(true);
+      return;
+    }
     if ((!msg && atts.length === 0) || sending || running) return;
+    setSubmitBlocked(false);
     setSending(true);
     setInput("");
     setAttachments([]);
@@ -766,6 +792,23 @@ function ChatView({
       setSending(false);
     }
   }
+
+  function askAsBtw() {
+    const question = input.trim();
+    if (!question || !side.enabled || side.busy || side.running) return;
+    setSubmitBlocked(false);
+    setInput("");
+    void side.ask(question);
+  }
+
+  const showBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: submitBlocked,
+    running,
+    value: input,
+    isBtw: isBtwCommand(input),
+  });
+  const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
+  const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
 
   // stop aborts the in-flight run for this conversation. running flips to false on
   // the next 1s poll once the backend unwinds the agent; the trigger queue is not
@@ -854,6 +897,16 @@ function ChatView({
         onPickFiles={pickFiles}
         onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
         uploading={uploading}
+        notice={
+          showBlockedNotice ? (
+            <ComposerBlockedNotice
+              message="Agent 正在回复，当前无法直接发送普通消息。可先停止本次运行，或将草稿转为 /btw 旁路提问。"
+              onAskBtw={askAsBtw}
+              askBtwDisabled={sideAskDisabled}
+              askBtwTitle={sideAskTitle}
+            />
+          ) : undefined
+        }
       />
       <LLMProfileRow
         profiles={profiles}
