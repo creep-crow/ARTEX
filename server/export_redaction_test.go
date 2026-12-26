@@ -861,7 +861,7 @@ func TestExportAuditDirValidationFailsClosed(t *testing.T) {
 	if err == nil {
 		t.Fatalf("recordUnredactedAudit succeeded with auditDir inside workspace, want error")
 	}
-	if _, statErr := os.Stat(filepath.Join(workDir, "audit", exportAuditLogFilename)); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(filepath.Join(workDir, "audit", exportAuditLogFilename)); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected no audit file created inside workspace on misconfiguration, stat err=%v", statErr)
 	}
 }
@@ -873,7 +873,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
 			t.Fatalf("MigrateLegacyExportAuditLog() error = %v", err)
 		}
-		if _, err := os.Stat(auditDir); !os.IsNotExist(err) {
+		if _, err := os.Stat(auditDir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected fresh install not to create auditDir, stat err=%v", err)
 		}
 	})
@@ -910,7 +910,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 			t.Fatalf("migrated audit log mode = %04o, want 0600", info.Mode().Perm())
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy audit log %s to be removed, stat err=%v", legacyPath, err)
 		}
 	})
@@ -950,7 +950,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		if string(got) != want {
 			t.Fatalf("merged content = %q, want %q", string(got), want)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy audit log to be removed, stat err=%v", err)
 		}
 	})
@@ -1000,7 +1000,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		}
 
 		// Ensure nothing leaked into auditDir.
-		if _, err := os.Stat(filepath.Join(auditDir, exportAuditLogFilename)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(auditDir, exportAuditLogFilename)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected no migrated file on rejected legacy paths, stat err=%v", err)
 		}
 	})
@@ -1079,7 +1079,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		if removeAttempts != 2 {
 			t.Fatalf("remove attempts = %d, want 2", removeAttempts)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy file to be removed after retry, stat err=%v", err)
 		}
 
@@ -1125,7 +1125,7 @@ func TestMigrateLegacyExportAuditLog(t *testing.T) {
 		if err := MigrateLegacyExportAuditLog(auditDir, dataDir); err != nil {
 			t.Fatalf("crash-recovery MigrateLegacyExportAuditLog() error = %v", err)
 		}
-		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected legacy file to be removed on recovery, stat err=%v", err)
 		}
 		got, err := os.ReadFile(destPath)
@@ -1214,7 +1214,7 @@ func TestExportAuditLogPersistsAcrossContainerRecreate(t *testing.T) {
 	if err := MigrateLegacyExportAuditLog(persistentAuditDir, persistentDataDir); err != nil {
 		t.Fatalf("container 1 MigrateLegacyExportAuditLog: %v", err)
 	}
-	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+	if _, err := os.Stat(legacyPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected legacy workspace audit log to be removed on container 1 boot, stat err=%v", err)
 	}
 	srv1 := &Server{m: &Manager{dir: persistentDataDir}}
