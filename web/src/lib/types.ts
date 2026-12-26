@@ -609,8 +609,16 @@ export interface FindingDeepenResponse {
   queued: boolean;
 }
 
+export interface BatchFindingTriageExtra {
+  note?: string;
+  assignee_id?: string | null;
+  sla_due_at?: string | null;
+  risk_accepted_until?: string | null;
+  duplicate_of?: string | number | null;
+}
+
 export interface BatchFindingStatusResponse {
-  status: FindingStatus;
+  status: FindingStatus | "";
   updated: number;
   unchanged: number;
   updated_ids: string[];

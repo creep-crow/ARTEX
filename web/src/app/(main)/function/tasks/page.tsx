@@ -129,6 +129,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { usePollingQuery } from "@/hooks/use-polling-query";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
@@ -137,6 +138,7 @@ import {
   type CreateTaskFieldErrors,
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
+  isCreateTaskDraftDirty,
   isCurrentDraftSession,
   normalizePlanHeartbeatSeconds,
   normalizeTaskTimeoutSeconds,
@@ -3343,8 +3345,7 @@ function CreateTaskSheet({
       toast.success("任务已创建");
       onCreated();
       if (isCurrentDraftSession(draftSessionRef.current, session)) {
-        resetDraft();
-        setOpen(false);
+        closeGuard.closeImmediately();
       }
     } catch (e) {
       if (isCurrentDraftSession(draftSessionRef.current, session)) {
@@ -3357,16 +3358,36 @@ function CreateTaskSheet({
     }
   }
 
-  function handleSheetOpenChange(nextOpen: boolean) {
-    setOpen(nextOpen);
-    if (!nextOpen) {
+  const isDirty = isCreateTaskDraftDirty({
+    name,
+    categoryID,
+    description,
+    goal,
+    sourceTaskIDs,
+    companyIDs,
+    llmProfileIDs,
+    timeoutMin,
+    heartbeatMin,
+    seedFirstIntent,
+    coverageEnabled,
+    interceptRules,
+    rewriteRules: canWriteRewriteRules ? rewriteRules : [],
+    uploadCount,
+    uploading,
+  });
+
+  const closeGuard = useUnsavedCloseGuard({
+    dirty: isDirty,
+    onOpen: () => setOpen(true),
+    onClose: () => {
+      setOpen(false);
       // Clear abandoned draft fields (including sensitive rewrite rules) whenever the drawer is cancelled or closed.
       resetDraft();
-    }
-  }
+    },
+  });
 
   return (
-    <Sheet open={open} onOpenChange={handleSheetOpenChange}>
+    <Sheet open={open} onOpenChange={closeGuard.handleOpenChange}>
       <SheetTrigger asChild>
         <Button size="sm" variant={llmConfigured === false ? "outline" : "default"}>
           <PlusIcon /> 新建任务

@@ -96,6 +96,163 @@ func TestBatchPatchFindingStatusValidationAndAtomicity(t *testing.T) {
 	if evCount != 2 {
 		t.Fatalf("notification events count=%d, want 2", evCount)
 	}
+
+	// Empty status without assignee_id or sla_due_at -> 400
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids": []string{strconv.FormatInt(fid1, 10)},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing status and metadata: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Metadata-only update (sla_due_at without status) -> 200, status preserved, updated=2
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":        []any{strconv.FormatInt(fid1, 10), fid2},
+		"sla_due_at": "2026-06-30",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("metadata-only batch: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var metaResp struct {
+		Status     string   `json:"status"`
+		Updated    int      `json:"updated"`
+		Unchanged  int      `json:"unchanged"`
+		UpdatedIDs []string `json:"updated_ids"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &metaResp); err != nil {
+		t.Fatal(err)
+	}
+	if metaResp.Status != "" || metaResp.Updated != 2 || metaResp.Unchanged != 0 {
+		t.Fatalf("unexpected metadata-only response: %+v", metaResp)
+	}
+	if f, _ := s.m.pg.GetFinding(fid1); f == nil || f.Status != db.FindingFalsePositive || f.SLADueAt == nil {
+		t.Fatalf("fid1 should keep false_positive status with updated SLA, got %+v", f)
+	}
+}
+
+func TestBatchPatchFindingStatusAssigneeNullVsOmitted(t *testing.T) {
+	s, fid1 := newRetestServer(t)
+	fid2, err := s.m.pg.AddFinding(0, 0, "IDOR", "batch-unassign-2", "high", "summary", "proof", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerUsername := "batch_unassign_owner_" + strconv.FormatInt(fid1, 10)
+	owner, err := s.m.pg.CreateUser("", ownerUsername, ownerUsername+"@example.invalid", "Batch Owner", db.RoleOperator, "not-used-for-login", true)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM notification_events WHERE finding_id IN ($1,$2)`, fid1, fid2)
+		_, _ = s.m.pg.DeleteFinding(fid2)
+		_, _ = s.m.pg.Exec(`UPDATE findings SET assignee_id = NULL WHERE assignee_id = $1`, owner.ID)
+		_, _ = s.m.pg.Exec(`DELETE FROM users WHERE id = $1`, owner.ID)
+	})
+
+	// Seed both findings with an active owner via the HTTP handler.
+	w := batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":         []int64{fid1, fid2},
+		"assignee_id": owner.ID,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("assign owner: status=%d body=%s", w.Code, w.Body.String())
+	}
+	for _, id := range []int64{fid1, fid2} {
+		f, err := s.m.pg.GetFinding(id)
+		if err != nil || f == nil || f.AssigneeID != owner.ID {
+			t.Fatalf("finding %d should be assigned to %q, got %+v (err=%v)", id, owner.ID, f, err)
+		}
+	}
+
+	// 1. Omitting assignee_id on a status change leaves the owner intact.
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":    []int64{fid1, fid2},
+		"status": db.FindingConfirmed,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("status update omitting assignee_id: status=%d body=%s", w.Code, w.Body.String())
+	}
+	for _, id := range []int64{fid1, fid2} {
+		f, err := s.m.pg.GetFinding(id)
+		if err != nil || f == nil || f.Status != db.FindingConfirmed || f.AssigneeID != owner.ID {
+			t.Fatalf("finding %d should be confirmed with owner %q intact, got %+v (err=%v)", id, owner.ID, f, err)
+		}
+	}
+
+	// Omitting assignee_id on a metadata-only SLA update also leaves the owner intact.
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":        []int64{fid1},
+		"sla_due_at": "2026-07-01",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("sla update omitting assignee_id: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if f, err := s.m.pg.GetFinding(fid1); err != nil || f == nil || f.AssigneeID != owner.ID || f.SLADueAt == nil {
+		t.Fatalf("fid1 should keep owner %q after SLA update, got %+v (err=%v)", owner.ID, f, err)
+	}
+
+	// 2. Unassign alone (explicit assignee_id: null without status) clears the owner and preserves status.
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":         []int64{fid1},
+		"assignee_id": nil,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unassign alone: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var unassignResp struct {
+		Status     string   `json:"status"`
+		Updated    int      `json:"updated"`
+		Unchanged  int      `json:"unchanged"`
+		UpdatedIDs []string `json:"updated_ids"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &unassignResp); err != nil {
+		t.Fatal(err)
+	}
+	if unassignResp.Status != "" || unassignResp.Updated != 1 || unassignResp.Unchanged != 0 || len(unassignResp.UpdatedIDs) != 1 || unassignResp.UpdatedIDs[0] != strconv.FormatInt(fid1, 10) {
+		t.Fatalf("unexpected unassign-alone response: %+v", unassignResp)
+	}
+	if f, err := s.m.pg.GetFinding(fid1); err != nil || f == nil || f.Status != db.FindingConfirmed || f.AssigneeID != "" {
+		t.Fatalf("fid1 should remain confirmed with cleared owner, got %+v (err=%v)", f, err)
+	}
+
+	// Repeating unassign alone on an already-unassigned finding is idempotent (updated=0, unchanged=1).
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":         []int64{fid1},
+		"assignee_id": nil,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("repeat unassign alone: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &unassignResp); err != nil {
+		t.Fatal(err)
+	}
+	if unassignResp.Updated != 0 || unassignResp.Unchanged != 1 {
+		t.Fatalf("expected idempotent unassign (updated=0, unchanged=1), got %+v", unassignResp)
+	}
+
+	// 3. Unassign with a status change updates status and clears the owner atomically.
+	w = batchFindingReq(s.batchPatchFindingStatus, http.MethodPatch, "/api/exploration/findings/batch/status", map[string]any{
+		"ids":         []int64{fid2},
+		"status":      db.FindingFixed,
+		"assignee_id": nil,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("unassign with status change: status=%d body=%s", w.Code, w.Body.String())
+	}
+	var statusUnassignResp struct {
+		Status     string   `json:"status"`
+		Updated    int      `json:"updated"`
+		Unchanged  int      `json:"unchanged"`
+		UpdatedIDs []string `json:"updated_ids"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &statusUnassignResp); err != nil {
+		t.Fatal(err)
+	}
+	if statusUnassignResp.Status != db.FindingFixed || statusUnassignResp.Updated != 1 || statusUnassignResp.Unchanged != 0 {
+		t.Fatalf("unexpected unassign-with-status response: %+v", statusUnassignResp)
+	}
+	if f, err := s.m.pg.GetFinding(fid2); err != nil || f == nil || f.Status != db.FindingFixed || f.AssigneeID != "" {
+		t.Fatalf("fid2 should be fixed with cleared owner, got %+v (err=%v)", f, err)
+	}
 }
 
 func TestBatchDeleteFindingsValidationAndTransaction(t *testing.T) {

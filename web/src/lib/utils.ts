@@ -21,9 +21,10 @@ function isRadixOverlayOpenNow(): boolean {
     [
       "[data-slot='select-trigger'][data-state='open']",
       "[data-slot='select-content'][data-state='open']",
+      "[data-slot='combobox-content'][data-open]",
       "[role='listbox'][data-state='open']",
       "[data-radix-popper-content-wrapper]",
-      "[aria-expanded='true'][data-state='open']",
+      "[aria-haspopup][aria-expanded='true'][data-state='open']:not([data-slot='sheet-trigger']):not([data-slot='dialog-trigger']):not([data-slot='alert-dialog-trigger'])",
     ].join(","),
   );
 }

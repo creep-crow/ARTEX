@@ -1,7 +1,8 @@
 package db
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -192,13 +193,11 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 	for _, current := range byName {
 		out = append(out, current)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		left := out[i].InputTokens + out[i].OutputTokens
-		right := out[j].InputTokens + out[j].OutputTokens
-		if left != right {
-			return left > right
-		}
-		return out[i].ProfileName < out[j].ProfileName
+	slices.SortFunc(out, func(a, b ProfileUsage) int {
+		return cmp.Or(
+			cmp.Compare(b.InputTokens+b.OutputTokens, a.InputTokens+a.OutputTokens),
+			cmp.Compare(a.ProfileName, b.ProfileName),
+		)
 	})
 	return out, nil
 }
@@ -278,11 +277,11 @@ ORDER BY day`, days)
 	for _, current := range byKey {
 		out = append(out, current)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Date != out[j].Date {
-			return out[i].Date < out[j].Date
-		}
-		return out[i].ProfileName < out[j].ProfileName
+	slices.SortFunc(out, func(a, b ProfileDayUsage) int {
+		return cmp.Or(
+			cmp.Compare(a.Date, b.Date),
+			cmp.Compare(a.ProfileName, b.ProfileName),
+		)
 	})
 	return out, nil
 }
@@ -364,16 +363,12 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, profile_name, model`)
 	for _, current := range byKey {
 		out = append(out, current)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		left := out[i].InputTokens + out[i].OutputTokens
-		right := out[j].InputTokens + out[j].OutputTokens
-		if left != right {
-			return left > right
-		}
-		if out[i].ProfileName != out[j].ProfileName {
-			return out[i].ProfileName < out[j].ProfileName
-		}
-		return out[i].Model < out[j].Model
+	slices.SortFunc(out, func(a, b ProfileModelUsage) int {
+		return cmp.Or(
+			cmp.Compare(b.InputTokens+b.OutputTokens, a.InputTokens+a.OutputTokens),
+			cmp.Compare(a.ProfileName, b.ProfileName),
+			cmp.Compare(a.Model, b.Model),
+		)
 	})
 	return out, nil
 }

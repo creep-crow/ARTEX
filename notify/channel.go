@@ -3,7 +3,7 @@ package notify
 import (
 	"context"
 	"errors"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -72,7 +72,7 @@ func Kinds() []string {
 	for k := range registry {
 		out = append(out, k)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 

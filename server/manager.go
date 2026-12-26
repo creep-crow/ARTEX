@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,7 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1983,18 +1984,21 @@ func (m *Manager) List() []*Task {
 	}
 	// 置顶任务优先，组内按置顶时间倒序；普通任务按 id 倒序。m.tasks 是 map，
 	// 每次轮询都必须重排，id 则为同刻创建任务提供稳定且唯一的兜底顺序。
-	sort.Slice(out, func(i, j int) bool {
-		iState := out[i].lifecycleSnapshot()
-		jState := out[j].lifecycleSnapshot()
-		if (iState.PinnedAt > 0) != (jState.PinnedAt > 0) {
-			return iState.PinnedAt > 0
+	slices.SortFunc(out, func(a, b *Task) int {
+		aState := a.lifecycleSnapshot()
+		bState := b.lifecycleSnapshot()
+		if (aState.PinnedAt > 0) != (bState.PinnedAt > 0) {
+			if aState.PinnedAt > 0 {
+				return -1
+			}
+			return 1
 		}
-		if iState.PinnedAt != jState.PinnedAt {
-			return iState.PinnedAt > jState.PinnedAt
+		if c := cmp.Compare(bState.PinnedAt, aState.PinnedAt); c != 0 {
+			return c
 		}
-		ai, _ := strconv.ParseInt(out[i].ID, 10, 64)
-		aj, _ := strconv.ParseInt(out[j].ID, 10, 64)
-		return ai > aj
+		ai, _ := strconv.ParseInt(a.ID, 10, 64)
+		aj, _ := strconv.ParseInt(b.ID, 10, 64)
+		return cmp.Compare(aj, ai)
 	})
 	return out
 }

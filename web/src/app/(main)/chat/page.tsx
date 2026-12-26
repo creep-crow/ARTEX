@@ -27,6 +27,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { ComposerBlockedNotice } from "@/components/composer-blocked-notice";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -67,6 +68,7 @@ import {
   submitDraftWithRestore,
   uploadDraftAttachments,
 } from "@/lib/composer-drafts";
+import { shouldShowBlockedSubmitNotice, shouldTriggerBlockedSubmit } from "@/lib/composer-feedback";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -147,6 +149,7 @@ function Composer({
   onRemoveAttachment,
   uploading,
   allowBtw,
+  notice,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -163,6 +166,7 @@ function Composer({
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
   allowBtw?: boolean;
+  notice?: React.ReactNode;
 }) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const atts = attachments ?? [];
@@ -175,6 +179,7 @@ function Composer({
   }
   return (
     <div className="border-t p-3">
+      {notice}
       {atts.length > 0 && (
         <div className="mb-2 flex flex-wrap gap-1.5">
           {atts.map((a) => (
@@ -503,7 +508,10 @@ const ConversationComposer = React.memo(function ConversationComposer({
   running,
   sending,
   stopping,
+  sideAskDisabled,
+  sideAskTitle,
   onSideCommand,
+  onAskBtw,
   onSend,
   onStop,
 }: {
@@ -511,7 +519,10 @@ const ConversationComposer = React.memo(function ConversationComposer({
   running: boolean;
   sending: boolean;
   stopping: boolean;
+  sideAskDisabled: boolean;
+  sideAskTitle?: string;
   onSideCommand: (msg: string, clear: () => void) => boolean;
+  onAskBtw: (question: string) => void;
   onSend: (msg: string, atts: ChatAttachment[]) => Promise<boolean>;
   onStop: () => void;
 }) {
@@ -521,6 +532,19 @@ const ConversationComposer = React.memo(function ConversationComposer({
   // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
   const attachments = draft.attachments;
   const uploading = draft.uploadingCount > 0;
+  const [submitBlocked, setSubmitBlocked] = React.useState(false);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changing conversations intentionally resets blocked-submit feedback.
+  React.useEffect(() => {
+    setSubmitBlocked(false);
+  }, [convId]);
+
+  React.useEffect(() => {
+    if (!submitBlocked) return;
+    if (!shouldShowBlockedSubmitNotice({ blocked: true, running, value: input, isBtw: isBtwCommand(input) })) {
+      setSubmitBlocked(false);
+    }
+  }, [submitBlocked, running, input]);
 
   // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
   // uploads/) and queues the returned metadata to send with the next message.
@@ -539,10 +563,33 @@ const ConversationComposer = React.memo(function ConversationComposer({
   async function send() {
     const msg = input.trim();
     const atts = attachments;
-    if (onSideCommand(msg, () => composerDraftStore.setInput(draftKey, ""))) return;
+    if (onSideCommand(msg, () => composerDraftStore.setInput(draftKey, ""))) {
+      setSubmitBlocked(false);
+      return;
+    }
+    if (shouldTriggerBlockedSubmit({ running, value: input, isBtw: isBtwCommand(input), sending })) {
+      setSubmitBlocked(true);
+      return;
+    }
     if ((!msg && atts.length === 0) || sending || running) return;
+    setSubmitBlocked(false);
     await submitDraftWithRestore(composerDraftStore, draftKey, msg, atts, onSend);
   }
+
+  function askAsBtw() {
+    const question = input.trim();
+    if (!question || sideAskDisabled) return;
+    setSubmitBlocked(false);
+    composerDraftStore.setInput(draftKey, "");
+    onAskBtw(question);
+  }
+
+  const showBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: submitBlocked,
+    running,
+    value: input,
+    isBtw: isBtwCommand(input),
+  });
 
   return (
     <Composer
@@ -559,6 +606,16 @@ const ConversationComposer = React.memo(function ConversationComposer({
       onPickFiles={pickFiles}
       onRemoveAttachment={(path) => composerDraftStore.removeAttachment(draftKey, path)}
       uploading={uploading}
+      notice={
+        showBlockedNotice ? (
+          <ComposerBlockedNotice
+            message="Agent 正在回复，当前无法直接发送普通消息。可先停止本次运行，或将草稿转为 /btw 旁路提问。"
+            onAskBtw={askAsBtw}
+            askBtwDisabled={sideAskDisabled}
+            askBtwTitle={sideAskTitle}
+          />
+        ) : undefined
+      }
     />
   );
 });
@@ -798,6 +855,14 @@ function ChatView({
   }, [messages]);
 
   const handleSideCommand = side.handleCommand;
+  const handleSideAsk = React.useCallback(
+    (question: string) => {
+      void side.ask(question);
+    },
+    [side.ask],
+  );
+  const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
+  const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
 
   const sendMessage = React.useCallback(
     async (msg: string, atts: ChatAttachment[]): Promise<boolean> => {
@@ -896,7 +961,10 @@ function ChatView({
         running={running}
         sending={sending}
         stopping={stopping}
+        sideAskDisabled={sideAskDisabled}
+        sideAskTitle={sideAskTitle}
         onSideCommand={handleSideCommand}
+        onAskBtw={handleSideAsk}
         onSend={sendMessage}
         onStop={() => void stop()}
       />

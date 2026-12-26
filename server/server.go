@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -130,8 +131,10 @@ type Server struct {
 	retentionWake chan struct{}
 	side          *sideQuestionState
 
-	// Export/archive redaction opt-out policy (disabled by default) and audit log mutex.
+	// Export/archive redaction opt-out policy (disabled by default), isolated
+	// audit log directory (outside s.m.dir), and audit log mutex.
 	allowUnredactedExports bool
+	auditDir               string
 	auditMu                sync.Mutex
 
 	apiRouterMu sync.RWMutex
@@ -2485,15 +2488,15 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status            *string          `json:"status"`
-		Severity          *string          `json:"severity"`
-		Name              *string          `json:"name"`
-		VulnClass         *string          `json:"vulnclass"`
-		Note              *string          `json:"note"`
-		AssigneeID        *json.RawMessage `json:"assignee_id"`
-		SLADueAt          *json.RawMessage `json:"sla_due_at"`
-		RiskAcceptedUntil *json.RawMessage `json:"risk_accepted_until"`
-		DuplicateOf       *json.RawMessage `json:"duplicate_of"`
+		Status            *string         `json:"status"`
+		Severity          *string         `json:"severity"`
+		Name              *string         `json:"name"`
+		VulnClass         *string         `json:"vulnclass"`
+		Note              *string         `json:"note"`
+		AssigneeID        optionalRawJSON `json:"assignee_id"`
+		SLADueAt          optionalRawJSON `json:"sla_due_at"`
+		RiskAcceptedUntil optionalRawJSON `json:"risk_accepted_until"`
+		DuplicateOf       optionalRawJSON `json:"duplicate_of"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -2516,8 +2519,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad severity: "+*body.Severity)
 		return
 	}
-	if body.AssigneeID != nil {
-		aid, err := parseOptionalTriageString(*body.AssigneeID)
+	if body.AssigneeID.Present {
+		aid, err := parseOptionalTriageString(body.AssigneeID.Raw)
 		if err != nil {
 			writeErr(w, 400, "assignee_id: "+err.Error())
 			return
@@ -2525,8 +2528,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		patch.SetAssignee = true
 		patch.AssigneeID = aid
 	}
-	if body.SLADueAt != nil {
-		due, err := parseOptionalTriageTimestamp(*body.SLADueAt)
+	if body.SLADueAt.Present {
+		due, err := parseOptionalTriageTimestamp(body.SLADueAt.Raw)
 		if err != nil {
 			writeErr(w, 400, "sla_due_at: "+err.Error())
 			return
@@ -2534,8 +2537,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		patch.SetSLADueAt = true
 		patch.SLADueAt = due
 	}
-	if body.RiskAcceptedUntil != nil {
-		until, err := parseOptionalTriageTimestamp(*body.RiskAcceptedUntil)
+	if body.RiskAcceptedUntil.Present {
+		until, err := parseOptionalTriageTimestamp(body.RiskAcceptedUntil.Raw)
 		if err != nil {
 			writeErr(w, 400, "risk_accepted_until: "+err.Error())
 			return
@@ -2543,8 +2546,8 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		patch.SetRiskAcceptedUntil = true
 		patch.RiskAcceptedUntil = until
 	}
-	if body.DuplicateOf != nil {
-		dupID, err := parseOptionalFindingRef(*body.DuplicateOf)
+	if body.DuplicateOf.Present {
+		dupID, err := parseOptionalFindingRef(body.DuplicateOf.Raw)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -2661,17 +2664,23 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		IDs               []json.RawMessage `json:"ids"`
 		Status            string            `json:"status"`
 		Note              *string           `json:"note"`
-		AssigneeID        *json.RawMessage  `json:"assignee_id"`
-		SLADueAt          *json.RawMessage  `json:"sla_due_at"`
-		RiskAcceptedUntil *json.RawMessage  `json:"risk_accepted_until"`
-		DuplicateOf       *json.RawMessage  `json:"duplicate_of"`
+		AssigneeID        optionalRawJSON   `json:"assignee_id"`
+		SLADueAt          optionalRawJSON   `json:"sla_due_at"`
+		RiskAcceptedUntil optionalRawJSON   `json:"risk_accepted_until"`
+		DuplicateOf       optionalRawJSON   `json:"duplicate_of"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if !db.ValidFindingStatus(body.Status) {
-		writeErr(w, 400, "bad status: "+body.Status)
+	status := strings.TrimSpace(body.Status)
+	if status != "" {
+		if !db.ValidFindingStatus(status) {
+			writeErr(w, 400, "bad status: "+body.Status)
+			return
+		}
+	} else if !body.AssigneeID.Present && !body.SLADueAt.Present {
+		writeErr(w, 400, "status, assignee_id, or sla_due_at is required")
 		return
 	}
 	ids, err := parseBatchFindingIDs(body.IDs, db.MaxFindingBatchSize)
@@ -2680,13 +2689,13 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	input := db.BatchFindingTriageInput{
-		Status: body.Status,
+		Status: status,
 	}
 	if body.Note != nil {
 		input.Note = *body.Note
 	}
-	if body.AssigneeID != nil {
-		aid, parseErr := parseOptionalTriageString(*body.AssigneeID)
+	if body.AssigneeID.Present {
+		aid, parseErr := parseOptionalTriageString(body.AssigneeID.Raw)
 		if parseErr != nil {
 			writeErr(w, 400, "assignee_id: "+parseErr.Error())
 			return
@@ -2694,8 +2703,8 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		input.SetAssignee = true
 		input.AssigneeID = aid
 	}
-	if body.SLADueAt != nil {
-		due, parseErr := parseOptionalTriageTimestamp(*body.SLADueAt)
+	if body.SLADueAt.Present {
+		due, parseErr := parseOptionalTriageTimestamp(body.SLADueAt.Raw)
 		if parseErr != nil {
 			writeErr(w, 400, "sla_due_at: "+parseErr.Error())
 			return
@@ -2703,8 +2712,8 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		input.SetSLADueAt = true
 		input.SLADueAt = due
 	}
-	if body.RiskAcceptedUntil != nil {
-		until, parseErr := parseOptionalTriageTimestamp(*body.RiskAcceptedUntil)
+	if body.RiskAcceptedUntil.Present {
+		until, parseErr := parseOptionalTriageTimestamp(body.RiskAcceptedUntil.Raw)
 		if parseErr != nil {
 			writeErr(w, 400, "risk_accepted_until: "+parseErr.Error())
 			return
@@ -2712,8 +2721,8 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		input.SetRiskAcceptedUntil = true
 		input.RiskAcceptedUntil = until
 	}
-	if body.DuplicateOf != nil {
-		dupID, parseErr := parseOptionalFindingRef(*body.DuplicateOf)
+	if body.DuplicateOf.Present {
+		dupID, parseErr := parseOptionalFindingRef(body.DuplicateOf.Raw)
 		if parseErr != nil {
 			writeErr(w, 400, parseErr.Error())
 			return
@@ -2727,10 +2736,10 @@ func (s *Server) batchPatchFindingStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for _, id := range res.NotifyFailedIDs {
-		log.Printf("[notify] 状态变更事件未登记 finding=%d →%s（状态已更新）", id, body.Status)
+		log.Printf("[notify] 状态变更事件未登记 finding=%d →%s（状态已更新）", id, status)
 	}
 	writeJSON(w, 200, map[string]any{
-		"status":        body.Status,
+		"status":        status,
 		"updated":       len(res.UpdatedIDs),
 		"unchanged":     len(res.UnchangedIDs),
 		"updated_ids":   formatFindingIDs(res.UpdatedIDs),
@@ -2816,7 +2825,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 		in = append(in, items...)
 		hasMore = hasMore || sourceMore
 	}
-	sort.Slice(in, func(i, j int) bool { return in[i].ID > in[j].ID })
+	slices.SortFunc(in, func(a, b *db.Node) int { return cmp.Compare(b.ID, a.ID) })
 	if len(in) > limit {
 		in = in[:limit]
 		hasMore = true

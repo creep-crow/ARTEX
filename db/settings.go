@@ -3,7 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
-	"sort"
+	"slices"
 )
 
 // Settings is a tiny key-value store for global app config the UI toggles at
@@ -42,7 +42,7 @@ func (d *DB) SetSettingsAudited(ctx context.Context, updates map[string]string, 
 	for k := range updates {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
-	"sort"
+	"slices"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -267,7 +267,7 @@ func (rr *rbacRouter) RoutePolicies() map[string][]string {
 		for r := range roles {
 			list = append(list, r)
 		}
-		sort.Strings(list)
+		slices.Sort(list)
 		out[pattern] = list
 	}
 	return out
@@ -279,6 +279,6 @@ func (rr *rbacRouter) PublicRoutes() []string {
 	for pattern := range rr.publicRoutes {
 		out = append(out, pattern)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

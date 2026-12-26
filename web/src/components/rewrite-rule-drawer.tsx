@@ -11,6 +11,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import {
   applyRewriteRuleKeyChange,
   applyRewriteRuleSectionChange,
@@ -161,13 +162,57 @@ export function RewriteRuleDrawer({
   const scopePlaceholder =
     REWRITE_SCOPE_OPTIONS.find((o) => o.value === form.scope_type)?.placeholder ?? "api.acme.com";
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    if (!nextOpen) {
+  const hasUnsavedChanges = React.useMemo(() => {
+    if (!open) return false;
+    const base: ProxyRewriteRuleInput = editing
+      ? {
+          name: editing.name,
+          priority: editing.priority,
+          enabled: editing.enabled,
+          scope_type: editing.scope_type,
+          scope_pattern: editing.scope_pattern,
+          methods: [...(editing.methods ?? [])],
+          section: editing.section,
+          action: editing.action,
+          match_key: editing.match_key,
+          match_mode: editing.match_mode || "string",
+          match_pattern: editing.match_pattern,
+          replace_value: editing.replace_value,
+        }
+      : { ...EMPTY_FORM, priority: defaultPriority };
+    const formMethods = form.methods ?? [];
+    const baseMethods = base.methods ?? [];
+    const methodsChanged =
+      formMethods.length !== baseMethods.length || formMethods.some((m, i) => m !== baseMethods[i]);
+    if (
+      form.name !== base.name ||
+      form.priority !== base.priority ||
+      form.enabled !== base.enabled ||
+      form.scope_type !== base.scope_type ||
+      form.scope_pattern !== base.scope_pattern ||
+      methodsChanged ||
+      form.section !== base.section ||
+      form.action !== base.action ||
+      form.match_key !== base.match_key ||
+      (form.match_mode || "string") !== (base.match_mode || "string")
+    ) {
+      return true;
+    }
+    if (editingSensitive) {
+      return dirty.matchPattern || dirty.replaceValue;
+    }
+    return form.match_pattern !== base.match_pattern || form.replace_value !== base.replace_value;
+  }, [open, editing, defaultPriority, form, editingSensitive, dirty.matchPattern, dirty.replaceValue]);
+
+  const closeGuard = useUnsavedCloseGuard({
+    dirty: hasUnsavedChanges,
+    onOpen: () => onOpenChange(true),
+    onClose: () => {
       revealGuard.invalidate();
       setRevealing(false);
-    }
-    onOpenChange(nextOpen);
-  };
+      onOpenChange(false);
+    },
+  });
 
   const toggleMethod = (m: string) => {
     setForm((prev) => {
@@ -274,7 +319,7 @@ export function RewriteRuleDrawer({
     try {
       const payload = buildRewriteRuleUpdatePayload(sanitized, editing, dirty, defaultPriority);
       await onSubmit(payload);
-      onOpenChange(false);
+      closeGuard.closeImmediately();
     } catch (err) {
       setError((err as Error).message || "保存失败");
     } finally {
@@ -283,7 +328,7 @@ export function RewriteRuleDrawer({
   };
 
   return (
-    <Sheet open={open} onOpenChange={handleOpenChange}>
+    <Sheet open={open} onOpenChange={closeGuard.handleOpenChange}>
       <SheetContent className="flex w-full! max-w-none! flex-col gap-0 p-0 sm:w-[440px]! sm:max-w-[440px]!">
         <SheetHeader className="border-b px-6 py-4">
           <SheetTitle className="text-base">
@@ -563,7 +608,7 @@ export function RewriteRuleDrawer({
         </form>
 
         <SheetFooter className="flex-row justify-end gap-2 border-t bg-muted/30 px-6 py-4">
-          <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={saving}>
+          <Button type="button" variant="outline" onClick={() => void closeGuard.requestClose()} disabled={saving}>
             取消
           </Button>
           <Button type="submit" form="rewrite-rule-form" disabled={saving}>

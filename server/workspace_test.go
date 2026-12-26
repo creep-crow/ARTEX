@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 func newWorkspaceTestServer(t *testing.T) (workDir string, handler http.Handler, authHeader string) {
@@ -582,4 +584,77 @@ func TestWorkspaceUploadRejectsUnsupportedFilenames(t *testing.T) {
 		t.Fatalf("valid.txt mismatch: err=%v data=%q", err, string(gotValid))
 	}
 	assertUnchanged(subDraft)
+}
+
+func TestWorkspaceOperatorCannotReadOrBlockExportRedactionAuditLog(t *testing.T) {
+	workDir := t.TempDir()
+	auditDir := filepath.Join(t.TempDir(), "audit")
+	s := &Server{
+		m: &Manager{dir: workDir},
+	}
+	if err := s.SetAuditDir(auditDir); err != nil {
+		t.Fatalf("SetAuditDir: %v", err)
+	}
+	opTok, _ := testAuthToken(t, s, db.RoleOperator)
+	handler := s.Handler()
+	opAuth := "Bearer " + opTok
+
+	adminDec := exportRedactionDecision{
+		Redacted: false,
+		Actor:    "admin@example.invalid",
+		Reason:   "INC-WS-9001 confidential unredacted export",
+	}
+	auditReq := exportRedactionRequest{
+		Operation:  "findings_export",
+		Format:     "md-single",
+		Scope:      "selected",
+		FindingIDs: []int64{101},
+	}
+
+	// 1. Admin records an unredacted export audit entry.
+	if err := s.recordUnredactedAudit(nil, adminDec, auditReq); err != nil {
+		t.Fatalf("initial recordUnredactedAudit failed: %v", err)
+	}
+
+	// 2. Operator attempts to read, download, overwrite, delete, mkdir, and upload over audit/export-redaction-audit.jsonl.
+	readRec := doWSRequest(t, handler, opAuth, http.MethodGet, "/api/workspace/read?path=audit/export-redaction-audit.jsonl", nil, "")
+	if readRec.Code == http.StatusOK || strings.Contains(readRec.Body.String(), "INC-WS-9001") {
+		t.Fatalf("operator workspace read exposed audit log: status=%d body=%s", readRec.Code, readRec.Body.String())
+	}
+	dlRec := doWSRequest(t, handler, opAuth, http.MethodGet, "/api/workspace/download?path=audit/export-redaction-audit.jsonl", nil, "")
+	if dlRec.Code == http.StatusOK || strings.Contains(dlRec.Body.String(), "INC-WS-9001") {
+		t.Fatalf("operator workspace download exposed audit log: status=%d body=%s", dlRec.Code, dlRec.Body.String())
+	}
+	_ = doWSRequest(t, handler, opAuth, http.MethodPost, "/api/workspace/write", strings.NewReader(`{"path":"audit/export-redaction-audit.jsonl","content":"{\"tampered\":\"CANARY\"}\n"}`), "application/json")
+	_ = doWSRequest(t, handler, opAuth, http.MethodDelete, "/api/workspace/delete?path=audit/export-redaction-audit.jsonl", nil, "")
+	_ = doWSRequest(t, handler, opAuth, http.MethodPost, "/api/workspace/mkdir", strings.NewReader(`{"path":"audit/export-redaction-audit.jsonl"}`), "application/json")
+	mpBody, mpCT := makeMultipartUpload(t, map[string][]byte{
+		"export-redaction-audit.jsonl": []byte(`{"uploaded":"CANARY"}` + "\n"),
+	})
+	_ = doWSRequest(t, handler, opAuth, http.MethodPost, "/api/workspace/upload?path=audit", mpBody, mpCT)
+
+	// 3. Verify real audit log path is outside workDir, remains intact, and accepts subsequent writes.
+	auditPath := s.exportAuditLogPath()
+	realWorkDir, err := resolveRealDir(workDir)
+	if err != nil {
+		t.Fatalf("resolveRealDir(workDir): %v", err)
+	}
+	realAuditDir, err := resolveRealDir(filepath.Dir(auditPath))
+	if err != nil {
+		t.Fatalf("resolveRealDir(auditDir): %v", err)
+	}
+	if isSameOrWithinDir(realAuditDir, realWorkDir) {
+		t.Fatalf("audit path %s is inside workspace %s", auditPath, workDir)
+	}
+	data, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	if !strings.Contains(string(data), "INC-WS-9001") || strings.Contains(string(data), "CANARY") {
+		t.Fatalf("unexpected audit log contents after operator workspace ops: %s", string(data))
+	}
+
+	if err := s.recordUnredactedAudit(nil, adminDec, auditReq); err != nil {
+		t.Fatalf("subsequent recordUnredactedAudit failed: %v", err)
+	}
 }

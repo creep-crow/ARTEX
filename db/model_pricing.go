@@ -1,10 +1,11 @@
 package db
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -61,8 +62,8 @@ func ValidateModelPricing(items []ModelPricing) ([]ModelPricing, error) {
 			CacheWritePerMillion: item.CacheWritePerMillion,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return strings.ToLower(out[i].Model) < strings.ToLower(out[j].Model)
+	slices.SortFunc(out, func(a, b ModelPricing) int {
+		return cmp.Compare(strings.ToLower(a.Model), strings.ToLower(b.Model))
 	})
 	return out, nil
 }

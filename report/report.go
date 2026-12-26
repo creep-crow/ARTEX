@@ -3,9 +3,10 @@
 package report
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,7 +67,7 @@ func MarkdownWithOptions(in Input, opts ExportOptions) string {
 	for t := range in.AssetCounts {
 		types = append(types, t)
 	}
-	sort.Strings(types)
+	slices.Sort(types)
 	for i, t := range types {
 		if i > 0 {
 			b.WriteString("、")
@@ -88,7 +89,7 @@ func MarkdownWithOptions(in Input, opts ExportOptions) string {
 			fv.PoC = redactor.RedactText(fv.PoC)
 			fs = append(fs, fv)
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+		slices.SortStableFunc(fs, func(a, b findingView) int { return cmp.Compare(sevRank[a.Severity], sevRank[b.Severity]) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
