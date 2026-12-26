@@ -12,10 +12,12 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -341,26 +343,200 @@ type targetSafetyResult struct {
 	Reason               string
 }
 
+type repeaterDialSafetyError struct {
+	HardBlocked          bool
+	RequiresConfirmation bool
+	Reason               string
+}
+
+func (e *repeaterDialSafetyError) Error() string {
+	return e.Reason
+}
+
+func parseRepeaterIP(host string) (netip.Addr, bool) {
+	h := strings.TrimSpace(strings.Trim(host, "[]"))
+	if h == "" {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.WithZone("").Unmap(), true
+}
+
+func validateRepeaterAddr(addr netip.Addr) error {
+	return validateRemoteIP(addr.WithZone("").Unmap().AsSlice())
+}
+
+func (s *Server) lookupRepeaterIPs(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if s != nil && s.repeaterLookupIPAddr != nil {
+		return s.repeaterLookupIPAddr(ctx, host)
+	}
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func (s *Server) listRepeaterInterceptRules() []db.AssetInterceptRule {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	rules, err := s.m.pg.ListAssetInterceptRules()
+	if err != nil {
+		return nil
+	}
+	return rules
+}
+
+// repeaterDialControl is a net.Dialer.Control hook that validates the final
+// socket destination IP right before connect(2), including IPv4-mapped IPv6
+// addresses and IPv6 zone IDs, as defense-in-depth against DNS rebinding.
+func repeaterDialControl(confirmPrivate bool, interceptRules []db.AssetInterceptRule) func(network, address string, c syscall.RawConn) error {
+	return func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		addr, ok := parseRepeaterIP(host)
+		if !ok {
+			return &repeaterDialSafetyError{
+				HardBlocked: true,
+				Reason:      fmt.Sprintf("重放拨号目标地址无效: %q", host),
+			}
+		}
+		if len(interceptRules) > 0 {
+			if hit, matched, matchedRule := db.MatchAssetInterceptRules(interceptRules, nil, []string{addr.String()}, nil); matchedRule {
+				return &repeaterDialSafetyError{
+					HardBlocked: true,
+					Reason:      fmt.Sprintf("目标 IP %q 命中全局资产拦截规则 #%d（%s: %s），已禁止重放", matched, hit.ID, hit.Kind, hit.Pattern),
+				}
+			}
+		}
+		if !confirmPrivate {
+			if verr := validateRepeaterAddr(addr); verr != nil {
+				return &repeaterDialSafetyError{
+					RequiresConfirmation: true,
+					Reason:               fmt.Sprintf("目标拨号地址 %s 属于受保护网段：%v；请确认目标已获授权后再重放", addr, verr),
+				}
+			}
+		}
+		return nil
+	}
+}
+
+// newRepeaterDialContext resolves the target hostname once per connection,
+// validates every resolved IP (including IPv4-mapped IPv6) against global
+// intercept rules and private/loopback/link-local/cloud-metadata ranges, and
+// pins the validated literal IP when dialing through a net.Dialer equipped with
+// repeaterDialControl.
+func (s *Server) newRepeaterDialContext(confirmPrivate bool, interceptRules []db.AssetInterceptRule) func(ctx context.Context, network, address string) (net.Conn, error) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   repeaterDialControl(confirmPrivate, interceptRules),
+	}
+	return func(dctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		cleanHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+		if cleanHost == "" {
+			return nil, &repeaterDialSafetyError{HardBlocked: true, Reason: "目标主机不能为空"}
+		}
+
+		var resolved []netip.Addr
+		if addr, ok := parseRepeaterIP(cleanHost); ok {
+			resolved = []netip.Addr{addr}
+		} else {
+			if !confirmPrivate && (blockedRemoteHosts[cleanHost] || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".internal")) {
+				return nil, &repeaterDialSafetyError{
+					RequiresConfirmation: true,
+					Reason:               fmt.Sprintf("目标主机 %q 属于本地、内网或云元数据地址；请确认目标已获授权后再重放", cleanHost),
+				}
+			}
+			ipAddrs, lerr := s.lookupRepeaterIPs(dctx, cleanHost)
+			if lerr != nil {
+				return nil, fmt.Errorf("DNS 解析失败 (%s): %w", cleanHost, lerr)
+			}
+			if len(ipAddrs) == 0 {
+				return nil, fmt.Errorf("DNS 未返回任何 IP (%s)", cleanHost)
+			}
+			resolved = make([]netip.Addr, 0, len(ipAddrs))
+			for _, ipAddr := range ipAddrs {
+				addr, ok := netip.AddrFromSlice(ipAddr.IP)
+				if !ok {
+					return nil, fmt.Errorf("DNS 返回无效 IP (%s): %v", cleanHost, ipAddr.IP)
+				}
+				resolved = append(resolved, addr.WithZone("").Unmap())
+			}
+		}
+
+		if len(interceptRules) > 0 {
+			ipStrings := make([]string, 0, len(resolved))
+			for _, addr := range resolved {
+				ipStrings = append(ipStrings, addr.String())
+			}
+			if hit, matched, ok := db.MatchAssetInterceptRules(interceptRules, nil, ipStrings, nil); ok {
+				return nil, &repeaterDialSafetyError{
+					HardBlocked: true,
+					Reason:      fmt.Sprintf("目标 %q 解析到命中全局资产拦截规则 #%d（%s: %s）的 IP %q，已禁止重放", cleanHost, hit.ID, hit.Kind, hit.Pattern, matched),
+				}
+			}
+		}
+		if !confirmPrivate {
+			for _, addr := range resolved {
+				if verr := validateRepeaterAddr(addr); verr != nil {
+					return nil, &repeaterDialSafetyError{
+						RequiresConfirmation: true,
+						Reason:               fmt.Sprintf("目标 %q 拨号时解析到受保护网段 IP（%s）：%v；请确认目标已获授权后再重放", cleanHost, addr, verr),
+					}
+				}
+			}
+		}
+
+		var lastErr error
+		for _, addr := range resolved {
+			pinnedAddr := net.JoinHostPort(addr.String(), port)
+			var conn net.Conn
+			if s != nil && s.repeaterDialAddressHook != nil {
+				conn, err = s.repeaterDialAddressHook(dctx, network, pinnedAddr, dialer.DialContext)
+			} else {
+				conn, err = dialer.DialContext(dctx, network, pinnedAddr)
+			}
+			if err == nil {
+				return conn, nil
+			}
+			var safetyErr *repeaterDialSafetyError
+			if errors.As(err, &safetyErr) {
+				return nil, err
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
 func (s *Server) checkRepeaterTargetSafety(ctx context.Context, targetURL *url.URL, confirmPrivate bool) targetSafetyResult {
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(targetURL.Hostname()), "."))
 	if host == "" {
 		return targetSafetyResult{HardBlocked: true, Reason: "目标主机不能为空"}
 	}
 
+	rules := s.listRepeaterInterceptRules()
+	parsedIP, isIP := parseRepeaterIP(host)
+
 	// 1. Enforce global asset intercept rules (hard block).
-	if s.m != nil && s.m.pg != nil {
-		if rules, err := s.m.pg.ListAssetInterceptRules(); err == nil && len(rules) > 0 {
-			var domains, ips []string
-			if net.ParseIP(host) != nil {
-				ips = []string{host}
-			} else {
-				domains = []string{host}
-			}
-			if hit, matched, ok := db.MatchAssetInterceptRules(rules, domains, ips, []string{targetURL.String()}); ok {
-				return targetSafetyResult{
-					HardBlocked: true,
-					Reason:      fmt.Sprintf("目标 %q 命中全局资产拦截规则 #%d（%s: %s），已禁止重放", matched, hit.ID, hit.Kind, hit.Pattern),
-				}
+	if len(rules) > 0 {
+		var domains, ips []string
+		if isIP {
+			ips = []string{parsedIP.String()}
+		} else {
+			domains = []string{host}
+		}
+		if hit, matched, ok := db.MatchAssetInterceptRules(rules, domains, ips, []string{targetURL.String()}); ok {
+			return targetSafetyResult{
+				HardBlocked: true,
+				Reason:      fmt.Sprintf("目标 %q 命中全局资产拦截规则 #%d（%s: %s），已禁止重放", matched, hit.ID, hit.Kind, hit.Pattern),
 			}
 		}
 	}
@@ -369,15 +545,32 @@ func (s *Server) checkRepeaterTargetSafety(ctx context.Context, targetURL *url.U
 	var warning string
 	if blockedRemoteHosts[host] || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
 		warning = fmt.Sprintf("目标主机 %q 属于本地、内网或云元数据地址", host)
-	} else if ip := net.ParseIP(host); ip != nil {
-		if err := validateRemoteIP(ip); err != nil {
+	} else if isIP {
+		if err := validateRepeaterAddr(parsedIP); err != nil {
 			warning = fmt.Sprintf("目标 %q 属于受保护网段：%v", host, err)
 		}
-	} else if ips, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
+	} else if ips, err := s.lookupRepeaterIPs(ctx, host); err == nil {
+		if len(rules) > 0 && len(ips) > 0 {
+			ipStrings := make([]string, 0, len(ips))
+			for _, ipAddr := range ips {
+				if addr, ok := netip.AddrFromSlice(ipAddr.IP); ok {
+					ipStrings = append(ipStrings, addr.WithZone("").Unmap().String())
+				}
+			}
+			if hit, matched, ok := db.MatchAssetInterceptRules(rules, nil, ipStrings, nil); ok {
+				return targetSafetyResult{
+					HardBlocked: true,
+					Reason:      fmt.Sprintf("目标 %q 解析到命中全局资产拦截规则 #%d（%s: %s）的 IP %q，已禁止重放", host, hit.ID, hit.Kind, hit.Pattern, matched),
+				}
+			}
+		}
 		for _, ipAddr := range ips {
-			if verr := validateRemoteIP(ipAddr.IP); verr != nil {
-				warning = fmt.Sprintf("目标 %q 解析到受保护网段 IP（%s）：%v", host, ipAddr.IP.String(), verr)
-				break
+			if addr, ok := netip.AddrFromSlice(ipAddr.IP); ok {
+				unmapped := addr.WithZone("").Unmap()
+				if verr := validateRepeaterAddr(unmapped); verr != nil {
+					warning = fmt.Sprintf("目标 %q 解析到受保护网段 IP（%s）：%v", host, unmapped.String(), verr)
+					break
+				}
 			}
 		}
 	}
@@ -939,12 +1132,22 @@ func (s *Server) sendRepeaterTab(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	transport := &http.Transport{
-		Proxy: proxyFunc,
-		DialContext: (&net.Dialer{
+	interceptRules := s.listRepeaterInterceptRules()
+	var dialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	if proxyFunc != nil {
+		// When routing through an explicit admin-configured upstream egress proxy,
+		// DialContext connects to the proxy itself rather than the target host.
+		dialContext = (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}).DialContext
+	} else {
+		dialContext = s.newRepeaterDialContext(req.ConfirmPrivateTarget, interceptRules)
+	}
+
+	transport := &http.Transport{
+		Proxy:       proxyFunc,
+		DialContext: dialContext,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: !tlsVerify, //nolint:gosec // explicit operator toggle for security testing targets
 		},
@@ -963,8 +1166,11 @@ func (s *Server) sendRepeaterTab(w http.ResponseWriter, r *http.Request) {
 				return fmt.Errorf("重定向次数超过上限 (%d)", maxRepeaterRedirects)
 			}
 			redirectSafety := s.checkRepeaterTargetSafety(nextReq.Context(), nextReq.URL, req.ConfirmPrivateTarget)
-			if redirectSafety.HardBlocked || redirectSafety.RequiresConfirmation {
-				return errors.New(redirectSafety.Reason)
+			if redirectSafety.HardBlocked {
+				return &repeaterDialSafetyError{HardBlocked: true, Reason: redirectSafety.Reason}
+			}
+			if redirectSafety.RequiresConfirmation {
+				return &repeaterDialSafetyError{RequiresConfirmation: true, Reason: redirectSafety.Reason}
 			}
 			return nil
 		},
@@ -986,6 +1192,30 @@ func (s *Server) sendRepeaterTab(w http.ResponseWriter, r *http.Request) {
 	latencyMs := time.Since(start).Milliseconds()
 
 	if err != nil {
+		var safetyErr *repeaterDialSafetyError
+		if errors.As(err, &safetyErr) {
+			s.recordRepeaterAudit(r.Context(), r, tabID, "replay_blocked", safetyErr.Reason, map[string]any{
+				"method":                 parsed.Method,
+				"scheme":                 scheme,
+				"host":                   host,
+				"port":                   port,
+				"path":                   targetURL.Path,
+				"confirm_private_target": req.ConfirmPrivateTarget,
+				"reason":                 safetyErr.Reason,
+			})
+			if safetyErr.HardBlocked {
+				writeErr(w, http.StatusForbidden, safetyErr.Reason)
+				return
+			}
+			if safetyErr.RequiresConfirmation {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error":                 safetyErr.Reason,
+					"requires_confirmation": true,
+					"warning":               safetyErr.Reason,
+				})
+				return
+			}
+		}
 		errMsg := err.Error()
 		entry, _ := pg.AppendRepeaterHistory(r.Context(), db.RepeaterHistoryInput{
 			TabID:      tabID,

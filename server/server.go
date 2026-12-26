@@ -136,6 +136,10 @@ type Server struct {
 
 	apiRouterMu sync.RWMutex
 	apiRouter   *rbacRouter
+
+	// Optional hooks for Repeater dial-time SSRF tests (nil in production).
+	repeaterLookupIPAddr    func(ctx context.Context, host string) ([]net.IPAddr, error)
+	repeaterDialAddressHook func(ctx context.Context, network, pinnedAddr string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error)
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.

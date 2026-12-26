@@ -2,14 +2,18 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -247,5 +251,366 @@ func TestRepeaterEndToEndReplaySafetyAuditAndBindPG(t *testing.T) {
 	})
 	if !strings.Contains(fromEvResp.Tab.RawRequest, `{"a":1}`) {
 		t.Fatalf("expected from-evidence tab to contain request body, got: %s", fromEvResp.Tab.RawRequest)
+	}
+}
+
+func TestRepeaterDialControlPolicy(t *testing.T) {
+	controlStrict := repeaterDialControl(false, nil)
+	blockedAddrs := []string{
+		"127.0.0.1:80",
+		"127.0.0.2:8080",
+		"[::1]:80",
+		"[::ffff:127.0.0.1]:80",
+		"169.254.169.254:80",
+		"[::ffff:169.254.169.254]:80",
+		"[fe80::1%eth0]:80",
+		"10.0.0.1:80",
+		"192.168.1.1:443",
+		"[::ffff:10.0.0.1]:80",
+		"100.64.0.1:80",
+		"[::ffff:100.64.0.1]:80",
+		"0.0.0.0:80",
+		"[::]:80",
+		"224.0.0.1:80",
+		"[ff02::1]:80",
+	}
+	for _, addr := range blockedAddrs {
+		err := controlStrict("tcp", addr, nil)
+		if err == nil {
+			t.Fatalf("repeaterDialControl(false) unexpectedly allowed %s", addr)
+		}
+		var safetyErr *repeaterDialSafetyError
+		if !errors.As(err, &safetyErr) || !safetyErr.RequiresConfirmation {
+			t.Fatalf("repeaterDialControl(false) for %s: want RequiresConfirmation error, got %v", addr, err)
+		}
+	}
+
+	allowedAddrs := []string{
+		"93.184.216.34:443",
+		"[2606:2800:220:1:248:1893:25c8:1946]:443",
+		"[::ffff:93.184.216.34]:443",
+	}
+	for _, addr := range allowedAddrs {
+		if err := controlStrict("tcp", addr, nil); err != nil {
+			t.Fatalf("repeaterDialControl(false) rejected public addr %s: %v", addr, err)
+		}
+	}
+
+	// Explicit private/loopback opt-in allows loopback and private targets.
+	controlOptIn := repeaterDialControl(true, nil)
+	for _, addr := range []string{"127.0.0.1:80", "[::1]:80", "[::ffff:127.0.0.1]:80", "10.0.0.1:80"} {
+		if err := controlOptIn("tcp", addr, nil); err != nil {
+			t.Fatalf("repeaterDialControl(true) rejected opted-in addr %s: %v", addr, err)
+		}
+	}
+
+	// Global asset intercept IP rules remain hard-blocked even with opt-in, including IPv4-mapped IPv6.
+	rules := []db.AssetInterceptRule{{ID: 7, Kind: "exact_ip", Pattern: "127.0.0.1", Enabled: true}}
+	controlWithRule := repeaterDialControl(true, rules)
+	for _, addr := range []string{"127.0.0.1:80", "[::ffff:127.0.0.1]:80"} {
+		err := controlWithRule("tcp", addr, nil)
+		if err == nil {
+			t.Fatalf("repeaterDialControl with IP rule unexpectedly allowed %s", addr)
+		}
+		var safetyErr *repeaterDialSafetyError
+		if !errors.As(err, &safetyErr) || !safetyErr.HardBlocked {
+			t.Fatalf("repeaterDialControl with IP rule for %s: want HardBlocked, got %v", addr, err)
+		}
+	}
+}
+
+func TestRepeaterDialContextDNSRebindingInitialAndRedirect(t *testing.T) {
+	var secretHits atomic.Int32
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("internal-secret"))
+	}))
+	defer secretSrv.Close()
+	secretURL, _ := url.Parse(secretSrv.URL)
+
+	var redirectorHits atomic.Int32
+	redirectorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectorHits.Add(1)
+		http.Redirect(w, r, fmt.Sprintf("http://rebind-redirect.example:%s/secret", secretURL.Port()), http.StatusFound)
+	}))
+	defer redirectorSrv.Close()
+	redirectorURL, _ := url.Parse(redirectorSrv.URL)
+
+	const syntheticPublicIP = "93.184.216.34"
+
+	cases := []struct {
+		name       string
+		reboundIP  net.IP
+		wantSubstr string
+	}{
+		{name: "loopback IPv4", reboundIP: net.ParseIP("127.0.0.1"), wantSubstr: "127.0.0.1"},
+		{name: "IPv4-mapped IPv6 loopback", reboundIP: net.ParseIP("::ffff:127.0.0.1"), wantSubstr: "127.0.0.1"},
+		{name: "cloud metadata link-local", reboundIP: net.ParseIP("169.254.169.254"), wantSubstr: "169.254.169.254"},
+		{name: "IPv4-mapped IPv6 cloud metadata", reboundIP: net.ParseIP("::ffff:169.254.169.254"), wantSubstr: "169.254.169.254"},
+	}
+
+	for _, tc := range cases {
+		t.Run("initial/"+tc.name, func(t *testing.T) {
+			secretHits.Store(0)
+			var lookups atomic.Int32
+			srv := &Server{
+				repeaterLookupIPAddr: func(_ context.Context, host string) ([]net.IPAddr, error) {
+					if host == "rebind-init.example" {
+						// Lookup #1 (checkRepeaterTargetSafety) returns public IP;
+						// Lookup #2 (DialContext) rebinds to internal/metadata IP.
+						if lookups.Add(1) == 1 {
+							return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+						}
+						return []net.IPAddr{{IP: tc.reboundIP}}, nil
+					}
+					return nil, fmt.Errorf("unexpected host %s", host)
+				},
+			}
+
+			targetURL, _ := url.Parse(fmt.Sprintf("http://rebind-init.example:%s/secret", secretURL.Port()))
+			safety := srv.checkRepeaterTargetSafety(t.Context(), targetURL, false)
+			if safety.HardBlocked || safety.RequiresConfirmation {
+				t.Fatalf("expected pre-check to pass on first public resolution, got %+v", safety)
+			}
+
+			transport := &http.Transport{
+				DialContext: srv.newRepeaterDialContext(false, nil),
+			}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Transport: transport}
+
+			resp, err := client.Get(targetURL.String())
+			if err == nil {
+				_ = resp.Body.Close()
+				t.Fatalf("expected dial-time SSRF error on initial DNS rebinding, got HTTP %d", resp.StatusCode)
+			}
+			var safetyErr *repeaterDialSafetyError
+			if !errors.As(err, &safetyErr) || !safetyErr.RequiresConfirmation {
+				t.Fatalf("expected repeaterDialSafetyError(RequiresConfirmation), got %v", err)
+			}
+			if !strings.Contains(safetyErr.Reason, tc.wantSubstr) {
+				t.Fatalf("expected reason to mention %q, got %q", tc.wantSubstr, safetyErr.Reason)
+			}
+			if secretHits.Load() != 0 {
+				t.Fatalf("internal secret server was hit %d times, want 0", secretHits.Load())
+			}
+		})
+
+		t.Run("redirect/"+tc.name, func(t *testing.T) {
+			secretHits.Store(0)
+			redirectorHits.Store(0)
+			var redirectLookups atomic.Int32
+			srv := &Server{
+				repeaterLookupIPAddr: func(_ context.Context, host string) ([]net.IPAddr, error) {
+					switch host {
+					case "public.example":
+						return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+					case "rebind-redirect.example":
+						// Lookup #1 (CheckRedirect) returns public IP;
+						// Lookup #2 (DialContext) rebinds to internal/metadata IP.
+						if redirectLookups.Add(1) == 1 {
+							return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+						}
+						return []net.IPAddr{{IP: tc.reboundIP}}, nil
+					default:
+						return nil, fmt.Errorf("unexpected host %s", host)
+					}
+				},
+				repeaterDialAddressHook: func(ctx context.Context, network, pinnedAddr string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+					if pinnedAddr == net.JoinHostPort(syntheticPublicIP, redirectorURL.Port()) {
+						return (&net.Dialer{}).DialContext(ctx, network, redirectorSrv.Listener.Addr().String())
+					}
+					return dial(ctx, network, pinnedAddr)
+				},
+			}
+
+			transport := &http.Transport{
+				DialContext: srv.newRepeaterDialContext(false, nil),
+			}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{
+				Transport: transport,
+				CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
+					s := srv.checkRepeaterTargetSafety(nextReq.Context(), nextReq.URL, false)
+					if s.HardBlocked {
+						return &repeaterDialSafetyError{HardBlocked: true, Reason: s.Reason}
+					}
+					if s.RequiresConfirmation {
+						return &repeaterDialSafetyError{RequiresConfirmation: true, Reason: s.Reason}
+					}
+					return nil
+				},
+			}
+
+			startURL := fmt.Sprintf("http://public.example:%s/start", redirectorURL.Port())
+			resp, err := client.Get(startURL)
+			if err == nil {
+				_ = resp.Body.Close()
+				t.Fatalf("expected dial-time SSRF error on redirect DNS rebinding, got HTTP %d", resp.StatusCode)
+			}
+			var safetyErr *repeaterDialSafetyError
+			if !errors.As(err, &safetyErr) || !safetyErr.RequiresConfirmation {
+				t.Fatalf("expected repeaterDialSafetyError(RequiresConfirmation) on redirect, got %v", err)
+			}
+			if redirectorHits.Load() != 1 {
+				t.Fatalf("expected redirector to be hit once, got %d", redirectorHits.Load())
+			}
+			if secretHits.Load() != 0 {
+				t.Fatalf("internal secret server was hit %d times on redirect rebinding, want 0", secretHits.Load())
+			}
+		})
+	}
+}
+
+func TestRepeaterSendEndpointDNSRebindingInitialAndRedirectPG(t *testing.T) {
+	dataDir := t.TempDir()
+	m, err := NewManager(dataDir, "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	srv := New(t.Context(), m, dataDir)
+	h := srv.Handler()
+	tok, _ := testAuthToken(t, srv, db.RoleOperator)
+
+	reqJSON := func(method, path string, body any) (int, string) {
+		b, _ := json.Marshal(body)
+		r := httptest.NewRequest(method, path, bytes.NewReader(b))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec.Code, rec.Body.String()
+	}
+
+	var secretHits atomic.Int32
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("secret-ok"))
+	}))
+	defer secretSrv.Close()
+	secretURL, _ := url.Parse(secretSrv.URL)
+	secretPort, _ := strconv.Atoi(secretURL.Port())
+
+	var redirectorHits atomic.Int32
+	redirectorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectorHits.Add(1)
+		http.Redirect(w, r, fmt.Sprintf("http://rebind-redirect.example:%d/secret", secretPort), http.StatusFound)
+	}))
+	defer redirectorSrv.Close()
+	redirectorURL, _ := url.Parse(redirectorSrv.URL)
+	redirectorPort, _ := strconv.Atoi(redirectorURL.Port())
+
+	const syntheticPublicIP = "93.184.216.34"
+	var initLookups atomic.Int32
+	var redirectLookups atomic.Int32
+
+	srv.repeaterLookupIPAddr = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "rebind-init.example":
+			if initLookups.Add(1) == 1 {
+				return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+			}
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		case "public.example":
+			return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+		case "rebind-redirect.example":
+			if redirectLookups.Add(1) == 1 {
+				return []net.IPAddr{{IP: net.ParseIP(syntheticPublicIP)}}, nil
+			}
+			return []net.IPAddr{{IP: net.ParseIP("::ffff:127.0.0.1")}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected host %s", host)
+		}
+	}
+	srv.repeaterDialAddressHook = func(ctx context.Context, network, pinnedAddr string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+		if pinnedAddr == net.JoinHostPort(syntheticPublicIP, redirectorURL.Port()) {
+			return (&net.Dialer{}).DialContext(ctx, network, redirectorSrv.Listener.Addr().String())
+		}
+		return dial(ctx, network, pinnedAddr)
+	}
+
+	// 1. Initial request DNS rebinding must return 409 requires_confirmation and never hit secretSrv.
+	code, raw := reqJSON("POST", "/api/traffic/repeater/tabs", map[string]any{
+		"name":        "Rebind Initial",
+		"method":      "GET",
+		"scheme":      "http",
+		"host":        "rebind-init.example",
+		"port":        secretPort,
+		"raw_request": fmt.Sprintf("GET /secret HTTP/1.1\r\nHost: rebind-init.example:%d\r\n\r\n", secretPort),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create initial rebind tab: %d %s", code, raw)
+	}
+	var initTab db.RepeaterTab
+	_ = json.Unmarshal([]byte(raw), &initTab)
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM traffic_repeater_tabs WHERE id = $1`, initTab.ID) })
+
+	code, raw = reqJSON("POST", fmt.Sprintf("/api/traffic/repeater/tabs/%d/send", initTab.ID), map[string]any{
+		"confirm_private_target": false,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 on initial DNS rebinding, got %d %s", code, raw)
+	}
+	var confirmResp struct {
+		RequiresConfirmation bool `json:"requires_confirmation"`
+	}
+	if err := json.Unmarshal([]byte(raw), &confirmResp); err != nil || !confirmResp.RequiresConfirmation {
+		t.Fatalf("expected requires_confirmation=true on initial DNS rebinding, got %s", raw)
+	}
+	if secretHits.Load() != 0 {
+		t.Fatalf("secretSrv hit %d times on initial DNS rebinding, want 0", secretHits.Load())
+	}
+
+	// 2. Redirect DNS rebinding (to ::ffff:127.0.0.1) must return 409 requires_confirmation and never hit secretSrv.
+	follow := true
+	code, raw = reqJSON("POST", "/api/traffic/repeater/tabs", map[string]any{
+		"name":             "Rebind Redirect",
+		"method":           "GET",
+		"scheme":           "http",
+		"host":             "public.example",
+		"port":             redirectorPort,
+		"follow_redirects": follow,
+		"raw_request":      fmt.Sprintf("GET /start HTTP/1.1\r\nHost: public.example:%d\r\n\r\n", redirectorPort),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create redirect rebind tab: %d %s", code, raw)
+	}
+	var redirTab db.RepeaterTab
+	_ = json.Unmarshal([]byte(raw), &redirTab)
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM traffic_repeater_tabs WHERE id = $1`, redirTab.ID) })
+
+	code, raw = reqJSON("POST", fmt.Sprintf("/api/traffic/repeater/tabs/%d/send", redirTab.ID), map[string]any{
+		"follow_redirects":       true,
+		"confirm_private_target": false,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("expected 409 on redirect DNS rebinding, got %d %s", code, raw)
+	}
+	confirmResp.RequiresConfirmation = false
+	if err := json.Unmarshal([]byte(raw), &confirmResp); err != nil || !confirmResp.RequiresConfirmation {
+		t.Fatalf("expected requires_confirmation=true on redirect DNS rebinding, got %s", raw)
+	}
+	if redirectorHits.Load() != 1 {
+		t.Fatalf("expected redirectorSrv hit once, got %d", redirectorHits.Load())
+	}
+	if secretHits.Load() != 0 {
+		t.Fatalf("secretSrv hit %d times on redirect DNS rebinding, want 0", secretHits.Load())
+	}
+
+	// 3. Explicit operator opt-in (confirm_private_target=true) allows the redirect to complete.
+	redirectLookups.Store(0)
+	code, raw = reqJSON("POST", fmt.Sprintf("/api/traffic/repeater/tabs/%d/send", redirTab.ID), map[string]any{
+		"follow_redirects":       true,
+		"confirm_private_target": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("expected 200 when confirm_private_target=true, got %d %s", code, raw)
+	}
+	if secretHits.Load() != 1 {
+		t.Fatalf("expected secretSrv hit once with confirm_private_target=true, got %d", secretHits.Load())
 	}
 }
