@@ -28,6 +28,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
+import { ComposerBlockedNotice } from "@/components/composer-blocked-notice";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { StaleDataBanner } from "@/components/query-state";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
@@ -54,6 +55,12 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import {
+  evaluatePendingWorkerSend,
+  type PendingWorkerSend,
+  shouldShowBlockedSubmitNotice,
+  shouldTriggerBlockedSubmit,
+} from "@/lib/composer-feedback";
 import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -573,6 +580,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [workerMessage, setWorkerMessage] = React.useState("");
   const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
   const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
+  const [mainSubmitBlocked, setMainSubmitBlocked] = React.useState(false);
+  const [workerSubmitBlocked, setWorkerSubmitBlocked] = React.useState(false);
+  const [pendingWorkerSend, setPendingWorkerSend] = React.useState<PendingWorkerSend | null>(null);
+  const consumedWorkerSendRef = React.useRef<string | null>(null);
   // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = React.useState(false);
@@ -625,11 +636,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   }, []);
 
   const controlWorker = React.useCallback(
-    async (session: Session, action: "pause" | "resume" | "cancel", reason?: string, mode?: "soft" | "hard") => {
-      if (!session.intent_id || session.inherited || controllingIntent) return;
+    async (
+      session: Session,
+      action: "pause" | "resume" | "cancel",
+      reason?: string,
+      mode?: "soft" | "hard",
+    ): Promise<boolean> => {
+      if (!session.intent_id || session.inherited || controllingIntent) return false;
       if (action === "cancel" && !reason?.trim()) {
         toast.error("请填写删除原因");
-        return;
+        return false;
       }
       setControllingIntent(session.intent_id);
       try {
@@ -653,8 +669,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           toast.success(`Worker #${session.intent_id} 已删除（原因已记录，规划者将据此重新规划）`);
           setCancelReason("");
         }
+        return true;
       } catch (error) {
         toast.error(`Worker 操作失败：${(error as Error).message}`);
+        return false;
       } finally {
         setControllingIntent(null);
         setCancelIntent(null);
@@ -1526,6 +1544,79 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return () => ro.disconnect();
   }, [activeId, viewport, approvalFocus.state]);
 
+  const submitWorkerMessage = React.useCallback(
+    (intentId: string, message: string, requestId: string) => {
+      if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
+        toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
+        return;
+      }
+      setWorkerMessageSending(true);
+      api
+        .sendWorkerMessage(taskId, intentId, message, requestId)
+        .then((result) => {
+          // The server records the user turn and streams the run over SSE, so there is
+          // no optimistic insert: the message and the continuation arrive live.
+          patchIntentState(intentId, result.state);
+          setWorkerMessage("");
+          setWorkerMessageRequestId("");
+          toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
+        })
+        .catch((error) => {
+          toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
+        })
+        .finally(() => setWorkerMessageSending(false));
+    },
+    [patchIntentState, taskId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId and active.id intentionally reset blocked-submit notices on switch.
+  React.useEffect(() => {
+    setMainSubmitBlocked(false);
+    setWorkerSubmitBlocked(false);
+  }, [taskId, active.id]);
+
+  React.useEffect(() => {
+    if (!mainSubmitBlocked) return;
+    if (
+      !shouldShowBlockedSubmitNotice({ blocked: true, running: mainBusy, value: input, isBtw: isBtwCommand(input) })
+    ) {
+      setMainSubmitBlocked(false);
+    }
+  }, [mainSubmitBlocked, mainBusy, input]);
+
+  const workerRunning = active.role === "worker" && !active.inherited && active.status === "running";
+  React.useEffect(() => {
+    if (!workerSubmitBlocked) return;
+    if (
+      !shouldShowBlockedSubmitNotice({
+        blocked: true,
+        running: workerRunning,
+        value: workerMessage,
+        isBtw: isBtwCommand(workerMessage),
+      })
+    ) {
+      setWorkerSubmitBlocked(false);
+    }
+  }, [workerSubmitBlocked, workerRunning, workerMessage]);
+
+  React.useEffect(() => {
+    if (!pendingWorkerSend) return;
+    const decision = evaluatePendingWorkerSend(pendingWorkerSend, {
+      taskId,
+      sessionId: active.id,
+      intentId: active.intent_id,
+      status: active.status,
+      inherited: active.inherited,
+    });
+    if (decision === "wait") return;
+    setPendingWorkerSend(null);
+    if (decision !== "send") return;
+    if (consumedWorkerSendRef.current === pendingWorkerSend.requestId) return;
+    consumedWorkerSendRef.current = pendingWorkerSend.requestId;
+    setWorkerSubmitBlocked(false);
+    submitWorkerMessage(pendingWorkerSend.intentId, pendingWorkerSend.message, pendingWorkerSend.requestId);
+  }, [active.id, active.inherited, active.intent_id, active.status, pendingWorkerSend, submitWorkerMessage, taskId]);
+
   function stop() {
     if (stopping) return;
     setStopping(true);
@@ -1535,8 +1626,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   function send() {
     const text = input.trim();
     const atts = attachments;
-    if (side.handleCommand(text, () => setInput(""))) return;
+    if (side.handleCommand(text, () => setInput(""))) {
+      setMainSubmitBlocked(false);
+      return;
+    }
+    if (shouldTriggerBlockedSubmit({ running: mainBusy, value: input, isBtw: isBtwCommand(input), sending })) {
+      setMainSubmitBlocked(true);
+      return;
+    }
     if ((!text && atts.length === 0) || sending || mainBusy) return;
+    setMainSubmitBlocked(false);
     // No optimistic echo: the backend persists+broadcasts the human turn before it
     // returns, so it streams back over SSE (worker="mainagent") with its real DB
     // seq — the transcript renders it from server data like every other step. Clear
@@ -1559,33 +1658,101 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       .finally(() => setSending(false));
   }
 
+  function askMainAsBtw() {
+    const question = input.trim();
+    if (!question || !side.enabled || side.busy || side.running) return;
+    setMainSubmitBlocked(false);
+    setInput("");
+    void side.ask(question);
+  }
+
   function sendWorkerChat() {
     const intentId = active.intent_id;
     const message = workerMessage.trim();
-    if (side.handleCommand(message, () => setWorkerMessage(""))) return;
+    if (side.handleCommand(message, () => setWorkerMessage(""))) {
+      setWorkerSubmitBlocked(false);
+      return;
+    }
+    if (
+      intentId &&
+      !active.inherited &&
+      shouldTriggerBlockedSubmit({
+        running: active.status === "running",
+        value: workerMessage,
+        isBtw: isBtwCommand(workerMessage),
+        sending: workerMessageSending,
+      })
+    ) {
+      setWorkerSubmitBlocked(true);
+      return;
+    }
     if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
+    setWorkerSubmitBlocked(false);
+    const requestId = workerMessageRequestId || newWorkerMessageRequestID();
+    if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
+    submitWorkerMessage(intentId, message, requestId);
+  }
+
+  function askWorkerAsBtw() {
+    const question = workerMessage.trim();
+    if (!question || !side.enabled || side.busy || side.running) return;
+    setWorkerSubmitBlocked(false);
+    setWorkerMessage("");
+    setWorkerMessageRequestId("");
+    void side.ask(question);
+  }
+
+  async function pauseAndSendWorkerChat() {
+    const intentId = active.intent_id;
+    const message = workerMessage.trim();
+    if (
+      !intentId ||
+      active.inherited ||
+      active.status !== "running" ||
+      workerMessageSending ||
+      controllingIntent !== null ||
+      pendingWorkerSend !== null ||
+      !message
+    ) {
+      return;
+    }
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
       toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
       return;
     }
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
     if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
-    setWorkerMessageSending(true);
-    api
-      .sendWorkerMessage(taskId, intentId, message, requestId)
-      .then((result) => {
-        // The server records the user turn and streams the run over SSE, so there is
-        // no optimistic insert: the message and the continuation arrive live.
-        patchIntentState(intentId, result.state);
-        setWorkerMessage("");
-        setWorkerMessageRequestId("");
-        toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
-      })
-      .catch((error) => {
-        toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
-      })
-      .finally(() => setWorkerMessageSending(false));
+    consumedWorkerSendRef.current = null;
+    setPendingWorkerSend({
+      taskId,
+      sessionId: active.id,
+      intentId,
+      message,
+      requestId,
+    });
+    const paused = await controlWorker(active, "pause");
+    if (!paused && mountedRef.current) {
+      setPendingWorkerSend((current) => (current?.requestId === requestId ? null : current));
+    }
   }
+
+  const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
+  const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
+  const showMainBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: mainSubmitBlocked,
+    running: mainBusy,
+    value: input,
+    isBtw: isBtwCommand(input),
+  });
+  const showWorkerBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: workerSubmitBlocked,
+    running: workerRunning,
+    value: workerMessage,
+    isBtw: isBtwCommand(workerMessage),
+  });
+  const workerPauseAndSendPending = Boolean(
+    pendingWorkerSend && pendingWorkerSend.taskId === taskId && pendingWorkerSend.sessionId === active.id,
+  );
 
   const mainLoaded = !!store[currentMainKey]?.loaded;
   // 发送键位由系统设置决定（localStorage），默认 Enter 发送。
@@ -1982,6 +2149,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   className="hidden"
                   onChange={(e) => void pickFiles(e.target.files)}
                 />
+                {showMainBlockedNotice && (
+                  <ComposerBlockedNotice
+                    message="主 Agent 正在运行，当前无法直接发送普通消息。可先停止执行，或将草稿转为 /btw 旁路提问。"
+                    onAskBtw={askMainAsBtw}
+                    askBtwDisabled={sideAskDisabled}
+                    askBtwTitle={sideAskTitle}
+                  />
+                )}
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
@@ -2048,12 +2223,31 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               !active.inherited &&
               (active.status === "running" || active.status === "paused") ? (
               <div className="border-t p-3">
+                {showWorkerBlockedNotice && (
+                  <ComposerBlockedNotice
+                    message={`Worker #${active.intent_id} 正在运行，调整执行方向需先暂停，或将草稿转为 /btw 旁路提问。`}
+                    onPauseAndSend={() => void pauseAndSendWorkerChat()}
+                    pauseAndSendDisabled={
+                      controllingIntent !== null ||
+                      workerMessageSending ||
+                      workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+                    }
+                    pauseAndSendPending={workerPauseAndSendPending}
+                    onAskBtw={askWorkerAsBtw}
+                    askBtwDisabled={sideAskDisabled || workerPauseAndSendPending}
+                    askBtwTitle={sideAskTitle}
+                  />
+                )}
                 <InputGroup className="min-h-9 has-disabled:opacity-100">
                   <MentionTextarea
                     inputGroup
                     rows={1}
                     aria-label={`给 Worker #${active.intent_id} 发消息`}
-                    placeholder={`给 Worker #${active.intent_id} 发消息，@ 引用记录，调整执行方向…`}
+                    placeholder={
+                      active.status === "running"
+                        ? `Worker #${active.intent_id} 正在运行，需先暂停再调整方向，或输入 /btw 提问…`
+                        : `给 Worker #${active.intent_id} 发消息，@ 引用记录，调整执行方向…`
+                    }
                     value={workerMessage}
                     onValueChange={(value) => {
                       setWorkerMessage(value);
@@ -2064,7 +2258,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       event.preventDefault();
                       sendWorkerChat();
                     }}
-                    disabled={workerMessageSending}
+                    disabled={workerMessageSending || workerPauseAndSendPending}
                     aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
                     className="max-h-36 min-h-9 overflow-y-auto"
                   />
