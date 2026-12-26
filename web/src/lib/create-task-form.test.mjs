@@ -2,6 +2,7 @@ import {
   appendTaskUploads,
   countExecutionModelOverrides,
   countScopeSafetyOverrides,
+  isCreateTaskDraftDirty,
   isCurrentDraftSession,
   normalizePlanHeartbeatMinutes,
   normalizePlanHeartbeatSeconds,
@@ -139,4 +140,68 @@ test("normalizeTaskTimeout and normalizePlanHeartbeat clamp and floor consistent
 test("isCurrentDraftSession rejects stale uploads and create responses after draft reset or cancel", () => {
   assert.equal(isCurrentDraftSession(1, 1), true);
   assert.equal(isCurrentDraftSession(2, 1), false);
+});
+
+test("isCreateTaskDraftDirty distinguishes clean defaults from any edited field", () => {
+  const cleanDraft = {
+    name: "",
+    categoryID: undefined,
+    description: "",
+    goal: "",
+    sourceTaskIDs: [],
+    companyIDs: [],
+    llmProfileIDs: [],
+    timeoutMin: "",
+    heartbeatMin: "10",
+    seedFirstIntent: false,
+    coverageEnabled: true,
+    interceptRules: [],
+    rewriteRules: [],
+    uploadCount: 0,
+    uploading: false,
+  };
+
+  assert.equal(isCreateTaskDraftDirty(cleanDraft), false);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, name: "Auth audit" }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, categoryID: 2 }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, description: "Target host" }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, goal: "Check auth" }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, companyIDs: [1] }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, sourceTaskIDs: ["t-1"] }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, llmProfileIDs: ["1"] }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, timeoutMin: "30" }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, heartbeatMin: "15" }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, seedFirstIntent: true }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, coverageEnabled: false }), true);
+  assert.equal(
+    isCreateTaskDraftDirty({
+      ...cleanDraft,
+      interceptRules: [{ kind: "host", pattern: "example.com", action: "block" }],
+    }),
+    true,
+  );
+  assert.equal(
+    isCreateTaskDraftDirty({
+      ...cleanDraft,
+      rewriteRules: [
+        {
+          name: "auth",
+          priority: 10,
+          enabled: true,
+          scope_type: "exact_host",
+          scope_pattern: "api.example.com",
+          methods: [],
+          section: "request_header",
+          action: "set",
+          match_key: "Authorization",
+          match_mode: "string",
+          match_pattern: "",
+          replace_value: "Bearer secret",
+        },
+      ],
+    }),
+    true,
+  );
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, uploadCount: 1 }), true);
+  assert.equal(isCreateTaskDraftDirty({ ...cleanDraft, uploading: true }), true);
 });

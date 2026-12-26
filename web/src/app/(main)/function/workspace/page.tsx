@@ -23,27 +23,33 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import { api } from "@/lib/api";
 import { formatBytes, formatTimestamp } from "@/lib/format";
-import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
+import type { WorkspaceEntry } from "@/lib/types";
 import { cn } from "@/lib/utils";
-
-type EditState = {
-  file: WorkspaceFile;
-  content: string;
-  dirty: boolean;
-  saving: boolean;
-};
+import {
+  createWorkspaceSaveSnapshot,
+  executeWorkspaceSave,
+  openWorkspaceEdit,
+  updateWorkspaceEditContent,
+  type WorkspaceEditState,
+} from "@/lib/workspace-editor";
 
 export default function WorkspacePage() {
   const confirm = useConfirm();
   const [path, setPath] = React.useState("");
   const [entries, setEntries] = React.useState<WorkspaceEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
-  const [edit, setEdit] = React.useState<EditState | null>(null);
+  const [edit, setEdit] = React.useState<WorkspaceEditState | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
+  const nextEditSessionIdRef = React.useRef(0);
+  const editCloseGuard = useUnsavedCloseGuard({
+    dirty: Boolean(edit?.dirty),
+    onClose: () => setEdit(null),
+  });
 
   const load = React.useCallback((p: string) => {
     setLoading(true);
@@ -75,24 +81,28 @@ export default function WorkspacePage() {
   const openFile = (e: WorkspaceEntry) => {
     api
       .workspaceRead(e.path)
-      .then((f) => setEdit({ file: f, content: f.content ?? "", dirty: false, saving: false }))
+      .then((f) => {
+        nextEditSessionIdRef.current += 1;
+        setEdit(openWorkspaceEdit(f, nextEditSessionIdRef.current));
+      })
       .catch((err) => toast.error(`打开文件失败：${(err as Error).message}`));
   };
 
   const saveFile = () => {
-    if (!edit) return;
-    setEdit({ ...edit, saving: true });
-    api
-      .workspaceWrite(edit.file.path, edit.content)
-      .then(() => {
+    if (!edit || edit.saving) return;
+    const snapshot = createWorkspaceSaveSnapshot(edit);
+    void executeWorkspaceSave({
+      snapshot,
+      setState: setEdit,
+      writeFile: api.workspaceWrite,
+      onSuccess: () => {
         toast.success("已保存");
-        setEdit((cur) => (cur ? { ...cur, dirty: false, saving: false } : cur));
         load(path);
-      })
-      .catch((err) => {
+      },
+      onError: (err) => {
         toast.error(`保存失败：${(err as Error).message}`);
-        setEdit((cur) => (cur ? { ...cur, saving: false } : cur));
-      });
+      },
+    });
   };
 
   const del = async (e: WorkspaceEntry) => {
@@ -264,7 +274,7 @@ export default function WorkspacePage() {
       </Card>
 
       {/* 文件查看 / 编辑 */}
-      <Sheet open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
+      <Sheet open={edit !== null} onOpenChange={editCloseGuard.handleOpenChange}>
         <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
           {edit && (
             <>
@@ -293,7 +303,7 @@ export default function WorkspacePage() {
                     <Textarea
                       aria-label={`编辑文件 ${edit.file.path}`}
                       value={edit.content}
-                      onChange={(ev) => setEdit({ ...edit, content: ev.target.value, dirty: true })}
+                      onChange={(ev) => setEdit((cur) => updateWorkspaceEditContent(cur, ev.target.value))}
                       spellCheck={false}
                       className="h-full min-h-[50vh] resize-none font-mono text-xs leading-relaxed"
                     />

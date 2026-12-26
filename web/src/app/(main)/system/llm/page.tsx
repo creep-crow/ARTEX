@@ -33,6 +33,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import { useVisibilityPoll } from "@/hooks/use-visibility-poll";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
@@ -462,7 +463,7 @@ function ProfileSheet({
       if (isNew) toast.success(`已新建：${name.trim()}（在卡片上「设为激活」以启用）`);
       else toast.success(profile?.is_default ? "已保存，激活配置即时生效，无需重启" : "已保存");
       onSaved(String(id));
-      onOpenChange(false);
+      closeGuard.closeImmediately();
     } catch (e) {
       toast.error(`保存失败：${(e as Error).message}`);
     } finally {
@@ -470,8 +471,69 @@ function ProfileSheet({
     }
   }
 
+  const isDirty = React.useMemo(() => {
+    if (!open) return false;
+    const baseFormat =
+      profile?.format === "openai" || profile?.format === "openai-responses" ? profile.format : "anthropic";
+    const baseRetry = profile?.retry ?? ZERO_OVERRIDE;
+    const retryChanged =
+      retry.connect.attempts !== baseRetry.connect.attempts ||
+      retry.connect.interval_ms !== baseRetry.connect.interval_ms ||
+      retry.empty.attempts !== baseRetry.empty.attempts ||
+      retry.empty.interval_ms !== baseRetry.empty.interval_ms ||
+      retry.stream.attempts !== baseRetry.stream.attempts ||
+      retry.stream.interval_ms !== baseRetry.stream.interval_ms;
+    return (
+      name !== (profile?.name ?? "") ||
+      format !== baseFormat ||
+      model !== (profile?.model ?? "") ||
+      baseUrl !== (profile?.base_url ?? "") ||
+      proxy !== (profile?.proxy ?? "") ||
+      apiKey !== "" ||
+      rps !== String(profile?.rate_per_second ?? 0) ||
+      rpm !== String(profile?.rate_per_minute ?? 0) ||
+      cw !== String(profile?.context_window_k ?? 0) ||
+      thinkingType !== fromStore(profile?.thinking_type) ||
+      effort !== fromStore(profile?.reasoning_effort) ||
+      priority !== String(profile?.priority ?? 0) ||
+      poolExclude !== (profile?.pool_exclude ?? false) ||
+      streaming !== (profile?.streaming ?? true) ||
+      maxTokens !== String(profile?.max_tokens ?? 0) ||
+      maxTokensField !== fromStore(profile?.max_tokens_field) ||
+      sessionHeaderKey !== (profile?.session_header_key ?? "") ||
+      retryChanged
+    );
+  }, [
+    open,
+    profile,
+    name,
+    format,
+    model,
+    baseUrl,
+    proxy,
+    apiKey,
+    rps,
+    rpm,
+    cw,
+    thinkingType,
+    effort,
+    priority,
+    poolExclude,
+    streaming,
+    maxTokens,
+    maxTokensField,
+    sessionHeaderKey,
+    retry,
+  ]);
+
+  const closeGuard = useUnsavedCloseGuard({
+    dirty: isDirty,
+    onOpen: () => onOpenChange(true),
+    onClose: () => onOpenChange(false),
+  });
+
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={closeGuard.handleOpenChange}>
       <SheetContent
         side="right"
         className="flex flex-col gap-0 p-0 data-[side=right]:min-w-[420px] data-[side=right]:sm:max-w-xl"
