@@ -20,12 +20,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/internal/netguard"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -100,11 +100,6 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 // MCP base URL does not explicitly point at a loopback host.
 const AllowLocalTargetsEnv = "ARTEX_MCP_ALLOW_LOCAL"
 
-func allowLocalTargets() bool {
-	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
-	return v == "1" || strings.EqualFold(v, "true")
-}
-
 func parseHTTPURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -123,26 +118,6 @@ func isHTTPScheme(scheme string) bool {
 	return strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
 }
 
-func effectivePort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return "443"
-	}
-	if strings.EqualFold(u.Scheme, "http") {
-		return "80"
-	}
-	return ""
-}
-
-func hostsEqual(a, b string) bool {
-	if ipA, ipB := net.ParseIP(a), net.ParseIP(b); ipA != nil && ipB != nil {
-		return ipA.Equal(ipB)
-	}
-	return strings.EqualFold(a, b)
-}
-
 func validateSameOrigin(baseURL, targetURL *url.URL) error {
 	if baseURL == nil || targetURL == nil {
 		return errors.New("mcphttp: missing URL for origin check")
@@ -153,9 +128,7 @@ func validateSameOrigin(baseURL, targetURL *url.URL) error {
 	if targetURL.Hostname() == "" {
 		return fmt.Errorf("mcphttp: URL %q is missing host", targetURL.String())
 	}
-	if !strings.EqualFold(baseURL.Scheme, targetURL.Scheme) ||
-		!hostsEqual(baseURL.Hostname(), targetURL.Hostname()) ||
-		effectivePort(baseURL) != effectivePort(targetURL) {
+	if !netguard.SameOrigin(baseURL, targetURL) {
 		return fmt.Errorf("mcphttp: origin mismatch: %s://%s does not match configured origin %s://%s",
 			strings.ToLower(targetURL.Scheme), targetURL.Host,
 			strings.ToLower(baseURL.Scheme), baseURL.Host)
@@ -168,10 +141,7 @@ func isLoopbackHost(host string) bool {
 	if clean == "localhost" || strings.HasSuffix(clean, ".localhost") {
 		return true
 	}
-	if idx := strings.IndexByte(clean, '%'); idx >= 0 {
-		clean = clean[:idx]
-	}
-	ip := net.ParseIP(clean)
+	ip := netguard.ParseIP(clean)
 	if ip == nil {
 		return false
 	}
@@ -181,46 +151,18 @@ func isLoopbackHost(host string) bool {
 	return ip.IsLoopback()
 }
 
-// isBlockedDialIP reports whether ip is blocked for outbound MCP connections.
-// Link-local (including cloud metadata 169.254.169.254 and fe80::/10),
-// unspecified, and multicast addresses are always blocked. Loopback addresses
-// are blocked unless allowLoopback is true. RFC1918 private networks remain
-// allowed for self-hosted internal MCP servers.
-func isBlockedDialIP(ip net.IP, allowLoopback bool) bool {
-	if ip == nil {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
-		return true
-	}
-	if ip.IsLoopback() {
-		return !allowLoopback
-	}
-	return false
-}
-
 func dialControl(allowLoopback bool) func(network, address string, c syscall.RawConn) error {
-	return func(_, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return err
-		}
-		if idx := strings.IndexByte(host, '%'); idx >= 0 {
-			host = host[:idx]
-		}
-		ip := net.ParseIP(host)
-		if ip == nil {
+	return netguard.DialControl(netguard.DialControlOptions{
+		AllowLoopback: func() bool {
+			return allowLoopback || netguard.AllowLocalTargets(AllowLocalTargetsEnv)
+		},
+		FormatInvalidAddress: func(host string) error {
 			return fmt.Errorf("mcphttp: invalid dial target address %q", host)
-		}
-		if isBlockedDialIP(ip, allowLoopback || allowLocalTargets()) {
+		},
+		FormatBlockedIP: func(ip net.IP) error {
 			return fmt.Errorf("mcphttp: blocked dial target IP %s (set %s=1 to allow loopback targets)", ip, AllowLocalTargetsEnv)
-		}
-		return nil
-	}
+		},
+	})
 }
 
 func redactProxyURL(u *url.URL) string {
@@ -301,17 +243,14 @@ func newHTTPClient(baseURL *url.URL, timeout time.Duration, insecure bool) *http
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: newHTTPTransport(baseURL, insecure),
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("mcphttp: stopped after 5 redirects")
-			}
-			if len(via) > 0 {
-				if err := validateSameOrigin(via[0].URL, req.URL); err != nil {
-					return fmt.Errorf("mcphttp: cross-origin redirect rejected: %w", err)
-				}
-			}
-			return nil
-		},
+		CheckRedirect: netguard.CheckSameOriginRedirect(netguard.RedirectOptions{
+			FormatTooManyRedirects: func(max int) error {
+				return fmt.Errorf("mcphttp: stopped after %d redirects", max)
+			},
+			FormatCrossOrigin: func(origURL, nextURL *url.URL) error {
+				return fmt.Errorf("mcphttp: cross-origin redirect rejected: %w", validateSameOrigin(origURL, nextURL))
+			},
+		}),
 	}
 }
 
