@@ -50,11 +50,12 @@ COPY dist/${TARGETARCH}/artex /app/artex
 # 不转发的话 artex 收不到、做不了优雅关闭，10 秒后被 SIGKILL 硬杀。
 COPY start.sh /app/start.sh
 COPY skills/ /app/skills/
-RUN mkdir -p /app/data \
+RUN mkdir -p /app/data /app/audit \
+    && chmod 700 /app/audit \
     && chmod +x /app/artex /app/start.sh \
-    && chown -R artex:artex /app /app/data /ms-playwright
-# data/（SQLite + jwt.key）持久化点
-VOLUME ["/app/data"]
+    && chown -R artex:artex /app /app/data /app/audit /ms-playwright
+# data/（SQLite）与 audit/（独立导出脱敏审计日志）持久化点
+VOLUME ["/app/data", "/app/audit"]
 EXPOSE 8787 8788
 USER artex
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

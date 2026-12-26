@@ -66,7 +66,7 @@ preflight_data_dir() {
 		exit 1
 	fi
 
-	for sub in tasks transcripts traffic archives; do
+	for sub in tasks transcripts traffic archives audit; do
 		sub_path="$data_dir/$sub"
 		if [ -d "$sub_path" ]; then
 			if [ ! -r "$sub_path" ] || [ ! -w "$sub_path" ] || [ ! -x "$sub_path" ]; then
@@ -77,9 +77,41 @@ preflight_data_dir() {
 			fi
 		fi
 	done
+
+	legacy_audit="$data_dir/audit/export-redaction-audit.jsonl"
+	if [ -e "$legacy_audit" ] && [ ! -r "$legacy_audit" ]; then
+		echo "[artex] 历史导出脱敏审计日志 $legacy_audit 当前对用户 ($uid_gid) 不可读，无法完成启动迁移。" >&2
+		echo "[artex] 请在宿主机停止容器后执行属主迁移（保留 0600 权限）：" >&2
+		echo "[artex]   sudo ./scripts/migrate-data-uid.sh migrate --data-dir ./data" >&2
+		exit 1
+	fi
+}
+
+preflight_audit_dir() {
+	audit_dir="$1"
+	if [ ! -e "$audit_dir" ] && [ ! -L "$audit_dir" ]; then
+		return 0
+	fi
+
+	uid_gid="$(id -u):$(id -g)"
+	if [ ! -d "$audit_dir" ] || [ ! -r "$audit_dir" ] || [ ! -w "$audit_dir" ] || [ ! -x "$audit_dir" ]; then
+		echo "[artex] 审计目录 $audit_dir 当前对用户 ($uid_gid) 不可读写。" >&2
+		echo "[artex] 如使用 Docker 绑定挂载，请确保宿主机目录归属 10001:10001 且权限为 0700：" >&2
+		echo "[artex]   sudo chown -R 10001:10001 <宿主机审计目录> && sudo chmod 700 <宿主机审计目录>" >&2
+		exit 1
+	fi
+
+	audit_file="$audit_dir/export-redaction-audit.jsonl"
+	if [ -L "$audit_file" ] || { [ -e "$audit_file" ] && { [ ! -f "$audit_file" ] || [ ! -r "$audit_file" ] || [ ! -w "$audit_file" ]; }; }; then
+		echo "[artex] 导出脱敏审计日志 $audit_file 当前对用户 ($uid_gid) 不可读写或不是常规文件。" >&2
+		echo "[artex] 请修正属主与权限（保留 0600 权限，切勿使用 chmod 777）：" >&2
+		echo "[artex]   sudo chown 10001:10001 <宿主机审计目录>/export-redaction-audit.jsonl && sudo chmod 600 <宿主机审计目录>/export-redaction-audit.jsonl" >&2
+		exit 1
+	fi
 }
 
 preflight_data_dir "$(resolve_data_dir "$@")"
+preflight_audit_dir "./audit"
 
 RESTART_CODE=75
 MAX_DELAY=60
