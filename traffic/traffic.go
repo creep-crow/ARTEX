@@ -6,6 +6,7 @@ package traffic
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -22,7 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2638,7 +2639,7 @@ func (t *Traffic) gcBlobs() error {
 	// Deepest first, so a two-level bucket left by the old layout collapses fully.
 	// Remove fails harmlessly on a non-empty directory — exactly the guard needed
 	// to avoid deleting a bucket that still holds live blobs.
-	sort.Slice(buckets, func(i, j int) bool { return len(buckets[i]) > len(buckets[j]) })
+	slices.SortFunc(buckets, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
 	for _, b := range buckets {
 		os.Remove(b)
 	}

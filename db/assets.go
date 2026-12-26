@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -1044,7 +1044,7 @@ FROM assets WHERE task_ids @> ARRAY[$1]::bigint[]`, taskID)
 	for host := range hosts {
 		out = append(out, host)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 
@@ -1132,7 +1132,7 @@ FROM assets a JOIN other_assets o ON o.id=a.id`, taskID, explorationID)
 			out = append(out, host)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }
 

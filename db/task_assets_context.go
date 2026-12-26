@@ -2,7 +2,7 @@ package db
 
 import (
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -255,6 +255,6 @@ FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 	for host := range hosts {
 		out = append(out, host)
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out, nil
 }

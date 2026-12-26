@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2822,7 +2823,7 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 		in = append(in, items...)
 		hasMore = hasMore || sourceMore
 	}
-	sort.Slice(in, func(i, j int) bool { return in[i].ID > in[j].ID })
+	slices.SortFunc(in, func(a, b *db.Node) int { return cmp.Compare(b.ID, a.ID) })
 	if len(in) > limit {
 		in = in[:limit]
 		hasMore = true

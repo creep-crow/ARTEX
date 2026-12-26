@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1085,7 +1085,7 @@ func intentTokenRollup(tx *sql.Tx, explorationID, intentID int64) ([]tokenUsageB
 	for day, usage := range byDay {
 		buckets = append(buckets, tokenUsageBucket{Day: day, Usage: usage})
 	}
-	sort.Slice(buckets, func(i, j int) bool { return buckets[i].Day.Before(buckets[j].Day) })
+	slices.SortFunc(buckets, func(a, b tokenUsageBucket) int { return a.Day.Compare(b.Day) })
 	return buckets, nil
 }
 

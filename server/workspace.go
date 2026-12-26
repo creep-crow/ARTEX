@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"io"
 	"mime"
@@ -11,7 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -181,11 +182,14 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	// 目录在前，各自按名称排序。
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Dir != out[j].Dir {
-			return out[i].Dir
+	slices.SortFunc(out, func(a, b wsEntry) int {
+		if a.Dir != b.Dir {
+			if a.Dir {
+				return -1
+			}
+			return 1
 		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		return cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 	})
 	writeJSON(w, 200, map[string]any{"path": wsDisplayPath(rel), "entries": out})
 }
