@@ -63,6 +63,7 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useCurrentUser } from "@/hooks/use-current-user";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import { api } from "@/lib/api";
 import { formatRoleLabel } from "@/lib/auth";
 import { parseCompanyScopeText } from "@/lib/company-scope";
@@ -1070,6 +1071,12 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   const [scopeText, setScopeText] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const parsedScope = React.useMemo(() => parseCompanyScopeText(scopeText), [scopeText]);
+  const isDirty = open && (name !== "" || scopeText !== "");
+  const closeGuard = useUnsavedCloseGuard({
+    dirty: isDirty,
+    onOpen: () => setOpen(true),
+    onClose: () => setOpen(false),
+  });
 
   React.useEffect(() => {
     if (!open) return;
@@ -1093,7 +1100,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
       const invalid = res.scope_invalid ?? 0;
       if (invalid > 0) toast.warning(`已创建企业，添加 ${added} 条范围；${invalid} 行无效`);
       else toast.success(`已创建企业，添加 ${added} 条范围`);
-      setOpen(false);
+      closeGuard.closeImmediately();
       onSaved();
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
@@ -1105,7 +1112,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   };
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet open={open} onOpenChange={closeGuard.handleOpenChange}>
       <SheetTrigger asChild>
         <Button size="sm">
           <BuildingIcon data-icon="inline-start" /> 新增企业
@@ -1131,7 +1138,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
           </FieldGroup>
         </div>
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
-          <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
+          <Button variant="outline" onClick={() => void closeGuard.requestClose()} disabled={busy}>
             取消
           </Button>
           <Button onClick={submit} disabled={busy || !name.trim() || parsedScope.errors.length > 0}>

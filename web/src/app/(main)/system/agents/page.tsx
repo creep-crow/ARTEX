@@ -33,6 +33,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
+import { useUnsavedCloseGuard } from "@/hooks/use-unsaved-close-guard";
 import { api } from "@/lib/api";
 import type { Agent } from "@/lib/types";
 
@@ -204,6 +205,20 @@ export default function AgentsPage() {
   }, [reload]);
 
   const editing = agents.find((a) => a.key === editKey) ?? null;
+  const [editorDirty, setEditorDirty] = React.useState(false);
+
+  const openAgent = React.useCallback((key: string) => {
+    setEditorDirty(false);
+    setEditKey(key);
+  }, []);
+
+  const editorCloseGuard = useUnsavedCloseGuard({
+    dirty: editorDirty,
+    onClose: () => {
+      setEditKey(null);
+      setEditorDirty(false);
+    },
+  });
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
@@ -215,7 +230,7 @@ export default function AgentsPage() {
         <CreateAgentDialog
           onCreated={(key) => {
             reload();
-            setEditKey(key);
+            openAgent(key);
           }}
         />
       </div>
@@ -231,14 +246,14 @@ export default function AgentsPage() {
           ) : (
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {agents.map((a) => (
-                <AgentGridCard key={a.key} agent={a} onOpen={() => setEditKey(a.key)} onDeleted={reload} />
+                <AgentGridCard key={a.key} agent={a} onOpen={() => openAgent(a.key)} onDeleted={reload} />
               ))}
             </div>
           )}
         </CardContent>
       </Card>
 
-      <Sheet open={!!editing} onOpenChange={(o) => !o && setEditKey(null)}>
+      <Sheet open={!!editing} onOpenChange={editorCloseGuard.handleOpenChange}>
         <SheetContent
           side="right"
           className="flex flex-col gap-0 p-0 data-[side=right]:w-[45vw] data-[side=right]:sm:max-w-[45vw]"
@@ -257,7 +272,7 @@ export default function AgentsPage() {
                 </SheetTitle>
                 <SheetDescription>{editing.description || "提示词、配置、可见资源与工具绑定"}</SheetDescription>
               </SheetHeader>
-              <AgentEditor agentKey={editing.key} onSaved={reload} />
+              <AgentEditor agentKey={editing.key} onSaved={reload} onDirtyChange={setEditorDirty} />
             </>
           )}
         </SheetContent>
