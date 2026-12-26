@@ -689,7 +689,9 @@ export default function FindingsPage() {
         } else {
           toast.info("未找到可更新的漏洞");
         }
-        setSelectedIds((prev) => pruneSelectionAfterBatchStatus(prev, result, status, nextStatus));
+        setSelectedIds((prev) =>
+          pruneSelectionAfterBatchStatus(prev, result, status, nextStatus, assigneeId, extra?.assignee_id),
+        );
         setPendingBulkAction(null);
         refreshAfterBatchMutation();
       } catch (e) {
@@ -698,7 +700,7 @@ export default function FindingsPage() {
         setBulkUpdatingStatus(false);
       }
     },
-    [bulkUpdatingStatus, refreshAfterBatchMutation, status],
+    [assigneeId, bulkUpdatingStatus, refreshAfterBatchMutation, status],
   );
 
   const handleBatchAssign = React.useCallback(
@@ -716,7 +718,9 @@ export default function FindingsPage() {
         } else {
           toast.info("未找到可更新的漏洞");
         }
-        setSelectedIds((prev) => pruneSelectionAfterBatchStatus(prev, result, status));
+        setSelectedIds((prev) =>
+          pruneSelectionAfterBatchStatus(prev, result, status, undefined, assigneeId, extra?.assignee_id),
+        );
         setPendingBulkAction(null);
         refreshAfterBatchMutation();
       } catch (e) {
@@ -725,7 +729,7 @@ export default function FindingsPage() {
         setBulkUpdatingStatus(false);
       }
     },
-    [bulkUpdatingStatus, refreshAfterBatchMutation, status],
+    [assigneeId, bulkUpdatingStatus, refreshAfterBatchMutation, status],
   );
 
   const handleConfirmBatchDelete = React.useCallback(

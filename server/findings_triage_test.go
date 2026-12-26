@@ -151,9 +151,33 @@ func TestFindingTriageRBACNotesDuplicatesAndSLAPolicy(t *testing.T) {
 		t.Fatalf("unexpected editedNote: %+v", editedNote)
 	}
 
-	// 7. Legacy caller sending only {"status":"confirmed"} continues to pass without new fields.
-	if rec := doAuthJSON(t, h, opTok, "PATCH", f1Path, map[string]any{"status": db.FindingConfirmed}); rec.Code != 200 {
+	// 7. Legacy caller sending only {"status":"confirmed"} continues to pass without new fields (and preserves assignee_id).
+	rec = doAuthJSON(t, h, opTok, "PATCH", f1Path, map[string]any{"status": db.FindingConfirmed})
+	if rec.Code != 200 {
 		t.Fatalf("legacy PATCH status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var afterLegacy FindingDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterLegacy); err != nil {
+		t.Fatalf("decode afterLegacy: %v", err)
+	}
+	if afterLegacy.AssigneeID != opUser.ID || afterLegacy.RiskAcceptedUntil == "" {
+		t.Fatalf("omitted fields should remain intact after legacy PATCH, got %+v", afterLegacy)
+	}
+
+	// 7b. Explicit null clears optional triage fields on single-finding PATCH.
+	rec = doAuthJSON(t, h, opTok, "PATCH", f1Path, map[string]any{
+		"assignee_id":         nil,
+		"risk_accepted_until": nil,
+	})
+	if rec.Code != 200 {
+		t.Fatalf("explicit null clear PATCH = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var afterClear FindingDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterClear); err != nil {
+		t.Fatalf("decode afterClear: %v", err)
+	}
+	if afterClear.AssigneeID != "" || afterClear.RiskAcceptedUntil != "" {
+		t.Fatalf("explicit null should clear assignee_id and risk_accepted_until, got %+v", afterClear)
 	}
 
 	// 8. Batch status update accepts optional rationale note atomically.

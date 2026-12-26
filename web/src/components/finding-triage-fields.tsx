@@ -68,7 +68,10 @@ export function FindingTriageFields({
       <Textarea
         id="bulk-triage-note"
         value={value.note}
-        onChange={(e) => onChange({ ...value, note: e.target.value })}
+        onChange={(e) => {
+          setNoteTouched(true);
+          onChange({ ...value, note: e.target.value });
+        }}
         onBlur={() => setNoteTouched(true)}
         rows={3}
         placeholder={notePlaceholder}

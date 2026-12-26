@@ -1,4 +1,4 @@
-import { RATIONALE_REQUIRED_STATUSES } from "./finding-sla";
+import { RATIONALE_REQUIRED_STATUSES, UNASSIGNED_ASSIGNEE } from "./finding-sla";
 import type { BatchFindingTriageExtra, FindingStatus, Severity } from "./types";
 
 export type BulkScopeMode = "visible" | "all";
@@ -66,12 +66,14 @@ export function validateBulkTriageForm(
   if (action.type === "status" && action.status === "duplicate") {
     const cleanDup = form.duplicateOf.trim().replace(/^#/, "");
     if (cleanDup) {
-      if (!/^\d+$/.test(cleanDup) || Number(cleanDup) <= 0) {
+      const normalizedDup = cleanDup.replace(/^0+/, "");
+      const parsedDup = /^\d+$/.test(cleanDup) && normalizedDup ? Number(normalizedDup) : Number.NaN;
+      if (!/^\d+$/.test(cleanDup) || !normalizedDup || !Number.isSafeInteger(parsedDup) || parsedDup <= 0) {
         fieldErrors.duplicateOf = "规范漏洞 ID 必须为正整数。";
-      } else if (targetIds.includes(cleanDup)) {
-        fieldErrors.duplicateOf = `规范漏洞 #${cleanDup} 不能同时包含在本次批量修改列表中。`;
+      } else if (targetIds.includes(normalizedDup)) {
+        fieldErrors.duplicateOf = `规范漏洞 #${normalizedDup} 不能同时包含在本次批量修改列表中。`;
       } else {
-        payload.duplicate_of = cleanDup;
+        payload.duplicate_of = normalizedDup;
       }
     }
   }
@@ -302,9 +304,18 @@ export function pruneSelectionAfterBatchStatus(
   },
   activeStatusFilter: "all" | FindingStatus,
   nextStatus?: FindingStatus,
+  activeAssigneeFilter = "all",
+  nextAssigneeId?: string | null,
 ): Set<string> {
   const dropFromSelection = new Set<string>(result.missing_ids);
-  if (nextStatus && activeStatusFilter !== "all" && nextStatus !== activeStatusFilter) {
+  const statusMismatch = Boolean(nextStatus && activeStatusFilter !== "all" && nextStatus !== activeStatusFilter);
+  const assigneeMismatch =
+    nextAssigneeId !== undefined &&
+    activeAssigneeFilter !== "all" &&
+    (activeAssigneeFilter === UNASSIGNED_ASSIGNEE
+      ? nextAssigneeId !== null && nextAssigneeId !== ""
+      : nextAssigneeId !== activeAssigneeFilter);
+  if (statusMismatch || assigneeMismatch) {
     for (const id of result.updated_ids) dropFromSelection.add(id);
     for (const id of result.unchanged_ids) dropFromSelection.add(id);
   }

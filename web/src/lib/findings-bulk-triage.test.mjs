@@ -320,6 +320,31 @@ test("validateBulkTriageForm validates duplicate_of as positive integer not in t
   assert.equal(inTarget.valid, false);
   assert.ok(inTarget.fieldErrors.duplicateOf);
 
+  // Leading zeros are normalized before checking targetIds and building payload.
+  const leadingZeroInTarget = validateBulkTriageForm(
+    { type: "status", status: "duplicate" },
+    { ...base, duplicateOf: "#042" },
+    ["10", "42"],
+  );
+  assert.equal(leadingZeroInTarget.valid, false);
+  assert.ok(leadingZeroInTarget.fieldErrors.duplicateOf);
+
+  const leadingZeroOutsideTarget = validateBulkTriageForm(
+    { type: "status", status: "duplicate" },
+    { ...base, duplicateOf: "#042" },
+    ["10"],
+  );
+  assert.equal(leadingZeroOutsideTarget.valid, true);
+  assert.equal(leadingZeroOutsideTarget.payload.duplicate_of, "42");
+
+  const overflowDup = validateBulkTriageForm(
+    { type: "status", status: "duplicate" },
+    { ...base, duplicateOf: "99999999999999999999" },
+    ["10"],
+  );
+  assert.equal(overflowDup.valid, false);
+  assert.ok(overflowDup.fieldErrors.duplicateOf);
+
   // Removing #42 from targetIds makes the same canonical ID valid.
   const outsideTarget = validateBulkTriageForm(
     { type: "status", status: "duplicate" },
@@ -396,4 +421,36 @@ test("pruneSelectionAfterBatchStatus keeps updated items when nextStatus is omit
     "pending",
   );
   assert.deepEqual([...afterAssign], ["1", "2"]);
+
+  // Under active assignee filter, reassigning or unassigning drops items that leave the filter.
+  const afterReassignOutOfFilter = pruneSelectionAfterBatchStatus(
+    new Set(["1", "2", "3", "4"]),
+    { updated_ids: ["1"], unchanged_ids: ["2"], missing_ids: ["3"] },
+    "all",
+    undefined,
+    "user-1",
+    null,
+  );
+  assert.deepEqual([...afterReassignOutOfFilter], ["4"]);
+
+  // Under __unassigned__ filter, assigning a user drops items, while unassigning keeps them.
+  const afterAssignFromUnassigned = pruneSelectionAfterBatchStatus(
+    new Set(["1", "2", "4"]),
+    { updated_ids: ["1"], unchanged_ids: ["2"], missing_ids: [] },
+    "all",
+    undefined,
+    "__unassigned__",
+    "user-2",
+  );
+  assert.deepEqual([...afterAssignFromUnassigned], ["4"]);
+
+  const afterKeepUnassigned = pruneSelectionAfterBatchStatus(
+    new Set(["1", "2", "4"]),
+    { updated_ids: ["1"], unchanged_ids: ["2"], missing_ids: [] },
+    "all",
+    undefined,
+    "__unassigned__",
+    null,
+  );
+  assert.deepEqual([...afterKeepUnassigned], ["1", "2", "4"]);
 });
