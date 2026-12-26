@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -106,7 +107,7 @@ func TestRunCommandToolNoCrossParamInjection(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("unexpected tool error result: %s", res.Flatten())
 	}
-	if _, statErr := os.Stat(canary); !os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(canary); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("command injection occurred: canary file exists at %s", canary)
 	}
 	wantLine := argA + "|" + argB

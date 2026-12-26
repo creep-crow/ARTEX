@@ -2,6 +2,7 @@ package selfupdate
 
 import (
 	"archive/zip"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -167,10 +168,10 @@ func TestApplyStagedHappyPath(t *testing.T) {
 	if !strings.Contains(readAll(t, p.Old), "old") {
 		t.Error("旧版本应备份到 artex.old")
 	}
-	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
+	if _, err := os.Stat(p.New); !errors.Is(err, os.ErrNotExist) {
 		t.Error("换装后 artex.new 应已消失")
 	}
-	if _, err := os.Stat(p.Sum); !os.IsNotExist(err) {
+	if _, err := os.Stat(p.Sum); !errors.Is(err, os.ErrNotExist) {
 		t.Error("换装后校验和文件应已清理")
 	}
 	// 标记必须留着，下一次启动（跑的是新版）靠它计数、必要时回滚。
@@ -196,7 +197,7 @@ func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
 	if !strings.Contains(readAll(t, p.Current), "old") {
 		t.Fatal("校验失败时绝不能动当前版本")
 	}
-	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
+	if _, err := os.Stat(p.New); !errors.Is(err, os.ErrNotExist) {
 		t.Error("校验失败的暂存件应被清理，否则下次启动会再试一遍")
 	}
 }
@@ -253,7 +254,7 @@ func TestConfirmCountsAttemptsThenRollsBack(t *testing.T) {
 	if !strings.Contains(readAll(t, p.Current), "good-old") {
 		t.Fatal("应已回滚到旧版本")
 	}
-	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {
+	if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
 		t.Error("回滚后标记应清除，否则会无限回滚")
 	}
 	// 起不来的那个版本留作排查，不直接删。
@@ -435,7 +436,7 @@ func TestSettleClearsMarkerAndStopsRollback(t *testing.T) {
 
 	settle(p)
 
-	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {
+	if _, err := os.Stat(p.Marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("确认稳定后升级标记必须清除")
 	}
 	// 标记没了，后续正常重启就不会再累计次数、也不会误触发回滚。

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -650,7 +651,7 @@ func TestExportRedactionRejectsNonAdminAndMissingRole(t *testing.T) {
 	}
 
 	// Ensure no unredacted audit log was created by rejected non-admin/missing-role requests.
-	if _, err := os.Stat(s.exportAuditLogPath()); !os.IsNotExist(err) {
+	if _, err := os.Stat(s.exportAuditLogPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no unredacted audit log after rejected non-admin/missing-role attempts, got err=%v", err)
 	}
 

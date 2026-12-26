@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -135,7 +136,7 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 				return actool.Errorf("skill 名不合法"), nil
 			}
 			skillPath := filepath.Join(s.skillDir, a.Name)
-			if _, err := os.Stat(skillPath); os.IsNotExist(err) {
+			if _, err := os.Stat(skillPath); errors.Is(err, os.ErrNotExist) {
 				return actool.Errorf("skill 不存在: " + a.Name), nil
 			}
 			rel := strings.TrimSpace(a.File)

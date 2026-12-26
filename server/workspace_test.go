@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -160,14 +161,14 @@ func TestWorkspaceNormalOperations(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("delete file status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(workDir, "notes", "sub", "uploaded.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workDir, "notes", "sub", "uploaded.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected uploaded.txt to be deleted")
 	}
 	rec = doWSRequest(t, handler, auth, "DELETE", "/api/workspace/delete?path=notes", nil, "")
 	if rec.Code != 200 {
 		t.Fatalf("delete dir status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(workDir, "notes")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workDir, "notes")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected notes dir to be deleted")
 	}
 }
@@ -344,13 +345,13 @@ func TestWorkspaceSymlinkEscapesBlocked(t *testing.T) {
 	if err != nil || string(gotDel) != "CANARY_OUTSIDE_DELETE" {
 		t.Fatalf("canary_delete.txt modified or missing: err=%v data=%q", err, string(gotDel))
 	}
-	if _, err := os.Stat(canaryWritten); !os.IsNotExist(err) {
+	if _, err := os.Stat(canaryWritten); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canary_written.txt must not exist outside workspace")
 	}
-	if _, err := os.Stat(filepath.Join(outsideDir, "escaped_dir")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outsideDir, "escaped_dir")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("escaped_dir must not exist outside workspace")
 	}
-	if _, err := os.Stat(filepath.Join(outsideDir, "uploaded_escape.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outsideDir, "uploaded_escape.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("uploaded_escape.txt must not exist outside workspace")
 	}
 
@@ -486,7 +487,7 @@ func TestWorkspaceBackslashFilenameNoAliasing(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("delete slash path status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if _, err := os.Stat(slashFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(slashFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected %q to be deleted, stat err=%v", slashFile, err)
 	}
 	assertFileContent(backslashFile, "ROOT_BACKSLASH_CONTENT")
@@ -565,7 +566,7 @@ func TestWorkspaceUploadRejectsUnsupportedFilenames(t *testing.T) {
 		t.Fatalf("mixed batch upload status=%d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 	assertUnchanged(rootDraft)
-	if _, err := os.Stat(filepath.Join(workDir, "atomic_check.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workDir, "atomic_check.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected atomic_check.txt not to be written when batch contains unsupported filename, stat err=%v", err)
 	}
 

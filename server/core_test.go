@@ -199,11 +199,11 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	if deleted, _ := out["llm_records_deleted"].(float64); deleted != 1 {
 		t.Fatalf("expected one deleted LLM record, got %v", out)
 	}
-	if _, err := os.Stat(taskDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(taskDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("task directory should be deleted, stat err=%v", err)
 	}
 	for _, path := range []string{transcriptPath, sidechainPath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("task transcript should be deleted (%s), stat err=%v", path, err)
 		}
 	}

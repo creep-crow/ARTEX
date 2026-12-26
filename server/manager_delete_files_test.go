@@ -267,7 +267,7 @@ func createDeleteFixture(t *testing.T, root, relative string, isDir bool) {
 
 func assertPathMissing(t *testing.T, path string) {
 	t.Helper()
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected %s to be removed, stat err=%v", path, err)
 	}
 }

@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -207,7 +208,7 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 			t.Fatalf("%s = %d，应为 0", q, c)
 		}
 	}
-	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("孤立的历史 host 目录未被清理：%v", err)
 	}
 	// Recording must keep working against the freshly rewritten file.

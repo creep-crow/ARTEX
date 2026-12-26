@@ -273,7 +273,7 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if restored, err := s.m.pg.IsTaskArchiveRestored(job.ID); err != nil {
 		return err
 	} else if restored {
-		if err := os.Remove(job.ArchivePath); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(job.ArchivePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
@@ -385,7 +385,7 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "consume_package", 95)
-	if err := os.Remove(job.ArchivePath); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(job.ArchivePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := s.m.pg.CompleteTaskArchiveRestore(job.ID); err != nil {
@@ -438,7 +438,7 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {
 		return err
 	}
 	if moved {
-		if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(staged); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("[task-archive] archived task %d metadata deleted; stale package cleanup failed: %v", job.TaskID, err)
 		}
 	}

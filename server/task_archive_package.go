@@ -113,7 +113,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 			return nil, err
 		}
 		return stage, nil
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Join(stage.payload, "files"), archiveDirMode); err != nil {
@@ -124,12 +124,12 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
 	if _, err := os.Lstat(taskDir); err == nil {
 		targets = append(targets, archiveFileMove{Source: taskDir, Relative: filepath.Join("files", "tasks", taskID)})
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	transcriptDir := filepath.Join(dataDir, "transcripts")
 	entries, err := os.ReadDir(transcriptDir)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	prefix := fmt.Sprintf("exp%d-", explorationID)
@@ -164,11 +164,11 @@ func (s *taskArchiveFileStage) applyMoves() error {
 		destination := filepath.Join(s.payload, move.Relative)
 		if _, err := os.Lstat(destination); err == nil {
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if _, err := os.Lstat(move.Source); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				// Neither side exists: the path was removed outside the archive flow
 				// after the journal was written. Nothing can be staged for it.
 				continue
@@ -193,7 +193,7 @@ func (s *taskArchiveFileStage) rollback() error {
 	for i := len(s.journal.Moves) - 1; i >= 0; i-- {
 		move := s.journal.Moves[i]
 		staged := filepath.Join(s.payload, move.Relative)
-		if _, err := os.Lstat(staged); os.IsNotExist(err) {
+		if _, err := os.Lstat(staged); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			errs = append(errs, err)
@@ -202,7 +202,7 @@ func (s *taskArchiveFileStage) rollback() error {
 		if _, err := os.Lstat(move.Source); err == nil {
 			errs = append(errs, fmt.Errorf("archive rollback destination exists: %s", move.Source))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 			continue
 		}
@@ -241,12 +241,12 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)
 	if _, err := os.Lstat(workspace); err == nil {
 		sources = append(sources, restoredArchivePath{Source: workspace, Destination: filepath.Join(dataDir, "tasks", taskID)})
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	transcripts := filepath.Join(extractedDir, "files", "transcripts")
 	entries, err := os.ReadDir(transcripts)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	for _, entry := range entries {
@@ -257,7 +257,7 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	for _, move := range sources {
 		if _, err := os.Lstat(move.Destination); err == nil {
 			return nil, fmt.Errorf("restore destination already exists: %s", move.Destination)
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
@@ -286,7 +286,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 	var errs []error
 	for i := len(s.moves) - 1; i >= 0; i-- {
 		move := s.moves[i]
-		if _, err := os.Lstat(move.Destination); os.IsNotExist(err) {
+		if _, err := os.Lstat(move.Destination); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			errs = append(errs, err)
@@ -295,7 +295,7 @@ func (s *taskArchiveRestoreFiles) rollback() error {
 		if _, err := os.Lstat(move.Source); err == nil {
 			errs = append(errs, fmt.Errorf("restore rollback source exists: %s", move.Source))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 			continue
 		}
@@ -326,7 +326,7 @@ func (s *taskArchiveRestoreFiles) commit() error {
 func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".restore")
 	entries, err := os.ReadDir(parent)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -339,7 +339,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 		}
 		root := filepath.Join(parent, entry.Name())
 		raw, err := os.ReadFile(filepath.Join(root, "restore-journal.json"))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			// Extraction was interrupted before any destination rename.
 			if err := os.RemoveAll(root); err != nil {
 				errs = append(errs, err)
@@ -393,7 +393,7 @@ func recoverTaskArchiveRestoreStages(dataDir string, pg *pgdb.DB) error {
 func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 	parent := filepath.Join(taskArchiveRoot(dataDir), ".staging")
 	entries, err := os.ReadDir(parent)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -406,7 +406,7 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 		}
 		root := filepath.Join(parent, entry.Name())
 		raw, err := os.ReadFile(filepath.Join(root, "journal.json"))
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			// Either staging died between creating the directory tree and writing the
 			// journal — no rename had run, so payload holds nothing — or commit/rollback
 			// failed part-way through removing the root, in which case payload only holds
@@ -452,7 +452,7 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 	root := taskArchiveRoot(dataDir)
 	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
@@ -480,7 +480,7 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		if archive == nil {
-			if err := os.Remove(staged); err != nil && !os.IsNotExist(err) {
+			if err := os.Remove(staged); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 			}
 			continue
@@ -492,7 +492,7 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 		if _, err := os.Lstat(original); err == nil {
 			errs = append(errs, fmt.Errorf("archive delete recovery destination exists: %s", original))
 			continue
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 			continue
 		}
@@ -508,16 +508,16 @@ func stageTaskArchivePackageDelete(archivePath string, archiveID int64) (string,
 	if _, err := os.Lstat(staged); err == nil {
 		if _, originalErr := os.Lstat(archivePath); originalErr == nil {
 			return staged, false, errors.New("归档包原文件和删除暂存文件同时存在")
-		} else if !os.IsNotExist(originalErr) {
+		} else if !errors.Is(originalErr, os.ErrNotExist) {
 			return staged, false, originalErr
 		}
 		return staged, true, nil
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return staged, false, err
 	}
 	if err := os.Rename(archivePath, staged); err == nil {
 		return staged, true, nil
-	} else if !os.IsNotExist(err) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return staged, false, err
 	}
 	return staged, false, nil

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -63,7 +64,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 		t.Fatalf("deleted=%d, want 1", n)
 	}
 	// Tree removed for the target, intact for the other host.
-	if _, err := os.Stat(filepath.Join(dir, "a.example.com")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "a.example.com")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a.example.com tree still exists (stat err=%v)", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "b.example.com")); err != nil {
@@ -162,10 +163,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	if n != 2 {
 		t.Fatalf("deleted=%d, want 2", n)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("api.example.com tree still exists: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "shop.example.com")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "shop.example.com")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("shop.example.com tree still exists: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "api.example.com.cn")); err != nil {
@@ -281,7 +282,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, 1, host, "GET", "/", "http://"+host+"/", 200
 	if stage.Deleted() != 1 {
 		t.Fatalf("staged deleted=%d, want 1", stage.Deleted())
 	}
-	if _, err := os.Stat(filepath.Join(dir, host)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, host)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("host tree was not staged: %v", err)
 	}
 	if err := stage.Rollback(); err != nil {
@@ -382,7 +383,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	if n, err := tr.DeleteHost("a.example"); err != nil || n != 1 {
 		t.Fatalf("DeleteHost(a.example)=%d, err=%v; want 1, nil", n, err)
 	}
-	if _, err := os.Stat(blobA); !os.IsNotExist(err) {
+	if _, err := os.Stat(blobA); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphaned blobA still exists: %v", err)
 	}
 	if _, err := os.Stat(blobB); err != nil {
@@ -404,7 +405,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
 	if n, err := tr.DeleteHost("d.example"); err != nil || n != 1 {
 		t.Fatalf("DeleteHost(d.example)=%d, err=%v; want 1, nil", n, err)
 	}
-	if _, err := os.Stat(blobC); !os.IsNotExist(err) {
+	if _, err := os.Stat(blobC); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("blobC still exists after last reference removed: %v", err)
 	}
 }

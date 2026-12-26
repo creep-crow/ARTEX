@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -38,10 +39,10 @@ func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(taskFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(taskFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("task file still hot after staging: %v", err)
 	}
-	if _, err := os.Stat(transcriptFile); !os.IsNotExist(err) {
+	if _, err := os.Stat(transcriptFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("task transcript still hot after staging: %v", err)
 	}
 	if _, err := os.Stat(unrelatedTranscript); err != nil {
@@ -124,7 +125,7 @@ func TestTaskArchivePackageSkipsSymlink(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(extracted, "keep.txt")); err != nil || string(got) != "keep me" {
 		t.Fatalf("regular file not archived: got=%q err=%v", got, err)
 	}
-	if _, err := os.Lstat(filepath.Join(extracted, "link.txt")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(extracted, "link.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("symlink should have been skipped, but link.txt exists: %v", err)
 	}
 }
@@ -200,7 +201,7 @@ func TestTaskArchiveRestoreJournalRollsBackInterruptedInstall(t *testing.T) {
 	if err := recovered.rollback(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("hot destination remains after restore rollback: %v", err)
 	}
 	if got, err := os.ReadFile(source); err != nil || string(got) != "evidence" {
@@ -252,7 +253,7 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	if err := extractTaskArchivePackage(path, "", root); err == nil {
 		t.Fatal("path traversal archive was accepted")
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
 	}
 }

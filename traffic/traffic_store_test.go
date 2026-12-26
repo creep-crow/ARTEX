@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -78,7 +79,7 @@ func TestRecordKeepsBodiesInIndex(t *testing.T) {
 		[]byte(`{"token":"abc123","note":"内网测试账号"}`)))
 
 	// The URL-mirroring tree is gone: no host directory, no nested path segments.
-	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, "api.example.com")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("record 仍在磁盘上创建 host 目录（stat err=%v）", err)
 	}
 	entries, err := os.ReadDir(dir)
@@ -320,10 +321,10 @@ func TestGCCollectsBlobsAndEmptyBuckets(t *testing.T) {
 	if n, err := tr.DeleteHostsExact([]string{host}); err != nil || n != 1 {
 		t.Fatalf("DeleteHostsExact=(%d,%v)，应为 (1,nil)", n, err)
 	}
-	if _, err := os.Stat(filepath.Join(bucket, hash+".bin")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(bucket, hash+".bin")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("失去引用的 blob 未被回收：%v", err)
 	}
-	if _, err := os.Stat(bucket); !os.IsNotExist(err) {
+	if _, err := os.Stat(bucket); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("空桶目录未被清理：%v", err)
 	}
 	// Bodies and full-text rows go with the exchange.
