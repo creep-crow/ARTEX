@@ -51,10 +51,19 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useComposerDraft } from "@/hooks/use-composer-draft";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { useVisibilityPoll, type VisibilityPollContext } from "@/hooks/use-visibility-poll";
 import { api, formatApiError, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import {
+  composerDraftStore,
+  submitDraftWithRestore,
+  submitWorkerDraft,
+  taskMainDraftKey,
+  taskWorkerDraftKey,
+  uploadDraftAttachments,
+} from "@/lib/composer-drafts";
 import {
   evaluatePendingWorkerSend,
   type PendingWorkerSend,
@@ -516,6 +525,496 @@ function SessionElapsedDuration({ minTs, maxTs, live }: { minTs: number; maxTs: 
   );
 }
 
+// MainAgentComposer isolates main-agent composer input, attachment, and upload
+// state from SessionsTab so typing never re-renders Transcript or historical rows,
+// while persisting drafts per task/session across conditional unmounts.
+const MainAgentComposer = React.memo(function MainAgentComposer({
+  taskId,
+  sessionKey,
+  mainBusy,
+  sending,
+  stopping,
+  sideAskDisabled,
+  sideAskTitle,
+  onSideCommand,
+  onAskBtw,
+  onSend,
+  onStop,
+}: {
+  taskId: string;
+  sessionKey: string;
+  mainBusy: boolean;
+  sending: boolean;
+  stopping: boolean;
+  sideAskDisabled: boolean;
+  sideAskTitle?: string;
+  onSideCommand: (text: string, clear: () => void) => boolean;
+  onAskBtw: (question: string) => void;
+  onSend: (text: string, atts: ChatAttachment[]) => Promise<boolean>;
+  onStop: () => void;
+}) {
+  const draftKey = taskMainDraftKey(taskId, sessionKey);
+  const draft = useComposerDraft(draftKey);
+  const input = draft.input;
+  // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
+  const attachments = draft.attachments;
+  const uploading = draft.uploadingCount > 0;
+  const [submitBlocked, setSubmitBlocked] = React.useState(false);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  // 发送键位由系统设置决定（localStorage），默认 Enter 发送。
+  const sendMode = useChatSendMode();
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changing task or main session intentionally resets blocked-submit notice.
+  React.useEffect(() => {
+    setSubmitBlocked(false);
+  }, [draftKey]);
+
+  React.useEffect(() => {
+    if (!submitBlocked) return;
+    if (
+      !shouldShowBlockedSubmitNotice({ blocked: true, running: mainBusy, value: input, isBtw: isBtwCommand(input) })
+    ) {
+      setSubmitBlocked(false);
+    }
+  }, [submitBlocked, mainBusy, input]);
+
+  async function pickFiles(files: File[]) {
+    if (files.length === 0) return;
+    try {
+      await uploadDraftAttachments(composerDraftStore, draftKey, async () => {
+        const r = await api.chatUpload("task", taskId, files);
+        return r.attachments;
+      });
+    } catch (e) {
+      toast.error(`上传失败：${(e as Error).message}`);
+    }
+  }
+
+  async function send() {
+    const text = input.trim();
+    const atts = attachments;
+    if (onSideCommand(text, () => composerDraftStore.setInput(draftKey, ""))) {
+      setSubmitBlocked(false);
+      return;
+    }
+    if (shouldTriggerBlockedSubmit({ running: mainBusy, value: input, isBtw: isBtwCommand(input), sending })) {
+      setSubmitBlocked(true);
+      return;
+    }
+    if ((!text && atts.length === 0) || sending || mainBusy) return;
+    setSubmitBlocked(false);
+    // Clear the composer eagerly for responsiveness; restore it to draftKey if the send fails,
+    // even if MainAgentComposer unmounts while the request is in flight.
+    await submitDraftWithRestore(composerDraftStore, draftKey, text, atts, onSend);
+  }
+
+  function askMainAsBtw() {
+    const question = input.trim();
+    if (!question || sideAskDisabled) return;
+    setSubmitBlocked(false);
+    composerDraftStore.setInput(draftKey, "");
+    onAskBtw(question);
+  }
+
+  const showMainBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: submitBlocked,
+    running: mainBusy,
+    value: input,
+    isBtw: isBtwCommand(input),
+  });
+
+  return (
+    <div className="border-t p-3">
+      {attachments.length > 0 && (
+        <div className="mb-2 flex flex-wrap gap-1.5">
+          {attachments.map((a) => (
+            <div
+              key={a.path}
+              className="flex items-center gap-1.5 rounded-md border bg-muted/50 px-2 py-1 text-xs"
+              title={a.path}
+            >
+              <PaperclipIcon className="size-3 shrink-0 text-primary" />
+              <span className="max-w-[160px] truncate">{a.name}</span>
+              <span className="text-muted-foreground">{formatBytes(a.size)}</span>
+              <button
+                type="button"
+                className="ml-0.5 text-muted-foreground hover:text-foreground"
+                onClick={() => composerDraftStore.removeAttachment(draftKey, a.path)}
+                title="移除"
+              >
+                <XIcon className="size-3" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        aria-label="上传会话附件"
+        className="hidden"
+        onChange={(e) => {
+          const picked = Array.from(e.target.files ?? []);
+          e.target.value = "";
+          void pickFiles(picked);
+        }}
+      />
+      {showMainBlockedNotice && (
+        <ComposerBlockedNotice
+          message="主 Agent 正在运行，当前无法直接发送普通消息。可先停止执行，或将草稿转为 /btw 旁路提问。"
+          onAskBtw={askMainAsBtw}
+          askBtwDisabled={sideAskDisabled}
+          askBtwTitle={sideAskTitle}
+        />
+      )}
+      <InputGroup className="min-h-9 has-disabled:opacity-100">
+        <MentionTextarea
+          inputGroup
+          rows={1}
+          aria-label="给主 Agent 发消息"
+          placeholder={mainBusy ? "主 Agent 正在运行，可输入 /btw 提问…" : "给主 Agent 发消息，@ 引用漏洞、资产等…"}
+          value={input}
+          disabled={sending}
+          onValueChange={(value) => composerDraftStore.setInput(draftKey, value)}
+          onKeyDown={(e) => {
+            if (!shouldSubmitOnKey(e, sendMode)) return;
+            e.preventDefault();
+            void send();
+          }}
+          className="max-h-36 min-h-9 overflow-y-auto"
+        />
+        <InputGroupAddon align="block-end">
+          <InputGroupButton
+            size="icon-xs"
+            variant="ghost"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={mainBusy || uploading}
+            title="上传文件"
+            aria-label="上传文件"
+          >
+            {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
+          </InputGroupButton>
+          {mainBusy && isBtwCommand(input) && (
+            <InputGroupButton size="icon-xs" onClick={() => void send()} aria-label="发送旁路问题">
+              <ArrowUpIcon />
+            </InputGroupButton>
+          )}
+          {mainBusy ? (
+            <InputGroupButton
+              className="ml-auto"
+              size="icon-xs"
+              variant="destructive"
+              onClick={onStop}
+              disabled={stopping}
+              title="停止当前执行"
+              aria-label="停止当前执行"
+            >
+              {stopping ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
+            </InputGroupButton>
+          ) : (
+            <InputGroupButton
+              className="ml-auto"
+              size="icon-xs"
+              variant="default"
+              onClick={() => void send()}
+              disabled={(!input.trim() && attachments.length === 0) || sending}
+              title="发送消息"
+              aria-label="发送消息"
+            >
+              {sending ? <Loader2Icon className="animate-spin" /> : <ArrowUpIcon />}
+            </InputGroupButton>
+          )}
+        </InputGroupAddon>
+      </InputGroup>
+    </div>
+  );
+});
+
+// WorkerComposer isolates worker guidance message state from SessionsTab so
+// typing does not re-render Transcript or historical rows, while preserving
+// drafts and idempotency request IDs per task/worker across session switches.
+const WorkerComposer = React.memo(function WorkerComposer({
+  taskId,
+  sessionId,
+  intentId,
+  status,
+  inherited,
+  controlling,
+  anyControlling,
+  sideAskDisabled,
+  sideAskTitle,
+  onSideCommand,
+  onAskBtw,
+  onPause,
+  onResume,
+  onStatePatched,
+}: {
+  taskId: string;
+  sessionId: string;
+  intentId: string;
+  status: Session["status"];
+  inherited?: boolean;
+  controlling: boolean;
+  anyControlling: boolean;
+  sideAskDisabled: boolean;
+  sideAskTitle?: string;
+  onSideCommand: (text: string, clear: () => void) => boolean;
+  onAskBtw: (question: string) => void;
+  onPause: () => Promise<boolean>;
+  onResume: () => void;
+  onStatePatched: (intentId: string, state?: string) => void;
+}) {
+  const draftKey = taskWorkerDraftKey(taskId, intentId);
+  const draft = useComposerDraft(draftKey);
+  const workerMessage = draft.input;
+  const workerMessageRequestId = draft.requestId;
+  const workerMessageSending = draft.sendingCount > 0;
+  const [workerSubmitBlocked, setWorkerSubmitBlocked] = React.useState(false);
+  const [pendingWorkerSend, setPendingWorkerSend] = React.useState<PendingWorkerSend | null>(null);
+  const consumedWorkerSendRef = React.useRef<string | null>(null);
+  const mountedRef = React.useRef(true);
+  const sendMode = useChatSendMode();
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const submitWorkerMessage = React.useCallback(
+    (message: string, requestId: string) => {
+      if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
+        toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
+        return;
+      }
+      void submitWorkerDraft(composerDraftStore, draftKey, requestId, (rid) =>
+        api.sendWorkerMessage(taskId, intentId, message, rid),
+      )
+        .then((result) => {
+          // The server records the user turn and streams the run over SSE, so there is
+          // no optimistic insert: the message and the continuation arrive live.
+          onStatePatched(intentId, result.state);
+          toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
+        })
+        .catch((error) => {
+          toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
+        });
+    },
+    [draftKey, intentId, onStatePatched, taskId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changing task or worker intentionally resets blocked-submit notice.
+  React.useEffect(() => {
+    setWorkerSubmitBlocked(false);
+  }, [draftKey]);
+
+  const workerRunning = !inherited && status === "running";
+  React.useEffect(() => {
+    if (!workerSubmitBlocked) return;
+    if (
+      !shouldShowBlockedSubmitNotice({
+        blocked: true,
+        running: workerRunning,
+        value: workerMessage,
+        isBtw: isBtwCommand(workerMessage),
+      })
+    ) {
+      setWorkerSubmitBlocked(false);
+    }
+  }, [workerSubmitBlocked, workerRunning, workerMessage]);
+
+  React.useEffect(() => {
+    if (!pendingWorkerSend) return;
+    const decision = evaluatePendingWorkerSend(pendingWorkerSend, {
+      taskId,
+      sessionId,
+      intentId,
+      status,
+      inherited,
+    });
+    if (decision === "wait") return;
+    setPendingWorkerSend(null);
+    if (decision !== "send") return;
+    if (consumedWorkerSendRef.current === pendingWorkerSend.requestId) return;
+    consumedWorkerSendRef.current = pendingWorkerSend.requestId;
+    setWorkerSubmitBlocked(false);
+    submitWorkerMessage(pendingWorkerSend.message, pendingWorkerSend.requestId);
+  }, [inherited, intentId, pendingWorkerSend, sessionId, status, submitWorkerMessage, taskId]);
+
+  function sendWorkerChat() {
+    const message = workerMessage.trim();
+    if (onSideCommand(message, () => composerDraftStore.setInput(draftKey, "", { resetRequestId: true }))) {
+      setWorkerSubmitBlocked(false);
+      return;
+    }
+    if (
+      intentId &&
+      !inherited &&
+      shouldTriggerBlockedSubmit({
+        running: status === "running",
+        value: workerMessage,
+        isBtw: isBtwCommand(workerMessage),
+        sending: workerMessageSending,
+      })
+    ) {
+      setWorkerSubmitBlocked(true);
+      return;
+    }
+    if (!intentId || inherited || status !== "paused" || workerMessageSending || !message) return;
+    setWorkerSubmitBlocked(false);
+    const requestId = workerMessageRequestId || newWorkerMessageRequestID();
+    submitWorkerMessage(message, requestId);
+  }
+
+  function askWorkerAsBtw() {
+    const question = workerMessage.trim();
+    if (!question || sideAskDisabled) return;
+    setWorkerSubmitBlocked(false);
+    composerDraftStore.setInput(draftKey, "", { resetRequestId: true });
+    onAskBtw(question);
+  }
+
+  async function pauseAndSendWorkerChat() {
+    const message = workerMessage.trim();
+    if (
+      !intentId ||
+      inherited ||
+      status !== "running" ||
+      workerMessageSending ||
+      anyControlling ||
+      pendingWorkerSend !== null ||
+      !message
+    ) {
+      return;
+    }
+    if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
+      toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
+      return;
+    }
+    const requestId = workerMessageRequestId || newWorkerMessageRequestID();
+    consumedWorkerSendRef.current = null;
+    setPendingWorkerSend({
+      taskId,
+      sessionId,
+      intentId,
+      message,
+      requestId,
+    });
+    const paused = await onPause();
+    if (!paused && mountedRef.current) {
+      setPendingWorkerSend((current) => (current?.requestId === requestId ? null : current));
+    }
+  }
+
+  const showWorkerBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: workerSubmitBlocked,
+    running: workerRunning,
+    value: workerMessage,
+    isBtw: isBtwCommand(workerMessage),
+  });
+  const workerPauseAndSendPending = Boolean(
+    pendingWorkerSend && pendingWorkerSend.taskId === taskId && pendingWorkerSend.sessionId === sessionId,
+  );
+
+  return (
+    <div className="border-t p-3">
+      {showWorkerBlockedNotice && (
+        <ComposerBlockedNotice
+          message={`Worker #${intentId} 正在运行，调整执行方向需先暂停，或将草稿转为 /btw 旁路提问。`}
+          onPauseAndSend={() => void pauseAndSendWorkerChat()}
+          pauseAndSendDisabled={
+            anyControlling || workerMessageSending || workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+          }
+          pauseAndSendPending={workerPauseAndSendPending}
+          onAskBtw={askWorkerAsBtw}
+          askBtwDisabled={sideAskDisabled || workerPauseAndSendPending}
+          askBtwTitle={sideAskTitle}
+        />
+      )}
+      <InputGroup className="min-h-9 has-disabled:opacity-100">
+        <MentionTextarea
+          inputGroup
+          rows={1}
+          aria-label={`给 Worker #${intentId} 发消息`}
+          placeholder={
+            status === "running"
+              ? `Worker #${intentId} 正在运行，需先暂停再调整方向，或输入 /btw 提问…`
+              : `给 Worker #${intentId} 发消息，@ 引用记录，调整执行方向…`
+          }
+          value={workerMessage}
+          onValueChange={(value) => composerDraftStore.setInput(draftKey, value, { resetRequestId: true })}
+          onKeyDown={(event) => {
+            if (!shouldSubmitOnKey(event, sendMode)) return;
+            event.preventDefault();
+            sendWorkerChat();
+          }}
+          disabled={workerMessageSending || workerPauseAndSendPending}
+          aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
+          className="max-h-36 min-h-9 overflow-y-auto"
+        />
+        <InputGroupAddon align="block-end">
+          <span
+            className={cn(
+              "px-1 text-[10px] tabular-nums text-muted-foreground",
+              workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS && "text-destructive",
+            )}
+          >
+            {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
+          </span>
+          {status === "running" && isBtwCommand(workerMessage) && (
+            <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送旁路问题">
+              <ArrowUpIcon />
+            </InputGroupButton>
+          )}
+          {status === "running" ? (
+            <InputGroupButton
+              className="ml-auto"
+              size="icon-xs"
+              variant="destructive"
+              onClick={() => void onPause()}
+              disabled={controlling}
+              title="暂停当前 Worker"
+              aria-label="暂停当前 Worker"
+            >
+              {controlling ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
+            </InputGroupButton>
+          ) : (
+            <>
+              <InputGroupButton
+                className="ml-auto"
+                size="xs"
+                variant="ghost"
+                onClick={onResume}
+                disabled={controlling || workerMessageSending}
+                title="不发消息，直接继续执行"
+                aria-label="直接继续执行"
+              >
+                {controlling ? <Loader2Icon className="animate-spin" /> : "直接继续"}
+              </InputGroupButton>
+              <InputGroupButton
+                size="icon-xs"
+                variant="default"
+                onClick={sendWorkerChat}
+                disabled={
+                  workerMessageSending ||
+                  !workerMessage.trim() ||
+                  workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
+                }
+                title="发送消息"
+                aria-label="发送消息"
+              >
+                {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
+              </InputGroupButton>
+            </>
+          )}
+        </InputGroupAddon>
+      </InputGroup>
+    </div>
+  );
+});
+
 export function SessionsTab({ taskId }: { taskId: string }) {
   const { task, pendingIntercepts, interceptError, isTerminal } = useTaskDetail();
   const approvalFocus = useApprovalFocus({ taskId });
@@ -568,7 +1067,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [olderIntentsHasMore, setOlderIntentsHasMore] = React.useState(false);
   const [hasLoadedOlderIntentsPage, setHasLoadedOlderIntentsPage] = React.useState(false);
   const [loadingOlderIntents, setLoadingOlderIntents] = React.useState(false);
-  const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   const [mainChatRunning, setMainChatRunning] = React.useState<boolean | null>(null);
@@ -577,31 +1075,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [cancelReason, setCancelReason] = React.useState("");
   // 删除模式:soft=假删除(默认,置 deleted + 记原因,保留数据)| hard=真删除(级联移除独占子孙)。
   const [deleteMode, setDeleteMode] = React.useState<"soft" | "hard">("soft");
-  const [workerMessage, setWorkerMessage] = React.useState("");
-  const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
-  const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
-  const [mainSubmitBlocked, setMainSubmitBlocked] = React.useState(false);
-  const [workerSubmitBlocked, setWorkerSubmitBlocked] = React.useState(false);
-  const [pendingWorkerSend, setPendingWorkerSend] = React.useState<PendingWorkerSend | null>(null);
-  const consumedWorkerSendRef = React.useRef<string | null>(null);
-  // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
-  const [uploading, setUploading] = React.useState(false);
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-
-  async function pickFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
-    setUploading(true);
-    try {
-      const r = await api.chatUpload("task", taskId, Array.from(files));
-      setAttachments((prev) => [...prev, ...r.attachments]);
-    } catch (e) {
-      toast.error(`上传失败：${(e as Error).message}`);
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-    }
-  }
 
   // Start a fresh main-agent session: only the segment counter advances — the task's
   // graph/assets/goal are untouched, so the agent continues over the same task with a
@@ -617,7 +1090,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       setStore((prev) => ({ ...prev, [mainSessionKey(r.seq)]: { ...emptyState(), loaded: true } }));
       setActiveId(mainSessionId(r.seq));
       setListOpen(false);
-      setInput("");
+      composerDraftStore.clearAll(taskMainDraftKey(taskId, mainSessionKey(r.seq)));
     } catch (e) {
       toast.error(`新建会话失败：${(e as Error).message}`);
     } finally {
@@ -1390,39 +1863,44 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // Main agent is the human↔orchestrator CONSOLE: only the conversation (user msgs +
   // the main agent's own replies/steps). Planner session shows planner steps; a
   // worker session shows only its intent's activity, led by the intent objective.
-  const activity = React.useMemo(() => {
-    const items = activeState?.items ?? [];
-    // The main-agent console renders purely from server data: the human turn is
-    // persisted+broadcast by the backend BEFORE it returns, so it arrives over the
-    // same SSE stream (worker="mainagent") as every agent step — no client-side
-    // optimistic echo, hence no fabricated seq that could collide with real DB ids.
-    if (isMain) return items;
-    if (isPlanner || isSystem) return items;
+  // Keep intentMsg referentially stable across incoming SSE batches so the leading
+  // UserRow and incremental transcript grouping preserve memoization.
+  const firstItemWorker = activeState?.items[0]?.worker;
+  const intentTitle = sessionMeta.get(active.id)?.title ?? active.title;
+  const intentMsg = React.useMemo<Activity | null>(() => {
+    if (isMain || isPlanner || isSystem) return null;
     // Worker session: the intent leads the transcript as a right-aligned "user"-style
     // message (the task handed to this worker), followed by its execution steps.
-    const intentTitle = sessionMeta.get(active.id)?.title ?? active.title;
-    const intentMsg: Activity = {
+    return {
       seq: -1, // sorts/leads before any real step (real seq ≥ 0)
-      worker: items[0]?.worker ?? active.id, // reuse the lane so no worker chips appear
+      worker: firstItemWorker ?? active.id, // reuse the lane so no worker chips appear
       ts: active.last_activity || "",
       kind: "intent", // LLM-generated objective — rendered as a distinct (non-human) bubble
       summary: intentTitle,
       source_task_id: active.source_task_id,
       inherited: active.inherited,
     };
-    return [intentMsg, ...items];
   }, [
     isMain,
     isPlanner,
     isSystem,
-    activeState,
+    firstItemWorker,
     active.id,
-    active.title,
     active.last_activity,
+    intentTitle,
     active.source_task_id,
     active.inherited,
-    sessionMeta,
   ]);
+
+  const activity = React.useMemo(() => {
+    const items = activeState?.items ?? [];
+    // The main-agent console renders purely from server data: the human turn is
+    // persisted+broadcast by the backend BEFORE it returns, so it arrives over the
+    // same SSE stream (worker="mainagent") as every agent step — no client-side
+    // optimistic echo, hence no fabricated seq that could collide with real DB ids.
+    if (!intentMsg) return items;
+    return [intentMsg, ...items];
+  }, [activeState?.items, intentMsg]);
 
   // seq of this session's most-recent TodoWrite call — for the Todo popover.
   const latestTodoSeq = React.useMemo(() => {
@@ -1544,219 +2022,46 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return () => ro.disconnect();
   }, [activeId, viewport, approvalFocus.state]);
 
-  const submitWorkerMessage = React.useCallback(
-    (intentId: string, message: string, requestId: string) => {
-      if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
-        toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
-        return;
-      }
-      setWorkerMessageSending(true);
-      api
-        .sendWorkerMessage(taskId, intentId, message, requestId)
-        .then((result) => {
-          // The server records the user turn and streams the run over SSE, so there is
-          // no optimistic insert: the message and the continuation arrive live.
-          patchIntentState(intentId, result.state);
-          setWorkerMessage("");
-          setWorkerMessageRequestId("");
-          toast.success(`消息已发送给 Worker #${intentId}，已立即继续执行`);
-        })
-        .catch((error) => {
-          toast.error(`发送失败：${(error as Error).message || "请稍后重试"}`);
-        })
-        .finally(() => setWorkerMessageSending(false));
-    },
-    [patchIntentState, taskId],
-  );
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId and active.id intentionally reset blocked-submit notices on switch.
-  React.useEffect(() => {
-    setMainSubmitBlocked(false);
-    setWorkerSubmitBlocked(false);
-  }, [taskId, active.id]);
-
-  React.useEffect(() => {
-    if (!mainSubmitBlocked) return;
-    if (
-      !shouldShowBlockedSubmitNotice({ blocked: true, running: mainBusy, value: input, isBtw: isBtwCommand(input) })
-    ) {
-      setMainSubmitBlocked(false);
-    }
-  }, [mainSubmitBlocked, mainBusy, input]);
-
-  const workerRunning = active.role === "worker" && !active.inherited && active.status === "running";
-  React.useEffect(() => {
-    if (!workerSubmitBlocked) return;
-    if (
-      !shouldShowBlockedSubmitNotice({
-        blocked: true,
-        running: workerRunning,
-        value: workerMessage,
-        isBtw: isBtwCommand(workerMessage),
-      })
-    ) {
-      setWorkerSubmitBlocked(false);
-    }
-  }, [workerSubmitBlocked, workerRunning, workerMessage]);
-
-  React.useEffect(() => {
-    if (!pendingWorkerSend) return;
-    const decision = evaluatePendingWorkerSend(pendingWorkerSend, {
-      taskId,
-      sessionId: active.id,
-      intentId: active.intent_id,
-      status: active.status,
-      inherited: active.inherited,
-    });
-    if (decision === "wait") return;
-    setPendingWorkerSend(null);
-    if (decision !== "send") return;
-    if (consumedWorkerSendRef.current === pendingWorkerSend.requestId) return;
-    consumedWorkerSendRef.current = pendingWorkerSend.requestId;
-    setWorkerSubmitBlocked(false);
-    submitWorkerMessage(pendingWorkerSend.intentId, pendingWorkerSend.message, pendingWorkerSend.requestId);
-  }, [active.id, active.inherited, active.intent_id, active.status, pendingWorkerSend, submitWorkerMessage, taskId]);
-
-  function stop() {
+  const stop = React.useCallback(() => {
     if (stopping) return;
     setStopping(true);
     void api.stopChat(taskId).finally(() => setStopping(false));
-  }
+  }, [stopping, taskId]);
 
-  function send() {
-    const text = input.trim();
-    const atts = attachments;
-    if (side.handleCommand(text, () => setInput(""))) {
-      setMainSubmitBlocked(false);
-      return;
-    }
-    if (shouldTriggerBlockedSubmit({ running: mainBusy, value: input, isBtw: isBtwCommand(input), sending })) {
-      setMainSubmitBlocked(true);
-      return;
-    }
-    if ((!text && atts.length === 0) || sending || mainBusy) return;
-    setMainSubmitBlocked(false);
-    // No optimistic echo: the backend persists+broadcasts the human turn before it
-    // returns, so it streams back over SSE (worker="mainagent") with its real DB
-    // seq — the transcript renders it from server data like every other step. Clear
-    // the composer eagerly for responsiveness; restore it if the send fails.
-    setInput("");
-    setAttachments([]);
-    setSending(true);
-    chatStatusRequestRef.current++;
-    api
-      .chat(text, taskId, atts.length > 0 ? atts : undefined, active.seg ?? 0)
-      .then(({ mode }) => {
+  const activeSeg = active.seg ?? 0;
+  const sendMainMessage = React.useCallback(
+    async (text: string, atts: ChatAttachment[]): Promise<boolean> => {
+      // No optimistic echo: the backend persists+broadcasts the human turn before it
+      // returns, so it streams back over SSE (worker="mainagent") with its real DB
+      // seq — the transcript renders it from server data like every other step.
+      setSending(true);
+      chatStatusRequestRef.current++;
+      try {
+        const { mode } = await api.chat(text, taskId, atts.length > 0 ? atts : undefined, activeSeg);
         chatStatusRequestRef.current++;
         setMainChatRunning(mode === "llm");
-      })
-      .catch((e) => {
-        setInput(text); // restore so the user doesn't lose their text / attachments
-        setAttachments(atts);
+        return true;
+      } catch (e) {
         toast.error(`发送失败：${(e as Error).message || "请稍后重试"}`);
-      })
-      .finally(() => setSending(false));
-  }
-
-  function askMainAsBtw() {
-    const question = input.trim();
-    if (!question || !side.enabled || side.busy || side.running) return;
-    setMainSubmitBlocked(false);
-    setInput("");
-    void side.ask(question);
-  }
-
-  function sendWorkerChat() {
-    const intentId = active.intent_id;
-    const message = workerMessage.trim();
-    if (side.handleCommand(message, () => setWorkerMessage(""))) {
-      setWorkerSubmitBlocked(false);
-      return;
-    }
-    if (
-      intentId &&
-      !active.inherited &&
-      shouldTriggerBlockedSubmit({
-        running: active.status === "running",
-        value: workerMessage,
-        isBtw: isBtwCommand(workerMessage),
-        sending: workerMessageSending,
-      })
-    ) {
-      setWorkerSubmitBlocked(true);
-      return;
-    }
-    if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
-    setWorkerSubmitBlocked(false);
-    const requestId = workerMessageRequestId || newWorkerMessageRequestID();
-    if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
-    submitWorkerMessage(intentId, message, requestId);
-  }
-
-  function askWorkerAsBtw() {
-    const question = workerMessage.trim();
-    if (!question || !side.enabled || side.busy || side.running) return;
-    setWorkerSubmitBlocked(false);
-    setWorkerMessage("");
-    setWorkerMessageRequestId("");
-    void side.ask(question);
-  }
-
-  async function pauseAndSendWorkerChat() {
-    const intentId = active.intent_id;
-    const message = workerMessage.trim();
-    if (
-      !intentId ||
-      active.inherited ||
-      active.status !== "running" ||
-      workerMessageSending ||
-      controllingIntent !== null ||
-      pendingWorkerSend !== null ||
-      !message
-    ) {
-      return;
-    }
-    if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
-      toast.error(`消息不能超过 ${MAX_WORKER_MESSAGE_CHARS} 个字符`);
-      return;
-    }
-    const requestId = workerMessageRequestId || newWorkerMessageRequestID();
-    if (!workerMessageRequestId) setWorkerMessageRequestId(requestId);
-    consumedWorkerSendRef.current = null;
-    setPendingWorkerSend({
-      taskId,
-      sessionId: active.id,
-      intentId,
-      message,
-      requestId,
-    });
-    const paused = await controlWorker(active, "pause");
-    if (!paused && mountedRef.current) {
-      setPendingWorkerSend((current) => (current?.requestId === requestId ? null : current));
-    }
-  }
-
-  const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
-  const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
-  const showMainBlockedNotice = shouldShowBlockedSubmitNotice({
-    blocked: mainSubmitBlocked,
-    running: mainBusy,
-    value: input,
-    isBtw: isBtwCommand(input),
-  });
-  const showWorkerBlockedNotice = shouldShowBlockedSubmitNotice({
-    blocked: workerSubmitBlocked,
-    running: workerRunning,
-    value: workerMessage,
-    isBtw: isBtwCommand(workerMessage),
-  });
-  const workerPauseAndSendPending = Boolean(
-    pendingWorkerSend && pendingWorkerSend.taskId === taskId && pendingWorkerSend.sessionId === active.id,
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [taskId, activeSeg],
   );
 
+  const handleSideCommand = side.handleCommand;
+  const handleSideAsk = React.useCallback(
+    (question: string) => {
+      void side.ask(question);
+    },
+    [side.ask],
+  );
+  const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
+  const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
+
   const mainLoaded = !!store[currentMainKey]?.loaded;
-  // 发送键位由系统设置决定（localStorage），默认 Enter 发送。
-  const sendMode = useChatSendMode();
   // What the transcript pane should show for the active session.
   const showLoader = !activeState || (activeState.loading && !activeState.loaded);
   const resolutionForSession = (session: Session): TaskLLMResolution | undefined => {
@@ -1905,8 +2210,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                             approvalFocus.close();
                             setActiveId(s.id);
                             setListOpen(false); // 手机端选完即收起，把高度还给会话记录
-                            setWorkerMessage("");
-                            setWorkerMessageRequestId("");
                           }}
                           controlling={controllingIntent === s.intent_id}
                           deleted={meta?.deleted}
@@ -2117,217 +2420,40 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               </div>
             </ScrollArea>
             {isMain ? (
-              <div className="border-t p-3">
-                {attachments.length > 0 && (
-                  <div className="mb-2 flex flex-wrap gap-1.5">
-                    {attachments.map((a) => (
-                      <div
-                        key={a.path}
-                        className="flex items-center gap-1.5 rounded-md border bg-muted/50 px-2 py-1 text-xs"
-                        title={a.path}
-                      >
-                        <PaperclipIcon className="size-3 shrink-0 text-primary" />
-                        <span className="max-w-[160px] truncate">{a.name}</span>
-                        <span className="text-muted-foreground">{formatBytes(a.size)}</span>
-                        <button
-                          type="button"
-                          className="ml-0.5 text-muted-foreground hover:text-foreground"
-                          onClick={() => setAttachments((p) => p.filter((x) => x.path !== a.path))}
-                          title="移除"
-                        >
-                          <XIcon className="size-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  aria-label="上传会话附件"
-                  className="hidden"
-                  onChange={(e) => void pickFiles(e.target.files)}
-                />
-                {showMainBlockedNotice && (
-                  <ComposerBlockedNotice
-                    message="主 Agent 正在运行，当前无法直接发送普通消息。可先停止执行，或将草稿转为 /btw 旁路提问。"
-                    onAskBtw={askMainAsBtw}
-                    askBtwDisabled={sideAskDisabled}
-                    askBtwTitle={sideAskTitle}
-                  />
-                )}
-                <InputGroup className="min-h-9 has-disabled:opacity-100">
-                  <MentionTextarea
-                    inputGroup
-                    rows={1}
-                    aria-label="给主 Agent 发消息"
-                    placeholder={
-                      mainBusy ? "主 Agent 正在运行，可输入 /btw 提问…" : "给主 Agent 发消息，@ 引用漏洞、资产等…"
-                    }
-                    value={input}
-                    disabled={sending}
-                    onValueChange={setInput}
-                    onKeyDown={(e) => {
-                      if (!shouldSubmitOnKey(e, sendMode)) return;
-                      e.preventDefault();
-                      send();
-                    }}
-                    className="max-h-36 min-h-9 overflow-y-auto"
-                  />
-                  <InputGroupAddon align="block-end">
-                    <InputGroupButton
-                      size="icon-xs"
-                      variant="ghost"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={mainBusy || uploading}
-                      title="上传文件"
-                      aria-label="上传文件"
-                    >
-                      {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
-                    </InputGroupButton>
-                    {mainBusy && isBtwCommand(input) && (
-                      <InputGroupButton size="icon-xs" onClick={send} aria-label="发送旁路问题">
-                        <ArrowUpIcon />
-                      </InputGroupButton>
-                    )}
-                    {mainBusy ? (
-                      <InputGroupButton
-                        className="ml-auto"
-                        size="icon-xs"
-                        variant="destructive"
-                        onClick={stop}
-                        disabled={stopping}
-                        title="停止当前执行"
-                        aria-label="停止当前执行"
-                      >
-                        {stopping ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
-                      </InputGroupButton>
-                    ) : (
-                      <InputGroupButton
-                        className="ml-auto"
-                        size="icon-xs"
-                        variant="default"
-                        onClick={send}
-                        disabled={(!input.trim() && attachments.length === 0) || sending}
-                        title="发送消息"
-                        aria-label="发送消息"
-                      >
-                        {sending ? <Loader2Icon className="animate-spin" /> : <ArrowUpIcon />}
-                      </InputGroupButton>
-                    )}
-                  </InputGroupAddon>
-                </InputGroup>
-              </div>
+              <MainAgentComposer
+                taskId={taskId}
+                sessionKey={activeKey}
+                mainBusy={mainBusy}
+                sending={sending}
+                stopping={stopping}
+                sideAskDisabled={sideAskDisabled}
+                sideAskTitle={sideAskTitle}
+                onSideCommand={handleSideCommand}
+                onAskBtw={handleSideAsk}
+                onSend={sendMainMessage}
+                onStop={stop}
+              />
             ) : active.role === "worker" &&
               !active.inherited &&
+              active.intent_id &&
               (active.status === "running" || active.status === "paused") ? (
-              <div className="border-t p-3">
-                {showWorkerBlockedNotice && (
-                  <ComposerBlockedNotice
-                    message={`Worker #${active.intent_id} 正在运行，调整执行方向需先暂停，或将草稿转为 /btw 旁路提问。`}
-                    onPauseAndSend={() => void pauseAndSendWorkerChat()}
-                    pauseAndSendDisabled={
-                      controllingIntent !== null ||
-                      workerMessageSending ||
-                      workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
-                    }
-                    pauseAndSendPending={workerPauseAndSendPending}
-                    onAskBtw={askWorkerAsBtw}
-                    askBtwDisabled={sideAskDisabled || workerPauseAndSendPending}
-                    askBtwTitle={sideAskTitle}
-                  />
-                )}
-                <InputGroup className="min-h-9 has-disabled:opacity-100">
-                  <MentionTextarea
-                    inputGroup
-                    rows={1}
-                    aria-label={`给 Worker #${active.intent_id} 发消息`}
-                    placeholder={
-                      active.status === "running"
-                        ? `Worker #${active.intent_id} 正在运行，需先暂停再调整方向，或输入 /btw 提问…`
-                        : `给 Worker #${active.intent_id} 发消息，@ 引用记录，调整执行方向…`
-                    }
-                    value={workerMessage}
-                    onValueChange={(value) => {
-                      setWorkerMessage(value);
-                      setWorkerMessageRequestId("");
-                    }}
-                    onKeyDown={(event) => {
-                      if (!shouldSubmitOnKey(event, sendMode)) return;
-                      event.preventDefault();
-                      sendWorkerChat();
-                    }}
-                    disabled={workerMessageSending || workerPauseAndSendPending}
-                    aria-invalid={workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS}
-                    className="max-h-36 min-h-9 overflow-y-auto"
-                  />
-                  <InputGroupAddon align="block-end">
-                    <span
-                      className={cn(
-                        "px-1 text-[10px] tabular-nums text-muted-foreground",
-                        workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS && "text-destructive",
-                      )}
-                    >
-                      {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
-                    </span>
-                    {active.status === "running" && isBtwCommand(workerMessage) && (
-                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="发送旁路问题">
-                        <ArrowUpIcon />
-                      </InputGroupButton>
-                    )}
-                    {active.status === "running" ? (
-                      <InputGroupButton
-                        className="ml-auto"
-                        size="icon-xs"
-                        variant="destructive"
-                        onClick={() => void controlWorker(active, "pause")}
-                        disabled={controllingIntent === active.intent_id}
-                        title="暂停当前 Worker"
-                        aria-label="暂停当前 Worker"
-                      >
-                        {controllingIntent === active.intent_id ? (
-                          <Loader2Icon className="animate-spin" />
-                        ) : (
-                          <SquareIcon />
-                        )}
-                      </InputGroupButton>
-                    ) : (
-                      <>
-                        <InputGroupButton
-                          className="ml-auto"
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => void controlWorker(active, "resume")}
-                          disabled={controllingIntent === active.intent_id || workerMessageSending}
-                          title="不发消息，直接继续执行"
-                          aria-label="直接继续执行"
-                        >
-                          {controllingIntent === active.intent_id ? (
-                            <Loader2Icon className="animate-spin" />
-                          ) : (
-                            "直接继续"
-                          )}
-                        </InputGroupButton>
-                        <InputGroupButton
-                          size="icon-xs"
-                          variant="default"
-                          onClick={sendWorkerChat}
-                          disabled={
-                            workerMessageSending ||
-                            !workerMessage.trim() ||
-                            workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
-                          }
-                          title="发送消息"
-                          aria-label="发送消息"
-                        >
-                          {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
-                        </InputGroupButton>
-                      </>
-                    )}
-                  </InputGroupAddon>
-                </InputGroup>
-              </div>
+              <WorkerComposer
+                key={active.intent_id}
+                taskId={taskId}
+                sessionId={active.id}
+                intentId={active.intent_id}
+                status={active.status}
+                inherited={active.inherited}
+                controlling={controllingIntent === active.intent_id}
+                anyControlling={controllingIntent !== null}
+                sideAskDisabled={sideAskDisabled}
+                sideAskTitle={sideAskTitle}
+                onSideCommand={handleSideCommand}
+                onAskBtw={handleSideAsk}
+                onPause={() => controlWorker(active, "pause")}
+                onResume={() => void controlWorker(active, "resume")}
+                onStatePatched={patchIntentState}
+              />
             ) : (
               <div className="flex items-center border-t px-4 py-2">
                 <TodoPopover

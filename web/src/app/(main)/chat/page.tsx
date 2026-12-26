@@ -57,10 +57,17 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { useComposerDraft } from "@/hooks/use-composer-draft";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import {
+  composerDraftStore,
+  conversationDraftKey,
+  submitDraftWithRestore,
+  uploadDraftAttachments,
+} from "@/lib/composer-drafts";
 import { shouldShowBlockedSubmitNotice, shouldTriggerBlockedSubmit } from "@/lib/composer-feedback";
 import { formatBytes, formatTokens } from "@/lib/format";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -154,7 +161,7 @@ function Composer({
   onStop?: () => void;
   stopDisabled?: boolean;
   // 方式1 文件上传:传了 onPickFiles 才显示回形针按钮 + 附件 chip 预览。
-  attachments?: ChatAttachment[];
+  attachments?: readonly ChatAttachment[];
   onPickFiles?: (files: File[]) => void;
   onRemoveAttachment?: (path: string) => void;
   uploading?: boolean;
@@ -493,6 +500,126 @@ function DraftChat({
   );
 }
 
+// ConversationComposer isolates composer input, attachment, and upload state
+// from ChatView so keystrokes never re-render Transcript or historical rows,
+// while retaining drafts per conversation across switches and unmounts.
+const ConversationComposer = React.memo(function ConversationComposer({
+  convId,
+  running,
+  sending,
+  stopping,
+  sideAskDisabled,
+  sideAskTitle,
+  onSideCommand,
+  onAskBtw,
+  onSend,
+  onStop,
+}: {
+  convId: number;
+  running: boolean;
+  sending: boolean;
+  stopping: boolean;
+  sideAskDisabled: boolean;
+  sideAskTitle?: string;
+  onSideCommand: (msg: string, clear: () => void) => boolean;
+  onAskBtw: (question: string) => void;
+  onSend: (msg: string, atts: ChatAttachment[]) => Promise<boolean>;
+  onStop: () => void;
+}) {
+  const draftKey = conversationDraftKey(convId);
+  const draft = useComposerDraft(draftKey);
+  const input = draft.input;
+  // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
+  const attachments = draft.attachments;
+  const uploading = draft.uploadingCount > 0;
+  const [submitBlocked, setSubmitBlocked] = React.useState(false);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changing conversations intentionally resets blocked-submit feedback.
+  React.useEffect(() => {
+    setSubmitBlocked(false);
+  }, [convId]);
+
+  React.useEffect(() => {
+    if (!submitBlocked) return;
+    if (!shouldShowBlockedSubmitNotice({ blocked: true, running, value: input, isBtw: isBtwCommand(input) })) {
+      setSubmitBlocked(false);
+    }
+  }, [submitBlocked, running, input]);
+
+  // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
+  // uploads/) and queues the returned metadata to send with the next message.
+  async function pickFiles(files: File[]) {
+    if (files.length === 0) return;
+    try {
+      await uploadDraftAttachments(composerDraftStore, draftKey, async () => {
+        const r = await api.chatUpload("session", `conv-${convId}`, files);
+        return r.attachments;
+      });
+    } catch (e) {
+      toast.error("上传失败：" + (e as Error).message);
+    }
+  }
+
+  async function send() {
+    const msg = input.trim();
+    const atts = attachments;
+    if (onSideCommand(msg, () => composerDraftStore.setInput(draftKey, ""))) {
+      setSubmitBlocked(false);
+      return;
+    }
+    if (shouldTriggerBlockedSubmit({ running, value: input, isBtw: isBtwCommand(input), sending })) {
+      setSubmitBlocked(true);
+      return;
+    }
+    if ((!msg && atts.length === 0) || sending || running) return;
+    setSubmitBlocked(false);
+    await submitDraftWithRestore(composerDraftStore, draftKey, msg, atts, onSend);
+  }
+
+  function askAsBtw() {
+    const question = input.trim();
+    if (!question || sideAskDisabled) return;
+    setSubmitBlocked(false);
+    composerDraftStore.setInput(draftKey, "");
+    onAskBtw(question);
+  }
+
+  const showBlockedNotice = shouldShowBlockedSubmitNotice({
+    blocked: submitBlocked,
+    running,
+    value: input,
+    isBtw: isBtwCommand(input),
+  });
+
+  return (
+    <Composer
+      value={input}
+      onChange={(value) => composerDraftStore.setInput(draftKey, value)}
+      onSend={() => void send()}
+      disabled={running || sending}
+      allowBtw
+      placeholder={running ? "Agent 正在回复，可输入 /btw 提问…" : "输入消息，@ 引用记录，Enter 发送"}
+      running={running}
+      onStop={onStop}
+      stopDisabled={stopping}
+      attachments={attachments}
+      onPickFiles={pickFiles}
+      onRemoveAttachment={(path) => composerDraftStore.removeAttachment(draftKey, path)}
+      uploading={uploading}
+      notice={
+        showBlockedNotice ? (
+          <ComposerBlockedNotice
+            message="Agent 正在回复，当前无法直接发送普通消息。可先停止本次运行，或将草稿转为 /btw 旁路提问。"
+            onAskBtw={askAsBtw}
+            askBtwDisabled={sideAskDisabled}
+            askBtwTitle={sideAskTitle}
+          />
+        ) : undefined
+      }
+    />
+  );
+});
+
 // ChatView is the right pane for one conversation — mirrors the task detail's
 // main-agent console: header with agent + live badge + token/duration meta, a
 // scroll-stick transcript (chat mode), and the composer.
@@ -500,29 +627,20 @@ function ChatView({
   conv,
   agents,
   profiles,
-  initial,
   onTitleMaybeChanged,
   onConvUpdated,
 }: {
   conv: Conversation;
   agents: Agent[];
   profiles: LLMProfile[];
-  // pending text + already-uploaded attachments handed off from a draft that
-  // created this conversation via the paperclip (consumed once, on mount).
-  initial?: { input?: string; attachments?: ChatAttachment[] };
   onTitleMaybeChanged: () => void;
   onConvUpdated: () => void;
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
   const [running, setRunning] = React.useState(false);
-  const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
-  const [submitBlocked, setSubmitBlocked] = React.useState(false);
-  // 方式1 文件上传:已上传的附件(落到 sessions/conv-<id>/uploads/),随下条消息一起发。
-  const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
-  const [uploading, setUploading] = React.useState(false);
   const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
   const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
   const hasMoreRef = React.useRef(false); // older history remains above the loaded window
@@ -736,84 +854,39 @@ function ChatView({
     return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0 };
   }, [messages]);
 
-  // pickFiles uploads into this conversation's session dir (sessions/conv-<id>/
-  // uploads/) and queues the returned metadata to send with the next message.
-  async function pickFiles(files: File[]) {
-    if (files.length === 0) return;
-    setUploading(true);
-    try {
-      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
-      setAttachments((prev) => [...prev, ...r.attachments]);
-    } catch (e) {
-      toast.error("上传失败：" + (e as Error).message);
-    } finally {
-      setUploading(false);
-    }
-  }
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: changing conversations intentionally resets blocked-submit feedback.
-  React.useEffect(() => {
-    setSubmitBlocked(false);
-  }, [conv.id]);
-
-  React.useEffect(() => {
-    if (!submitBlocked) return;
-    if (!shouldShowBlockedSubmitNotice({ blocked: true, running, value: input, isBtw: isBtwCommand(input) })) {
-      setSubmitBlocked(false);
-    }
-  }, [submitBlocked, running, input]);
-
-  async function send() {
-    const msg = input.trim();
-    const atts = attachments;
-    if (side.handleCommand(msg, () => setInput(""))) {
-      setSubmitBlocked(false);
-      return;
-    }
-    if (shouldTriggerBlockedSubmit({ running, value: input, isBtw: isBtwCommand(input), sending })) {
-      setSubmitBlocked(true);
-      return;
-    }
-    if ((!msg && atts.length === 0) || sending || running) return;
-    setSubmitBlocked(false);
-    setSending(true);
-    setInput("");
-    setAttachments([]);
-    try {
-      await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
-      // The live loop pulls the persisted human turn immediately. Sharing that
-      // fetch avoids racing a separate post-send request against the poller.
-      setRunning(true);
-    } catch (e) {
-      toast.error("发送失败：" + (e as Error).message);
-      setInput(msg); // restore so the user doesn't lose their text
-      setAttachments(atts); // and their attachments
-    } finally {
-      setSending(false);
-    }
-  }
-
-  function askAsBtw() {
-    const question = input.trim();
-    if (!question || !side.enabled || side.busy || side.running) return;
-    setSubmitBlocked(false);
-    setInput("");
-    void side.ask(question);
-  }
-
-  const showBlockedNotice = shouldShowBlockedSubmitNotice({
-    blocked: submitBlocked,
-    running,
-    value: input,
-    isBtw: isBtwCommand(input),
-  });
+  const handleSideCommand = side.handleCommand;
+  const handleSideAsk = React.useCallback(
+    (question: string) => {
+      void side.ask(question);
+    },
+    [side.ask],
+  );
   const sideAskDisabled = !side.enabled || side.busy || Boolean(side.running);
   const sideAskTitle = side.busy || side.running ? "当前已有旁路问题正在回答" : undefined;
+
+  const sendMessage = React.useCallback(
+    async (msg: string, atts: ChatAttachment[]): Promise<boolean> => {
+      setSending(true);
+      try {
+        await api.sendConversationMessage(conv.id, msg, atts.length ? atts : undefined);
+        // The live loop pulls the persisted human turn immediately. Sharing that
+        // fetch avoids racing a separate post-send request against the poller.
+        setRunning(true);
+        return true;
+      } catch (e) {
+        toast.error("发送失败：" + (e as Error).message);
+        return false;
+      } finally {
+        setSending(false);
+      }
+    },
+    [conv.id],
+  );
 
   // stop aborts the in-flight run for this conversation. running flips to false on
   // the next 1s poll once the backend unwinds the agent; the trigger queue is not
   // affected — the agent's next queued fire still starts.
-  async function stop() {
+  const stop = React.useCallback(async () => {
     if (stopping) return;
     setStopping(true);
     try {
@@ -823,7 +896,7 @@ function ChatView({
     } finally {
       setStopping(false);
     }
-  }
+  }, [conv.id, stopping]);
 
   return (
     <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
@@ -883,30 +956,17 @@ function ChatView({
         </div>
       </ScrollArea>
 
-      <Composer
-        value={input}
-        onChange={setInput}
-        onSend={send}
-        disabled={running || sending}
-        allowBtw
-        placeholder={running ? "Agent 正在回复，可输入 /btw 提问…" : "输入消息，@ 引用记录，Enter 发送"}
+      <ConversationComposer
+        convId={conv.id}
         running={running}
-        onStop={stop}
-        stopDisabled={stopping}
-        attachments={attachments}
-        onPickFiles={pickFiles}
-        onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
-        uploading={uploading}
-        notice={
-          showBlockedNotice ? (
-            <ComposerBlockedNotice
-              message="Agent 正在回复，当前无法直接发送普通消息。可先停止本次运行，或将草稿转为 /btw 旁路提问。"
-              onAskBtw={askAsBtw}
-              askBtwDisabled={sideAskDisabled}
-              askBtwTitle={sideAskTitle}
-            />
-          ) : undefined
-        }
+        sending={sending}
+        stopping={stopping}
+        sideAskDisabled={sideAskDisabled}
+        sideAskTitle={sideAskTitle}
+        onSideCommand={handleSideCommand}
+        onAskBtw={handleSideAsk}
+        onSend={sendMessage}
+        onStop={() => void stop()}
       />
       <LLMProfileRow
         profiles={profiles}
@@ -1161,12 +1221,6 @@ export default function ChatPage() {
   // Collapsed agent groups. Hydrated from localStorage after mount (not a lazy
   // useState init) so the server and client render the same first pass.
   const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => new Set());
-  // Pending text + uploaded attachments handed off from a draft that created a
-  // conversation via the paperclip, keyed by the new conversation id (consumed once
-  // by ChatView on mount; ids never repeat, so leftover entries are harmless).
-  const [pendingByConv, setPendingByConv] = React.useState<
-    Record<number, { input?: string; attachments?: ChatAttachment[] }>
-  >({});
 
   const conversationListSeq = React.useRef(0);
   const reloadConvs = React.useCallback(async () => {
@@ -1606,7 +1660,6 @@ export default function ChatPage() {
               conv={selected}
               agents={agents}
               profiles={profiles}
-              initial={pendingByConv[selected.id]}
               onTitleMaybeChanged={reloadConvs}
               onConvUpdated={reloadConvs}
             />
@@ -1624,7 +1677,14 @@ export default function ChatPage() {
                 // Insert the new conversation immediately so `selected` resolves to
                 // it on this render (switching to ChatView right away, before the
                 // async reloadConvs lands); reloadConvs then reconciles titles etc.
-                if (pending) setPendingByConv((p) => ({ ...p, [c.id]: pending }));
+                // Seed the per-conversation draft store before switching to ChatView so
+                // DraftChat's typed text / uploaded attachments survive into the real view.
+                if (pending) {
+                  composerDraftStore.setDraft(conversationDraftKey(c.id), {
+                    input: pending.input ?? "",
+                    attachments: pending.attachments ?? [],
+                  });
+                }
                 setConvs((prev) => {
                   if (prev.some((item) => item.id === c.id)) return prev;
                   const firstUnpinned = prev.findIndex((item) => !conversationIsPinned(item));
