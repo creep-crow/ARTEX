@@ -27,6 +27,7 @@ const ADMIN_USER = {
     "assets.write": true,
     "findings.write": true,
     "traffic.presets.write": true,
+    "traffic.repeater.write": true,
     "traffic.delete": true,
     "traffic.delete_all": true,
   },
@@ -49,6 +50,7 @@ const OPERATOR_USER = {
     "assets.write": true,
     "findings.write": true,
     "traffic.presets.write": true,
+    "traffic.repeater.write": true,
     "traffic.delete": true,
     "traffic.delete_all": false,
   },
@@ -71,6 +73,7 @@ const REVIEWER_USER = {
     "assets.write": false,
     "findings.write": false,
     "traffic.presets.write": false,
+    "traffic.repeater.write": false,
     "traffic.delete": false,
     "traffic.delete_all": false,
   },
@@ -84,6 +87,7 @@ test("all workflow resolvers fail closed while loading without flashing read-onl
     canDeleteTraffic: false,
     canDeleteAllTraffic: false,
     canWritePresets: false,
+    canUseRepeater: false,
     showPermissionNotice: false,
   });
 
@@ -149,6 +153,7 @@ test("traffic permissions distinguish reviewer (read-only), operator (host delet
   assert.equal(reviewer.canDeleteTraffic, false);
   assert.equal(reviewer.canDeleteAllTraffic, false);
   assert.equal(reviewer.canWritePresets, false);
+  assert.equal(reviewer.canUseRepeater, false);
   assert.equal(reviewer.canManageRewriteRules, false);
   assert.equal(reviewer.showPermissionNotice, true);
   assert.equal(canExecuteTrafficDelete("filter", reviewer), false);
@@ -159,6 +164,7 @@ test("traffic permissions distinguish reviewer (read-only), operator (host delet
   assert.equal(operator.canDeleteTraffic, true);
   assert.equal(operator.canDeleteAllTraffic, false);
   assert.equal(operator.canWritePresets, true);
+  assert.equal(operator.canUseRepeater, true);
   assert.equal(operator.canManageRewriteRules, false);
   assert.equal(operator.canWriteSettings, false);
   assert.equal(operator.showPermissionNotice, true);
@@ -170,6 +176,7 @@ test("traffic permissions distinguish reviewer (read-only), operator (host delet
   assert.equal(admin.canDeleteTraffic, true);
   assert.equal(admin.canDeleteAllTraffic, true);
   assert.equal(admin.canWritePresets, true);
+  assert.equal(admin.canUseRepeater, true);
   assert.equal(admin.canManageRewriteRules, true);
   assert.equal(admin.canWriteSettings, true);
   assert.equal(admin.showPermissionNotice, false);

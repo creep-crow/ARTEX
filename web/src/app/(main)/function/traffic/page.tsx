@@ -14,6 +14,7 @@ import {
   Loader2Icon,
   PlusIcon,
   RadioTowerIcon,
+  Repeat2Icon,
   SearchIcon,
   Trash2Icon,
   XIcon,
@@ -27,6 +28,7 @@ import { MatchReplaceRulesPanel } from "@/components/match-replace-rules-panel";
 import { PermissionNotice } from "@/components/permissions/permission-guard";
 import { QueryErrorState, StaleDataBanner } from "@/components/query-state";
 import { TrafficFilterStrip } from "@/components/traffic-filter-strip";
+import { TrafficRepeaterPanel } from "@/components/traffic-repeater-panel";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -139,14 +141,23 @@ export default function TrafficPage() {
     canDeleteTraffic,
     canDeleteAllTraffic,
     canWritePresets,
+    canUseRepeater,
     showPermissionNotice: showTrafficPermissionNotice,
   } = trafficPerms;
-  const [activeTab, setActiveTab] = React.useState<"captured" | "rules">("captured");
+  const [activeTab, setActiveTab] = React.useState<"captured" | "rules" | "repeater">("captured");
+  const [preferredRepeaterTabId, setPreferredRepeaterTabId] = React.useState<number | null>(null);
+  const [repeaterReloadSignal, setRepeaterReloadSignal] = React.useState(0);
+  const [sendingToRepeater, setSendingToRepeater] = React.useState(false);
   const [tabHydrated, setTabHydrated] = React.useState(false);
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (params.get("tab") === "rules") {
-      setActiveTab("rules");
+    const tabParam = params.get("tab");
+    if (tabParam === "rules" || tabParam === "repeater") {
+      setActiveTab(tabParam);
+    }
+    const rawRepeaterTab = params.get("repeater_tab");
+    if (rawRepeaterTab && /^\d+$/.test(rawRepeaterTab)) {
+      setPreferredRepeaterTabId(Number.parseInt(rawRepeaterTab, 10));
     }
     setTabHydrated(true);
   }, []);
@@ -819,6 +830,27 @@ export default function TrafficPage() {
     }
   };
 
+  const handleSendExchangeToRepeater = async (exchange: TrafficExchange) => {
+    if (!canUseRepeater || sendingToRepeater) return;
+    setSendingToRepeater(true);
+    try {
+      const res = await api.createTrafficRepeaterFromTraffic(exchange.id);
+      setPreferredRepeaterTabId(res.tab.id);
+      setRepeaterReloadSignal((n) => n + 1);
+      setSelected(null);
+      setActiveTab("repeater");
+      if (res.truncated) {
+        toast.warning("已发送到重放器（超大请求正文已截断）");
+      } else {
+        toast.success(`已发送到重放器：${res.tab.name}`);
+      }
+    } catch (err) {
+      toast.error(`发送到重放器失败：${formatApiError(err)}`);
+    } finally {
+      setSendingToRepeater(false);
+    }
+  };
+
   const loadRewriteRules = React.useCallback(async () => {
     setRulesLoading(true);
     try {
@@ -917,7 +949,7 @@ export default function TrafficPage() {
       <Tabs
         value={activeTab}
         onValueChange={(next) => {
-          if (next === "captured" || next === "rules") setActiveTab(next);
+          if (next === "captured" || next === "rules" || next === "repeater") setActiveTab(next);
         }}
         className="flex min-h-0 flex-1 flex-col gap-4"
       >
@@ -940,6 +972,13 @@ export default function TrafficPage() {
                 </span>
               ) : null}
             </TabsTrigger>
+            <TabsTrigger
+              value="repeater"
+              data-testid="traffic-tab-repeater"
+              className="flex-none gap-1.5 rounded-md border-0 px-3.5 py-1.5 text-xs font-medium text-muted-foreground shadow-none hover:text-foreground data-active:bg-background data-active:text-foreground data-active:shadow-xs dark:data-active:bg-background"
+            >
+              重放器
+            </TabsTrigger>
           </TabsList>
 
           {activeTab === "rules" ? (
@@ -961,6 +1000,17 @@ export default function TrafficPage() {
             )
           ) : null}
         </div>
+
+        <TabsContent value="repeater" className="flex min-h-0 flex-1 flex-col gap-4 data-[state=inactive]:hidden">
+          <TrafficRepeaterPanel
+            canWrite={canUseRepeater}
+            roleLabel={currentUser.role}
+            preferredTabId={preferredRepeaterTabId}
+            onPreferredTabConsumed={() => setPreferredRepeaterTabId(null)}
+            reloadSignal={repeaterReloadSignal}
+            onTrafficRecorded={() => setReloadTick((n) => n + 1)}
+          />
+        </TabsContent>
 
         <TabsContent value="rules" className="flex min-h-0 flex-1 flex-col gap-4 data-[state=inactive]:hidden">
           <MatchReplaceRulesPanel
@@ -1550,6 +1600,22 @@ export default function TrafficPage() {
                     {formatTimestamp(selected.ts, { style: "zh-short-sec" })}
                   </span>
                   <div className="ml-auto flex items-center gap-1.5">
+                    {canUseRepeater ? (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={sendingToRepeater}
+                        onClick={() => void handleSendExchangeToRepeater(selected)}
+                        data-testid="traffic-drawer-send-repeater-btn"
+                      >
+                        {sendingToRepeater ? (
+                          <Loader2Icon className="size-3 animate-spin" />
+                        ) : (
+                          <Repeat2Icon className="size-3" />
+                        )}
+                        发送到重放器
+                      </Button>
+                    ) : null}
                     <Button
                       variant="outline"
                       size="xs"

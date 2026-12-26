@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
-import { ArrowDownIcon, ArrowLeftRightIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
+import { useRouter } from "next/navigation";
+
+import { ArrowDownIcon, ArrowLeftRightIcon, ArrowUpIcon, PlusIcon, Repeat2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import { HttpDiffDialog } from "@/components/http-diff-dialog";
@@ -25,7 +27,9 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { hasCapability } from "@/lib/auth";
 import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
@@ -46,7 +50,11 @@ export function FindingTrafficPanel({
   readOnly?: boolean;
   onChanged: () => void;
 }) {
+  const router = useRouter();
+  const currentUser = useCurrentUser();
+  const canUseRepeater = !currentUser.loading && hasCapability(currentUser, "traffic.repeater.write");
   const [data, setData] = React.useState<FindingTraffic | null>(null);
+  const [sendingRepeaterId, setSendingRepeaterId] = React.useState<string | null>(null);
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [comparing, setComparing] = React.useState(false);
@@ -94,6 +102,20 @@ export function FindingTrafficPanel({
     const ids = data.bindings.map((b) => b.id);
     [ids[index], ids[index + delta]] = [ids[index + delta], ids[index]];
     void mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
+  }
+
+  async function sendToRepeater(binding: FindingTrafficBinding) {
+    if (!canUseRepeater || sendingRepeaterId) return;
+    setSendingRepeaterId(binding.id);
+    try {
+      const res = await api.createTrafficRepeaterFromEvidence(findingId, binding.id);
+      toast.success(`已发送到重放器：${res.tab.name}`);
+      router.push(`/function/traffic?tab=repeater&repeater_tab=${res.tab.id}`);
+    } catch (e) {
+      toast.error(`发送到重放器失败：${(e as Error).message}`);
+    } finally {
+      setSendingRepeaterId(null);
+    }
   }
 
   return (
@@ -175,6 +197,18 @@ export function FindingTrafficPanel({
                     <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
                       查看报文
                     </Button>
+                    {canUseRepeater ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy || sendingRepeaterId !== null}
+                        onClick={() => void sendToRepeater(b)}
+                        data-testid={`finding-send-repeater-btn-${b.id}`}
+                      >
+                        <Repeat2Icon data-icon="inline-start" />
+                        {sendingRepeaterId === b.id ? "发送中…" : "发送到重放器"}
+                      </Button>
+                    ) : null}
                     {!readOnly ? (
                       <>
                         <Button

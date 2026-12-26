@@ -1820,3 +1820,60 @@ CREATE TABLE IF NOT EXISTS finding_notes (
 CREATE INDEX IF NOT EXISTS idx_finding_notes_finding_time
     ON finding_notes(finding_id, created_at ASC, id ASC);
 
+-- =====================================================================
+-- U. 流量重放器（Repeater）会话与发送历史
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS traffic_repeater_tabs (
+    id                  BIGSERIAL PRIMARY KEY,
+    owner               TEXT NOT NULL DEFAULT '',
+    name                TEXT NOT NULL,
+    method              TEXT NOT NULL DEFAULT 'GET',
+    scheme              TEXT NOT NULL DEFAULT 'https',
+    host                TEXT NOT NULL DEFAULT '',
+    port                INTEGER NOT NULL DEFAULT 443,
+    raw_request         TEXT NOT NULL DEFAULT '',
+    tls_verify          BOOLEAN NOT NULL DEFAULT false,
+    follow_redirects    BOOLEAN NOT NULL DEFAULT false,
+    auto_content_length BOOLEAN NOT NULL DEFAULT true,
+    record_traffic      BOOLEAN NOT NULL DEFAULT true,
+    source_traffic_id   TEXT NOT NULL DEFAULT '',
+    source_finding_id   BIGINT,
+    source_binding_id   BIGINT,
+    last_status         INTEGER NOT NULL DEFAULT 0,
+    last_latency_ms     BIGINT NOT NULL DEFAULT 0,
+    last_resp_bytes     BIGINT NOT NULL DEFAULT 0,
+    position            INTEGER NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_repeater_tabs_owner
+    ON traffic_repeater_tabs(owner, position ASC, id ASC);
+DROP TRIGGER IF EXISTS trg_traffic_repeater_tabs_upd ON traffic_repeater_tabs;
+CREATE TRIGGER trg_traffic_repeater_tabs_upd BEFORE UPDATE ON traffic_repeater_tabs
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS traffic_repeater_history (
+    id                  BIGSERIAL PRIMARY KEY,
+    tab_id              BIGINT NOT NULL REFERENCES traffic_repeater_tabs(id) ON DELETE CASCADE,
+    seq                 INTEGER NOT NULL,
+    scheme              TEXT NOT NULL DEFAULT 'https',
+    host                TEXT NOT NULL DEFAULT '',
+    port                INTEGER NOT NULL DEFAULT 443,
+    method              TEXT NOT NULL DEFAULT 'GET',
+    url                 TEXT NOT NULL DEFAULT '',
+    raw_request         TEXT NOT NULL DEFAULT '',
+    raw_response        TEXT NOT NULL DEFAULT '',
+    status              INTEGER NOT NULL DEFAULT 0,
+    status_text         TEXT NOT NULL DEFAULT '',
+    latency_ms          BIGINT NOT NULL DEFAULT 0,
+    req_bytes           BIGINT NOT NULL DEFAULT 0,
+    resp_bytes          BIGINT NOT NULL DEFAULT 0,
+    recorded_traffic_id TEXT NOT NULL DEFAULT '',
+    error               TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(tab_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_traffic_repeater_history_tab
+    ON traffic_repeater_history(tab_id, seq DESC);
+
+
